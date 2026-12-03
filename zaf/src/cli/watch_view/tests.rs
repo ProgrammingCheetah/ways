@@ -58,6 +58,7 @@ fn question(number: u64, text: &str) -> QuestionState {
         text: text.to_owned(),
         door: false,
         url: None,
+        escalation: None,
     }
 }
 
@@ -82,6 +83,7 @@ fn the_block_shows_the_question_in_full_and_how_to_answer_elsewhere() {
     let block = question_block(
         &plain(),
         &question(23, "Which one?\nThe email, or the name?"),
+        BookkeeperState::Off,
     );
 
     assert_eq!(
@@ -100,7 +102,11 @@ fn flat_still_cleans_questions() {
 
 #[test]
 fn the_block_leaves_the_boards_control_characters_out() {
-    let block = question_block(&plain(), &question(4, "A\x1b[2Jb\u{7}c"));
+    let block = question_block(
+        &plain(),
+        &question(4, "A\x1b[2Jb\u{7}c"),
+        BookkeeperState::Off,
+    );
 
     assert!(!block.contains('\x1b'), "{block:?}");
     assert!(!block.contains('\u{7}'), "{block:?}");
@@ -109,7 +115,26 @@ fn the_block_leaves_the_boards_control_characters_out() {
 
 #[test]
 fn the_lowest_open_question_is_asked_first_and_a_settled_one_never() {
-    let state = ProjectState {
+    let state = state_with(vec![question(9, "b"), question(7, "a")]);
+    let mut settled = BTreeSet::new();
+    let off = BookkeeperState::Off;
+
+    assert_eq!(
+        next_question(&state, &settled, off).map(|q| q.number),
+        Some(7)
+    );
+    settled.insert(7);
+    assert_eq!(
+        next_question(&state, &settled, off).map(|q| q.number),
+        Some(9)
+    );
+    settled.insert(9);
+    assert!(next_question(&state, &settled, off).is_none());
+}
+
+/// A project's state holding `questions` and nothing else.
+fn state_with(questions: Vec<QuestionState>) -> ProjectState {
+    ProjectState {
         project: "p".to_owned(),
         root: PathBuf::new(),
         missing: false,
@@ -117,7 +142,8 @@ fn the_lowest_open_question_is_asked_first_and_a_settled_one_never() {
         reason: None,
         epics: Vec::new(),
         queue: Vec::new(),
-        questions: vec![question(9, "b"), question(7, "a")],
+        questions,
+        escalations_unread: false,
         problems: Vec::new(),
         instances: Vec::new(),
         watch: None,
@@ -125,14 +151,76 @@ fn the_lowest_open_question_is_asked_first_and_a_settled_one_never() {
         orphaned: Vec::new(),
         releases_due: Vec::new(),
         status: crate::app::hub::state::StatusState::default(),
-    };
+    }
+}
+
+/// Question `number`, escalated by a Bookkeeper with `reason` and `recommended`.
+fn escalated(number: u64, text: &str, reason: &str, recommended: &str) -> QuestionState {
+    QuestionState {
+        escalation: Some(crate::app::hub::state::QuestionEscalation {
+            by: "bookkeeper instance 1 on #3".to_owned(),
+            reason: reason.to_owned(),
+            recommended: recommended.to_owned(),
+            rests_on: Vec::new(),
+        }),
+        ..question(number, text)
+    }
+}
+
+#[test]
+fn watch_view_asks_only_escalated_questions_while_the_bookkeeper_is_on() {
+    let state = state_with(vec![
+        question(5, "The Bookkeeper's to rule?"),
+        escalated(8, "Which launcher?", "It changes D9.", "Keep D9."),
+        question(9, "Another for the Bookkeeper?"),
+        escalated(
+            12,
+            "Which format?",
+            "No ruling\x1b[2J covers it.",
+            "Keep v1.",
+        ),
+    ]);
+    let on = BookkeeperState::On;
+    let off = BookkeeperState::Off;
     let mut settled = BTreeSet::new();
 
-    assert_eq!(next_question(&state, &settled).map(|q| q.number), Some(7));
-    settled.insert(7);
-    assert_eq!(next_question(&state, &settled).map(|q| q.number), Some(9));
-    settled.insert(9);
-    assert!(next_question(&state, &settled).is_none());
+    // On: only the escalated questions are asked, the lowest first; the rest are never asked.
+    assert_eq!(
+        next_question(&state, &settled, on).map(|q| q.number),
+        Some(8)
+    );
+    settled.insert(8);
+    assert_eq!(
+        next_question(&state, &settled, on).map(|q| q.number),
+        Some(12)
+    );
+    settled.insert(12);
+    assert!(next_question(&state, &settled, on).is_none());
+
+    // Off: every open question is asked, as before.
+    let none = BTreeSet::new();
+    assert_eq!(next_question(&state, &none, off).map(|q| q.number), Some(5));
+
+    // On: the reason and the recommended answer stand above the prompt, cleaned of controls.
+    let block = question_block(&plain(), &state.questions[1], on);
+    assert_eq!(
+        block,
+        "\n  #8 asks: Which launcher?\n  Escalated: It changes D9.\n  Recommended: Keep D9.\n  \
+         The rest keeps building while you think. Answer here, or from any terminal:\n  \
+         zaf board ruling 8 'your answer'\n\n  Your answer: "
+    );
+    let cleaned = question_block(&plain(), &state.questions[3], on);
+    assert!(
+        cleaned.contains("Escalated: No ruling [2J covers it."),
+        "{cleaned:?}"
+    );
+    assert!(!cleaned.contains('\x1b'), "{cleaned:?}");
+
+    // Off: the same escalated question is written exactly as an unescalated one.
+    assert_eq!(
+        question_block(&plain(), &state.questions[1], off),
+        question_block(&plain(), &question(8, "Which launcher?"), off)
+    );
 }
 
 /// Release pull request `number`, with no link.
@@ -149,14 +237,10 @@ fn the_end_screen_names_the_pull_request_and_the_next_release() {
         version: Version::new(0, 1, 0),
         released: pull_request(30),
         next: Version::new(0, 2, 0),
+        bookkeeper: false,
     };
-    let text: Vec<String> = end_lines(&end, 9, 23)
-        .iter()
-        .map(|line| line.iter().map(|(_, text)| text.as_str()).collect())
-        .collect();
-
     assert_eq!(
-        text,
+        end_text(&end),
         [
             "",
             "✓ zaf built 0.1.0: 9 tickets merged in 23 min.",
@@ -165,6 +249,42 @@ fn the_end_screen_names_the_pull_request_and_the_next_release() {
             "Then start the next release: zaf begin --version 0.2.0",
             "",
         ]
+    );
+}
+
+/// The end screen's text for `end`, nine tickets merged in 23 minutes, one string a line.
+fn end_text(end: &End) -> Vec<String> {
+    end_lines(end, 9, 23)
+        .iter()
+        .map(|line| line.iter().map(|(_, text)| text.as_str()).collect())
+        .collect()
+}
+
+#[test]
+fn built_screen_names_the_bookkeeper_report() {
+    let off = End {
+        version: Version::new(0, 6, 2),
+        released: pull_request(30),
+        next: Version::new(0, 6, 3),
+        bookkeeper: false,
+    };
+    let on = End {
+        bookkeeper: true,
+        ..off.clone()
+    };
+
+    // With the Bookkeeper on, one line more, the version filled in; every other line as it was.
+    let mut expected = end_text(&off);
+    expected.insert(
+        expected.len() - 1,
+        "The Bookkeeper's rulings: zaf bookkeeper report --version 0.6.2".to_owned(),
+    );
+    assert_eq!(end_text(&on), expected);
+    assert!(
+        end_text(&off)
+            .iter()
+            .all(|line| !line.contains("bookkeeper report")),
+        "with the Bookkeeper off the screen names no report"
     );
 }
 
@@ -315,6 +435,7 @@ fn view_on(calls: &Calls) -> (WatchView, tempfile::TempDir) {
         state_dir: dir.path().join(".zaf"),
         version: Version::new(0, 5, 2),
         started: Instant::now(),
+        bookkeeper: BookkeeperState::Off,
     };
     let view = WatchView::spawn(restore_on(calls), view).unwrap();
     (view, dir)
@@ -329,6 +450,7 @@ fn every_way_out_restores_through_put_back() {
         version: Version::new(0, 5, 2),
         released: pull_request(1),
         next: Version::new(0, 5, 3),
+        bookkeeper: false,
     };
     let ways: [(&str, Leave); 3] = [
         // No next question, and a Ctrl-C that ended the loop: the host ends the view.
@@ -366,7 +488,7 @@ fn multi_line_answer_is_refused_and_asked_again() {
     // Nothing is taken as an answer, and what was queued is thrown away.
     assert_eq!(typed, Typed::Many);
     assert!(cleared.get());
-    let block = question_block(&plain(), &question(5, "Which one?"));
+    let block = question_block(&plain(), &question(5, "Which one?"), BookkeeperState::Off);
     let again = refused(&plain(), &block);
     assert!(
         again.contains("one line only; answer longer ones with `zaf board ruling`"),
@@ -409,7 +531,7 @@ fn watch_view_refuses_control_chars_on_pty() {
         assert_eq!(typed, Typed::Unprintable, "{bytes:?}");
         assert!(cleared, "{bytes:?}");
     }
-    let block = question_block(&plain(), &question(5, "Which one?"));
+    let block = question_block(&plain(), &question(5, "Which one?"), BookkeeperState::Off);
     let again = refused_unprintable(&plain(), &block);
     assert!(again.ends_with(&block), "{again:?}");
     assert!(!again.contains("recorded"), "{again:?}");
@@ -438,4 +560,35 @@ fn watch_view_rules_printable_answer() {
         };
         assert_eq!(answer_of(&line), Some(answer));
     }
+}
+
+/// A typed answer holding a zaf machine line is not recorded, and the board is never asked: the
+/// view refuses it as the chair and the hub do (0.6.2 D12, D17).
+#[test]
+fn watch_view_refuses_a_zaf_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let view = View {
+        screen: plain(),
+        drawing: File::create("/dev/null").unwrap(),
+        root: dir.path().to_owned(),
+        state_dir: dir.path().join(".zaf"),
+        version: Version::new(0, 6, 2),
+        started: Instant::now(),
+        bookkeeper: BookkeeperState::On,
+    };
+    for answer in [
+        "<!-- zaf:ruling -->",
+        "  <!-- zaf:by bookkeeper instance 1 on #1850 -->",
+    ] {
+        assert_eq!(
+            view.rule(7, answer),
+            Err(TypedRulingError::ZafLine.to_string())
+        );
+        let said = view.settle(7, &format!("{answer}\n"));
+        assert!(
+            said.contains("#7 was not recorded: a ruling text may not hold a zaf machine line"),
+            "{said:?}"
+        );
+    }
+    assert!(!dir.path().join(".zaf").exists(), "nothing was written");
 }

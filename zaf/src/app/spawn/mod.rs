@@ -56,11 +56,13 @@
 pub mod blockers;
 pub mod built;
 pub mod digest;
+pub mod escalations;
 pub mod inline;
 pub mod outcome;
 pub mod phase;
 pub mod post_tick;
 pub mod record;
+pub mod replans;
 pub mod runs;
 pub mod scheduler;
 pub mod start;
@@ -79,10 +81,11 @@ pub use inline::{run_inline, run_zaf_actions};
 pub use outcome::{PassedOver, Ran, Started, TickOutcome};
 use runs::Run;
 pub use start::{EPIC_SIZE, InUse, PlannedModel, STARVE_AFTER, start_outcome, start_planned};
-pub use state::{SpawnState, derive, load, save};
+pub use state::{SpawnState, bookkeeper_launches, derive, holds_slot, load, save};
 pub use tick::{
     EpicCandidate, EpicSkip, HalfFinished, NOT_BUILT, PLANNING_ROLE, PastLaunch, Plan,
-    PlannedLaunch, Settings, SlotCount, Snapshot, Swept, finish_half_filed, sweep,
+    PlannedLaunch, ReplanFacts, Settings, SlotCount, Snapshot, Swept, finish_half_filed,
+    replan_facts, sweep,
 };
 pub use waits::{launch_outcome, launch_waits};
 
@@ -93,7 +96,8 @@ use super::schedule::{tick as schedule_tick, ticks};
 use crate::domain::plan::read::PlanGraph;
 use crate::domain::plan::record::GraphHash;
 use crate::domain::{
-    CHALLENGER_ROLE, Epic, EpicStage, Instance, Profile, RoleName, TaskSize, TicketId,
+    CHALLENGER_ROLE, Epic, EpicStage, Instance, Profile, RoleName, RuledQuestion, TaskSize,
+    TicketId,
 };
 use crate::manifest::{Manifest, ManifestError};
 use crate::ports::{
@@ -223,6 +227,7 @@ fn read_snapshot(board: &dyn Board, runs: &[Run]) -> Result<(Snapshot, Questions
         epics,
         questioned,
         launched: runs.iter().filter_map(past_launch).collect(),
+        rulings: Vec::new(),
     };
     Ok((snapshot, questions_by_issue(&questions)))
 }
@@ -272,6 +277,38 @@ pub struct Prepared {
     /// The open epics the snapshot read as done, whose tasks' workspaces the epic sweep cleans
     /// (D15, [`tick::sweep`]).
     pub done: Vec<Epic>,
+    /// The re-plan rulings due on the epics the plan launches planning on, read before the
+    /// launches were reserved (D18): what each launch's brief carries ([`LaunchContext::replans`]).
+    pub replans: Vec<RuledQuestion>,
+    /// The re-plans planning did not file, each raised as a question on its epic and escalated
+    /// before the plan was made (D18, [`escalations::escalate_unfiled_replans`]); none in a dry
+    /// run, which writes nothing.
+    pub escalated: escalations::ReplanEscalations,
+}
+
+/// The rulings of `snapshot` due on each epic `plan` launches planning on ([`tick::due_replans`]),
+/// each once, read with `running` as the plan read them.
+fn planned_replans(snapshot: &Snapshot, plan: &Plan, running: &[Instance]) -> Vec<RuledQuestion> {
+    let mut due: Vec<RuledQuestion> = Vec::new();
+    let planning = plan
+        .launches
+        .iter()
+        .filter(|planned| planned.instance.role.as_str() == PLANNING_ROLE);
+    for planned in planning {
+        let Some(epic) = snapshot
+            .epics
+            .iter()
+            .find(|epic| epic.id == planned.instance.epic)
+        else {
+            continue;
+        };
+        for ruled in tick::due_replans(epic, &snapshot.rulings, &snapshot.launched, running) {
+            if !due.iter().any(|kept| kept.question == ruled.question) {
+                due.push(ruled.clone());
+            }
+        }
+    }
+    due
 }
 
 /// The epics of `snapshot` whose stage is done.
@@ -403,6 +440,8 @@ pub fn orphaned<'a>(
 /// Before planning, the run folders and the process table are read: a launch that ended
 /// with nobody to record it gets `lost` on its epic and in its run folder, and every task
 /// claimed by an instance that no longer runs is released, so another instance can claim it.
+///
+/// It reads no ruling, so no re-plan launches: [`prepare_ruled`] is the tick's.
 pub fn prepare(
     board: &dyn Board,
     state_dir: &Path,
@@ -410,7 +449,37 @@ pub fn prepare(
     alive: &dyn Fn(&Holder) -> bool,
     holder: &Holder,
 ) -> Result<Prepared, SpawnError> {
+    prepare_ruled(board, state_dir, manifest, alive, holder, Vec::new())
+}
+
+/// [`prepare`], with `rulings` read through `rulings.cached`: an epic with a due re-plan ruling
+/// among them launches planning (D18), and its launch carries the ruling in
+/// [`Prepared::replans`].
+pub fn prepare_ruled(
+    board: &dyn Board,
+    state_dir: &Path,
+    manifest: &Manifest,
+    alive: &dyn Fn(&Holder) -> bool,
+    holder: &Holder,
+    rulings: Vec<RuledQuestion>,
+) -> Result<Prepared, SpawnError> {
+    prepare_reading(board, state_dir, manifest, alive, holder, &|| {
+        rulings.clone()
+    })
+}
+
+/// [`prepare_ruled`], with the rulings read by `read_rulings` once the tick holds the lock: a read
+/// of the board is made under it, never before (a board that lists its rulings asks the forge).
+pub fn prepare_reading(
+    board: &dyn Board,
+    state_dir: &Path,
+    manifest: &Manifest,
+    alive: &dyn Fn(&Holder) -> bool,
+    holder: &Holder,
+    read_rulings: &dyn Fn() -> Vec<RuledQuestion>,
+) -> Result<Prepared, SpawnError> {
     let _held = lock(state_dir)?;
+    let rulings = read_rulings();
     let (mut state, found) = state::derive(state_dir, alive)?;
     let mut lost = Vec::new();
     for run in found.iter().filter(|run| run.lost(alive)) {
@@ -418,12 +487,27 @@ pub fn prepare(
             continue;
         };
         let name = instance.to_string();
-        board.comment(instance.epic, &exit_marker(&name, runs::LOST))?;
+        if posts_markers(&instance) {
+            board.comment(instance.epic, &exit_marker(&name, runs::LOST))?;
+        }
         runs::finish(&run.dir, runs::LOST)?;
         lost.push(name);
     }
     let released = release_orphaned(board, state_dir, &found, alive, None)?;
-    let (snapshot, questions) = read_snapshot(board, &found)?;
+    let (mut snapshot, questions) = read_snapshot(board, &found)?;
+    snapshot.rulings = escalations::with_answered_replans(rulings);
+    // A re-plan planning did not file goes to the Engineer before the plan is made, so its open
+    // question already holds the epic's launches this tick (D18).
+    let escalated = escalations::escalate_unfiled_replans(
+        board,
+        &snapshot.epics,
+        &snapshot.rulings,
+        &snapshot.launched,
+        &state.running_instances(),
+    );
+    snapshot
+        .questioned
+        .extend(escalated.raised.iter().map(|raised| raised.epic));
     let level = read_guard(state_dir)?;
     let owed = owed(state_dir);
     let mut plan = tick::plan_owing(
@@ -434,6 +518,7 @@ pub fn prepare(
         owed.is_some(),
     );
     plan.phases_running = phases_running(state_dir, alive)?;
+    let replans = planned_replans(&snapshot, &plan, &state.running_instances());
     let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
     // A tick that fails here launches nothing, so what it reserved must not go on holding a slot
     // for as long as `holder` lives.
@@ -464,6 +549,8 @@ pub fn prepare(
         released,
         questions,
         owed,
+        replans,
+        escalated,
     })
 }
 
@@ -532,6 +619,14 @@ fn release_held(
     Ok(released)
 }
 
+/// Whether a launch of `instance` is recorded on its epic by a launch comment and an exit
+/// comment, the lost-run exit included. The Bookkeeper's is not: its `epic` names a question, and
+/// it posts no marker on any ticket (0.6.2 D4). Every reader of `Instance.epic` that posts to it
+/// asks here.
+pub fn posts_markers(instance: &Instance) -> bool {
+    instance.role.as_str() != crate::app::bookkeeper::runs::BOOKKEEPER_ROLE
+}
+
 /// The comment that records a launch on its epic.
 pub fn launch_marker(instance: &str) -> String {
     format!("<!-- zaf:launch {instance} -->")
@@ -581,6 +676,10 @@ pub struct LaunchContext {
     pub profile: Profile,
     /// The environment the launch's process runs with, on its [`RunRequest`].
     pub env: BTreeMap<String, String>,
+    /// The due re-plan rulings on the launch's epic (D18), each read through `rulings.cached`.
+    /// The pack's brief written into the run folder ends with them ([`replans::section`]); a
+    /// project's own brief is left as the project keeps it. Empty for a launch with none.
+    pub replans: Vec<RuledQuestion>,
 }
 
 /// The manifest's `[env]` table for a launch: `{root}` is the absolute project root and
@@ -684,10 +783,12 @@ pub fn launch(
     // The end is recorded before anything that can fail, so the slot is free whatever follows.
     runs::finish(&run_dir, &exit.status())?;
     written?;
-    board.comment(
-        planned.instance.epic,
-        &exit_marker(&instance, &exit.status()),
-    )?;
+    if posts_markers(&planned.instance) {
+        board.comment(
+            planned.instance.epic,
+            &exit_marker(&instance, &exit.status()),
+        )?;
+    }
     if exit.timed_out() {
         // A timed-out instance is as good as lost: its tasks go back to the board.
         release_held(board, &board.claims()?, &planned.instance)?;
@@ -769,36 +870,56 @@ fn start(
         path: run_dir.clone(),
         source,
     })?;
-    if brief.starts_with(&run_dir) {
-        let text = pack_brief(&planned.instance.role);
-        std::fs::write(&brief, text).map_err(|source| SpawnError::Write {
-            path: brief.clone(),
-            source,
-        })?;
-    }
+    // The project's own brief is copied, so the instance reads its run folder only: the role
+    // briefs are zaf's to read, denied to every instance (0.6.2 D16).
+    let text = match own_brief(context, &planned.instance.role) {
+        Some(own) => std::fs::read_to_string(&own).map_err(|error| SpawnError::Read {
+            path: own,
+            reason: error.to_string(),
+        })?,
+        None => run_brief(&planned.instance, &context.replans),
+    };
+    std::fs::write(&brief, text).map_err(|source| SpawnError::Write {
+        path: brief.clone(),
+        source,
+    })?;
     let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
     runs::mark_started(&run_dir, &now)?;
-    board.comment(planned.instance.epic, &launch_marker(&instance))?;
+    if posts_markers(&planned.instance) {
+        board.comment(planned.instance.epic, &launch_marker(&instance))?;
+    }
     Ok(request)
 }
 
-/// A launch's run folder, its standing brief and its request, touching nothing.
-///
-/// The brief is `<state dir>/roles/<role>.md` when present, else the pack's, which
-/// [`start`] writes into the run folder. The runner records the instance's process in
-/// the run folder's `pid`.
-fn request_for(context: &LaunchContext, planned: &PlannedLaunch) -> (PathBuf, PathBuf, RunRequest) {
-    let run_dir = run_dir(context, planned);
-    let role = &planned.instance.role;
+/// The pack's brief that `instance` gets in its run folder: its role's standing brief, which a
+/// planning instance's ends with the due re-plan rulings on its epic (D18). With none, it is the
+/// standing brief as it is.
+pub fn run_brief(instance: &Instance, replans: &[RuledQuestion]) -> String {
+    let mut text = pack_brief(&instance.role).to_owned();
+    if instance.role.as_str() != CHALLENGER_ROLE {
+        text.push_str(&replans::section(instance.epic, replans));
+    }
+    text
+}
+
+/// The project's own standing brief of `role`, `<state dir>/roles/<role>.md`, when there is one.
+fn own_brief(context: &LaunchContext, role: &RoleName) -> Option<PathBuf> {
     let own = context
         .state_dir
         .join(ROLES_DIR)
         .join(format!("{}.md", role.as_str()));
-    let brief = if own.is_file() {
-        own
-    } else {
-        run_dir.join(BRIEF_FILE)
-    };
+    own.is_file().then_some(own)
+}
+
+/// A launch's run folder, its standing brief and its request, touching nothing.
+///
+/// The brief is the run folder's `brief.md`, which [`start`] writes: a copy of
+/// `<state dir>/roles/<role>.md` when present, else the pack's. The runner records the
+/// instance's process in the run folder's `pid`.
+fn request_for(context: &LaunchContext, planned: &PlannedLaunch) -> (PathBuf, PathBuf, RunRequest) {
+    let run_dir = run_dir(context, planned);
+    let role = &planned.instance.role;
+    let brief = run_dir.join(BRIEF_FILE);
     let mut env = context.env.clone();
     env.extend(run_env(&run_dir, role));
     let request = RunRequest {
@@ -833,12 +954,14 @@ fn run_env(run_dir: &Path, role: &RoleName) -> BTreeMap<String, String> {
 }
 
 /// Plans one tick the way [`prepare`] does, changing nothing: launches that ended with
-/// nobody to record it are returned as lost, not recorded, and nothing is reserved.
+/// nobody to record it are returned as lost, not recorded, and nothing is reserved. `rulings` are
+/// read as [`prepare_ruled`] reads them.
 pub fn plan_only(
     board: &dyn Board,
     state_dir: &Path,
     manifest: &Manifest,
     alive: &dyn Fn(&Holder) -> bool,
+    rulings: Vec<RuledQuestion>,
 ) -> Result<Prepared, SpawnError> {
     let (state, found) = state::derive(state_dir, alive)?;
     let lost = found
@@ -847,7 +970,8 @@ pub fn plan_only(
         .filter_map(Run::instance)
         .map(|instance| instance.to_string())
         .collect();
-    let (snapshot, questions) = read_snapshot(board, &found)?;
+    let (mut snapshot, questions) = read_snapshot(board, &found)?;
+    snapshot.rulings = escalations::with_answered_replans(rulings);
     let level = read_guard(state_dir)?;
     let owed = owed(state_dir);
     let mut plan = tick::plan_owing(
@@ -860,11 +984,13 @@ pub fn plan_only(
     plan.phases_running = phases_running(state_dir, alive)?;
     Ok(Prepared {
         done: done_epics(&snapshot),
+        replans: planned_replans(&snapshot, &plan, &state.running_instances()),
         plan,
         lost,
         released: Vec::new(),
         questions,
         owed,
+        escalated: escalations::ReplanEscalations::default(),
     })
 }
 

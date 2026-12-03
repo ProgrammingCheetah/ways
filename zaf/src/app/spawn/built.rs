@@ -35,6 +35,13 @@ pub fn version_built(composition: &Composition, version: &str) -> bool {
         .is_some_and(|epics| is_built(&epics, version))
 }
 
+/// Whether the Bookkeeper is on in the project of `composition` (`[bookkeeper] enabled`), so the
+/// end screen names its report (design 0.6.2, D20): the value [`Composition::bookkeeper_on`]
+/// hands out, the one every view reads.
+pub const fn bookkeeper_on(composition: &Composition) -> bool {
+    composition.bookkeeper_on()
+}
+
 /// Releases `version` through the one [`build::open_release`], with the zaf home `home` when given:
 /// the release pull request, or in isolated mode the branch delivered. A refusal or a failure is
 /// its sentence.

@@ -162,14 +162,14 @@ fn a_board_that_fails_while_unblocking_fails_the_tick_and_the_tick_goes_on() {
     assert!(stderr.contains("cannot unblock #26: "), "{stderr}");
     assert!(stderr.contains("the board is down"), "{stderr}");
     assert!(!set_ready(&project), "{:?}", project.gh_calls());
-    // The rest of the tick ran: its block was printed, and the block read the questions again
-    // after the plan's own read.
+    // The rest of the tick ran: its block was printed, and the block read the open questions
+    // again after the plan's own read (the rulings' read of every question is no such read).
     assert!(stdout.starts_with("tick "), "{stdout}");
     assert!(stdout.contains("slots "), "{stdout}");
     let question_reads = project
         .gh_calls()
         .iter()
-        .filter(|call| call.starts_with("issue list --label question"))
+        .filter(|call| call.starts_with("issue list --label question --state open"))
         .count();
     assert_eq!(question_reads, 2, "{:?}", project.gh_calls());
 }

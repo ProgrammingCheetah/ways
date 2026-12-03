@@ -1055,3 +1055,554 @@ mod sweep {
         assert!(!next.exists());
     }
 }
+
+/// A ruling the Bookkeeper made at `secs` on question `question`, asking for a re-plan of `epic`.
+fn replan_ruling(question: u64, epic: u64, secs: u64) -> RuledQuestion {
+    use crate::domain::{InstanceName, Replan, RulingRecord};
+    RuledQuestion {
+        question: TicketId::from(question),
+        raised_on: Some(TicketId::from(epic + 1)),
+        asked: "Which lock?".into(),
+        ruling: RulingRecord {
+            text: "A file lock.".into(),
+            by: RulingBy::Bookkeeper(InstanceName::from("bookkeeper instance 1 on #9")),
+            replan: Some(Replan {
+                epic: TicketId::from(epic),
+                scope: "add the lock's task".into(),
+            }),
+        },
+        at: Some(at(secs)),
+    }
+}
+
+/// A filed plan record on an epic, posted at `secs`.
+fn record_at(secs: u64) -> crate::domain::EpicRecord {
+    use crate::domain::plan::record::{FilingMark, PlanRecord};
+    crate::domain::EpicRecord {
+        record: PlanRecord {
+            k: 1,
+            design: crate::domain::BodyHash::of(&"Goal: epic 2".into()),
+            dropped: Vec::new(),
+            plan: "plan 1\n".to_owned(),
+        },
+        posted_at: Some(at(secs)),
+        mark: Some(FilingMark {
+            k: 1,
+            graph: "ab".repeat(32).parse::<GraphHash>().expect("a digest"),
+        }),
+    }
+}
+
+/// The challenged epic #2, its task #3 being built, with `rulings` read and `launched` recorded.
+fn ruled(rulings: Vec<RuledQuestion>, launched: Vec<PastLaunch>) -> Snapshot {
+    Snapshot {
+        rulings,
+        launched,
+        ..board_of(vec![epic_in(2, true, true, &[3])])
+    }
+}
+
+#[test]
+fn tick_launches_planning_for_a_replan_ruling() {
+    let board = ruled(vec![replan_ruling(41, 2, 700)], Vec::new());
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+    assert_eq!(
+        epic_candidates(&board, &SpawnState::default()),
+        [EpicCandidate {
+            epic: TicketId::from(2),
+            role: RoleName::from(PLANNING_ROLE),
+            since: at(700),
+        }],
+        "it waits from the ruling, as a fresh signature waits from the signature"
+    );
+
+    // Of two due rulings, the older weighs it.
+    let two = ruled(
+        vec![replan_ruling(41, 2, 700), replan_ruling(43, 2, 400)],
+        Vec::new(),
+    );
+    assert_eq!(
+        epic_candidates(&two, &SpawnState::default())
+            .first()
+            .map(|candidate| candidate.since),
+        Some(at(400))
+    );
+
+    // Only a Bookkeeper's ruling counts, and only on the epic its replan line names.
+    let mut engineers = replan_ruling(41, 2, 700);
+    engineers.ruling.by = RulingBy::Engineer;
+    let others = ruled(vec![engineers, replan_ruling(42, 8, 700)], Vec::new());
+    let ticked = plan(&others, &SpawnState::default(), Level::Green, settings(2));
+    assert!(ticked.launches.is_empty(), "{:?}", launched(&ticked));
+    assert_eq!(ticked.epics, [(TicketId::from(2), EpicSkip::BuiltByPhases)]);
+
+    // A ruling with no time is not due: it fails closed.
+    let mut untimed = replan_ruling(41, 2, 700);
+    untimed.at = None;
+    let untimed = ruled(vec![untimed], Vec::new());
+    assert!(epic_candidates(&untimed, &SpawnState::default()).is_empty());
+
+    // An unsigned epic and a done one launch nothing for it.
+    let mut done = epic_in(2, true, true, &[3]);
+    done.tasks[0].standing = Standing::Done;
+    let held = Snapshot {
+        rulings: vec![replan_ruling(41, 2, 700), replan_ruling(42, 4, 700)],
+        ..board_of(vec![done, epic_in(4, false, true, &[5])])
+    };
+    let ticked = plan(&held, &SpawnState::default(), Level::Green, settings(2));
+    assert!(ticked.launches.is_empty());
+    assert_eq!(
+        ticked.epics,
+        [
+            (TicketId::from(2), EpicSkip::Done),
+            (TicketId::from(4), EpicSkip::Unsigned),
+        ]
+    );
+}
+
+#[test]
+fn replan_planning_launched_once_per_ruling() {
+    // The launch the first tick made is newer than the ruling: while it runs, it holds the epic.
+    let board = ruled(
+        vec![replan_ruling(41, 2, 700)],
+        vec![past(PLANNING_ROLE, 2, 1, 800)],
+    );
+    let state = SpawnState {
+        launches: vec![running("planning instance 1 on #2")],
+        ..SpawnState::default()
+    };
+    let ticked = plan(&board, &state, Level::Green, settings(2));
+    assert!(ticked.launches.is_empty());
+    assert_eq!(ticked.epics, [(TicketId::from(2), EpicSkip::PlanningRuns)]);
+
+    // Once it ended, the ruling is no longer due, filed or not.
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert!(ticked.launches.is_empty(), "{:?}", launched(&ticked));
+    assert_eq!(ticked.epics, [(TicketId::from(2), EpicSkip::BuiltByPhases)]);
+
+    // A newer ruling is due again: a planning launch older than it answers it not.
+    let board = ruled(
+        vec![replan_ruling(41, 2, 700), replan_ruling(45, 2, 900)],
+        vec![past(PLANNING_ROLE, 2, 1, 800)],
+    );
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+}
+
+/// The Engineer's answer `text`, given at `secs`, to question `question`: the re-plan question
+/// zaf raised on `epic` for the ruling on `named` (I10).
+fn answer_to_replan_question(
+    question: u64,
+    named: u64,
+    epic: u64,
+    text: &str,
+    secs: u64,
+) -> RuledQuestion {
+    use crate::app::spawn::escalations::replan_question;
+    use crate::domain::RulingRecord;
+    RuledQuestion {
+        question: TicketId::from(question),
+        raised_on: Some(TicketId::from(epic)),
+        asked: replan_question(TicketId::from(named)).as_str().into(),
+        ruling: RulingRecord {
+            text: text.into(),
+            by: RulingBy::Engineer,
+            replan: None,
+        },
+        at: Some(at(secs)),
+    }
+}
+
+#[test]
+fn an_engineers_answer_to_the_replan_question_replans_once_with_the_rulings_scope() {
+    use crate::app::spawn::escalations::with_answered_replans;
+    // The ruling on #41 asked a re-plan of #2 at 700; planning launched at 800 and filed nothing,
+    // so zaf raised #50 on #2; the Engineer answers it at 900.
+    let answered = |text: &str| {
+        with_answered_replans(vec![
+            replan_ruling(41, 2, 700),
+            answer_to_replan_question(50, 41, 2, text, 900),
+        ])
+    };
+    let first_run = || vec![past(PLANNING_ROLE, 2, 1, 800)];
+
+    let rulings = answered("Re-plan #2 for: add the lock's task.");
+    assert_eq!(
+        rulings[1].ruling.replan, rulings[0].ruling.replan,
+        "the answer carries the scope of the ruling its question names"
+    );
+    let board = ruled(rulings.clone(), first_run());
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+    let due: Vec<TicketId> = due_replans(&board.epics[0], &board.rulings, &board.launched, &[])
+        .iter()
+        .map(|ruled| ruled.question)
+        .collect();
+    assert_eq!(due, [TicketId::from(50)], "the answer alone is due");
+
+    // Once: a planning launch newer than the answer answers it, filed or not.
+    let mut launched_since = first_run();
+    launched_since.push(past(PLANNING_ROLE, 2, 2, 1000));
+    let ticked = plan(
+        &ruled(rulings, launched_since),
+        &SpawnState::default(),
+        Level::Green,
+        settings(2),
+    );
+    assert!(ticked.launches.is_empty(), "{:?}", launched(&ticked));
+
+    // Any other answer re-plans nothing.
+    let declined = answered("No re-plan: the task goes on as it is.");
+    assert_eq!(declined[1].ruling.replan, None);
+    let ticked = plan(
+        &ruled(declined, first_run()),
+        &SpawnState::default(),
+        Level::Green,
+        settings(2),
+    );
+    assert!(ticked.launches.is_empty(), "{:?}", launched(&ticked));
+}
+
+#[test]
+fn replan_waits_while_a_question_is_open_on_the_epic() {
+    let mut board = ruled(vec![replan_ruling(41, 2, 700)], Vec::new());
+    board.questioned.insert(TicketId::from(2));
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert!(ticked.launches.is_empty());
+    assert_eq!(ticked.epics, [(TicketId::from(2), EpicSkip::Questioned)]);
+    assert!(epic_candidates(&board, &SpawnState::default()).is_empty());
+
+    board.questioned.clear();
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(
+        launched(&ticked),
+        ["planning instance 1 on #2"],
+        "the question gone, it launches"
+    );
+}
+
+#[test]
+fn replan_leaves_the_stages_own_launches_as_they_are() {
+    // A planned epic gets the challenger first, and a running challenger holds the re-plan.
+    let rulings = vec![replan_ruling(41, 2, 700)];
+    let planned = Snapshot {
+        rulings: rulings.clone(),
+        ..board_of(vec![epic_in(2, true, false, &[3])])
+    };
+    let ticked = plan(&planned, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["challenger instance 1 on #2"]);
+    let state = SpawnState {
+        launches: vec![running("challenger instance 1 on #2")],
+        ..SpawnState::default()
+    };
+    let ticked = plan(&planned, &state, Level::Green, settings(2));
+    assert_eq!(
+        ticked.epics,
+        [(TicketId::from(2), EpicSkip::ChallengerRuns)]
+    );
+
+    // Its challenger ended: the re-plan is planning's.
+    let ended = Snapshot {
+        launched: vec![past(CHALLENGER_ROLE, 2, 1, 600)],
+        ..planned
+    };
+    let ticked = plan(&ended, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+
+    // A signed epic with no task keeps its fresh planning, waiting from its signature.
+    let mut fresh = epic_in(2, true, false, &[]);
+    fresh.signature = Some(Signature::of(&fresh.body, at(100)));
+    let fresh = Snapshot {
+        rulings,
+        ..board_of(vec![fresh])
+    };
+    assert_eq!(
+        epic_candidates(&fresh, &SpawnState::default())
+            .first()
+            .map(|candidate| candidate.since),
+        Some(at(100))
+    );
+}
+
+#[test]
+fn replan_facts_gathers_the_launches_the_run_and_the_records() {
+    let mut untimed = record_at(0);
+    untimed.posted_at = None;
+    let mut epic = epic_in(2, true, true, &[3]);
+    epic.records = vec![record_at(500), untimed];
+    let ruling = replan_ruling(41, 2, 700);
+    let launched = vec![
+        past(PLANNING_ROLE, 2, 1, 300),
+        past(PLANNING_ROLE, 2, 3, 900),
+        past(PLANNING_ROLE, 2, 2, 800),
+        past(CHALLENGER_ROLE, 2, 4, 950),
+        past(PLANNING_ROLE, 8, 5, 990),
+    ];
+    let newest: Instance = "planning instance 3 on #2".parse().expect("an instance");
+    let older: Instance = "planning instance 2 on #2".parse().expect("an instance");
+
+    let runs = replan_facts(&epic, &ruling, &launched, std::slice::from_ref(&newest));
+    assert_eq!(
+        runs,
+        ReplanFacts {
+            ruled_at: Some(at(700)),
+            planning_launches: vec![at(300), at(900), at(800)],
+            planning_ended: false,
+            plan_records: vec![at(500)],
+        },
+        "the epic's planning launches only, and its timed records"
+    );
+    assert_eq!(runs.state(), ReplanState::Launched);
+
+    let ended = replan_facts(&epic, &ruling, &launched, std::slice::from_ref(&older));
+    assert!(
+        ended.planning_ended,
+        "the newest after the ruling has ended"
+    );
+    assert_eq!(ended.state(), ReplanState::NotFiled);
+
+    epic.records.push(record_at(1000));
+    assert_eq!(
+        replan_facts(&epic, &ruling, &launched, &[]).state(),
+        ReplanState::Filed
+    );
+    assert_eq!(
+        replan_facts(&epic, &ruling, &launched[..1], &[]),
+        ReplanFacts {
+            ruled_at: Some(at(700)),
+            planning_launches: vec![at(300)],
+            planning_ended: false,
+            plan_records: vec![at(500), at(1000)],
+        },
+        "no planning launch after the ruling: nothing has ended"
+    );
+    assert_eq!(
+        replan_facts(&epic_in(2, true, true, &[3]), &ruling, &launched[..1], &[]).state(),
+        ReplanState::Due
+    );
+}
+
+/// A ruling made at `secs` by `by` on question `question`, raised on `on`, with no re-plan line.
+fn plain_ruling(question: u64, on: u64, by: RulingBy, secs: u64) -> RuledQuestion {
+    use crate::domain::RulingRecord;
+    RuledQuestion {
+        question: TicketId::from(question),
+        raised_on: Some(TicketId::from(on)),
+        asked: "Which lock?".into(),
+        ruling: RulingRecord {
+            text: "A file lock.".into(),
+            by,
+            replan: None,
+        },
+        at: Some(at(secs)),
+    }
+}
+
+/// The Bookkeeper's ruler, for a plain ruling.
+fn bookkeeper() -> RulingBy {
+    RulingBy::Bookkeeper(crate::domain::InstanceName::from(
+        "bookkeeper instance 1 on #9",
+    ))
+}
+
+/// The signed epic #2, signed at 100, with no task: its planning run, launched at 200, ended at
+/// 300 by its exit marker and filed nothing. `rulings` are read and `launched` recorded beside it.
+fn planned_nothing(rulings: Vec<RuledQuestion>, launched: Vec<PastLaunch>) -> Snapshot {
+    let mut epic = epic_in(2, true, false, &[]);
+    epic.signature = Some(Signature::of(&epic.body, at(100)));
+    epic.planned_at = Some(at(300));
+    let mut launched = launched;
+    launched.insert(0, past(PLANNING_ROLE, 2, 1, 200));
+    Snapshot {
+        rulings,
+        launched,
+        ..board_of(vec![epic])
+    }
+}
+
+#[test]
+fn tick_plans_again_after_a_ruling_on_a_planners_question() {
+    // The Engineer's ruling on a question raised on the epic, newer than the run's end.
+    let board = planned_nothing(
+        vec![plain_ruling(41, 2, RulingBy::Engineer, 400)],
+        Vec::new(),
+    );
+    let signature = board.epics[0].signature.clone();
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+    assert_eq!(
+        epic_candidates(&board, &SpawnState::default()),
+        [EpicCandidate {
+            epic: TicketId::from(2),
+            role: RoleName::from(PLANNING_ROLE),
+            since: at(400),
+        }],
+        "it waits from the ruling"
+    );
+    assert_eq!(board.epics[0].signature, signature, "the signature is kept");
+
+    // The Bookkeeper's ruling counts alike.
+    let board = planned_nothing(vec![plain_ruling(41, 2, bookkeeper(), 400)], Vec::new());
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+
+    // So does one on a question raised on one of the epic's tickets.
+    let mut board = planned_nothing(
+        vec![plain_ruling(41, 3, RulingBy::Engineer, 400)],
+        Vec::new(),
+    );
+    board.epics[0].tasks = epic_in(2, true, false, &[3]).tasks;
+    let epic = &board.epics[0];
+    assert_eq!(
+        plan_again_rulings(epic, at(100), &board.rulings, &board.launched, &[]).len(),
+        1
+    );
+}
+
+#[test]
+fn tick_skips_an_epic_with_no_ruling_since_its_planning_run() {
+    let skipped = |board: &Snapshot| {
+        let ticked = plan(board, &SpawnState::default(), Level::Green, settings(2));
+        assert!(ticked.launches.is_empty(), "{:?}", launched(&ticked));
+        assert_eq!(
+            ticked.epics,
+            [(TicketId::from(2), EpicSkip::PlannedNothing)]
+        );
+    };
+    // No ruling at all.
+    skipped(&planned_nothing(Vec::new(), Vec::new()));
+    // A ruling before the run's end: the run had it.
+    skipped(&planned_nothing(
+        vec![plain_ruling(41, 2, RulingBy::Engineer, 250)],
+        Vec::new(),
+    ));
+    // A ruling at the run's end exactly is not newer.
+    skipped(&planned_nothing(
+        vec![plain_ruling(41, 2, RulingBy::Engineer, 300)],
+        Vec::new(),
+    ));
+    // A ruling on a question raised elsewhere, or on none.
+    let mut nowhere = plain_ruling(42, 2, RulingBy::Engineer, 400);
+    nowhere.raised_on = None;
+    skipped(&planned_nothing(
+        vec![plain_ruling(41, 8, RulingBy::Engineer, 400), nowhere],
+        Vec::new(),
+    ));
+    // A ruling with no time fails closed.
+    let mut untimed = plain_ruling(41, 2, RulingBy::Engineer, 400);
+    untimed.at = None;
+    skipped(&planned_nothing(vec![untimed], Vec::new()));
+
+    // With no exit marker, the run's launch stands in for its end.
+    let mut board = planned_nothing(
+        vec![plain_ruling(41, 2, RulingBy::Engineer, 250)],
+        Vec::new(),
+    );
+    board.epics[0].planned_at = None;
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+    // An exit marker older than the run's launch is an earlier run's: the launch stands in.
+    board.epics[0].planned_at = Some(at(150));
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+}
+
+#[test]
+fn plan_again_launched_once_per_ruling() {
+    let ruling = vec![plain_ruling(41, 2, RulingBy::Engineer, 400)];
+    // While the launch the first tick made runs, it holds the epic.
+    let mut board = planned_nothing(ruling, vec![past(PLANNING_ROLE, 2, 2, 500)]);
+    let state = SpawnState {
+        launches: vec![running("planning instance 2 on #2")],
+        ..SpawnState::default()
+    };
+    let ticked = plan(&board, &state, Level::Green, settings(2));
+    assert!(ticked.launches.is_empty());
+    assert_eq!(ticked.epics, [(TicketId::from(2), EpicSkip::PlanningRuns)]);
+
+    // Ended and again filing nothing, with no ruling newer than its end: skipped as today.
+    board.epics[0].planned_at = Some(at(600));
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert!(ticked.launches.is_empty(), "{:?}", launched(&ticked));
+    assert_eq!(
+        ticked.epics,
+        [(TicketId::from(2), EpicSkip::PlannedNothing)]
+    );
+    // Even with no exit marker, the launch newer than the ruling answers it.
+    board.epics[0].planned_at = None;
+    assert!(epic_candidates(&board, &SpawnState::default()).is_empty());
+
+    // A newer ruling launches once more.
+    board
+        .rulings
+        .push(plain_ruling(45, 2, RulingBy::Engineer, 700));
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+}
+
+#[test]
+fn plan_again_ignores_an_untrusted_ruling() {
+    // A Bookkeeper mark from a login that is not trusted is not read (D12): the board hands the
+    // tick a plain ruling with no re-plan line, so its forged `replan #8` launches nothing on #8,
+    // and on #2 it counts only as the ruling of the question raised there.
+    let forged = plain_ruling(41, 2, RulingBy::Engineer, 400);
+    let mut board = planned_nothing(vec![forged], Vec::new());
+    board.epics.push(epic_in(8, true, true, &[9]));
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+    assert_eq!(ticked.epics, [(TicketId::from(8), EpicSkip::BuiltByPhases)]);
+
+    // A ruling rulings.cached does not list is no fact of the tick's: with none, none launches.
+    let board = planned_nothing(Vec::new(), Vec::new());
+    assert!(epic_candidates(&board, &SpawnState::default()).is_empty());
+}
+
+#[test]
+fn plan_again_leaves_a_replan_ruling_to_replan_launch() {
+    // A Bookkeeper ruling with a replan line on the epic whose planning filed nothing is the
+    // re-plan launch's: it launches planning once, and the plan-again rule counts it not.
+    let mut replan = replan_ruling(41, 2, 400);
+    replan.raised_on = Some(TicketId::from(2));
+    let board = planned_nothing(vec![replan], Vec::new());
+    let epic = &board.epics[0];
+    assert!(plan_again_rulings(epic, at(100), &board.rulings, &board.launched, &[]).is_empty());
+    assert_eq!(
+        due_replans(epic, &board.rulings, &board.launched, &[]).len(),
+        1
+    );
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+    assert_eq!(epic_candidates(&board, &SpawnState::default()).len(), 1);
+}
+
+#[test]
+fn plan_again_waits_while_a_question_is_open_on_the_epic() {
+    let mut board = planned_nothing(
+        vec![plain_ruling(41, 2, RulingBy::Engineer, 400)],
+        Vec::new(),
+    );
+    board.questioned.insert(TicketId::from(2));
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert!(ticked.launches.is_empty());
+    assert_eq!(ticked.epics, [(TicketId::from(2), EpicSkip::Questioned)]);
+
+    board.questioned.clear();
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(
+        launched(&ticked),
+        ["planning instance 1 on #2"],
+        "the question gone, it launches"
+    );
+}
+
+#[test]
+fn plans_again_wants_a_due_ruling_newer_than_the_run() {
+    assert!(plans_again(at(300), Some(at(400)), ReplanState::Due));
+    assert!(!plans_again(at(300), Some(at(300)), ReplanState::Due));
+    assert!(!plans_again(at(300), Some(at(200)), ReplanState::Due));
+    assert!(!plans_again(at(300), None, ReplanState::Due));
+    assert!(!plans_again(at(300), Some(at(400)), ReplanState::Launched));
+    assert!(!plans_again(at(300), Some(at(400)), ReplanState::NotFiled));
+    assert!(!plans_again(at(300), Some(at(400)), ReplanState::Filed));
+}

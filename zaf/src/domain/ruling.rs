@@ -8,6 +8,13 @@
 //!
 //! Only `zaf board ruling` asks this; text typed into the hub never passed a shell.
 
+mod record;
+
+pub use record::{
+    Escalated, Escalation, EscalationReason, Escalator, QuestionText, Replan, RuledQuestion,
+    RulingBy, RulingRecord, RulingSource, RulingText, ScopeLine, holds_a_zaf_line,
+};
+
 /// How many characters of the line an excerpt shows on each side of the gap.
 const EXCERPT_SIDE: usize = 16;
 
@@ -36,13 +43,18 @@ pub enum TypedRulingError {
         line_words(.0), .0.column, .0.excerpt
     )]
     Gap(RulingGap),
+    /// A line of the ruling opens `<!-- zaf:`, as only the marks zaf writes may (D12, D17).
+    #[error(
+        "a ruling text may not hold a zaf machine line (one that opens \"<!-- zaf:\"); nothing was written"
+    )]
+    ZafLine,
 }
 
 impl TypedRulingError {
     /// How to go on after this refusal, when there is more to say than the refusal itself.
     pub fn way_on(&self) -> Option<&'static str> {
         match self {
-            Self::Empty => None,
+            Self::Empty | Self::ZafLine => None,
             Self::Gap(_) => Some(
                 "quote the answer in single quotes, or pass --as-written to send it exactly as it is",
             ),
@@ -59,11 +71,15 @@ fn line_words(gap: &RulingGap) -> String {
     }
 }
 
-/// Checks a ruling as it came from a command line: one with no words is refused, and so is one
-/// with a gap, unless it is sent `as_written`.
+/// Checks a ruling as it came from a command line or the chair's answer box: one with no words
+/// is refused, and so is one holding a zaf machine line, `as_written` or not; one with a gap is
+/// refused unless it is sent `as_written`.
 pub fn check_typed_ruling(text: &str, as_written: bool) -> Result<(), TypedRulingError> {
     if text.trim().is_empty() {
         return Err(TypedRulingError::Empty);
+    }
+    if holds_a_zaf_line(text) {
+        return Err(TypedRulingError::ZafLine);
     }
     match first_gap(text) {
         Some(gap) if !as_written => Err(TypedRulingError::Gap(gap)),

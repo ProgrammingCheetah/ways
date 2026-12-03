@@ -99,6 +99,16 @@
       "node": false
     },
     {
+      "name": "replans.rs",
+      "role": "section: the due re-plan rulings a planning launch's pack brief ends with (D18), only a trusted Bookkeeper's ruling on the epic or the Engineer's answer to zaf's re-plan question (I10) with that ruling's scope, each text fenced as data",
+      "node": false
+    },
+    {
+      "name": "replans/",
+      "role": "tests.rs",
+      "node": false
+    },
+    {
       "name": "runs.rs",
       "role": ".zaf/runs/<slug>/: launch.json, the holding process in pid, exit; Run::running reads the process table",
       "node": false
@@ -177,7 +187,7 @@
   "notes": [
     "Each open epic gets at most one launch a tick, by its stage: planning for a signed epic with no tasks (once per signature), the challenger for a planned one (once per epic), none for a challenged one (its tasks are built by their phases, never by a launched instance); tick.rs names release alone as NOT_BUILT",
     "The verb never loops; an external timer runs `zaf spawn --once`",
-    "The launch prompt is assets/spawn/epic-prompt.txt (planning, challenger); the pack's standing briefs are planning-brief.md and challenger-brief.md, and .zaf/roles/<role>.md wins over them",
+    "The launch prompt is assets/spawn/epic-prompt.txt (planning, challenger); the pack's standing briefs are planning-brief.md and challenger-brief.md, and .zaf/roles/<role>.md wins over them, copied into the run folder's brief.md since no instance may read roles/",
     "Slots and guard thresholds come from the manifest's [spawn]; the guard level is read from .zaf/guard.json; each launch holds one slot"
   ]
 }

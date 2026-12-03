@@ -81,6 +81,10 @@ Each row names the tool, then its `args`.
 | `report` `["--epics"]` | print one row per epic: tokens and cost per role, tasks done |
 | `status` | the board, running instances, slots, guard and open questions on one screen |
 | `spawn` `["trace", "<ticket>", "--since", "<when>"]`, the ticket and `--since` optional | see where the tickets moved, tick by tick, oldest first, from the trace every tick leaves; `--since` takes a time or a span such as `2h`; `more` adds what each tick did |
+| `bookkeeper` `["file"]`, the answer set in `stdin` | the Bookkeeper's alone, refused to every other caller: file an answer set, TOML with one `[[entry]]` per question of your batch that rules it (`rule`, `per`) or escalates it (`escalate`, `recommend`); one refusal files nothing and prints one line per refusal; with `json` |
+| `bookkeeper` `["check", "--run", "<instance>"]`, `--run` optional, the answer set in `stdin` | run `bookkeeper file`'s checks on an answer set and file nothing, against your own run's batch or, with `--run`, that instance's; with `json` |
+| `bookkeeper` `["escalations"]` | list the open escalated questions: each one's ticket, question, reason, recommended answer, the questions that rest on it, and how to answer it; with `json` |
+| `bookkeeper` `["report", "--version", "<v>"]` | report the version's questions: ruled by the Bookkeeper, escalated, ruled by the Engineer, still open, and each Bookkeeper run against its batch; with `json` |
 | `spawn` `["stop"]`, no task named | refused to instances; the Engineer's: stop the whole build, the scheduler, every phase and every instance, and mark it stopped so nothing new starts |
 | `launch` `["<role>", "--dir", "<path>", "--prompt", "<text>"]` | refused to instances; zaf's own, run by the actions: start a model instance of a role in a folder, with no token in its environment |
 | `doctor` | validate the manifest and the actions, and the tools they require |

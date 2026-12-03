@@ -35,7 +35,7 @@ A restart, an upgrade or a crash loses nothing.
 A ticket sits in exactly one place: the first of these that holds.
 
 1. **Running:** a phase process of it is alive. It leaves only when its end is recorded.
-2. **Waiting on its epic:** the epic is not signed, or not challenged yet.
+2. **Waiting on its epic:** the epic is not signed, or not challenged yet. A challenger's report challenges only a plan it is newer than and whose graph hashes as it says: a plan record filed after it (a re-plan from a ruling) voids it without touching the signature, so the epic reads as planned and the challenger runs again, while tickets already in their phases go on (0.6.2, #1860).
 3. **Waiting on a question:** one is open on it or on its epic.
 4. **Waiting on a ticket:** a dependency is not done (done means closed as completed). Where the dependencies come from depends on the epic: in an epic with a plan record, a ticket waits on what its node's graph says, the graph's kept waits (`Waits on:`) and the needs the optimiser kept as edges, and its `Blocked by` line is not read; an epic with no plan record keeps its `Blocked by` lines, each read as a need. A wait that can never end raises a question either way, and its way on fits the source: a re-plan for a graph ticket, leaving the `Blocked by` line for an older one.
 5. **Waiting on a check:** the checks required at its head have not all ended; no check yet counts as not ended.

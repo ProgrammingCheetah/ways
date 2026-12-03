@@ -4,9 +4,9 @@
 //!
 //! Every answer replays the tickets' files, and every write adds one change file: nothing is
 //! stored that can be worked out. Its labels are the issue boards' (`task`, `epic`, `question`,
-//! `door`, `group:<name>`, a state by its name), and its notes read as their comments do, so an
-//! epic's signature, challenger reports and plan records count only when a trusted login wrote
-//! them.
+//! `door`, `escalated`, `group:<name>`, a state by its name), and its notes read as their comments
+//! do, so an epic's signature, challenger reports and plan records, and a question's escalation,
+//! count only when a trusted login wrote them.
 //!
 //! In 0.6.1's plan this module is `local-board.working`: the working board the local board kind
 //! waits for (ruling #1524).
@@ -25,13 +25,18 @@ use self::change::{Change, ChangeKind, CloseReason, Label};
 use self::replay::{Replayed, TYPE_PREFIX, state_label};
 use self::store::{TicketNumber, TicketStore};
 use super::issues::{
-    DOOR_LABEL, EPIC_LABEL, GROUP_PREFIX, QUESTION_LABEL, TASK_LABEL, can_wait, group,
-    waits_on_ruling,
+    DOOR_LABEL, EPIC_LABEL, ESCALATED_LABEL, GROUP_PREFIX, QUESTION_LABEL, TASK_LABEL, can_wait,
+    group, waits_on_ruling,
 };
-use super::notes::{EpicNotes, SIGNATURE_TEXT, held_by, marked, release_line, signature_marker};
+use super::notes::{
+    EpicNotes, SIGNATURE_TEXT, escalation_of, escalation_to_write, held_by, marked,
+    recorded_escalation, recorded_ruling_on_disk, release_line, ruling_body, ruling_text_on_disk,
+    signature_marker,
+};
 use crate::domain::{
-    Caller, DEFAULT_TASK_TYPE, Epic, EpicTask, Instance, Login, NewEpic, NewTask, OpenTicket,
-    Signature, Standing, StandingAt, Ticket, TicketId, TicketState, TicketType, schedule::Priority,
+    Caller, DEFAULT_TASK_TYPE, Epic, EpicTask, Escalated, Escalation, Instance, Login, NewEpic,
+    NewTask, OpenTicket, RuledQuestion, RulingBy, RulingRecord, Signature, Standing, StandingAt,
+    Ticket, TicketId, TicketState, TicketType, schedule::Priority,
 };
 use crate::ports::{Board, ClaimOutcome, ClaimRecord, IssueTypes, NewQuestion, PortError};
 
@@ -104,6 +109,16 @@ impl LocalBoard {
         self.store
             .add(number(id), &self.change(kind, body))
             .map(drop)
+    }
+
+    /// Adds the ruling `record` to `id` (design 0.6.2, I2): a Bookkeeper's ruling names its
+    /// instance in the header, whoever made the call, and a re-plan's line opens the text.
+    fn add_ruling(&self, id: TicketId, record: &RulingRecord) -> Result<(), PortError> {
+        let mut change = self.change(ChangeKind::Ruling, ruling_body(record));
+        if let RulingBy::Bookkeeper(name) = &record.by {
+            change.authored.instance = Some(name.clone());
+        }
+        self.store.add(number(id), &change).map(drop)
     }
 
     /// Opens a ticket with `kind`, its title, epic and labels, and `body`.
@@ -478,6 +493,12 @@ impl Board for LocalBoard {
             .collect())
     }
 
+    /// The ticket replayed: a question labelled `door`, open or closed.
+    fn is_door(&self, question: TicketId) -> Result<bool, PortError> {
+        let ticket = self.read(question)?;
+        Ok(is_question(&ticket) && ticket.labelled(DOOR_LABEL))
+    }
+
     fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
         Ok(self
             .all()?
@@ -485,7 +506,10 @@ impl Board for LocalBoard {
             .filter(|ticket| is_question(ticket))
             .filter(|ticket| NewQuestion::raised_on(&ticket.body) == Some(task))
             .map(|ticket| {
-                let ruling = ticket.ruling.as_deref().map(|text| text.trim().to_owned());
+                let ruling = ticket
+                    .ruling
+                    .as_deref()
+                    .map(|text| ruling_text_on_disk(text).to_owned());
                 (self.ticket(ticket), ruling)
             })
             .collect())
@@ -510,17 +534,18 @@ impl Board for LocalBoard {
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        record: &RulingRecord,
     ) -> Result<Option<TicketId>, PortError> {
+        let ruling = record.text.as_str();
         let asked = self.read(question)?;
-        match &asked.ruling {
-            Some(existing) if existing.trim() != ruling.trim() => {
+        match asked.ruling.as_deref().map(ruling_text_on_disk) {
+            Some(existing) if existing != ruling.trim() => {
                 return Err(PortError::Conflict(format!(
                     "{question} already has a different ruling"
                 )));
             }
             Some(_) => {}
-            None => self.add(question, ChangeKind::Ruling, ruling)?,
+            None => self.add_ruling(question, record)?,
         }
         if asked.is_open() {
             let close = ChangeKind::Close {
@@ -542,6 +567,95 @@ impl Board for LocalBoard {
         )?;
         Ok(Some(task))
     }
+
+    /// The tickets labelled `question` that hold a ruling change, in number order (design 0.6.2,
+    /// D14). The first ruling change stands as the ruling; its time is the newest ruling
+    /// change's. Its header's instance counts as the ruler, and a replan line in its text as the
+    /// ask for one, only when a trusted login wrote the change; otherwise it reads as a plain
+    /// ruling by the Engineer. Only those changed after `since` are listed.
+    fn rulings(&self, since: Option<SystemTime>) -> Result<Vec<RuledQuestion>, PortError> {
+        let mut ruled = Vec::new();
+        for ticket in self.all()? {
+            let (Some(stored), Some(written)) = (&ticket.ruling, &ticket.ruled_by) else {
+                continue;
+            };
+            if !is_question(&ticket) {
+                continue;
+            }
+            let at = ticket.ruled_at;
+            if let (Some(since), Some(at)) = (since, at)
+                && at <= since
+            {
+                continue;
+            }
+            let ruling =
+                recorded_ruling_on_disk(stored, written.instance.as_ref(), &written.login, || {
+                    self.trusted_logins()
+                })?;
+            let read = self.ticket(&ticket);
+            ruled.push(RuledQuestion {
+                question: ticket.id(),
+                raised_on: NewQuestion::raised_on(&ticket.body),
+                asked: NewQuestion::text_of(&read).into(),
+                ruling,
+                at,
+            });
+        }
+        Ok(ruled)
+    }
+
+    /// A `comment` change with the escalation's marked text, unless a trusted login already
+    /// wrote the same one, then a `label` change adding `escalated`, unless it is on (D13: a
+    /// kind 0.6.1 already reads, never a new one).
+    fn escalate(&self, question: TicketId, escalation: &Escalation) -> Result<(), PortError> {
+        let asked = self.read(question)?;
+        let recorded = recorded_escalation(notes_of(&asked), || self.trusted_logins())?;
+        if let Some(comment) = escalation_to_write(question, escalation, recorded)? {
+            self.add(question, ChangeKind::Comment, comment)?;
+        }
+        self.relabel(&asked, vec![Label::from(ESCALATED_LABEL)], Vec::new())
+    }
+
+    /// The tickets labelled `escalated`, open and closed, each escalation read from a trusted
+    /// login alone.
+    fn escalations(&self) -> Result<Vec<Escalated>, PortError> {
+        self.all()?
+            .iter()
+            .filter(|ticket| ticket.labelled(ESCALATED_LABEL))
+            .map(|ticket| {
+                Ok(Escalated {
+                    question: ticket.id(),
+                    escalation: escalation_of(notes_of(ticket), || self.trusted_logins())?,
+                    open: ticket.is_open(),
+                })
+            })
+            .collect()
+    }
+
+    /// The open questions without the label `escalated` that carry an escalation mark from a
+    /// trusted login.
+    fn unlabelled_escalations(&self) -> Result<Vec<(TicketId, Escalation)>, PortError> {
+        let mut found = Vec::new();
+        for ticket in self.open_questions()? {
+            if ticket.labelled(ESCALATED_LABEL) {
+                continue;
+            }
+            if let Some(escalation) =
+                recorded_escalation(notes_of(&ticket), || self.trusted_logins())?
+            {
+                found.push((ticket.id(), escalation));
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// A ticket's notes as an issue board's comments read: each text with the login that wrote it.
+fn notes_of(ticket: &Replayed) -> impl Iterator<Item = (&str, Option<&Login>)> {
+    ticket
+        .notes
+        .iter()
+        .map(|note| (note.text.as_str(), Some(&note.login)))
 }
 
 #[cfg(test)]

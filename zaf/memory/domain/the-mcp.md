@@ -21,6 +21,7 @@ permalink: zaf/domain/the-mcp
 - [rule] The verb runs in `ZAF_ROOT`, else `CLAUDE_PROJECT_DIR`, else the server's own directory, because a programmer's session sits in a slice workspace with its own `.zaf.toml` #directory
 - [rule] The child never inherits `ZAF_DEPTH` or `ZAF_ACTION_CHAIN`: a call is a new top-level run #nesting
 - [rule] After an update the next call already runs the new binary; while its `--version` differs from the server's, each result ends with `zaf was updated to <v>; restart zaf's MCP (/mcp) for the new tool list` before `exit <n>` #update
+- [rule] The policy's two rows for the Bookkeeper (release 0.6.2, D15): the role `bookkeeper` may run only reads, `bookkeeper file` and `bookkeeper check`, every verb that writes refused with "The Bookkeeper rules or escalates through `bookkeeper file`."; and `bookkeeper file` is refused to every other caller, the Engineer's session included, with "Only the Bookkeeper files an answer set; rule with `board ruling` in your own terminal, or in zaf's chair." #policy #bookkeeper
 - [status] The policy table and its refusals (who may call what) belong to epic #1004 and are not in the 5.4 section yet #status
 - [fact] Seen on Claude Code 2.1.330 with a probe server, 2026-11-22: a stdio server inherits the session's environment (`ZAF_INSTANCE`, `ZAF_DEPTH`, `CLAUDECODE=1`, `CLAUDE_PROJECT_DIR`) and sits under the session's process tree #probe
 - [fact] Seen: Claude Code sends a `progressToken` in `_meta` of every `tools/call`, with `claudecode/toolUseId` #probe

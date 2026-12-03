@@ -31,9 +31,11 @@ impl Clock for FakeClock {
     }
 }
 
-/// A fake board: one state per read, the last one standing once the script is spent.
+/// A fake board: one state per read, the last one standing once the script is spent, each with
+/// the same escalated questions.
 struct FakeGather {
     script: RefCell<VecDeque<Result<ChairState, String>>>,
+    escalated: Vec<TicketId>,
     reads: Cell<u32>,
 }
 
@@ -41,20 +43,30 @@ impl FakeGather {
     fn new(script: Vec<Result<ChairState, String>>) -> Self {
         Self {
             script: RefCell::new(script.into()),
+            escalated: Vec::new(),
             reads: Cell::new(0),
         }
+    }
+
+    fn escalating(mut self, questions: &[u64]) -> Self {
+        self.escalated = questions.iter().copied().map(TicketId::from).collect();
+        self
     }
 }
 
 impl Gather for FakeGather {
-    fn read(&self) -> Result<ChairState, String> {
+    fn read(&self) -> Result<Seen, String> {
         self.reads.set(self.reads.get() + 1);
         let mut script = self.script.borrow_mut();
-        if script.len() > 1 {
+        let state = if script.len() > 1 {
             script.pop_front().expect("a read")
         } else {
             script.front().expect("a read").clone()
-        }
+        }?;
+        Ok(Seen {
+            state,
+            escalated: self.escalated.clone(),
+        })
     }
 }
 
@@ -99,6 +111,7 @@ fn state(stage: EpicStage) -> ChairState {
         problems: Vec::new(),
         now: NowView::default(),
         epics: vec![epic(stage)],
+        bookkeeper: crate::app::chair::BookkeeperView::default(),
     }
 }
 
@@ -116,6 +129,7 @@ fn question_on(raised_on: u64, number: u64) -> InboxItem {
             raised_on: Some(TicketId::from(raised_on)),
             door: false,
             proposal: None,
+            escalation: None,
             holds: Vec::new(),
         }),
         begins: None,
@@ -142,7 +156,30 @@ const MINUTE: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(10);
 
 fn run(gather: &FakeGather, clock: &FakeClock, minutes: u32) -> Result<Waited, WaitError> {
-    wait(gather, clock, TicketId::from(EPIC), MINUTE * minutes, EVERY)
+    wait(
+        gather,
+        clock,
+        TicketId::from(EPIC),
+        MINUTE * minutes,
+        EVERY,
+        false,
+    )
+}
+
+/// As [`run`], with the Bookkeeper on.
+fn run_with_bookkeeper(
+    gather: &FakeGather,
+    clock: &FakeClock,
+    minutes: u32,
+) -> Result<Waited, WaitError> {
+    wait(
+        gather,
+        clock,
+        TicketId::from(EPIC),
+        MINUTE * minutes,
+        EVERY,
+        true,
+    )
 }
 
 #[test]
@@ -170,6 +207,119 @@ fn epic_wait_returns_on_question() {
     assert_eq!(questions[0].question, TicketId::from(285));
     assert_eq!(questions[0].on, Some(TicketId::from(TASK)));
     assert_eq!(questions[0].render(), "#285 on #11: Which one?\n  A or B.");
+}
+
+/// The epic of `stage`, its body naming release 0.6.2, with a question on it and one on its task,
+/// and a scheduler running for 0.6.2.
+fn asked_of_a_version(stage: EpicStage) -> ChairState {
+    let mut asked = state(stage);
+    asked.epics[0].release = Some(crate::app::chair::ReleaseVersion::from("0.6.2"));
+    asked.inbox = vec![question_on(EPIC, 284), question_on(TASK, 285)];
+    asked.now.watch = Some(scheduler(Some("0.6.2")));
+    asked
+}
+
+/// The scheduler as the chair's state shows it: running for `version`, or stopped with none.
+fn scheduler(version: Option<&str>) -> crate::app::chair::WatchView {
+    crate::app::chair::WatchView {
+        running: version.is_some(),
+        pid: version.map(|_| 4242),
+        version: version.map(crate::app::chair::ReleaseVersion::from),
+    }
+}
+
+#[test]
+fn with_no_scheduler_for_the_epics_version_its_questions_wait_on_the_engineer() {
+    // The Bookkeeper on, nothing escalated: with the scheduler stopped, or building another
+    // version, no Bookkeeper rules these questions, so they are the Engineer's and the wait
+    // returns for both at once.
+    for watch in [None, Some(scheduler(None)), Some(scheduler(Some("0.6.3")))] {
+        let mut asked = asked_of_a_version(EpicStage::Challenged);
+        asked.now.watch = watch.clone();
+        let gather = FakeGather::new(vec![Ok(asked)]);
+        let waited = run_with_bookkeeper(&gather, &FakeClock::default(), 60).expect("returns");
+        assert!(
+            matches!(&waited, Waited::Returned { reason: Reason::Question, questions, .. }
+                if questions.len() == 2),
+            "{watch:?}: got {waited:?}"
+        );
+        assert_eq!(gather.reads.get(), 1, "{watch:?}: at once");
+    }
+}
+
+#[test]
+fn epic_wait_returns_only_for_escalated_questions() {
+    // The Bookkeeper on, and no question escalated: both wait on it, so the wait runs on to the
+    // limit, where the epic stays quiet.
+    let pending = FakeGather::new(vec![Ok(asked_of_a_version(EpicStage::Challenged))]);
+    let clock = FakeClock::default();
+    assert_eq!(
+        run_with_bookkeeper(&pending, &clock, 1),
+        Ok(Waited::NothingYet),
+        "a question that waits on the Bookkeeper does not end the wait"
+    );
+
+    // The same epic with #285 escalated: it returns for that one alone.
+    let escalated =
+        FakeGather::new(vec![Ok(asked_of_a_version(EpicStage::Challenged))]).escalating(&[285]);
+    let waited = run_with_bookkeeper(&escalated, &FakeClock::default(), 60).expect("returns");
+    let Waited::Returned {
+        reason, questions, ..
+    } = waited
+    else {
+        panic!("expected a return, got {waited:?}");
+    };
+    assert_eq!(reason, Reason::Question);
+    let numbers: Vec<TicketId> = questions.iter().map(|open| open.question).collect();
+    assert_eq!(numbers, vec![TicketId::from(285)]);
+
+    // A question escalated later ends a wait that began on pending ones.
+    let mut later = asked_of_a_version(EpicStage::Challenged);
+    later.inbox.push(question_on(TASK, 286));
+    let script = FakeGather::new(vec![
+        Ok(asked_of_a_version(EpicStage::Challenged)),
+        Ok(later),
+    ]);
+    // Escalations are the gather's alone: one that names #286 reads it as escalated from its
+    // first read, where #286 is not open yet, so only the second read returns.
+    let script = script.escalating(&[286]);
+    let clock = FakeClock::default();
+    let waited = run_with_bookkeeper(&script, &clock, 60).expect("returns");
+    assert!(
+        matches!(&waited, Waited::Returned { reason: Reason::Question, questions, .. }
+            if questions.len() == 1 && questions[0].question == TicketId::from(286)),
+        "got {waited:?}"
+    );
+    assert_eq!(script.reads.get(), 2);
+}
+
+#[test]
+fn with_the_bookkeeper_off_epic_wait_returns_for_every_question() {
+    let gather = FakeGather::new(vec![Ok(asked_of_a_version(EpicStage::Challenged))]);
+    let waited = run(&gather, &FakeClock::default(), 60).expect("returns");
+    assert!(
+        matches!(&waited, Waited::Returned { reason: Reason::Question, questions, .. }
+            if questions.len() == 2),
+        "got {waited:?}"
+    );
+}
+
+#[test]
+fn with_the_bookkeeper_on_a_question_on_an_epic_of_no_version_waits_on_the_engineer() {
+    let mut asked = state(EpicStage::Challenged);
+    asked.inbox = vec![question_on(TASK, 285)];
+    let gather = FakeGather::new(vec![Ok(asked)]);
+    let waited = run_with_bookkeeper(&gather, &FakeClock::default(), 60).expect("returns");
+    assert!(
+        matches!(
+            &waited,
+            Waited::Returned {
+                reason: Reason::Question,
+                ..
+            }
+        ),
+        "got {waited:?}"
+    );
 }
 
 #[test]
@@ -269,7 +419,7 @@ fn epic_wait_times_out_with_nothing_yet() {
 fn epic_wait_unknown_epic_refused() {
     let gather = FakeGather::new(vec![Ok(state(EpicStage::Challenged))]);
     let clock = FakeClock::default();
-    let refused = wait(&gather, &clock, TicketId::from(77), MINUTE, EVERY);
+    let refused = wait(&gather, &clock, TicketId::from(77), MINUTE, EVERY, false);
     assert_eq!(refused, Err(WaitError::NotAnEpic(TicketId::from(77))));
     assert_eq!(clock.slept.get(), 0);
 }

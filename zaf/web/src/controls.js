@@ -155,3 +155,13 @@ export function proposalOf(text) {
   }
   return null;
 }
+
+/**
+ * The answer recommended to the Engineer for an escalated question, as GET /api/state's
+ * `questions[].escalation.recommended` carries it (design 0.6.2, D19). None when the question was
+ * not escalated, or its escalation recommends nothing.
+ */
+export function recommendedOf(question) {
+  const recommended = question?.escalation?.recommended;
+  return typeof recommended === 'string' && recommended.trim() ? recommended : null;
+}

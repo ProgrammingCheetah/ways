@@ -4,7 +4,7 @@
 //!
 //! Answers `200` with what the verb's `--json` says (`question`, `ready`) and, in plain words,
 //! `answer`. An issue that is not an open question is `409` and changes nothing; a body that is
-//! not that, or a ruling with no words, `400`; a project the list does not hold or holds as
+//! not that, a ruling with no words, or one holding a line that opens `<!-- zaf:` (D17), `400`; a project the list does not hold or holds as
 //! missing, `404`; a backend that failed, `500`. The server bounds the body before it gets here.
 
 use std::path::Path;
@@ -12,7 +12,7 @@ use std::path::Path;
 use super::stop::resolve;
 use super::{Answer, Failure, Ruler};
 use crate::app::board::{self, BoardError, RulingCommand};
-use crate::domain::TicketId;
+use crate::domain::{TicketId, TypedRulingError, holds_a_zaf_line};
 use crate::ports::{Board, PortError};
 
 /// What a body that is not an answer is told.
@@ -25,6 +25,9 @@ pub(super) fn run(home: Option<&Path>, ruler: &Ruler, body: &[u8]) -> Answer {
     };
     if ruling.trim().is_empty() {
         return Answer::refused("400 Bad Request", "the ruling is empty");
+    }
+    if holds_a_zaf_line(&ruling) {
+        return Answer::refused("400 Bad Request", &TypedRulingError::ZafLine.to_string());
     }
     let root = match resolve(home, &project) {
         Ok(root) => root,

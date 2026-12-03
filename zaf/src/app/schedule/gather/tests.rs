@@ -10,7 +10,9 @@ use crate::domain::PullRequestFilter;
 use crate::domain::schedule::{
     Awaited, HeadEnd, NO_CHECK_DEADLINE, PhaseEnd, Place, WaitingOn, place,
 };
-use crate::domain::{CheckName, CommitId, Instance, InstanceNumber, TaskSize, TicketState};
+use crate::domain::{
+    CheckName, CommitId, Instance, InstanceNumber, RulingRecord, TaskSize, TicketState,
+};
 use crate::fakes::{FakeBoard, FakeCiFilter, FakeForge, PrRequest};
 use crate::manifest::Manifest;
 use crate::ports::{BaseName, Check, CiFilter, Holder, NewQuestion, SliceName};
@@ -684,7 +686,7 @@ fn a_ruled_question_marks_the_last_run_it_counted_once_the_runs_are_enough_to_co
     let question = scene.board.open_question(&asked).expect("asked");
     scene
         .board
-        .record_ruling(question, "try again")
+        .record_ruling(question, &RulingRecord::engineer("try again"))
         .expect("ruled");
     let facts = scene.facts_of(7);
     assert_eq!(
@@ -1289,7 +1291,7 @@ fn a_ruled_question_on_the_base_deadline_lets_its_ticket_through_at_that_head() 
     // Ruled: the branch's checks no longer hold it at b1.
     scene
         .board
-        .record_ruling(id(50), "Merge it.")
+        .record_ruling(id(50), &RulingRecord::engineer("Merge it."))
         .expect("rules");
     let gathered = scene.gather_for_version("v1");
     assert_eq!(
@@ -1343,7 +1345,9 @@ impl Scene {
             kind: None,
         });
         if let Some(ruling) = ruling {
-            self.board.record_ruling(id(number), ruling).expect("rules");
+            self.board
+                .record_ruling(id(number), &RulingRecord::engineer(ruling))
+                .expect("rules");
         }
     }
 }
@@ -1608,7 +1612,7 @@ fn gather_reads_a_ruled_no_check_question() {
 
     scene
         .board
-        .record_ruling(id(50), "Go on without it.")
+        .record_ruling(id(50), &RulingRecord::engineer("Go on without it."))
         .expect("rules");
     let gathered = scene.gather();
     let facts = &gathered.tickets[0];
@@ -2290,4 +2294,57 @@ fn a_graph_tickets_wait_on_a_ticket_carries_its_name() {
             ..Dependency::blocked_by(id(9), Standing::ClosedNotPlanned)
         }]
     );
+}
+
+/// Every ruled question the gather honours, whoever wrote it and whatever comes before its
+/// marker, is read by [`crate::domain::CauseMarker::of`] as the marker it honours: a gate's
+/// (`No check:`, `Base deadline:`) lets work past a check, and a run marker is getting nowhere.
+#[test]
+fn cause_marker_covers_every_question_the_gather_honours() {
+    use crate::domain::{CauseMarker, QuestionText};
+    let heads = ["d962227abc", "b1", "no head"];
+    let openings = [
+        "",
+        "Rule it. ",
+        "Rule it?\n",
+        "The runner is down, see zaf/src/a.rs. Red base: x at y. Last run: 3.\n\n",
+        "**Gate**: ",
+        "  ",
+    ];
+    let endings = ["", "\n", "  \n\n"];
+    for head in heads {
+        let head = CommitId::from(head);
+        for (marker, expected) in [
+            (no_check_marker(&head), CauseMarker::NoCheck),
+            (base_deadline_marker(&head), CauseMarker::BaseDeadline),
+        ] {
+            for opening in openings {
+                for ending in endings {
+                    let text = format!("{opening}{marker}{ending}");
+                    assert!(CauseMarker::ends_with(&text, &marker), "{text:?}");
+                    let read = CauseMarker::of(&QuestionText::from(text.as_str()));
+                    assert_eq!(read, Some(expected), "{text:?}");
+                    assert!(expected.lets_work_past_a_check(), "{expected:?}");
+                }
+            }
+        }
+    }
+    let action = crate::app::actions::ActionName::from("merge");
+    for opening in [
+        "merge got nowhere three times at b1. ",
+        "merge failed at b1. ",
+    ] {
+        for run in ["1700", "0"] {
+            let text = format!("{opening}No check: b1. Last run: {run}.");
+            assert_eq!(
+                crate::app::schedule::ask::marked_run(&text, &action),
+                Some(run)
+            );
+            assert_eq!(
+                CauseMarker::of(&QuestionText::from(text.as_str())),
+                Some(CauseMarker::Nowhere),
+                "{text:?}"
+            );
+        }
+    }
 }

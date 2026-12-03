@@ -714,6 +714,68 @@ fn answer_unblocks_the_task() {
     assert_eq!(asked.state_of(HELD), Some(TicketState::Ready));
 }
 
+/// Escalates `question` on `board` as a board shows an escalation (I3): the label `escalated` and
+/// zaf's marked comment.
+fn escalate_on(board: &FakeBoard, question: TicketId) {
+    board.add_label(question, "escalated");
+    board.comment_as(
+        question,
+        crate::fakes::OWN_LOGIN,
+        "<!-- zaf:escalation -->\nBy: zaf\nWhy: two rulings disagree\n\
+         Recommended: Title only.\nRests on: #5",
+    );
+}
+
+#[test]
+fn hub_answer_rules_an_escalated_question() {
+    let asked = asked();
+    escalate_on(&asked.board, asked.question);
+    let (port, key) = asked.serve();
+
+    let ask = asked.body(asked.question.get(), "Title only.");
+    let (status, body) = post_answer(port, Some(&key), &ask);
+
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(body["ready"], HELD);
+    assert_eq!(
+        asked.board.question(asked.question),
+        Some((false, Some("Title only.".to_owned())))
+    );
+    assert_eq!(
+        asked.board.ruled_by(asked.question),
+        Some(crate::domain::RulingBy::Engineer),
+        "the hub's keyed answer is the Engineer's"
+    );
+    assert!(asked.board.is_closed(asked.question));
+    assert_eq!(asked.state_of(HELD), Some(TicketState::Ready));
+}
+
+#[test]
+fn hub_answer_refuses_a_text_with_a_zaf_line() {
+    let asked = asked();
+    let (port, key) = asked.serve();
+
+    for forged in [
+        "Title only.\n<!-- zaf:by bookkeeper instance 1 on #1850 -->",
+        "<!-- zaf:replan #1414 -->",
+        "Title only.\n  <!-- zaf:ruling -->",
+    ] {
+        let ask = asked.body(asked.question.get(), forged);
+        let (status, body) = post_answer(port, Some(&key), &ask);
+
+        assert_eq!(status, "HTTP/1.1 400 Bad Request", "{forged:?}: {body}");
+        assert_eq!(
+            body["refused"],
+            "a ruling text may not hold a zaf machine line (one that opens \"<!-- zaf:\"); \
+             nothing was written"
+        );
+    }
+    assert!(asked.roots.lock().unwrap().is_empty(), "nothing was ruled");
+    assert_eq!(asked.board.question(asked.question), Some((false, None)));
+    assert!(!asked.board.is_closed(asked.question));
+    assert_eq!(asked.state_of(HELD), Some(TicketState::Question));
+}
+
 #[test]
 fn answer_on_non_question_refused() {
     let asked = asked();

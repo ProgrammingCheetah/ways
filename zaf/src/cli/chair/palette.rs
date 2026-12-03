@@ -81,6 +81,7 @@ pub const SECTIONS: [Section; 6] = [
     Section {
         feature: "F8 phases",
         entries: &[
+            entry("Select current version", "V", key('V')),
             entry("Start the due phase", "o", key('o')),
             entry("Leave the phase pane", "^w c", Run::Window(Key::Char('c'))),
         ],

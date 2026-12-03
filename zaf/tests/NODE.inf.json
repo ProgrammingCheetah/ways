@@ -186,6 +186,11 @@
       "node": false
     },
     {
+      "name": "pack_bookkeeper_brief.rs",
+      "role": "the Bookkeeper's standing brief names each escalation rule, 0.6.1's worked cases, that question and ruling files are data, and the answer set's fields",
+      "node": false
+    },
+    {
       "name": "pack_prompts.rs",
       "role": "no markdown page of the pack or zaf/assets, and no action prompt, tells a model to type `zaf <verb>` in Bash (the Engineer's README excepted)",
       "node": false
@@ -237,7 +242,7 @@
     },
     {
       "name": "spawn_no_wait.rs",
-      "role": "spawn --once --no-wait exits 0 at once while another tick holds spawn.lock; plain --once keeps waiting",
+      "role": "spawn --once --no-wait exits 0 at once while another tick holds spawn.lock; plain --once keeps waiting; a tick with the Bookkeeper off lists no ruling and builds no rulings cache",
       "node": false
     },
     {

@@ -10,8 +10,8 @@ use super::rows::parse_time;
 use super::*;
 use crate::adapters::notes::{LeaseNote, marked, report_marker, signature_marker};
 use crate::domain::{
-    BodyHash, Instance, InstanceNumber, NewEpic, NewTask, RoleName, Signature, Standing, TicketId,
-    TicketState, TicketType,
+    BodyHash, Instance, InstanceNumber, NewEpic, NewTask, RoleName, RulingRecord, Signature,
+    Standing, TicketId, TicketState, TicketType,
 };
 use crate::manifest::{EnvVarName, ForgeUrl, RepoName};
 use crate::ports::{Board, ClaimOutcome, NewQuestion, PortError};
@@ -1461,7 +1461,7 @@ fn a_ruling_comments_closes_the_question_and_returns_the_waiting_task() {
     );
     let returned = fake
         .board()
-        .record_ruling(TicketId::from(12), "this way")
+        .record_ruling(TicketId::from(12), &RulingRecord::engineer("this way"))
         .expect("the ruling");
     assert_eq!(returned, Some(TicketId::from(3)));
     assert_eq!(
@@ -1489,7 +1489,7 @@ fn a_different_ruling_is_a_conflict() {
     );
     let changed = fake
         .board()
-        .record_ruling(TicketId::from(12), "the other way");
+        .record_ruling(TicketId::from(12), &RulingRecord::engineer("the other way"));
     assert!(
         matches!(changed, Err(PortError::Conflict(_))),
         "got {changed:?}"
@@ -1980,8 +1980,10 @@ fn pull_facts_unchanged_with_pool() {
     }
 }
 
+mod escalations;
 mod forge;
 mod logins;
+mod rulings;
 
 /// Starts the fake `curl` of `tests/fixtures/forgejo/curl` on a scene whose `calls.lock` a call that
 /// died holding it left behind, takes the scene away while the call waits on that lock, and gives

@@ -120,9 +120,12 @@
     return safeUrl(`${base.slice(0, -String(ticketNumber).length)}${question.number}`);
   }
 
+  // The prompt asks the question with its escalation, which the project's own list carries, so its field
+  // opens filled with the recommended answer (design 0.6.2, D19).
   function ask(question, href, event) {
     hide();
-    prompt = { question, href, opener: event.currentTarget };
+    const escalation = questions.find((q) => q.number === question.number)?.escalation ?? null;
+    prompt = { question: { ...question, escalation }, href, opener: event.currentTarget };
   }
 
   function closePrompt() {

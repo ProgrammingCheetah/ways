@@ -222,6 +222,7 @@ fn run_tick(board: &dyn Board, gathered: &Gathered) -> (PhaseTick, Vec<PlannedMo
             branch_head: &mut || None,
             group: &mut |_| {},
             log: &mut log,
+            bookkeeper: None,
         },
     );
     (done, starts)
@@ -511,7 +512,7 @@ impl Board for Watched<'_> {
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        ruling: &crate::domain::RulingRecord,
     ) -> Result<Option<TicketId>, PortError> {
         self.board.record_ruling(question, ruling)
     }

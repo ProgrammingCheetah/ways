@@ -42,12 +42,18 @@
 //! it, its last line ended or not, is refused and the question asked again; a one-line paste is
 //! taken as if typed, without the markers. A line with words is ruled as
 //! `zaf board ruling` rules it ([`rule_in`]) with no gap check, since it went through no shell, a
-//! tick is asked for, and the frames go on below what was said. An empty line skips the question
+//! tick is asked for, and the frames go on below what was said; one holding a zaf machine line
+//! (`<!-- zaf:`) is not recorded, as the chair and the hub refuse it (0.6.2 D12, D17). An empty
+//! line skips the question
 //! for the run: it is not asked again, and shows "? question for you" as before. Questions are
 //! asked one at a time, the lowest number first. While one is asked the host is told so
 //! ([`WatchView::asking`]) and does not restart into a new binary. A stop while one is asked ends
 //! the view with that question's number ([`WatchView::end`]), which the host names once the
 //! terminal is back.
+//!
+//! While the Bookkeeper is on (design 0.6.2, D19) the view asks only the escalated questions, the
+//! Engineer's to answer, and writes each one's reason and recommended answer above the prompt; the
+//! Bookkeeper rules the rest. With it off the view asks every open question, as before.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -72,9 +78,9 @@ use crate::app::hub::{LineState, Mark};
 use crate::app::schedule::request;
 use crate::app::spawn::view::{SPINNER, frame};
 use crate::composition::{shown_under, zaf_home};
-use crate::domain::TicketId;
 use crate::domain::printable;
 use crate::domain::screen::{Line, Meaning, clean};
+use crate::domain::{BookkeeperState, TicketId, TypedRulingError, holds_a_zaf_line};
 
 /// The log the view's process writes to, under the state folder.
 pub const LOG_FILE: &str = "logs/scheduler.log";
@@ -117,6 +123,9 @@ pub struct End {
     pub released: Released,
     /// The version after it, from the one next-version function.
     pub next: Version,
+    /// Whether the Bookkeeper is on (`[bookkeeper] enabled`): the screen then names its report
+    /// (design 0.6.2, D20).
+    pub bookkeeper: bool,
 }
 
 /// The screen this process would draw the view on: none unless stdin and stdout are a terminal,
@@ -220,6 +229,7 @@ impl WatchView {
         root: &Path,
         state_dir: &Path,
         version: &str,
+        bookkeeper: BookkeeperState,
     ) -> Option<WatchView> {
         let version = Version::parse(version).ok()?;
         let log_path = state_dir.join(LOG_FILE);
@@ -266,6 +276,7 @@ impl WatchView {
             state_dir: state_dir.to_owned(),
             version,
             started: Instant::now(),
+            bookkeeper,
         };
         Self::spawn(restore, view)
     }
@@ -348,6 +359,8 @@ struct View {
     version: Version,
     /// When the watch started: the end screen's minutes count from here.
     started: Instant,
+    /// Whether the Bookkeeper is on: then only escalated questions are asked.
+    bookkeeper: BookkeeperState,
 }
 
 impl View {
@@ -510,12 +523,12 @@ impl View {
             // The frame that shows a question is the last one before it is asked.
             let next = state
                 .as_ref()
-                .and_then(|state| next_question(state, &settled));
+                .and_then(|state| next_question(state, &settled, self.bookkeeper));
             if let Some(question) = next {
                 asking.store(true, Ordering::SeqCst);
                 process::flush_typed();
                 let _ = stty(&["echo"]);
-                let block = question_block(&self.screen, question);
+                let block = question_block(&self.screen, question, self.bookkeeper);
                 if out
                     .write_all(format!("{PASTE_ON}{block}").as_bytes())
                     .and_then(|()| out.flush())
@@ -555,8 +568,12 @@ impl View {
     }
 
     /// Rules `number` with `answer` as `zaf board ruling` does and asks the scheduler for a tick.
-    /// The gap check is not applied: this text went through no shell.
+    /// The gap check is not applied: this text went through no shell. An answer holding a zaf
+    /// machine line is refused before the board is asked, as in the chair and the hub (D12, D17).
     fn rule(&self, number: u64, answer: &str) -> Result<(), String> {
+        if holds_a_zaf_line(answer) {
+            return Err(TypedRulingError::ZafLine.to_string());
+        }
         let question: TicketId = number
             .to_string()
             .parse()
@@ -585,15 +602,19 @@ struct Asking {
     line: Receiver<Typed>,
 }
 
-/// The open question to ask next: the lowest number not yet answered or skipped.
+/// The open question to ask next: the lowest number not yet answered or skipped. While the
+/// Bookkeeper is on, only an escalated question is asked: the others are the Bookkeeper's. With
+/// the escalations unread every question is asked ([`ProjectState::escalated`]).
 fn next_question<'a>(
     state: &'a ProjectState,
     settled: &BTreeSet<u64>,
+    bookkeeper: BookkeeperState,
 ) -> Option<&'a QuestionState> {
     state
         .questions
         .iter()
         .filter(|question| !settled.contains(&question.number))
+        .filter(|question| bookkeeper == BookkeeperState::Off || state.escalated(question))
         .min_by_key(|question| question.number)
 }
 
@@ -714,8 +735,13 @@ fn flat(text: &str) -> String {
 }
 
 /// What is written for a question to be answered: its number and its whole text, how to answer
-/// from any terminal, and the prompt, which the typed answer follows on the same line.
-pub fn question_block(screen: &Screen, question: &QuestionState) -> String {
+/// from any terminal, and the prompt, which the typed answer follows on the same line. While the
+/// Bookkeeper is on, an escalated question's reason and recommended answer stand above the prompt.
+pub fn question_block(
+    screen: &Screen,
+    question: &QuestionState,
+    bookkeeper: BookkeeperState,
+) -> String {
     let number = question.number;
     let mut words = question.text.lines();
     let first = flat(words.next().unwrap_or_default());
@@ -723,6 +749,20 @@ pub fn question_block(screen: &Screen, question: &QuestionState) -> String {
     let mut out = format!("\n  {asks} {}\n", first.trim_end());
     for line in words {
         out.push_str(&format!("    {}\n", flat(line).trim_end()));
+    }
+    if bookkeeper == BookkeeperState::On
+        && let Some(escalation) = &question.escalation
+    {
+        for (label, text) in [
+            ("Escalated:", &escalation.reason),
+            ("Recommended:", &escalation.recommended),
+        ] {
+            out.push_str(&format!(
+                "  {} {}\n",
+                screen.paint(Meaning::Bold, label),
+                flat(text).trim_end()
+            ));
+        }
     }
     let rest = "The rest keeps building while you think. Answer here, or from any terminal:";
     out.push_str(&format!("  {}\n", screen.paint(Meaning::Dim, rest)));
@@ -757,10 +797,11 @@ fn merged(state: &ProjectState, version: &Version) -> usize {
 }
 
 /// The end screen's lines: what was built and in how many minutes, the pull request to merge and
-/// the command that starts the next release, a blank line around them as the mock has it.
+/// the command that starts the next release, a blank line around them as the mock has it. With the
+/// Bookkeeper on, one more line names the command that works out its report (design 0.6.2, D20).
 pub fn end_lines(end: &End, merged: usize, minutes: u64) -> Vec<Line> {
     let tickets = if merged == 1 { "ticket" } else { "tickets" };
-    vec![
+    let mut lines = vec![
         Vec::new(),
         vec![
             (Meaning::Done, "✓".into()),
@@ -799,8 +840,19 @@ pub fn end_lines(end: &End, merged: usize, minutes: u64) -> Vec<Line> {
                 format!(" begin --version {}", end.next).into(),
             ),
         ],
-        Vec::new(),
-    ]
+    ];
+    if end.bookkeeper {
+        lines.push(vec![
+            (Meaning::Dim, "The Bookkeeper's rulings: ".into()),
+            (Meaning::Program, "zaf".into()),
+            (
+                Meaning::Verb,
+                format!(" bookkeeper report --version {}", end.version).into(),
+            ),
+        ]);
+    }
+    lines.push(Vec::new());
+    lines
 }
 
 /// Gathers the project's state on a thread of its own and hands it back.

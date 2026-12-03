@@ -5,7 +5,7 @@
 //! state on an issue; a ticket's type is one too, `type/<Type>`, since Forgejo has no issue
 //! types. An issue closed as not planned carries `not planned` (or `duplicate`), since
 //! Forgejo keeps no close reason. The kind labels (`task`, `epic`, `question`, `door`,
-//! `group:<name>`) are the GitHub issues board's.
+//! `escalated`, `group:<name>`) are the GitHub issues board's.
 
 use std::collections::BTreeSet;
 
@@ -14,7 +14,7 @@ use serde_json::json;
 use super::api::{ForgejoApi, Method};
 use super::rows::LabelRow;
 use crate::adapters::issues::{
-    DOOR_LABEL, EPIC_LABEL, GROUP_COLOR, GROUP_PREFIX, QUESTION_LABEL, TASK_LABEL,
+    DOOR_LABEL, EPIC_LABEL, ESCALATED_LABEL, GROUP_COLOR, GROUP_PREFIX, QUESTION_LABEL, TASK_LABEL,
 };
 use crate::domain::{DEFAULT_TASK_TYPE, GroupName, TicketState, TicketType};
 use crate::ports::PortError;
@@ -109,6 +109,11 @@ impl LabelSpec {
     /// `door`.
     pub fn door() -> Self {
         Self::kind(DOOR_LABEL, "b60205", "A one-way decision")
+    }
+
+    /// `escalated`.
+    pub fn escalated() -> Self {
+        Self::kind(ESCALATED_LABEL, "b60205", "Escalated to the Engineer")
     }
 
     /// `group:<name>`.

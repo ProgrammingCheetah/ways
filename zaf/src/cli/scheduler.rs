@@ -56,6 +56,7 @@ use crate::app::schedule::request::{self, Request, Requests};
 use crate::app::schedule::scheduler::{self, Asked, Ended, Found, Host, Memory, Opened};
 use crate::app::spawn::{self, built};
 use crate::composition::Composition;
+use crate::domain::BookkeeperState;
 use semver::Version;
 
 /// How long the loop waits between two looks when nothing asked.
@@ -112,23 +113,11 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
             gone.pid
         ),
     };
-    let mut host = CliHost {
-        cli,
-        path: path.clone(),
-        version,
-        state_dir,
-        binary,
-        ready: None,
-        requests: None,
-        unreadable: false,
-        root: composition.root().to_owned(),
-        view: None,
-        ended: false,
-        greeting: format!(
-            "scheduler {how}: {whereabouts}; a tick every {minutes} minutes and whenever asked, \
-             until stopped"
-        ),
-    };
+    let greeting = format!(
+        "scheduler {how}: {whereabouts}; a tick every {minutes} minutes and whenever asked, \
+         until stopped"
+    );
+    let mut host = CliHost::new(cli, version, &composition, binary, greeting);
     // The broker serves from here to the end of this function: every return drops it, and with it
     // the socket, before the lock is let go, so a successor never finds this broker answering. A
     // stop signal ends the loop, so it returns here too.
@@ -252,6 +241,8 @@ struct CliHost<'a> {
     unreadable: bool,
     /// The project's root, for the view's reads.
     root: PathBuf,
+    /// Whether the manifest turns the Bookkeeper on: the view then asks only escalated questions.
+    bookkeeper: BookkeeperState,
     /// The live view, while one is up (a terminal, no `--json`): the loop's text goes to the log.
     view: Option<WatchView>,
     /// The live view ended the run with its end screen: the loop stops as it does on a signal,
@@ -261,7 +252,34 @@ struct CliHost<'a> {
     greeting: String,
 }
 
-impl CliHost<'_> {
+impl<'a> CliHost<'a> {
+    /// The host of `cli`'s loop building `version` in `composition`'s project, started from
+    /// `binary`, saying `greeting` once it is up. The view, when one starts, reads the project's
+    /// root and whether its manifest turns the Bookkeeper on.
+    fn new(
+        cli: &'a Cli,
+        version: &'a str,
+        composition: &Composition,
+        binary: Option<Binary>,
+        greeting: String,
+    ) -> Self {
+        Self {
+            cli,
+            path: cli.verb.path(),
+            version,
+            state_dir: composition.state_dir(),
+            binary,
+            ready: None,
+            requests: None,
+            unreadable: false,
+            root: composition.root().to_owned(),
+            bookkeeper: composition.bookkeeper_state(),
+            view: None,
+            ended: false,
+            greeting,
+        }
+    }
+
     /// Starts the view when this is a terminal that can show one and no `--json` is given; else
     /// the host streams as it always did.
     fn start_view(&mut self) {
@@ -269,7 +287,13 @@ impl CliHost<'_> {
             return;
         }
         if let Some(screen) = watch_view::wanted(self.cli.json) {
-            self.view = WatchView::start(screen, &self.root, &self.state_dir, self.version);
+            self.view = WatchView::start(
+                screen,
+                &self.root,
+                &self.state_dir,
+                self.version,
+                self.bookkeeper,
+            );
         }
     }
 
@@ -452,14 +476,15 @@ impl Host for CliHost<'_> {
         let Some(view) = self.view.take() else {
             return;
         };
-        let next = Composition::discover_here_quiet().ok().map(|composition| {
-            next_version(
+        let read = Composition::discover_here_quiet().ok().map(|composition| {
+            let next = next_version(
                 composition.root(),
                 composition.manifest(),
                 composition.vcs().ok().as_deref(),
-            )
+            );
+            (next, built::bookkeeper_on(&composition))
         });
-        let Some(next) = next else {
+        let Some((next, bookkeeper)) = read else {
             self.view = Some(view);
             return;
         };
@@ -467,6 +492,7 @@ impl Host for CliHost<'_> {
             version: version.clone(),
             released: released.clone(),
             next,
+            bookkeeper,
         });
         self.ended = true;
     }
@@ -507,5 +533,36 @@ impl Host for CliHost<'_> {
 
     fn warn(&mut self, line: &str) {
         crate::eprintln_zaf!("zaf {}: {line}", self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    const PROJECT: &str =
+        "[project]\nname = \"p\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n";
+
+    const BOOKKEEPER_ON: &str = "\n[bookkeeper]\nenabled = true\n\n[roles.bookkeeper]\n\
+                                 model = \"fable\"\neffort = \"high\"\nprofile = \"build\"\nturns = 80\n";
+
+    /// The host hands the watch view the manifest's `[bookkeeper] enabled`, so a view started with
+    /// the Bookkeeper on asks only escalated questions (0.6.2 D19, D22).
+    #[test]
+    fn the_watch_view_reads_the_bookkeeper_from_the_manifest() {
+        let cli =
+            Cli::try_parse_from(["zaf", "spawn", "--watch", "--version", "0.6.2"]).expect("parses");
+        for (manifest, state) in [
+            (PROJECT.to_owned(), BookkeeperState::Off),
+            (format!("{PROJECT}{BOOKKEEPER_ON}"), BookkeeperState::On),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            std::fs::write(dir.path().join(".zaf.toml"), manifest).expect("manifest");
+            let composition = Composition::load_with_home(dir.path(), None).expect("loads");
+            let host = CliHost::new(&cli, "0.6.2", &composition, None, String::new());
+            assert_eq!(host.bookkeeper, state);
+        }
     }
 }

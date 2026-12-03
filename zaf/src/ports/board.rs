@@ -8,8 +8,8 @@ use std::time::SystemTime;
 
 use super::PortError;
 use crate::domain::{
-    Epic, Instance, NewEpic, NewTask, OpenTicket, Signature, Standing, StandingAt, Ticket,
-    TicketId, TicketState, TicketType,
+    Epic, Escalated, Escalation, Instance, NewEpic, NewTask, OpenTicket, RuledQuestion,
+    RulingRecord, Signature, Standing, StandingAt, Ticket, TicketId, TicketState, TicketType,
 };
 
 /// A user's login on the board's forge (see [`Board::trusted_logins`]). It lives in the domain,
@@ -364,6 +364,21 @@ pub trait Board {
         Ok(Vec::new())
     }
 
+    /// Whether the question ticket `question` was raised as a door, open or closed: its own
+    /// `door` label. A ruled door is closed, so [`Board::open_doors`] no longer lists it; this is
+    /// how a ruling's precedent is read as a door (design 0.6.2, D7 check 5). A ticket that is no
+    /// question is no door; one that is not there is [`PortError::NotFound`].
+    ///
+    /// Interface: `Board::is_door(question: TicketId) -> Result<bool, PortError>`.
+    ///
+    /// A board that cannot tell answers [`PortError::Rejected`] unless it overrides this: never
+    /// no, which would read a door as a two-way question.
+    fn is_door(&self, question: TicketId) -> Result<bool, PortError> {
+        Err(PortError::Rejected(format!(
+            "this board cannot tell whether {question} is a door"
+        )))
+    }
+
     /// Every question ticket raised on `task` (see [`NewQuestion::raised_on`]), open or ruled,
     /// oldest first, each with its ruling text when one was recorded.
     /// A ticket is raised on `task` when its body says `Raised on #<task>`.
@@ -379,18 +394,99 @@ pub trait Board {
     /// Opens a question ticket for the Engineer and returns its number.
     fn open_question(&self, question: &NewQuestion) -> Result<TicketId, PortError>;
 
-    /// Records the Engineer's ruling on a question and closes it.
+    /// Records a ruling on a question and closes it: its text, who ruled and any re-plan, the
+    /// latter two as the ruling's mark (design 0.6.2, D12 and I2).
     /// The same ruling again succeeds quietly; a different one is a [`PortError::Conflict`].
     ///
     /// The task the question was raised on (see [`NewQuestion::raised_on`]) returns to
     /// `ready` when it carries `question`: the label is dropped and `ready` added.
     /// A task that is `done`, or no longer waits, is left alone.
     /// Returns the task that was returned to `ready`, if any.
+    ///
+    /// Interface: `Board::record_ruling(question: TicketId, ruling: &RulingRecord) ->
+    /// Result<Option<TicketId>, PortError>`.
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        ruling: &RulingRecord,
     ) -> Result<Option<TicketId>, PortError>;
+
+    /// Every ruled question with its ruling, its ruler and its time, ruled since `since`; every
+    /// one when none is given (design 0.6.2, D14). A question's ruling is its first ruling
+    /// comment, as [`Board::record_ruling`] reads it: a marked comment posted after it is never
+    /// the ruling, whoever posted it. A ruler and a re-plan are read from a trusted
+    /// login ([`Board::trusted_logins`]) alone; any other login's comment reads as a plain
+    /// ruling, and a ruling with no mark reads as the Engineer's.
+    ///
+    /// A ruled question's time, [`RuledQuestion::at`], is the time the board last changed its
+    /// ruling (ruling #1912): the ruling comment's `updated_at` on a forge, the newest ruling
+    /// change file's time on disk. `since` keeps only those whose time is after it, so an edited
+    /// ruling comes back with the newer time; a ruling whose time the board cannot tell is kept.
+    /// In question order.
+    ///
+    /// Interface: `Board::rulings(since: Option<SystemTime>) -> Result<Vec<RuledQuestion>,
+    /// PortError>`.
+    ///
+    /// A board that cannot list them answers [`PortError::Rejected`] unless it overrides this;
+    /// every board zaf ships does, and the board contract holds each to the rules above.
+    fn rulings(&self, since: Option<SystemTime>) -> Result<Vec<RuledQuestion>, PortError> {
+        let _ = since;
+        Err(PortError::Rejected(
+            "this board cannot list the rulings".to_owned(),
+        ))
+    }
+
+    /// Escalates `question` to the Engineer: a comment with the escalation's mark (on disk, a
+    /// `comment` change with the same text, never a new kind), then the label `escalated`
+    /// (design 0.6.2, D13 and I3). The comment goes first, so a write that dies between the two
+    /// leaves a comment a second call labels. The question stays open, and its ticket held.
+    ///
+    /// The same escalation again writes nothing; a different one, where a trusted login already
+    /// recorded one, is a [`PortError::Conflict`]. An escalation one of whose texts (who, why,
+    /// the recommended answer) holds a line break is [`PortError::Rejected`], and nothing is
+    /// written: its mark gives each one line.
+    ///
+    /// Interface: `Board::escalate(question: TicketId, escalation: &Escalation) -> Result<(),
+    /// PortError>`.
+    ///
+    /// A board that cannot escalate answers [`PortError::Rejected`] unless it overrides this.
+    fn escalate(&self, question: TicketId, escalation: &Escalation) -> Result<(), PortError> {
+        let _ = escalation;
+        Err(PortError::Rejected(format!(
+            "this board cannot escalate {question}"
+        )))
+    }
+
+    /// Every escalated question, open or answered, in id order, with its escalation and whether
+    /// it is still open: a question with the label `escalated`, its mark read from a trusted
+    /// login alone. A label with no readable trusted comment still counts, as
+    /// [`Escalation::not_recorded`], so zaf fails closed (D13).
+    ///
+    /// Interface: `Board::escalations() -> Result<Vec<Escalated>, PortError>`.
+    ///
+    /// A board that cannot list them answers [`PortError::Rejected`] unless it overrides this:
+    /// never none, which would read as nothing escalated.
+    fn escalations(&self) -> Result<Vec<Escalated>, PortError> {
+        Err(PortError::Rejected(
+            "this board cannot list its escalations".to_owned(),
+        ))
+    }
+
+    /// The open questions without the label `escalated` whose comments hold an escalation mark
+    /// from a trusted login, in id order, each with that escalation: what a write that died
+    /// between its comment and its label leaves. A mark from any other login is not one. The
+    /// heal is `escalate(question, &escalation)` (design 0.6.2, D13).
+    ///
+    /// Interface: `Board::unlabelled_escalations() -> Result<Vec<(TicketId, Escalation)>,
+    /// PortError>`.
+    ///
+    /// A board that cannot list them answers [`PortError::Rejected`] unless it overrides this:
+    /// never none, which would read as nothing to heal.
+    fn unlabelled_escalations(&self) -> Result<Vec<(TicketId, Escalation)>, PortError> {
+        Err(PortError::Rejected(
+            "this board cannot list its unlabelled escalations".to_owned(),
+        ))
+    }
 }
 
 #[cfg(test)]

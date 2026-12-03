@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::{InstanceNumber, RoleName};
+use crate::domain::{InstanceName, InstanceNumber, RoleName};
 use crate::ports::NewQuestion;
 
 fn ticket(number: u64) -> Ticket {
@@ -55,12 +55,43 @@ fn a_ruling_keeps_the_question_label_and_closes_the_issue() {
     let question = board.open_question(&new_question).expect("question");
     assert!(!board.is_closed(question));
     board
-        .record_ruling(question, "Title and author.")
+        .record_ruling(question, &RulingRecord::engineer("Title and author."))
         .expect("ruling");
     assert!(board.is_closed(question));
     let label = board.task(question).expect("question ticket").state;
     assert_eq!(label, Some(TicketState::Question));
     assert!(!board.is_closed(TicketId::from(2)));
+}
+
+#[test]
+fn a_mark_from_a_login_not_trusted_reads_as_a_plain_ruling() {
+    let board = FakeBoard::default();
+    board.add_ticket(ticket(2));
+    let ask = |text: &str| {
+        let question = NewQuestion {
+            on: TicketId::from(2),
+            text: text.to_owned(),
+            door: false,
+        };
+        board.open_question(&question).expect("question")
+    };
+    let (own, other) = (ask("Which way?"), ask("Which other way?"));
+    let by_the_bookkeeper = RulingRecord {
+        text: RulingText::from("Go on."),
+        by: RulingBy::Bookkeeper(InstanceName::from("bookkeeper instance 1 on #3")),
+        replan: None,
+    };
+    board
+        .record_ruling(own, &by_the_bookkeeper)
+        .expect("ruling");
+    board.ruling_as(other, "mallory", &by_the_bookkeeper);
+    let ruled = board.rulings(None).expect("the rulings");
+    let rulers: Vec<RulingBy> = ruled.into_iter().map(|ruled| ruled.ruling.by).collect();
+    assert_eq!(rulers, [by_the_bookkeeper.by.clone(), RulingBy::Engineer]);
+    // Listed as a login the manifest trusts, it counts.
+    board.set_trusted_logins(&["mallory"]);
+    let ruled = board.rulings(None).expect("the rulings");
+    assert_eq!(ruled[1].ruling.by, by_the_bookkeeper.by);
 }
 
 #[test]
@@ -82,12 +113,15 @@ fn a_ruling_returns_a_waiting_task_to_ready_and_frees_its_claim() {
     board
         .set_state(TicketId::from(2), TicketState::Question)
         .expect("the task waits");
-    let returned = board.record_ruling(question, "Title and author.");
+    let returned = board.record_ruling(question, &RulingRecord::engineer("Title and author."));
     assert_eq!(returned, Ok(Some(TicketId::from(2))));
     let task = board.task(TicketId::from(2)).expect("task");
     assert_eq!(task.state, Some(TicketState::Ready));
     assert!(board.claims().expect("claims").is_empty());
-    assert_eq!(board.record_ruling(question, "Title and author."), Ok(None));
+    assert_eq!(
+        board.record_ruling(question, &RulingRecord::engineer("Title and author.")),
+        Ok(None)
+    );
 }
 
 #[test]
@@ -103,7 +137,10 @@ fn a_ruling_leaves_a_done_task_alone() {
     board
         .set_state(TicketId::from(2), TicketState::Done)
         .expect("done");
-    assert_eq!(board.record_ruling(question, "Title."), Ok(None));
+    assert_eq!(
+        board.record_ruling(question, &RulingRecord::engineer("Title.")),
+        Ok(None)
+    );
     let task = board.task(TicketId::from(2)).expect("task");
     assert_eq!(task.state, Some(TicketState::Done));
 }
@@ -133,7 +170,9 @@ fn only_open_question_tickets_are_listed() {
         .map(|ticket| ticket.id)
         .collect();
     assert_eq!(listed, [TicketId::from(8), opened]);
-    board.record_ruling(opened, "Title.").expect("ruling");
+    board
+        .record_ruling(opened, &RulingRecord::engineer("Title."))
+        .expect("ruling");
     assert_eq!(board.questions().expect("questions").len(), 1);
     let seeded = board.task(TicketId::from(8)).expect("seeded").state;
     assert_eq!(

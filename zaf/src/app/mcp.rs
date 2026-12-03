@@ -10,8 +10,8 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::app::broker::BrokerClient;
 use crate::domain::{
-    Cancel, CommandPath, ForbiddenSection, McpCaller, McpVerdict, Policy, Tick, ToolCall,
-    ToolResult, ToolSpec,
+    BookkeeperState, Cancel, CommandPath, ForbiddenSection, McpCaller, McpVerdict, Policy, Tick,
+    ToolCall, ToolResult, ToolSpec,
 };
 use crate::ports::{VerbRun, VerbRunner};
 
@@ -120,13 +120,15 @@ pub struct ToolService<'a> {
     watch: &'a VersionWatch,
     caller: CallerAnswer,
     forbidden: ForbiddenSection,
+    bookkeeper: BookkeeperState,
 }
 
 impl<'a> ToolService<'a> {
     /// A service over `specs`, checking lines with `checker` and running them through
     /// `runner` in `cwd`; `watch` tells when the child binary is not the server's version.
     /// `caller` is the probe's answer, read once at the server's start, and `forbidden` the
-    /// manifest's `[forbidden]`: both decide a call before any child starts.
+    /// manifest's `[forbidden]`: both decide a call before any child starts. The Bookkeeper is off
+    /// until [`Self::with_bookkeeper`] hands the manifest's own.
     pub fn new(
         specs: Vec<ToolSpec>,
         checker: &'a dyn LineChecker,
@@ -144,7 +146,16 @@ impl<'a> ToolService<'a> {
             watch,
             caller,
             forbidden,
+            bookkeeper: BookkeeperState::Off,
         }
+    }
+
+    /// The service with the Bookkeeper `bookkeeper`, as the manifest's `[bookkeeper] enabled` reads
+    /// (0.6.2 D15, D22): while it is on, the outside caller's `board ruling` is refused.
+    #[must_use]
+    pub const fn with_bookkeeper(mut self, bookkeeper: BookkeeperState) -> Self {
+        self.bookkeeper = bookkeeper;
+        self
     }
 
     /// The tools, as handed in.
@@ -165,7 +176,7 @@ impl<'a> ToolService<'a> {
         let checked = self.checker.check(&argv);
         if let Ok(path) = &checked
             && let McpVerdict::Refuse { what, way_on } =
-                Policy::judge(caller, path, &self.forbidden)
+                Policy::judge(caller, path, &self.forbidden, self.bookkeeper)
         {
             return refused(&format!("{what} is refused: {way_on}"));
         }

@@ -819,6 +819,76 @@ fn challenger_launch_disallows_the_shell_and_the_web() {
     fs::remove_dir_all(&root).expect("clean up");
 }
 
+/// The ticket's acceptance (#1888, 0.6.2 D4): the Bookkeeper's launch makes only the read tools
+/// available and starts zaf's server alone, and it carries none of the challenger's blocklist.
+#[test]
+fn bookkeeper_launch_line_allows_only_reads_and_zaf() {
+    let root = scratch_dir("role-bookkeeper");
+    let role = "model = \"fable\"\neffort = \"high\"\nprofile = \"build\"\nturns = 5\n";
+    write_manifest(
+        &root,
+        &format!(
+            "{HEAD}[runners.claude]\n\
+             command = \"claude -p {{prompt}} --model {{model}} --add-dir {{root}}\"\n\
+             [roles.bookkeeper]\n{role}[roles.planning]\n{role}"
+        ),
+    );
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    let launch = |name: &str| {
+        let request = RunRequest {
+            role: RoleName::from(name),
+            profile: Profile::Build,
+            ..request(&root)
+        };
+        composition.role_launch(&request).expect("describes").0
+    };
+    let line = launch("bookkeeper");
+    assert!(
+        line.ends_with(
+            " --tools Read,Grep,Glob --strict-mcp-config --mcp-config \
+             '{\"mcpServers\":{\"zaf\":{\"type\":\"stdio\",\"command\":\"zaf\",\"args\":[\"mcp\"]}}}'"
+        ),
+        "{line}"
+    );
+    assert!(!line.contains("--disallowedTools"), "{line}");
+    // The config the shell hands claude names zaf's server and nothing else.
+    let quoted = line.rsplit(" --mcp-config ").next().expect("the flag");
+    let config: serde_json::Value =
+        serde_json::from_str(quoted.trim_matches('\'')).expect("the config is JSON");
+    let servers = config["mcpServers"].as_object().expect("a server map");
+    assert_eq!(servers.keys().collect::<Vec<_>>(), ["zaf"]);
+    let planning = launch("planning");
+    for flag in ["--tools", "--strict-mcp-config", "--mcp-config"] {
+        assert!(!planning.contains(flag), "{planning}");
+    }
+    fs::remove_dir_all(&root).expect("clean up");
+}
+
+#[test]
+fn bookkeeper_launch_is_refused_where_the_tool_limit_might_not_land_on_claude() {
+    let root = scratch_dir("role-bookkeeper-refused");
+    let role = "model = \"fable\"\neffort = \"high\"\nprofile = \"build\"\nturns = 5\n";
+    write_manifest(
+        &root,
+        &format!(
+            "{HEAD}[runners.claude]\ncommand = \"claude -p {{prompt}} | tee run.log\"\n\
+             [roles.bookkeeper]\n{role}"
+        ),
+    );
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    let request = RunRequest {
+        role: RoleName::from("bookkeeper"),
+        profile: Profile::Build,
+        ..request(&root)
+    };
+    let Err(error) = composition.role_launch(&request) else {
+        panic!("a piped command should be refused for the bookkeeper");
+    };
+    let said = error.to_string();
+    assert!(said.contains("bookkeeper's tool limit (--tools"), "{said}");
+    fs::remove_dir_all(&root).expect("clean up");
+}
+
 #[test]
 fn challenger_launch_is_refused_where_the_tool_limit_might_not_land_on_claude() {
     let role = "model = \"opus\"\neffort = \"high\"\nprofile = \"build\"\nturns = 5\n";

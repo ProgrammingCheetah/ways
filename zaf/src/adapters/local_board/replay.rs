@@ -9,6 +9,7 @@
 
 use std::time::SystemTime;
 
+use super::author::Authored;
 use super::change::{Change, ChangeKind, CloseReason, Label};
 use super::store::TicketNumber;
 use crate::adapters::issues::keeps_state_on_release;
@@ -42,6 +43,10 @@ pub(super) struct Replayed {
     holder: Option<(Instance, SystemTime)>,
     /// The ruling on it; the first stands.
     pub ruling: Option<String>,
+    /// Who wrote the ruling that stands.
+    pub ruled_by: Option<Authored>,
+    /// When the newest ruling change was written: when the ruling last changed.
+    pub ruled_at: Option<SystemTime>,
     /// Its comments, its signatures and the latest report of each reporter, in the order they
     /// were written: what an epic's notes read.
     pub notes: Vec<Note>,
@@ -91,6 +96,8 @@ impl Replayed {
             closed: None,
             holder: None,
             ruling: None,
+            ruled_by: None,
+            ruled_at: None,
             notes: Vec::new(),
         };
         ticket.relabel(&labels, &[]);
@@ -147,7 +154,14 @@ impl Replayed {
                 self.closed.get_or_insert((reason, at));
             }
             ChangeKind::Ruling => {
-                self.ruling.get_or_insert(change.body);
+                if self.ruling.is_none() {
+                    self.ruling = Some(change.body);
+                    self.ruled_by = Some(Authored {
+                        login,
+                        instance: change.authored.instance,
+                    });
+                }
+                self.ruled_at = self.ruled_at.max(Some(at));
             }
         }
     }

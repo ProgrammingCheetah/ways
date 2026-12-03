@@ -70,8 +70,8 @@ use crate::app::actions::forbidden_action;
 use crate::app::brief::INTERFACE_PAGE;
 use crate::app::broker::{BROKER_SOCKET, LAUNCH_RECORD};
 use crate::app::schedule::record::PHASES_DIR;
-use crate::app::spawn::RUNS_DIR;
 use crate::app::spawn::runs::{HOLDER_FILE, LAUNCH_FILE};
+use crate::app::spawn::{ROLES_DIR, RUNS_DIR};
 use crate::composition::HOME_VAR;
 use crate::domain::Profile;
 use crate::manifest::{
@@ -83,7 +83,7 @@ use crate::ports::{GateVerdict, Shell};
 /// The generation of what `zaf profile init` writes: raised by hand, and only when that changes
 /// (the settings, the denies, the pack step). Each stamp records it, and a stamp of another
 /// generation, or of none, is stale; a new zaf with the same number leaves profiles current.
-pub const GENERATION: u32 = 13;
+pub const GENERATION: u32 = 15;
 
 /// The folder under the state folder that holds the profiles.
 pub const PROFILES_DIR: &str = "profiles";
@@ -828,15 +828,23 @@ pub const SECRET_WORDS: [&str; 4] = ["printenv", "gh", "env", "set"];
 const ECHO_VARIABLE: [&str; 2] = ["Bash(echo $*)", "Bash(echo *$*)"];
 
 /// The state folder's folders an instance may neither read nor write (0.6.1 D11): the board and
-/// the forge on disk, the phase records and the profiles. The workspaces are not among them,
-/// since the instances work there, and neither is the whole of `runs/`, where an instance reads
-/// its own pack (ruling on #1505).
-const STATE_DENIED_DIRS: [&str; 4] = ["board", "forge", PHASES_DIR, PROFILES_DIR];
+/// the forge on disk, the phase records and the profiles; and (0.6.2 D16) the rulings cache and
+/// the standing-brief overrides, which zaf reads itself and writes into a run folder. The
+/// workspaces are not among them, since the instances work there, and neither is the whole of
+/// `runs/`, where an instance reads its own pack (ruling on #1505).
+const STATE_DENIED_DIRS: [&str; 6] = [
+    "board",
+    "forge",
+    PHASES_DIR,
+    PROFILES_DIR,
+    "cache",
+    ROLES_DIR,
+];
 
 /// The records zaf keeps in a run folder and later acts on, which an instance may not write: a
 /// forged one would make zaf signal a process it did not make (ruling on #1505). `groups` and
-/// `stopped` are 0.6.1 D14's.
-const RUN_RECORDS: [&str; 4] = ["groups", "stopped", HOLDER_FILE, LAUNCH_FILE];
+/// `stopped` are 0.6.1 D14's; `batch`, the Bookkeeper's question numbers, is 0.6.2 D16's.
+const RUN_RECORDS: [&str; 5] = ["groups", "stopped", "batch", HOLDER_FILE, LAUNCH_FILE];
 
 /// The file tools a read deny names, and the ones an edit or a write deny names.
 const READ_TOOLS: [&str; 1] = ["Read"];
@@ -860,7 +868,7 @@ fn file_rules(tools: &[&str], pattern: &str) -> impl Iterator<Item = String> {
 ///   read of the credentials file, by any tool or in any Bash line naming it;
 /// - edits and writes of the profiles, the manifest files under `root` and any `.git/config`;
 /// - reads and writes of the state folder's named paths under `state_dir` (the folders of
-///   [`STATE_DENIED_DIRS`] and the broker's socket) and of every run's launch record, which holds
+///   [`STATE_DENIED_DIRS`], the cache and the role briefs among them, and the broker's socket) and of every run's launch record, which holds
 ///   its key, and writes of the run records zaf acts on ([`RUN_RECORDS`]).
 ///
 /// Every path comes from `root` and `state_dir`, so a moved state folder moves its rules. A Bash

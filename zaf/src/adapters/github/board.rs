@@ -11,21 +11,22 @@ use super::GhCommand;
 use super::command::{GraphqlValue, number_from_url};
 use super::rows::{
     BatchData, ISSUE_FIELDS, IssueRow, NameRow, OPEN_TICKET_FIELDS, OPENED_FIELDS, OpenedRow,
-    STANDING_FIELDS, StandingRow, TICKET_LIST_FIELDS,
+    STANDING_FIELDS, StandingRow, TICKET_LIST_FIELDS, TimedCommentRow,
 };
 use super::state::{LabelState, ProjectRef, ProjectState, StateStore};
 use crate::adapters::issues::{
-    DOOR_LABEL, EPIC_LABEL, GROUP_COLOR, GROUP_PREFIX, QUESTION_LABEL, TASK_LABEL, TrustedLogins,
-    can_wait, group, keeps_state_on_release, waits_on_ruling,
+    DOOR_LABEL, EPIC_LABEL, ESCALATED_LABEL, GROUP_COLOR, GROUP_PREFIX, QUESTION_LABEL, TASK_LABEL,
+    TrustedLogins, can_wait, group, keeps_state_on_release, waits_on_ruling,
 };
 use crate::adapters::notes::{
-    EpicNotes, LeaseNote, RULING_MARKER, SIGNATURE_TEXT, held_by, live_claim, marked,
-    recorded_ruling, release_line, report_marker, signature_marker, unmarked,
+    EpicNotes, LeaseNote, RULING_MARKER, SIGNATURE_TEXT, escalation_of, escalation_to_write,
+    held_by, live_claim, marked, recorded_escalation, recorded_ruling, recorded_ruling_record,
+    release_line, report_marker, ruling_comment, signature_marker, unmarked,
 };
 use crate::domain::schedule::Priority;
 use crate::domain::{
-    Epic, EpicTask, Instance, NewEpic, NewTask, OpenTicket, Signature, Standing, StandingAt,
-    Ticket, TicketId, TicketState, TicketType,
+    Epic, EpicTask, Escalated, Escalation, Instance, NewEpic, NewTask, OpenTicket, RuledQuestion,
+    RulingRecord, Signature, Standing, StandingAt, Ticket, TicketId, TicketState, TicketType,
 };
 use crate::manifest::RepoName;
 use crate::ports::{Board, ClaimOutcome, ClaimRecord, IssueTypes, Login, NewQuestion, PortError};
@@ -758,6 +759,16 @@ impl<S: StateStore> Board for GithubBoard<S> {
         Ok(rows.iter().map(|row| TicketId::from(row.number)).collect())
     }
 
+    /// One read of the issue: a question, no task, labelled `door`.
+    fn is_door(&self, question: TicketId) -> Result<bool, PortError> {
+        let row = self.issue(question)?;
+        Ok(
+            row.has_label(QUESTION_LABEL)
+                && row.has_label(DOOR_LABEL)
+                && !row.has_label(TASK_LABEL),
+        )
+    }
+
     /// Lists the `question` issues, open and closed, whose body says `Raised on #<task>`,
     /// oldest first, each with the text of its ruling comment when it has one.
     fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
@@ -783,8 +794,7 @@ impl<S: StateStore> Board for GithubBoard<S> {
             .zip(tickets)
             .map(|(row, ticket)| {
                 let ruling =
-                    recorded_ruling(row.comments.iter().map(|comment| comment.body.as_str()))
-                        .map(|text| text.trim().to_owned());
+                    recorded_ruling(row.comments.iter().map(|comment| comment.body.as_str()));
                 (ticket, ruling)
             })
             .collect();
@@ -821,8 +831,9 @@ impl<S: StateStore> Board for GithubBoard<S> {
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        record: &RulingRecord,
     ) -> Result<Option<TicketId>, PortError> {
+        let ruling = record.text.as_str();
         let row = self.issue(question)?;
         let recorded = recorded_ruling(row.comments.iter().map(|comment| comment.body.as_str()));
         match recorded {
@@ -832,12 +843,159 @@ impl<S: StateStore> Board for GithubBoard<S> {
                 return Err(different_ruling_error);
             }
             Some(_) => {}
-            None => self.post_comment(question, &marked(RULING_MARKER, ruling))?,
+            None => self.post_comment(question, &ruling_comment(record))?,
         }
         if row.state == OPEN {
             let number = question.get().to_string();
             self.gh.text(&["issue", "close", &number]).map(drop)?;
         }
         self.return_waiting_task(&row)
+    }
+
+    /// One list of the `question` issues, open and closed; then each one's comments, read in
+    /// turn (design 0.6.2, D14). The first ruling comment of an issue is its ruling, as
+    /// [`Board::record_ruling`] reads it, and its time is that comment's `updated_at`. Its `by`
+    /// and `replan` marks count only from a trusted login; any other login's ruling reads as the
+    /// Engineer's. Only those changed after `since` are listed. In question order.
+    fn rulings(&self, since: Option<SystemTime>) -> Result<Vec<RuledQuestion>, PortError> {
+        let mut rows: Vec<IssueRow> = self.gh.json(&[
+            "issue",
+            "list",
+            "--label",
+            QUESTION_LABEL,
+            "--state",
+            "all",
+            "--limit",
+            LIST_LIMIT,
+            "--json",
+            TICKET_LIST_FIELDS,
+        ])?;
+        rows.retain(|row| !row.has_label(TASK_LABEL));
+        rows.sort_by_key(|row| row.number);
+        let mut ruled = Vec::new();
+        for row in &rows {
+            let comments: Vec<TimedCommentRow> = self
+                .gh
+                .api_list(&format!("issues/{}/comments", row.number))?;
+            let Some(comment) = comments
+                .iter()
+                .find(|comment| unmarked(RULING_MARKER, comment.text()).is_some())
+            else {
+                continue;
+            };
+            let at = comment.changed();
+            if let (Some(since), Some(at)) = (since, at)
+                && at <= since
+            {
+                continue;
+            }
+            let Some(ruling) =
+                recorded_ruling_record([(comment.text(), comment.author.as_ref())], || {
+                    self.trusted_logins()
+                })?
+            else {
+                continue;
+            };
+            let ticket = row.ticket(self.gh.repo(), None);
+            ruled.push(RuledQuestion {
+                question: ticket.id,
+                raised_on: NewQuestion::raised_on(&row.body),
+                asked: NewQuestion::text_of(&ticket).into(),
+                ruling,
+                at,
+            });
+        }
+        Ok(ruled)
+    }
+
+    /// Posts the escalation's comment, unless a trusted login already posted the same one, then
+    /// puts on the label `escalated` (created when the repository lacks it), unless it is on.
+    /// The comment goes first: a call that dies between the two leaves a comment the next one
+    /// labels.
+    fn escalate(&self, question: TicketId, escalation: &Escalation) -> Result<(), PortError> {
+        let row = self.issue(question)?;
+        let recorded = recorded_escalation(
+            row.comments
+                .iter()
+                .map(|comment| (comment.body.as_str(), comment.author.as_ref())),
+            || self.trusted_logins(),
+        )?;
+        if let Some(comment) = escalation_to_write(question, escalation, recorded)? {
+            self.post_comment(question, &comment)?;
+        }
+        if row.has_label(ESCALATED_LABEL) {
+            return Ok(());
+        }
+        self.ensure_label(ESCALATED_LABEL)?;
+        let number = question.get().to_string();
+        self.gh
+            .text(&["issue", "edit", &number, "--add-label", ESCALATED_LABEL])
+            .map(drop)
+    }
+
+    /// One list of the issues labelled `escalated`, open and closed, with their comments; each
+    /// escalation read from a trusted login alone.
+    fn escalations(&self) -> Result<Vec<Escalated>, PortError> {
+        let mut rows: Vec<IssueRow> = self.gh.json(&[
+            "issue",
+            "list",
+            "--label",
+            ESCALATED_LABEL,
+            "--state",
+            "all",
+            "--limit",
+            LIST_LIMIT,
+            "--json",
+            "number,labels,state,comments",
+        ])?;
+        rows.retain(|row| row.has_label(ESCALATED_LABEL));
+        rows.sort_by_key(|row| row.number);
+        rows.iter()
+            .map(|row| {
+                let escalation = escalation_of(
+                    row.comments
+                        .iter()
+                        .map(|comment| (comment.body.as_str(), comment.author.as_ref())),
+                    || self.trusted_logins(),
+                )?;
+                Ok(Escalated {
+                    question: TicketId::from(row.number),
+                    escalation,
+                    open: row.state == OPEN,
+                })
+            })
+            .collect()
+    }
+
+    /// One list of the open `question` issues with their comments; those without the label
+    /// `escalated` whose comments hold an escalation from a trusted login.
+    fn unlabelled_escalations(&self) -> Result<Vec<(TicketId, Escalation)>, PortError> {
+        let mut rows: Vec<IssueRow> = self.gh.json(&[
+            "issue",
+            "list",
+            "--label",
+            QUESTION_LABEL,
+            "--state",
+            "open",
+            "--limit",
+            LIST_LIMIT,
+            "--json",
+            "number,labels,state,comments",
+        ])?;
+        rows.retain(|row| !row.has_label(TASK_LABEL) && !row.has_label(ESCALATED_LABEL));
+        rows.sort_by_key(|row| row.number);
+        let mut found = Vec::new();
+        for row in &rows {
+            let recorded = recorded_escalation(
+                row.comments
+                    .iter()
+                    .map(|comment| (comment.body.as_str(), comment.author.as_ref())),
+                || self.trusted_logins(),
+            )?;
+            if let Some(escalation) = recorded {
+                found.push((TicketId::from(row.number), escalation));
+            }
+        }
+        Ok(found)
     }
 }

@@ -1,13 +1,17 @@
 use super::status_listing as status;
 use super::*;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::app::chair::ReleaseVersion;
+use crate::app::spawn::digest::clock;
+use crate::domain::{BatchRule, Escalation, Escalator, StartAt};
 
 use crate::app::release::due_releases;
 use crate::app::spawn::runs;
 use crate::app::spawn::tick::PlannedLaunch;
 use crate::domain::{
-    Budget, Instance, InstanceNumber, OpenTicket, RoleName, SizeTable, TaskSize, TicketId,
-    TicketState,
+    Budget, Instance, InstanceNumber, OpenTicket, RoleName, RulingRecord, SizeTable, TaskSize,
+    TicketId, TicketState,
 };
 use crate::domain::{DocumentSignature, Epic, with_release};
 use crate::fakes::FakeBoard;
@@ -79,7 +83,7 @@ fn board() -> FakeBoard {
     ));
     board.add_question(ticket(10, "Quoting rule?", TicketState::Question));
     board
-        .record_ruling(TicketId::from(10), "Always quote.")
+        .record_ruling(TicketId::from(10), &RulingRecord::engineer("Always quote."))
         .expect("a ruled question closes");
     board.add_ticket(ticket(6, "Export footer", TicketState::Question));
     board
@@ -141,6 +145,7 @@ fn the_screen_joins_board_run_folders_and_guard() {
          \x20 team instance 1 on #2\n\
          ready     2 (#3 #4)\n\
          claimed   1 (#5)\n\
+         bookkeeper off\n\
          slots     1 free of 2\n\
          machine: 0 instances in 0 projects, 0.0 units in use\n\
          budget: no machine cap\n\
@@ -1289,7 +1294,7 @@ impl Board for CallLog {
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        ruling: &RulingRecord,
     ) -> Result<Option<TicketId>, PortError> {
         self.note("record_ruling");
         self.board.record_ruling(question, ruling)
@@ -1552,6 +1557,7 @@ fn reordering_keeps_every_line() {
         "running   0".to_owned(),
         "ready     2 (#3 #4)".to_owned(),
         "claimed   0".to_owned(),
+        "bookkeeper off".to_owned(),
         "slots     2 free of 2".to_owned(),
         "machine: 0 instances in 0 projects, 0.0 units in use".to_owned(),
         "budget: no machine cap".to_owned(),
@@ -1563,4 +1569,274 @@ fn reordering_keeps_every_line() {
     wanted.sort();
     got.sort();
     assert_eq!(got, wanted, "{text}");
+}
+
+/// A Bookkeeper's run folder for instance `number`, started `minutes_ago`, its batch `batch`.
+fn bookkeeper_run(state_dir: &Path, number: u32, now: SystemTime, minutes_ago: u64, batch: &str) {
+    let planned = PlannedLaunch {
+        instance: Instance {
+            role: RoleName::from("bookkeeper"),
+            epic: TicketId::from(1850),
+            number: InstanceNumber::from(number),
+        },
+    };
+    let holder = Holder {
+        pid: 4343,
+        start: "1000".to_owned(),
+    };
+    let dir =
+        runs::reserve(state_dir, &planned, &holder, "2026-12-01T01:00:00Z").expect("reserves");
+    let started = now - Duration::from_secs(minutes_ago * 60 + 30);
+    runs::mark_started(
+        &dir,
+        &humantime::format_rfc3339_seconds(started).to_string(),
+    )
+    .expect("started");
+    std::fs::write(dir.join("batch"), batch).expect("batch");
+}
+
+#[test]
+fn status_shows_a_running_bookkeeper_outside_the_slots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = SystemTime::now();
+    launched(dir.path(), instance(1, 2), &[5]);
+    let batch: String = (101..111).map(|question| format!("{question}\n")).collect();
+    bookkeeper_run(dir.path(), 1, now, 6, &batch);
+
+    let status = status(&board(), dir.path(), 2, &all_alive).expect("status");
+
+    assert_eq!(status.running_count, 1, "the Bookkeeper holds no slot");
+    assert_eq!(status.slots, Slots { total: 2, free: 1 });
+    assert_eq!(status.instances.len(), 1);
+    assert_eq!(status.running.len(), 1);
+    assert_eq!(status.bookkeepers.len(), 1);
+    let text = status.render_text();
+    assert!(
+        text.contains("running   1\n  bookkeeper instance 1 on #1850, 6 min, 10 questions\n  team instance 1 on #2\n"),
+        "{text}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&status.to_json()).expect("json");
+    assert_eq!(
+        json["bookkeepers"][0]["instance"],
+        "bookkeeper instance 1 on #1850"
+    );
+    assert_eq!(json["bookkeepers"][0]["minutes"], 6);
+    assert_eq!(json["bookkeepers"][0]["questions"], 10);
+    assert_eq!(json["slots"]["free"], 1);
+}
+
+/// An open epic of `0.6.2` with `questions` questions raised on it, each opened at its time.
+fn bookkeeper_board(opened: &[(u64, SystemTime)]) -> (FakeBoard, Vec<Ticket>) {
+    let board = FakeBoard::default();
+    board.add_epic(TicketId::from(7), "epic");
+    board.set_body(TicketId::from(7), &with_release("0.6.2", "epic body"));
+    let mut open = Vec::new();
+    for &(number, at) in opened {
+        let mut question = ticket(number, "Which?", TicketState::Question);
+        question.body = "Raised on 7.\n\nWhich?".into();
+        board.add_question(question.clone());
+        board.set_opened_at(TicketId::from(number), at);
+        open.push(question);
+    }
+    (board, open)
+}
+
+fn batch_rule() -> BatchRule {
+    BatchRule {
+        start_at: StartAt::from(std::num::NonZeroU32::new(10).expect("ten")),
+        quiet: Duration::from_secs(120),
+        longest_wait: Duration::from_secs(20 * 60),
+    }
+}
+
+#[test]
+fn status_shows_the_next_batch() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let version = ReleaseVersion::from("0.6.2");
+    let read = |board: &FakeBoard, open: &[Ticket], enabled: bool, running: bool| {
+        BookkeeperLine::read(
+            board,
+            &batch_rule(),
+            enabled,
+            Some(&version),
+            open,
+            running,
+            (now, 0),
+        )
+    };
+
+    let (board, open) = bookkeeper_board(&[]);
+    assert_eq!(read(&board, &open, false, false).text(), "off");
+    assert_eq!(read(&board, &open, true, false).text(), "on, nothing waits");
+
+    // Four wait; the oldest opened 5 minutes ago, so its 20 minutes end 15 minutes from now.
+    let ago = |minutes: u64| now - Duration::from_secs(minutes * 60);
+    let (board, open) = bookkeeper_board(&[(11, ago(5)), (12, ago(4)), (13, ago(3)), (14, ago(2))]);
+    let line = read(&board, &open, true, false);
+    let due = clock(now + Duration::from_secs(15 * 60), 0);
+    assert_eq!(
+        line.text(),
+        format!("on, 4 questions wait, next batch by {due}")
+    );
+    assert_eq!(line.waiting, 4);
+    assert!(line.next_batch.is_some());
+
+    // An escalated question waits on the Engineer, not the Bookkeeper.
+    board
+        .escalate(
+            TicketId::from(14),
+            &Escalation {
+                by: Escalator::Zaf,
+                reason: "it is yours".into(),
+                recommended: "yes".into(),
+                rests_on: Vec::new(),
+            },
+        )
+        .expect("escalates");
+    assert_eq!(read(&board, &open, true, false).waiting, 3);
+
+    // Past its longest wait a batch is due now; while a Bookkeeper runs none is.
+    let (board, open) = bookkeeper_board(&[(11, ago(25))]);
+    assert_eq!(
+        read(&board, &open, true, false).text(),
+        "on, 1 question waits, next batch due now"
+    );
+    assert_eq!(
+        read(&board, &open, true, true).text(),
+        "on, 1 question waits"
+    );
+}
+
+#[test]
+fn status_slot_count_leaves_out_the_bookkeeper() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    bookkeeper_run(dir.path(), 1, SystemTime::now(), 3, "101\n");
+
+    let status = status(&board(), dir.path(), 1, &all_alive).expect("status");
+
+    assert_eq!(status.running_count, 0);
+    assert_eq!(status.slots, Slots { total: 1, free: 1 });
+    assert_eq!(status.bookkeepers.len(), 1);
+}
+
+#[test]
+fn status_shows_the_screen_when_the_running_bookkeepers_cannot_be_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    launched(dir.path(), instance(1, 2), &[5]);
+    // A batch line that is no question number: the run folder does not read.
+    bookkeeper_run(dir.path(), 1, SystemTime::now(), 6, "not a question\n");
+
+    let status = status(&board(), dir.path(), 2, &all_alive).expect("the screen still shows");
+
+    assert!(status.bookkeepers.is_empty());
+    assert!(status.bookkeepers_unread.is_some());
+    let text = status.render_text();
+    assert!(
+        text.contains("running   1\n  could not read the running Bookkeepers: "),
+        "{text}"
+    );
+    assert!(text.contains("  team instance 1 on #2\n"), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&status.to_json()).expect("json");
+    assert!(json["bookkeepers_unread"].is_string(), "{json}");
+}
+
+#[test]
+fn status_bookkeeper_line_says_what_could_not_be_read() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let (board, open) = bookkeeper_board(&[(11, now)]);
+    board.fail_question_reads();
+
+    let line = BookkeeperLine::read(
+        &board,
+        &batch_rule(),
+        true,
+        Some(&ReleaseVersion::from("0.6.2")),
+        &open,
+        false,
+        (now, 0),
+    );
+
+    assert!(
+        line.text()
+            .starts_with("on, could not read the Bookkeeper's questions: "),
+        "{}",
+        line.text()
+    );
+    assert!(line.enabled);
+    assert!(line.unread.is_some());
+    assert_eq!(line.waiting, 0);
+}
+
+#[test]
+fn status_counts_a_question_with_no_opening_time_as_new() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let (board, mut open) = bookkeeper_board(&[]);
+    // A question the board gives no opening time, as the tick and the chair count it: new.
+    let mut question = ticket(15, "Which?", TicketState::Question);
+    question.body = "Raised on 7.\n\nWhich?".into();
+    board.add_question(question.clone());
+    open.push(question);
+
+    let line = BookkeeperLine::read(
+        &board,
+        &batch_rule(),
+        true,
+        Some(&ReleaseVersion::from("0.6.2")),
+        &open,
+        false,
+        (now, 0),
+    );
+
+    let due = clock(now + Duration::from_secs(20 * 60), 0);
+    assert_eq!(
+        line.text(),
+        format!("on, 1 question waits, next batch by {due}")
+    );
+    assert!(line.next_batch.is_some());
+}
+
+#[test]
+fn status_marks_an_escalated_question() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let (board, open) = bookkeeper_board(&[(11, now), (12, now)]);
+    board
+        .escalate(
+            TicketId::from(12),
+            &Escalation {
+                by: Escalator::Zaf,
+                reason: "it is yours".into(),
+                recommended: "yes".into(),
+                rests_on: Vec::new(),
+            },
+        )
+        .expect("escalates");
+    let line = BookkeeperLine::read(
+        &board,
+        &batch_rule(),
+        true,
+        Some(&ReleaseVersion::from("0.6.2")),
+        &open,
+        false,
+        (now, 0),
+    );
+    assert_eq!(line.escalated, [12]);
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let screen = super::status(&board, dir.path(), 2, &all_alive, &[], &open)
+        .expect("status")
+        .with_bookkeeper(line);
+
+    let text = screen.render_text();
+    assert!(
+        text.contains("question  #12 (escalated) Which?\n"),
+        "{text}"
+    );
+    assert!(text.contains("question  #11 Which?\n"), "{text}");
+    assert!(
+        screen
+            .render(true)
+            .contains("question  #12 (escalated)\n  Which?\n"),
+        "{}",
+        screen.render(true)
+    );
 }

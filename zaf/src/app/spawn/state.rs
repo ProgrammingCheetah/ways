@@ -10,6 +10,7 @@ use std::path::Path;
 
 use super::SpawnError;
 use super::runs::{self, Run};
+use crate::app::bookkeeper::runs::BOOKKEEPER_ROLE;
 use crate::app::status::{Launch, SPAWN_STATE_FILE};
 use crate::domain::Instance;
 use crate::ports::Holder;
@@ -83,16 +84,53 @@ impl SpawnState {
     }
 }
 
-/// The saved counter with the launches that run now, read from `runs`: one [`Launch`] per
-/// task of each run whose holder `alive` confirms, and one with no task for a run launched
-/// with none. The counter never falls behind a run
-/// folder already there, so an instance number is never used twice.
+/// Whether `instance` (as `<role> instance <n> on #<epic>`) holds a slot and budget units while
+/// it runs. A Bookkeeper holds none (design 0.6.2, D3); every other run holds one. The tick's
+/// count, [`with_runs`], `spawn phase`'s check and `zaf status`'s count all ask here, so they
+/// cannot drift.
+pub fn holds_slot(instance: &str) -> bool {
+    instance
+        .parse::<Instance>()
+        .map_or(true, |instance| instance.role.as_str() != BOOKKEEPER_ROLE)
+}
+
+/// The Bookkeepers' launches that run now: the ones [`with_runs`] leaves out.
+pub fn bookkeeper_launches(runs: &[Run], alive: &dyn Fn(&Holder) -> bool) -> Vec<Launch> {
+    launches_of(runs, alive, &|instance| !holds_slot(instance))
+}
+
+/// The saved counter with the launches that hold a slot and run now, read from `runs`: one
+/// [`Launch`] per task of each run whose holder `alive` confirms, and one with no task for a
+/// run launched with none. A running Bookkeeper is left out ([`holds_slot`]). The counter never
+/// falls behind a run folder already there, so an instance number is never used twice.
 pub fn with_runs(saved: &SpawnState, runs: &[Run], alive: &dyn Fn(&Holder) -> bool) -> SpawnState {
+    let launches = launches_of(runs, alive, &holds_slot);
+    let past_runs = runs
+        .iter()
+        .filter_map(Run::number)
+        .max()
+        .map_or(FIRST_INSTANCE, |highest| highest.saturating_add(1));
+    SpawnState {
+        next_instance: saved.next_instance.max(past_runs),
+        launches,
+    }
+}
+
+/// One [`Launch`] per task of each run whose holder `alive` confirms and whose instance `keep`
+/// lets through, and one with no task for a run launched with none.
+fn launches_of(
+    runs: &[Run],
+    alive: &dyn Fn(&Holder) -> bool,
+    keep: &dyn Fn(&str) -> bool,
+) -> Vec<Launch> {
     let mut launches = Vec::new();
     for run in runs.iter().filter(|run| run.running(alive)) {
         let Some(record) = &run.record else {
             continue;
         };
+        if !keep(&record.instance) {
+            continue;
+        }
         let pid = run.holder.as_ref().map(|holder| holder.pid);
         // A launch with no task still holds a slot: one entry with no task stands for it.
         let tasks: Vec<Option<u64>> = if record.tasks.is_empty() {
@@ -109,15 +147,7 @@ pub fn with_runs(saved: &SpawnState, runs: &[Run], alive: &dyn Fn(&Holder) -> bo
             });
         }
     }
-    let past_runs = runs
-        .iter()
-        .filter_map(Run::number)
-        .max()
-        .map_or(FIRST_INSTANCE, |highest| highest.saturating_add(1));
-    SpawnState {
-        next_instance: saved.next_instance.max(past_runs),
-        launches,
-    }
+    launches
 }
 
 /// Reads the counter and the run folders, and keeps the launches that run now.

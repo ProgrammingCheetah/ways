@@ -91,6 +91,13 @@ pub(super) struct CommentRow {
     /// When it was posted, RFC 3339 with the instance's offset.
     #[serde(default)]
     pub created_at: Option<String>,
+    /// When it was last edited, RFC 3339; the repository's comment list is read by this time.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// The API address of the issue it is on (`.../repos/{owner}/{repo}/issues/{index}`), which
+    /// the repository's comment list gives in place of the issue.
+    #[serde(default)]
+    pub issue_url: Option<String>,
     /// The login that posted it (Forgejo's `user`); none for a deleted account. A plan record
     /// or filing mark counts only from a trusted login.
     #[serde(
@@ -105,6 +112,19 @@ impl CommentRow {
     /// When it was posted, when Forgejo said in a form that reads.
     pub fn posted(&self) -> Option<SystemTime> {
         self.created_at.as_deref().and_then(parse_time)
+    }
+
+    /// When it was last changed, else when it was posted, when Forgejo said in a form that reads.
+    pub fn changed(&self) -> Option<SystemTime> {
+        self.updated_at
+            .as_deref()
+            .and_then(parse_time)
+            .or_else(|| self.posted())
+    }
+
+    /// The number of the issue it is on, read from the end of its issue link.
+    pub fn issue_number(&self) -> Option<u64> {
+        self.issue_url.as_deref()?.rsplit('/').next()?.parse().ok()
     }
 }
 

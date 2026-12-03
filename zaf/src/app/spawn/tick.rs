@@ -7,6 +7,16 @@
 //! never by a team instance. An unsigned epic, a done one and one with a question open on it
 //! launch nothing.
 //!
+//! An epic whose stage calls for nothing launches planning for a due re-plan: a Bookkeeper's
+//! ruling read through `rulings.cached` with a `replan` line naming it, and no planning launch on
+//! it newer than the ruling (D18, [`replan_facts`]). Once that launch is made the ruling is no
+//! longer due, so each ruling launches planning once.
+//!
+//! A signed epic whose planning run filed no task launches planning again for a ruling, the
+//! Engineer's or the Bookkeeper's, on a question raised on it or one of its tasks and newer than
+//! that run's end ([`plan_again_rulings`], D18, bug #1849); a ruling with a `replan` line is the
+//! re-plan launch's alone. The same test as the re-plan's makes it once per ruling.
+//!
 //! An epic whose last plan record has no filing mark is finished from its record, once a tick
 //! and only when no planning instance runs on it and no question is open on it ([`half_filed`],
 //! [`finish_half_filed`], D9, M14). That step reads and writes the board through `plan file`'s
@@ -29,7 +39,8 @@ use crate::app::plan::finish::{Finished, finish};
 use crate::domain::plan::read::PlanGraph;
 use crate::domain::plan::record::GraphHash;
 use crate::domain::{
-    CHALLENGER_ROLE, Epic, EpicStage, Instance, InstanceNumber, RoleName, Ticket, TicketId,
+    CHALLENGER_ROLE, Epic, EpicStage, Instance, InstanceNumber, ReplanState, RoleName,
+    RuledQuestion, RulingBy, Ticket, TicketId, replan_state,
 };
 use crate::manifest::Manifest;
 use crate::ports::{Board, NewQuestion, PortError, Vcs};
@@ -59,6 +70,10 @@ pub struct Snapshot {
     pub questioned: BTreeSet<TicketId>,
     /// Every launch the run folders record, running or ended.
     pub launched: Vec<PastLaunch>,
+    /// The ruled questions read through `rulings.cached`, whose re-plan lines the tick's epic
+    /// launches read (D18). Only a ruling the board adapters read as the Bookkeeper's, from a
+    /// trusted login, counts (D12); any other is passed over.
+    pub rulings: Vec<RuledQuestion>,
 }
 
 /// A launch as its run folder records it: the instance and when the tick reserved it.
@@ -124,7 +139,8 @@ pub enum EpicSkip {
     Questioned,
     /// A planning instance runs on it.
     PlanningRuns,
-    /// A planning instance ran on it since it was signed and filed no task.
+    /// A planning instance ran on it since it was signed and filed no task, and no ruling since
+    /// its end lets it plan again.
     PlannedNothing,
     /// The challenger runs on it.
     ChallengerRuns,
@@ -187,13 +203,189 @@ fn challenger_launched(epic: &Epic, snapshot: &Snapshot) -> bool {
     launches.any(|past| past.graph.as_ref() == Some(&now))
 }
 
-/// Which instance an epic's stage calls for, if any: planning or the challenger. A challenged
-/// epic calls for none, its tasks being built by their phases.
+/// The facts [`replan_state`] reads for the re-plan one ruling asks of one epic (D18): when it
+/// was ruled, the epic's planning launch times, whether the newest planning run launched after the
+/// ruling has ended, and the times of the epic's plan records.
+///
+/// Interface: `replan.facts`, gathered by [`replan_facts`] (the ruling on #1907); the tick's
+/// re-plan launch and the escalation of a re-plan not filed both read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplanFacts {
+    /// When the ruling was made, by the board's clock; `None` when the board cannot tell.
+    pub ruled_at: Option<SystemTime>,
+    /// When each planning launch on the epic was reserved, running or ended.
+    pub planning_launches: Vec<SystemTime>,
+    /// Whether the newest planning launch after the ruling has ended: it no longer runs. `false`
+    /// when no planning launch is newer than the ruling.
+    pub planning_ended: bool,
+    /// When each plan record on the epic was posted; a record the board did not time is left out.
+    pub plan_records: Vec<SystemTime>,
+}
+
+impl ReplanFacts {
+    /// Where the re-plan stands: [`replan_state`] on these facts.
+    pub fn state(&self) -> ReplanState {
+        replan_state(
+            self.ruled_at,
+            &self.planning_launches,
+            self.planning_ended,
+            &self.plan_records,
+        )
+    }
+}
+
+/// Gathers the facts of the re-plan `ruled` asks of `epic` (D18): the planning launches `launched`
+/// records on the epic, whether the newest of them after the ruling is still among `running`, and
+/// the epic's plan record times. It decides nothing; [`ReplanFacts::state`] does.
+pub fn replan_facts(
+    epic: &Epic,
+    ruled: &RuledQuestion,
+    launched: &[PastLaunch],
+    running: &[Instance],
+) -> ReplanFacts {
+    let planning: Vec<&PastLaunch> = launched
+        .iter()
+        .filter(|past| {
+            past.instance.epic == epic.id && past.instance.role.as_str() == PLANNING_ROLE
+        })
+        .collect();
+    let newest_after = ruled.at.and_then(|ruled_at| {
+        planning
+            .iter()
+            .filter(|past| past.reserved_at > ruled_at)
+            .max_by_key(|past| past.reserved_at)
+    });
+    ReplanFacts {
+        ruled_at: ruled.at,
+        planning_launches: planning.iter().map(|past| past.reserved_at).collect(),
+        planning_ended: newest_after.is_some_and(|past| !running.contains(&past.instance)),
+        plan_records: epic
+            .records
+            .iter()
+            .filter_map(|record| record.posted_at)
+            .collect(),
+    }
+}
+
+/// Whether `ruled` asks for a re-plan of `epic`: it is a Bookkeeper's ruling, as the board
+/// adapters read it from a trusted login (D12), with a `replan` line naming the epic; or the
+/// Engineer's answer to the re-plan question zaf raised on the epic (I10), which carries the
+/// re-plan of the ruling it names once
+/// [`with_answered_replans`](super::escalations::with_answered_replans) gave it that re-plan.
+pub fn asks_replan_of(ruled: &RuledQuestion, epic: TicketId) -> bool {
+    let answers_zaf = || {
+        ruled.raised_on == Some(epic)
+            && super::escalations::replan_question_of(ruled.asked.as_str()).is_some()
+    };
+    let trusted = match ruled.ruling.by {
+        RulingBy::Bookkeeper(_) => true,
+        RulingBy::Engineer => answers_zaf(),
+    };
+    trusted
+        && ruled
+            .ruling
+            .replan
+            .as_ref()
+            .is_some_and(|replan| replan.epic == epic)
+}
+
+/// The rulings among `rulings` whose re-plan of `epic` is due (D18): each asks for a re-plan of
+/// it ([`asks_replan_of`]) and no planning launch on it is newer, as [`replan_facts`] reads them.
+pub fn due_replans<'a>(
+    epic: &Epic,
+    rulings: &'a [RuledQuestion],
+    launched: &[PastLaunch],
+    running: &[Instance],
+) -> Vec<&'a RuledQuestion> {
+    rulings
+        .iter()
+        .filter(|ruled| asks_replan_of(ruled, epic.id))
+        .filter(|ruled| replan_facts(epic, ruled, launched, running).state() == ReplanState::Due)
+        .collect()
+}
+
+/// Whether a ruling made at `ruled_at` lets an epic whose planning run ended at `run_ended` and
+/// filed no task be planned again (D18, bug #1849): the ruling is newer than the run's end, and
+/// its re-plan state, as [`replan_facts`] reads it, is due, so no planning launch is newer than
+/// the ruling and each ruling launches planning once. A ruling with no time fails closed.
+pub fn plans_again(
+    run_ended: SystemTime,
+    ruled_at: Option<SystemTime>,
+    state: ReplanState,
+) -> bool {
+    state == ReplanState::Due && ruled_at.is_some_and(|ruled_at| ruled_at > run_ended)
+}
+
+/// When the planning run on `epic` since `signed_at` ended: the epic's planning exit marker
+/// (`Epic::planned_at`) when it is no older than the newest such launch, else that launch's
+/// reservation, the earliest the run can have ended. `None` when no planning launched since.
+fn planning_run_end(
+    epic: &Epic,
+    launched: &[PastLaunch],
+    signed_at: SystemTime,
+) -> Option<SystemTime> {
+    let newest = launched
+        .iter()
+        .filter(|past| {
+            past.instance.epic == epic.id
+                && past.instance.role.as_str() == PLANNING_ROLE
+                && past.reserved_at >= signed_at
+        })
+        .map(|past| past.reserved_at)
+        .max()?;
+    Some(
+        epic.planned_at
+            .filter(|&end| end >= newest)
+            .unwrap_or(newest),
+    )
+}
+
+/// The rulings among `rulings` that let `epic`, whose planning run since `signed_at` filed no
+/// task, be planned again ([`plans_again`]): each on a question raised on the epic or one of its
+/// tasks, whoever ruled it. A ruling with a `replan` line is left to the re-plan launch
+/// ([`due_replans`], ruling #1928), so the tick never counts two candidates for one ruling.
+pub fn plan_again_rulings<'a>(
+    epic: &Epic,
+    signed_at: SystemTime,
+    rulings: &'a [RuledQuestion],
+    launched: &[PastLaunch],
+    running: &[Instance],
+) -> Vec<&'a RuledQuestion> {
+    let Some(run_ended) = planning_run_end(epic, launched, signed_at) else {
+        return Vec::new();
+    };
+    let on_epic =
+        |ticket: TicketId| ticket == epic.id || epic.tasks.iter().any(|task| task.number == ticket);
+    rulings
+        .iter()
+        .filter(|ruled| ruled.ruling.replan.is_none())
+        .filter(|ruled| ruled.raised_on.is_some_and(on_epic))
+        .filter(|ruled| {
+            let state = replan_facts(epic, ruled, launched, running).state();
+            plans_again(run_ended, ruled.at, state)
+        })
+        .collect()
+}
+
+/// An epic's launch this tick: the role, and since when it has waited.
+struct NextLaunch {
+    role: &'static str,
+    since: SystemTime,
+}
+
+/// Which instance an epic's stage calls for, if any, and since when it has waited: planning from
+/// its signature, or the challenger from planning's exit (or the signature, with none). A
+/// challenged epic calls for none, its tasks being built by their phases.
+///
+/// When its stage calls for none, a due re-plan ruling on it calls for planning, waiting since its
+/// oldest such ruling (D18); one whose planning ran and filed no task also counts the rulings that
+/// let it plan again ([`plan_again_rulings`]). The stage's own launches go first and are left as they were; a running
+/// challenger holds the re-plan, as a running planning instance holds the challenger.
 fn next_launch(
     epic: &Epic,
     snapshot: &Snapshot,
     running: &[Instance],
-) -> Result<&'static str, EpicSkip> {
+) -> Result<NextLaunch, EpicSkip> {
     let runs = |role: &str| {
         running
             .iter()
@@ -215,25 +407,49 @@ fn next_launch(
         _ if runs(PLANNING_ROLE) => return Err(EpicSkip::PlanningRuns),
         _ => {}
     }
-    match stage {
-        EpicStage::Signed => {
-            let signed_at = epic.signature.as_ref().map(|signature| signature.at);
-            if launched_since(PLANNING_ROLE, signed_at) {
-                Err(EpicSkip::PlannedNothing)
-            } else {
-                Ok(PLANNING_ROLE)
-            }
+    let Some(signed_at) = epic.signature.as_ref().map(|signature| signature.at) else {
+        return Err(EpicSkip::Unsigned);
+    };
+    let launch = |role, since| Ok(NextLaunch { role, since });
+    let staged = match stage {
+        EpicStage::Signed if launched_since(PLANNING_ROLE, Some(signed_at)) => {
+            Err(EpicSkip::PlannedNothing)
         }
+        EpicStage::Signed => launch(PLANNING_ROLE, signed_at),
         EpicStage::Planned if runs(CHALLENGER_ROLE) => Err(EpicSkip::ChallengerRuns),
         EpicStage::Planned if challenger_launched(epic, snapshot) => Err(EpicSkip::ChallengerEnded),
-        EpicStage::Planned => Ok(CHALLENGER_ROLE),
+        EpicStage::Planned => launch(CHALLENGER_ROLE, epic.planned_at.unwrap_or(signed_at)),
         _ => Err(EpicSkip::BuiltByPhases),
+    };
+    match staged {
+        Err(
+            skip @ (EpicSkip::PlannedNothing | EpicSkip::ChallengerEnded | EpicSkip::BuiltByPhases),
+        ) => {
+            let replans = due_replans(epic, &snapshot.rulings, &snapshot.launched, running);
+            let again = match skip {
+                EpicSkip::PlannedNothing => plan_again_rulings(
+                    epic,
+                    signed_at,
+                    &snapshot.rulings,
+                    &snapshot.launched,
+                    running,
+                ),
+                _ => Vec::new(),
+            };
+            replans
+                .iter()
+                .chain(&again)
+                .filter_map(|ruled| ruled.at)
+                .min()
+                .map_or(Err(skip), |ruled_at| launch(PLANNING_ROLE, ruled_at))
+        }
+        staged => staged,
     }
 }
 
 /// An epic launch as an item of the one model order (#427): the planning instance for a signed
-/// epic with no tasks, the challenger for a planned one, and how long that stage has waited.
-/// It is charged XS, whatever the epic.
+/// epic with no tasks or a due re-plan, the challenger for a planned one, and how long that stage
+/// has waited. It is charged XS, whatever the epic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpicCandidate {
     /// The epic.
@@ -241,8 +457,9 @@ pub struct EpicCandidate {
     /// The role to launch: [`PLANNING_ROLE`] or [`CHALLENGER_ROLE`].
     pub role: RoleName,
     /// When its stage began to wait, the item's weight: the signature of a signed epic, the
-    /// planning instance's exit marker of a planned one (the ruling on #459). A planned epic
-    /// with no such marker on it has waited at most since its signature, which stands in.
+    /// planning instance's exit marker of a planned one (the ruling on #459), the oldest due
+    /// re-plan ruling of one whose stage calls for nothing (D18). A planned epic with no such
+    /// marker on it has waited at most since its signature, which stands in.
     pub since: SystemTime,
 }
 
@@ -255,17 +472,11 @@ pub fn epic_candidates(snapshot: &Snapshot, state: &SpawnState) -> Vec<EpicCandi
         .epics
         .iter()
         .filter_map(|epic| {
-            let role = next_launch(epic, snapshot, &running).ok()?;
-            let signed_at = epic.signature.as_ref().map(|signature| signature.at)?;
-            let since = match role {
-                PLANNING_ROLE => signed_at,
-                CHALLENGER_ROLE => epic.planned_at.unwrap_or(signed_at),
-                _ => return None,
-            };
+            let next = next_launch(epic, snapshot, &running).ok()?;
             Some(EpicCandidate {
                 epic: epic.id,
-                role: RoleName::from(role),
-                since,
+                role: RoleName::from(next.role),
+                since: next.since,
             })
         })
         .collect()
@@ -455,10 +666,10 @@ pub fn plan_owing(
             Ok(_) if level == Level::Red => skipped.push((id, EpicSkip::GuardRed)),
             Ok(_) if free == 0 && held > 0 => skipped.push((id, EpicSkip::PhaseOwed)),
             Ok(_) if free == 0 => skipped.push((id, EpicSkip::NoFreeSlot)),
-            Ok(role) => {
+            Ok(launch) => {
                 launches.push(PlannedLaunch {
                     instance: Instance {
-                        role: RoleName::from(role),
+                        role: RoleName::from(launch.role),
                         epic: id,
                         number: InstanceNumber::from(next),
                     },

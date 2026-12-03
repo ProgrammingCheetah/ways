@@ -57,6 +57,9 @@ pub struct ProjectState {
     pub queue: Vec<QueueTask>,
     /// The questions open on the board, in issue order: what waits on the Engineer's ruling.
     pub questions: Vec<QuestionState>,
+    /// Whether the board could not list its escalations (design 0.6.2, D13): which questions were
+    /// escalated is then unknown, and [`ProjectState::escalated`] counts every one as escalated.
+    pub escalations_unread: bool,
     /// What keeps the project from running, each with the command that fixes it; empty when
     /// nothing does.
     pub problems: Vec<Problem>,
@@ -77,6 +80,17 @@ pub struct ProjectState {
     /// What only `zaf status` showed before: the slots, the guard, the tasks the spawner skips or
     /// can never start, and the next version; read in the same gather, never by a second read.
     pub status: StatusState,
+}
+
+impl ProjectState {
+    /// Whether `question` was escalated to the Engineer, as far as this read can tell (design
+    /// 0.6.2, D13): it carries an escalation, or the board could not list its escalations
+    /// ([`Self::escalations_unread`]). An unknown counts as escalated, so a failed read leaves no
+    /// question to the Bookkeeper unseen: every view that asks only the escalated questions
+    /// (`zaf epic wait`, the watch view) asks this.
+    pub fn escalated(&self, question: &QuestionState) -> bool {
+        self.escalations_unread || question.escalation.is_some()
+    }
 }
 
 /// What `zaf status` shows beside the board, read in the hub's own gather (release 0.5.3, F14).
@@ -314,6 +328,37 @@ pub struct QuestionState {
     pub door: bool,
     /// Where a person opens it.
     pub url: Option<String>,
+    /// Its escalation to the Engineer, when it was escalated (design 0.6.2, D13 and D19): the
+    /// page fills its answer field with the recommended answer. None when it was not, or when the
+    /// board could not list its escalations ([`ProjectState::escalations_unread`]).
+    pub escalation: Option<QuestionEscalation>,
+}
+
+/// A question's escalation to the Engineer, as `Board::escalations` lists it (design 0.6.2, D13).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct QuestionEscalation {
+    /// Who escalated it: a Bookkeeper's instance, as `<role> instance <n> on #<epic>`, or `zaf`.
+    pub by: String,
+    /// Why it was escalated.
+    pub reason: String,
+    /// The answer recommended to the Engineer.
+    pub recommended: String,
+    /// The questions it rests on, by number.
+    pub rests_on: Vec<u64>,
+}
+
+impl From<&crate::domain::Escalation> for QuestionEscalation {
+    fn from(escalation: &crate::domain::Escalation) -> Self {
+        Self {
+            by: match &escalation.by {
+                crate::domain::Escalator::Bookkeeper(instance) => instance.to_string(),
+                crate::domain::Escalator::Zaf => "zaf".to_owned(),
+            },
+            reason: escalation.reason.to_string(),
+            recommended: escalation.recommended.to_string(),
+            rests_on: escalation.rests_on.iter().map(|id| id.get()).collect(),
+        }
+    }
 }
 
 /// What keeps a project from running, with the command that fixes it.
@@ -474,6 +519,13 @@ impl WatchState {
             version: holding.map(|holding| holding.version),
             last_tick,
         }
+    }
+
+    /// The version the running scheduler builds (its `--version`); none when no scheduler runs.
+    /// Only that version's questions can be the Bookkeeper's, as the tick reads them (design
+    /// 0.6.2, D21): `zaf status`, the chair and `zaf epic wait` all ask this one answer.
+    pub fn building(&self) -> Option<&str> {
+        self.version.as_deref().filter(|_| self.running)
     }
 }
 
@@ -739,6 +791,7 @@ fn unreadable(root: &Path, now: SystemTime, reason: String) -> ProjectState {
         epics: Vec::new(),
         queue: Vec::new(),
         questions: Vec::new(),
+        escalations_unread: false,
         problems: Vec::new(),
         instances: Vec::new(),
         orphaned: Vec::new(),
@@ -767,6 +820,7 @@ pub fn gather_state(inputs: &StateInputs) -> ProjectState {
                 state.epics = read.epics;
                 state.queue = read.queue;
                 state.questions = read.questions;
+                state.escalations_unread = read.escalations_unread;
                 state.releases_due = read.releases_due;
                 state.status.unparsed = read.unparsed;
                 state.status.cycles = read.cycles;
@@ -806,6 +860,8 @@ struct BoardRead {
     epics: Vec<EpicState>,
     queue: Vec<QueueTask>,
     questions: Vec<QuestionState>,
+    /// Whether the board could not list its escalations.
+    escalations_unread: bool,
     claims: Vec<ClaimRecord>,
     /// Every epic's and task's title, by number: what the one read of the epics held.
     titles: HashMap<u64, String>,
@@ -891,6 +947,17 @@ fn read_board(inputs: &StateInputs, board: &dyn Board) -> Result<BoardRead, Port
         .collect();
     // A board that cannot tell the doors shows every question as a two-way one.
     let doors = board.open_doors().unwrap_or_default();
+    // A board that cannot list its escalations shows no question's escalation, so the page leaves
+    // its answer field empty; the state says the escalations are unknown, and every view that
+    // sets the escalated questions apart then counts each one as escalated (fail closed).
+    let listed = board.escalations();
+    let escalations_unread = listed.is_err();
+    let escalated: HashMap<TicketId, QuestionEscalation> = listed
+        .unwrap_or_default()
+        .iter()
+        .filter(|escalated| escalated.open)
+        .map(|escalated| (escalated.question, (&escalated.escalation).into()))
+        .collect();
     let questions: Vec<QuestionState> = open_questions
         .iter()
         .map(|ticket| QuestionState {
@@ -899,6 +966,7 @@ fn read_board(inputs: &StateInputs, board: &dyn Board) -> Result<BoardRead, Port
             text: NewQuestion::text_of(ticket).trim().to_owned(),
             door: doors.contains(&ticket.id),
             url: Some(ticket.url.to_string()).filter(|url| !url.is_empty()),
+            escalation: escalated.get(&ticket.id).cloned(),
         })
         .collect();
     // The ready tasks the spawner skips, read from the bodies the board already gave.
@@ -957,6 +1025,7 @@ fn read_board(inputs: &StateInputs, board: &dyn Board) -> Result<BoardRead, Port
         epics,
         queue,
         questions,
+        escalations_unread,
         claims,
         titles,
         releases_due,

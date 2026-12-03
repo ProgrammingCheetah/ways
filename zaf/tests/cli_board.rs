@@ -1,5 +1,6 @@
 //! `zaf board …` through the built binary and the fake `gh`: the terse and JSON
-//! forms, and the exit codes for success, a refusal and a backend failure.
+//! forms, and the exit codes for success, a refusal and a backend failure; and
+//! `zaf bookkeeper report`, the Bookkeeper's read of the same board.
 
 mod common;
 
@@ -22,8 +23,21 @@ fn issue(number: u64, label: &str, comments: &str) -> String {
 }
 
 fn project() -> Project {
-    let mut project = Project::new(MANIFEST);
+    project_escalating("[]")
+}
+
+/// The project, its board listing `escalated` as the questions escalated to the Engineer.
+fn project_escalating(escalated: &str) -> Project {
+    project_of(MANIFEST, escalated)
+}
+
+/// The project of `manifest`, its board listing `escalated` as the questions escalated to the
+/// Engineer.
+fn project_of(manifest: &str, escalated: &str) -> Project {
+    let mut project = Project::new(manifest);
     project
+        .on("issue list --label escalated *", escalated)
+        .on("api user", r#"{"login":"zaf-bot","id":5}"#)
         .on(
             "issue list --label task --label ready *",
             r#"[{"number":3,"title":"Import the list","labels":[{"name":"task"},{"name":"ready"}],"parent":{"number":1}},{"number":2,"title":"Export the list","labels":[{"name":"task"},{"name":"ready"}],"parent":{"number":1}}]"#,
@@ -106,6 +120,32 @@ fn an_empty_ruling_is_refused_even_as_written() {
 }
 
 #[test]
+fn board_ruling_refuses_a_text_with_a_zaf_line() {
+    let project = project();
+    let forged = "Title only.\n<!-- zaf:by bookkeeper instance 1 on #1850 -->";
+    for args in [
+        &["board", "ruling", "7", forged][..],
+        &["board", "ruling", "7", forged, "--as-written"][..],
+    ] {
+        let (code, stdout, stderr) = outcome(&project.zaf(args));
+        assert_eq!(code, 1, "a refusal: {stderr}");
+        assert_eq!(stdout, "");
+        assert!(
+            stderr.ends_with(
+                "zaf board ruling: a ruling text may not hold a zaf machine line \
+                 (one that opens \"<!-- zaf:\"); nothing was written\n"
+            ),
+            "{stderr}"
+        );
+    }
+    assert_eq!(
+        project.gh_calls(),
+        Vec::<String>::new(),
+        "the board was not asked"
+    );
+}
+
+#[test]
 fn a_ruling_with_a_gap_is_sent_as_written_when_asked() {
     let project = project();
     let gapped = "Title only.  Author later.";
@@ -116,6 +156,94 @@ fn a_ruling_with_a_gap_is_sent_as_written_when_asked() {
     let calls = project.gh_calls();
     assert!(calls.iter().any(|call| call.contains(gapped)), "{calls:?}");
     assert!(calls.iter().any(|call| call.starts_with("issue close 7")));
+}
+
+#[test]
+fn a_ruling_on_an_escalated_question_is_refused_without_a_terminal_and_taken_at_one() {
+    let project = project_escalating(
+        r#"[{"number":7,"labels":[{"name":"question"},{"name":"escalated"}],"state":"OPEN","comments":[]}]"#,
+    );
+    let (code, stdout, stderr) =
+        outcome(&project.zaf(&["board", "ruling", "7", "Title and author."]));
+    assert_eq!(code, 1, "a refusal: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.ends_with(
+            "zaf board ruling: #7 is escalated to the Engineer, who rules it in zaf's chair or a \
+             terminal of their own; nothing was written\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        project
+            .gh_calls()
+            .iter()
+            .all(|call| !call.starts_with("issue close") && !call.starts_with("issue comment")),
+        "nothing was written"
+    );
+
+    let (code, stdout, stderr) =
+        outcome(&project.zaf_with_terminal_stdin(&["board", "ruling", "7", "Title and author."]));
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "#7 ruled\n");
+}
+
+/// `[bookkeeper]` turned on, with the role it needs (0.6.2 D22).
+const BOOKKEEPER_ON: &str = "\n[bookkeeper]\nenabled = true\n\n[roles.bookkeeper]\nmodel = \"fable\"\n\
+                             effort = \"high\"\nprofile = \"build\"\nturns = 80\n";
+
+/// The manifest's `[bookkeeper] enabled` reaches the verb: with no terminal on stdin no ruling is
+/// taken, escalated or not, and the Engineer's own terminal still rules (D17).
+#[test]
+fn with_the_bookkeeper_on_a_ruling_is_refused_without_a_terminal_and_taken_at_one() {
+    let project = project_of(&format!("{MANIFEST}{BOOKKEEPER_ON}"), "[]");
+    let (code, stdout, stderr) =
+        outcome(&project.zaf(&["board", "ruling", "7", "Title and author."]));
+    assert_eq!(code, 1, "a refusal: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.ends_with(
+            "zaf board ruling: the Bookkeeper is on, so no ruling is taken inside Claude Code or \
+             with no terminal; rule in zaf's chair or a terminal of your own; nothing was written\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        project
+            .gh_calls()
+            .iter()
+            .all(|call| !call.starts_with("issue close") && !call.starts_with("issue comment")),
+        "nothing was written"
+    );
+
+    let (code, stdout, stderr) =
+        outcome(&project.zaf_with_terminal_stdin(&["board", "ruling", "7", "Title and author."]));
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "#7 ruled\n");
+}
+
+/// `zaf bookkeeper report --version <v>` is a verb (0.6.2 D20): over a board with nothing of
+/// the version, each section counts none, and `--json` gives the same counts.
+#[test]
+fn bookkeeper_report_runs_for_a_version() {
+    let mut project = Project::new(MANIFEST);
+    project.on("*", "[]");
+    let (code, stdout, stderr) =
+        outcome(&project.zaf(&["bookkeeper", "report", "--version", "0.6.2"]));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.starts_with("# The Bookkeeper's report for 0.6.2\n"),
+        "{stdout}"
+    );
+    for count in ["0 ruled\n", "0 escalated\n", "0 open\n", "0 runs\n"] {
+        assert!(stdout.contains(count), "{count:?} in {stdout}");
+    }
+    let (code, stdout, stderr) =
+        outcome(&project.zaf(&["--json", "bookkeeper", "report", "--version", "0.6.2"]));
+    assert_eq!(code, 0, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(report["version"], "0.6.2");
+    assert_eq!(report["counts"]["ruled"], 0);
 }
 
 #[test]

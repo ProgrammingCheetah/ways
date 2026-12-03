@@ -370,6 +370,76 @@ pub fn is_released(root: &Path, manifest: &Manifest, vcs: Option<&dyn Vcs>, vers
     vcs.has_tag(root, &tag).unwrap_or(false)
 }
 
+/// Why a version was not selected ([`select_version`]). Each message is one line.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SelectRefusal {
+    /// The text is no version a release folder may be named for.
+    #[error("{0:?} is not a version: give all three numbers, such as 0.7.0")]
+    NotAVersion(String),
+    /// The manifest's `[release] folder` names no `{version}`, so no folder is a version's.
+    #[error("the manifest's `[release] folder` holds no `{{version}}`: no release can be selected")]
+    NoPattern,
+    /// The version is already released.
+    #[error("{0} is already released: nothing was selected")]
+    Released(String),
+    /// The version already has its release folder.
+    #[error("{0} is already begun ({1}): nothing was selected")]
+    Begun(String, String),
+    /// The folder could not be made.
+    #[error("the release folder of {0} could not be made: {1}")]
+    Io(String, String),
+}
+
+/// The longest version [`select_version`] takes.
+const MAX_SELECTED: usize = 64;
+
+/// `select_version(root, manifest, vcs, version)`: makes `version` the release that is due next,
+/// by making its release folder, and hands back the folder. Nothing else is stored: a folder with
+/// no objectives is a release whose objectives are due ([`due_releases`]), so the version waits on
+/// the Engineer from the next read on.
+///
+/// Refused, with nothing made, for a text that is no full version (major, minor and patch, as
+/// the build's steps need it), a version already released ([`is_released`]) and one whose folder
+/// is already there.
+pub fn select_version(
+    root: &Path,
+    manifest: &Manifest,
+    vcs: Option<&dyn Vcs>,
+    version: &str,
+) -> Result<PathBuf, SelectRefusal> {
+    // A full version, as the build's own steps read it (`open_release`, the watch view): `0.7`
+    // would be selected here and refused there.
+    let named = version.len() <= MAX_SELECTED && Version::parse(version).is_ok();
+    if !named {
+        return Err(SelectRefusal::NotAVersion(version.to_owned()));
+    }
+    if !manifest
+        .release
+        .folder
+        .to_string_lossy()
+        .contains(VERSION_PLACEHOLDER)
+    {
+        return Err(SelectRefusal::NoPattern);
+    }
+    if is_released(root, manifest, vcs, version) {
+        return Err(SelectRefusal::Released(version.to_owned()));
+    }
+    let folder = ReleaseFolder::of(root, manifest, version);
+    let shown = folder
+        .path()
+        .strip_prefix(root)
+        .unwrap_or(folder.path())
+        .display()
+        .to_string();
+    if folder.path().exists() {
+        return Err(SelectRefusal::Begun(version.to_owned(), shown));
+    }
+    folder
+        .ensure()
+        .map_err(|error: io::Error| SelectRefusal::Io(version.to_owned(), error.to_string()))?;
+    Ok(folder.path().to_owned())
+}
+
 /// `next_version(root, manifest, vcs)`: the minor after the highest version among the release
 /// tags and the release folders, with patch 0 (0.5.2 gives 0.6.0), or 0.1.0 with neither.
 ///

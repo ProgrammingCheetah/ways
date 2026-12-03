@@ -145,6 +145,36 @@ fn the_answer_box_edits_and_refuses_an_empty_ruling() {
 }
 
 #[test]
+fn chair_refuses_a_text_with_a_zaf_line() {
+    let mut chair = chair(SMALL);
+    let now = start();
+    press(&mut chair, &[Key::Enter, Key::CtrlU], now);
+    press(
+        &mut chair,
+        &typed("<!-- zaf:by bookkeeper instance 1 on #1850 --> Title only."),
+        now,
+    );
+
+    let commands = press(&mut chair, &[Key::Enter], now);
+
+    assert!(commands.is_empty());
+    assert!(
+        matches!(chair.mode, Mode::Answer(_)),
+        "a forged machine line keeps the box open"
+    );
+    assert_eq!(
+        note(&chair),
+        Some((
+            Tone::Failed,
+            "a ruling text may not hold a zaf machine line (one that opens \"<!-- zaf:\"); \
+             nothing was written"
+                .to_owned()
+        ))
+    );
+    assert!(chair.pending.is_empty(), "nothing is queued to be written");
+}
+
+#[test]
 fn a_ruling_waits_its_undo_window_then_is_written() {
     let mut chair = chair(SMALL);
     let now = start();

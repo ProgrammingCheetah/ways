@@ -113,6 +113,27 @@ fn a_free_lock_is_taken_by_no_wait() {
     assert!(project.root.join("ticked").exists());
 }
 
+/// With the Bookkeeper off (the manifest has no `[bookkeeper]`), a tick is 0.6.1's: it lists no
+/// ruling on the board and builds no rulings cache.
+#[test]
+fn a_tick_with_the_bookkeeper_off_reads_no_rulings() {
+    let project = project();
+
+    let (code, stdout, stderr) =
+        outcome(&project.zaf(&["spawn", "--once", "--no-wait", "--version", "0.3.0"]));
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(project.root.join("ticked").exists(), "the tick ran");
+    let cache = project.root.join(".zaf/cache/rulings.jsonl");
+    assert!(!cache.exists(), "the rulings cache was built");
+    let every_question = project
+        .gh_calls()
+        .into_iter()
+        .filter(|call| call.contains("question") && call.contains("--state all"))
+        .collect::<Vec<_>>();
+    assert!(every_question.is_empty(), "{every_question:?}");
+}
+
 #[test]
 fn plain_once_still_waits() {
     let project = project();

@@ -171,12 +171,12 @@ fn questions_open_and_take_one_ruling() {
         port.task(question).expect("question ticket").state,
         Some(TicketState::Question)
     );
-    port.record_ruling(question, "Title and author.")
+    port.record_ruling(question, &RulingRecord::engineer("Title and author."))
         .expect("ruling");
-    port.record_ruling(question, "Title and author.")
+    port.record_ruling(question, &RulingRecord::engineer("Title and author."))
         .expect("the same ruling is quiet");
     assert!(matches!(
-        port.record_ruling(question, "Title only."),
+        port.record_ruling(question, &RulingRecord::engineer("Title only.")),
         Err(PortError::Conflict(_))
     ));
     let expected_question = Some((true, Some("Title and author.".to_owned())));
@@ -258,7 +258,7 @@ fn a_ruling_returns_the_waiting_task_to_ready_and_names_it() {
     port.set_state(TicketId::from(4), TicketState::Done)
         .expect("the task is done");
     assert_eq!(
-        port.record_ruling(waiting, "Title."),
+        port.record_ruling(waiting, &RulingRecord::engineer("Title.")),
         Ok(Some(TicketId::from(2)))
     );
     assert_eq!(
@@ -266,11 +266,14 @@ fn a_ruling_returns_the_waiting_task_to_ready_and_names_it() {
         Some(TicketState::Ready)
     );
     assert_eq!(
-        port.record_ruling(waiting, "Title."),
+        port.record_ruling(waiting, &RulingRecord::engineer("Title.")),
         Ok(None),
         "the same ruling again changes nothing"
     );
-    assert_eq!(port.record_ruling(finished, "Title."), Ok(None));
+    assert_eq!(
+        port.record_ruling(finished, &RulingRecord::engineer("Title.")),
+        Ok(None)
+    );
     assert_eq!(
         port.task(TicketId::from(4)).expect("task").state,
         Some(TicketState::Done)
@@ -303,7 +306,7 @@ fn open_questions_list_in_order_and_leave_the_waiting_task_out() {
         [opened_first, opened_second],
         "the waiting task is not a question"
     );
-    port.record_ruling(opened_first, "Title and author.")
+    port.record_ruling(opened_first, &RulingRecord::engineer("Title and author."))
         .expect("ruling");
     let remaining = port.questions().expect("questions");
     assert_eq!(remaining.len(), 1);
@@ -391,7 +394,7 @@ impl Board for TaskOnly {
         unreachable!("not read")
     }
 
-    fn record_ruling(&self, _: TicketId, _: &str) -> Result<Option<TicketId>, PortError> {
+    fn record_ruling(&self, _: TicketId, _: &RulingRecord) -> Result<Option<TicketId>, PortError> {
         unreachable!("not read")
     }
 }

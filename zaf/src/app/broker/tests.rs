@@ -67,6 +67,30 @@ impl VerbRunner for Recorder {
     }
 }
 
+/// The real line checker, which also reads `zaf [--json] bookkeeper file|check …` as the path
+/// `bookkeeper file|check` while the binary has no such verb (#1868 adds it). Every line the
+/// binary parses is the binary's.
+struct Checker(Catalog);
+
+impl LineChecker for Checker {
+    fn check(&self, argv: &[String]) -> Result<CommandPath, String> {
+        self.0.check(argv).or_else(|refused| {
+            let words: Vec<&str> = argv
+                .iter()
+                .skip(1)
+                .map(String::as_str)
+                .filter(|word| *word != "--json")
+                .collect();
+            match words.as_slice() {
+                ["bookkeeper", sub @ ("file" | "check"), ..] => {
+                    Ok(CommandPath::new(["bookkeeper", *sub]))
+                }
+                _ => Err(refused),
+            }
+        })
+    }
+}
+
 /// A state folder, a broker serving on its socket with the real line checker, and the log of
 /// what it ran.
 struct Bench {
@@ -97,7 +121,7 @@ impl Bench {
         let state = tempfile::tempdir().expect("a state folder");
         let service = Service {
             keys: Keys::load(state.path()).expect("keys"),
-            checker: Arc::new(Catalog::new(Cli::command())),
+            checker: Arc::new(Checker(Catalog::new(Cli::command()))),
             forbidden: ForbiddenSection::new(["zaf forge merge"]),
             runner_for,
         };
@@ -233,6 +257,85 @@ fn broker_refuses_sign_and_ruling() {
         assert_eq!(ruling["exit"], REFUSED_EXIT, "{ruling}");
         let flagged = bench.call(&key, "--json", &["board", "ruling", "1727", "yes"]);
         assert_eq!(flagged["exit"], REFUSED_EXIT, "{flagged}");
+    }
+    assert!(bench.ran().is_empty());
+}
+
+/// The ticket's acceptance (#1869, 0.6.2 D15): `bookkeeper file` runs for the key whose record
+/// names the role `bookkeeper`, and is refused to every other key, whatever its role.
+#[test]
+fn broker_runs_bookkeeper_file_only_for_the_bookkeepers_key() {
+    let bench = Bench::new();
+    let bookkeeper = bench.launch("bookkeeper-1", "bookkeeper instance 1 on #1836");
+    let set = "[[entry]]\n";
+
+    let request = serde_json::json!({
+        "key": bookkeeper.key.to_string(),
+        "tool": "bookkeeper",
+        "args": ["file"],
+        "stdin": set,
+    });
+    let reply = bench.send(&request.to_string());
+    assert_eq!(reply["exit"], 0, "{reply}");
+    let ran = bench.ran();
+    assert_eq!(ran.len(), 1);
+    let (instance, run) = &ran[0];
+    assert_eq!(instance, &bookkeeper.instance);
+    assert_eq!(run.argv, ["zaf", "bookkeeper", "file"]);
+    assert_eq!(run.stdin.as_deref(), Some(set));
+    assert_eq!(run.cwd, bookkeeper.workspace);
+
+    for (run, instance) in [
+        ("programmer-1", "programmer instance 1 on #1836"),
+        ("team-1", "team instance 1 on #1836"),
+        ("planning-1", "planning instance 1 on #1836"),
+        ("challenger-1", "challenger instance 1 on #1836"),
+        ("engineer-1", "engineer instance 1 on #1836"),
+    ] {
+        let key = bench.launch(run, instance).key.to_string();
+        for args in [&["file"][..], &["file", "--more"][..]] {
+            let refused = bench.call(&key, "bookkeeper", args);
+            assert_eq!(refused["exit"], REFUSED_EXIT, "{instance}: {refused}");
+            assert!(
+                refused["stderr"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("only the Bookkeeper")),
+                "{instance}: {refused}"
+            );
+        }
+        let flagged = bench.call(&key, "--json", &["bookkeeper", "file"]);
+        assert_eq!(flagged["exit"], REFUSED_EXIT, "{instance}: {flagged}");
+    }
+    assert_eq!(bench.ran().len(), 1, "a refused call runs nothing");
+
+    // `bookkeeper check` files nothing, and stays open to every key.
+    let programmer = bench.launch("programmer-2", "programmer instance 2 on #1836");
+    let check = bench.call(&programmer.key.to_string(), "bookkeeper", &["check"]);
+    assert_eq!(check["exit"], 0, "{check}");
+}
+
+/// The ticket's acceptance (#1869, 0.6.2 D15): `NEVER_BROKERED` holds for the Bookkeeper's key
+/// as for every other: it may file an answer set, never sign or rule.
+#[test]
+fn broker_refuses_sign_and_ruling_to_the_bookkeepers_key() {
+    let bench = Bench::new();
+    let key = bench
+        .launch("bookkeeper-1", "bookkeeper instance 1 on #1836")
+        .key
+        .to_string();
+    let sign = bench.call(&key, "epic", &["sign", "1836"]);
+    assert_eq!(sign["exit"], REFUSED_EXIT, "{sign}");
+    let ruling = bench.call(&key, "board", &["ruling", "1727", "yes"]);
+    assert_eq!(ruling["exit"], REFUSED_EXIT, "{ruling}");
+    let flagged = bench.call(&key, "--json", &["board", "ruling", "1727", "yes"]);
+    assert_eq!(flagged["exit"], REFUSED_EXIT, "{flagged}");
+    for refused in [&sign, &ruling, &flagged] {
+        assert!(
+            refused["stderr"]
+                .as_str()
+                .is_some_and(|text| text.contains("refused through the broker")),
+            "{refused}"
+        );
     }
     assert!(bench.ran().is_empty());
 }

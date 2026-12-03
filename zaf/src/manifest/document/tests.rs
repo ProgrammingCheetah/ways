@@ -1479,6 +1479,7 @@ fn a_token_env_the_scheduler_drops_is_refused_at_load() {
     }
 }
 
+mod bookkeeper;
 mod isolated;
 mod local_ci;
 mod pr_templates;

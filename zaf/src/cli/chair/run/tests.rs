@@ -102,6 +102,10 @@ impl Controls for Starter {
     fn tick(&self, _root: &std::path::Path) -> Result<String, Failure> {
         Err(Failure::Refused("no scheduler runs now".to_owned()))
     }
+
+    fn select(&self, _root: &std::path::Path, version: &str) -> Result<String, Failure> {
+        Ok(format!("{version} is the current version"))
+    }
 }
 
 #[test]

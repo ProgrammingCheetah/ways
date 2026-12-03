@@ -1029,3 +1029,243 @@ fn hub_shows_a_local_board() {
         .collect();
     assert_eq!(questions, [(question.get(), Some(task.get()))], "{state:?}");
 }
+
+/// A board that escalated some of its questions (design 0.6.2, D13), or cannot list them: every
+/// read but `escalations` is the fake's.
+struct Escalating {
+    board: FakeBoard,
+    escalated: Result<Vec<crate::domain::Escalated>, PortError>,
+}
+
+impl Board for Escalating {
+    fn escalations(&self) -> Result<Vec<crate::domain::Escalated>, PortError> {
+        self.escalated.clone()
+    }
+    fn epics(&self) -> Result<Vec<Epic>, PortError> {
+        self.board.epics()
+    }
+    fn epic(&self, id: TicketId) -> Result<Epic, PortError> {
+        self.board.epic(id)
+    }
+    fn standing(&self, number: TicketId) -> Result<crate::domain::Standing, PortError> {
+        self.board.standing(number)
+    }
+    fn standing_at(&self, number: TicketId) -> Result<crate::domain::StandingAt, PortError> {
+        self.board.standing_at(number)
+    }
+    fn opened_at(&self, number: TicketId) -> Result<Option<SystemTime>, PortError> {
+        self.board.opened_at(number)
+    }
+    fn blocked(&self) -> Result<Vec<Ticket>, PortError> {
+        self.board.blocked()
+    }
+    fn open_tickets(&self) -> Result<Vec<crate::domain::OpenTicket>, PortError> {
+        self.board.open_tickets()
+    }
+    fn trusted_logins(&self) -> Result<Vec<crate::ports::Login>, PortError> {
+        self.board.trusted_logins()
+    }
+    fn open_doors(&self) -> Result<Vec<TicketId>, PortError> {
+        self.board.open_doors()
+    }
+    fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
+        self.board.questions_on(task)
+    }
+    fn ready(&self) -> Result<Vec<Ticket>, PortError> {
+        self.board.ready()
+    }
+    fn task(&self, number: TicketId) -> Result<Ticket, PortError> {
+        self.board.task(number)
+    }
+    fn claim(
+        &self,
+        task: TicketId,
+        instance: &Instance,
+    ) -> Result<crate::ports::ClaimOutcome, PortError> {
+        self.board.claim(task, instance)
+    }
+    fn heartbeat(&self, task: TicketId, instance: &Instance) -> Result<(), PortError> {
+        self.board.heartbeat(task, instance)
+    }
+    fn claims(&self) -> Result<Vec<ClaimRecord>, PortError> {
+        self.board.claims()
+    }
+    fn release(&self, task: TicketId, instance: &Instance) -> Result<(), PortError> {
+        self.board.release(task, instance)
+    }
+    fn set_state(&self, task: TicketId, label: TicketState) -> Result<(), PortError> {
+        self.board.set_state(task, label)
+    }
+    fn comment(&self, issue: TicketId, body: &str) -> Result<(), PortError> {
+        self.board.comment(issue, body)
+    }
+    fn report(&self, task: TicketId, instance: &Instance, body: &str) -> Result<(), PortError> {
+        self.board.report(task, instance, body)
+    }
+    fn questions(&self) -> Result<Vec<Ticket>, PortError> {
+        self.board.questions()
+    }
+    fn open_question(&self, question: &NewQuestion) -> Result<TicketId, PortError> {
+        self.board.open_question(question)
+    }
+    fn record_ruling(
+        &self,
+        question: TicketId,
+        ruling: &crate::domain::RulingRecord,
+    ) -> Result<Option<TicketId>, PortError> {
+        self.board.record_ruling(question, ruling)
+    }
+}
+
+/// 0.6.2 D19: each open question carries its escalation (who, why, the recommended answer and
+/// what it rests on), for the page to fill the answer field with; a question not escalated, and
+/// one whose escalation the Engineer has answered, carries none.
+#[test]
+fn hub_state_carries_each_escalation() {
+    use crate::domain::{Escalated, Escalation, Escalator, InstanceName};
+
+    let (_dir, composition) = phased_project();
+    let board = counted_board();
+    let ask = |text: &str| {
+        board
+            .open_question(&NewQuestion {
+                on: TicketId::from(101),
+                text: text.to_owned(),
+                door: false,
+            })
+            .expect("opens")
+    };
+    let by_bookkeeper = ask("which launcher?");
+    let by_zaf = ask("No check: abc123.");
+    let plain = ask("why not?");
+    let rested = ask("and then?");
+    let answered = |question: u64| Escalated {
+        question: TicketId::from(question),
+        escalation: Escalation {
+            by: Escalator::Zaf,
+            reason: "answered".into(),
+            recommended: "answered".into(),
+            rests_on: Vec::new(),
+        },
+        open: false,
+    };
+    let escalating = Escalating {
+        board,
+        escalated: Ok(vec![
+            Escalated {
+                question: by_bookkeeper,
+                escalation: Escalation {
+                    by: Escalator::Bookkeeper(InstanceName::from("bookkeeper instance 1 on #100")),
+                    reason: "It changes the signed design's D9.".into(),
+                    recommended: "Keep D9: implement starts its programmer through zaf.".into(),
+                    rests_on: vec![rested],
+                },
+                open: true,
+            },
+            Escalated {
+                question: by_zaf,
+                escalation: Escalation {
+                    by: Escalator::Zaf,
+                    reason: "A gate question.".into(),
+                    recommended: "Look at the runner first.".into(),
+                    rests_on: Vec::new(),
+                },
+                open: true,
+            },
+            // Answered since: its question is no longer open, so no question carries it.
+            answered(999),
+        ]),
+    };
+
+    let state = read_project(&composition, Ok(&escalating), Vec::new(), at(10));
+
+    let of = |number: TicketId| {
+        state
+            .questions
+            .iter()
+            .find(|shown| shown.number == number.get())
+            .unwrap_or_else(|| panic!("#{number} is listed: {state:?}"))
+            .escalation
+            .clone()
+    };
+    assert_eq!(
+        of(by_bookkeeper),
+        Some(QuestionEscalation {
+            by: "bookkeeper instance 1 on #100".to_owned(),
+            reason: "It changes the signed design's D9.".to_owned(),
+            recommended: "Keep D9: implement starts its programmer through zaf.".to_owned(),
+            rests_on: vec![rested.get()],
+        })
+    );
+    assert_eq!(
+        of(by_zaf).map(|escalation| (escalation.by, escalation.recommended)),
+        Some(("zaf".to_owned(), "Look at the runner first.".to_owned()))
+    );
+    assert_eq!(of(plain), None);
+    assert_eq!(of(rested), None);
+
+    let json = serde_json::to_value(&state).expect("serializes");
+    let shown = |number: TicketId| {
+        json["questions"]
+            .as_array()
+            .expect("questions")
+            .iter()
+            .find(|question| question["number"] == number.get())
+            .expect("listed")
+            .clone()
+    };
+    assert_eq!(
+        shown(by_bookkeeper)["escalation"]["recommended"],
+        "Keep D9: implement starts its programmer through zaf."
+    );
+    assert_eq!(
+        shown(by_bookkeeper)["escalation"]["rests_on"],
+        serde_json::json!([rested.get()])
+    );
+    assert_eq!(shown(plain)["escalation"], serde_json::Value::Null);
+}
+
+/// A board that cannot list its escalations leaves them unknown, never none (the port's "never
+/// none"): every open question then counts as escalated, so `zaf epic wait` and the watch view
+/// leave none to the Bookkeeper unseen (fail closed).
+#[test]
+fn hub_state_counts_every_question_escalated_when_the_escalations_cannot_be_read() {
+    let (_dir, composition) = phased_project();
+    let listed = Escalating {
+        board: counted_board(),
+        escalated: Ok(Vec::new()),
+    };
+    let state = read_project(&composition, Ok(&listed), Vec::new(), at(10));
+    assert!(!state.escalations_unread);
+    assert!(
+        state
+            .questions
+            .iter()
+            .all(|question| !state.escalated(question)),
+        "nothing escalated: {state:?}"
+    );
+
+    let unread = Escalating {
+        board: counted_board(),
+        escalated: Err(PortError::Backend("the forge is down".to_owned())),
+    };
+    let state = read_project(&composition, Ok(&unread), Vec::new(), at(10));
+
+    assert_eq!(state.reason, None, "the rest of the read stands: {state:?}");
+    assert!(state.escalations_unread);
+    assert!(!state.questions.is_empty());
+    assert!(
+        state
+            .questions
+            .iter()
+            .all(|question| state.escalated(question)),
+        "every question counts as escalated: {state:?}"
+    );
+    assert!(
+        state
+            .questions
+            .iter()
+            .all(|question| question.escalation.is_none()),
+        "and none shows an escalation it does not have"
+    );
+}

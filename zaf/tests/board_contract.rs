@@ -39,10 +39,13 @@ use zaf::adapters::local_board::change::{Change, ChangeKind, CloseReason, Label}
 use zaf::adapters::local_board::store::{TicketNumber, TicketStore};
 use zaf::adapters::local_board::{self, LocalBoard};
 
+use zaf::domain::plan::read::PlanGraph;
+use zaf::domain::plan::record::{FilingMark, GraphHash, PlanRecord};
 use zaf::domain::schedule::Priority;
 use zaf::domain::{
-    BodyHash, Epic, EpicStage, Instance, Login, NewEpic, NewTask, Signature, Standing, Ticket,
-    TicketId, TicketState, TicketType,
+    BodyHash, Epic, EpicStage, Escalated, Escalation, EscalationReason, Escalator, Instance,
+    InstanceName, Login, NewEpic, NewTask, Replan, RuledQuestion, RulingBy, RulingRecord,
+    RulingText, ScopeLine, Signature, Standing, Ticket, TicketId, TicketState, TicketType,
 };
 use zaf::fakes::FakeBoard;
 use zaf::manifest::{DEFAULT_STATE_FIELD, EnvVarName, ForgeUrl, RepoName};
@@ -88,11 +91,29 @@ trait Arrange {
     fn put_label(&self, id: TicketId, name: &str);
     /// Takes a ticket the board itself opened into the arranger's care, to close at the end.
     fn adopt(&self, id: TicketId);
+    /// How many comments on a ticket open with the escalation's marker, read past the board.
+    fn escalation_comments(&self, id: TicketId) -> usize;
     /// An id no ticket has.
     fn missing(&self) -> TicketId;
     /// How long its lists may lag behind its writes.
     fn patience(&self) -> Duration;
+    /// Lets the board's clock move on far enough that a write made after this reads as later than
+    /// one made before it, at the finest time the board keeps.
+    fn let_time_pass(&self);
+    /// Edits the ruling the Engineer recorded on `question` to say `text` and a line break, as a
+    /// person editing its comment would: what it says is the same, the time the board changed it
+    /// is later.
+    fn edit_ruling(&self, question: TicketId, text: &str);
+    /// Records the Engineer's ruling `text` on the open `question` and leaves it open, as a write
+    /// that died between the ruling and the close leaves it.
+    fn half_rule(&self, question: TicketId, text: &str);
+    /// Adds a later ruling-marked note saying `text` on the ruled `question`, as anyone may: a
+    /// comment opening with the ruling marker, on disk a second `ruling` change.
+    fn mark_again(&self, question: TicketId, text: &str);
 }
+
+/// The ruling marker a ruling comment opens with.
+const RULING_MARKER: &str = "<!-- zaf:ruling -->";
 
 /// Reads with `read` until `shows` holds of what it returns, or the backend's patience runs
 /// out, and returns the last read for the check to assert on.
@@ -120,6 +141,17 @@ fn role_instance(role: &str, n: u32, epic: TicketId) -> Instance {
 }
 
 const BODY: &str = "Goal: hold to the contract.";
+
+/// The first line of an escalation's comment (design 0.6.2, I3).
+const ESCALATION_MARKER: &str = "<!-- zaf:escalation -->";
+
+/// How many of `bodies` open with [`ESCALATION_MARKER`].
+fn count_escalations<'a>(bodies: impl IntoIterator<Item = &'a str>) -> usize {
+    bodies
+        .into_iter()
+        .filter(|body| body.lines().next().map(str::trim_end) == Some(ESCALATION_MARKER))
+        .count()
+}
 
 // The checks.
 
@@ -257,7 +289,7 @@ fn open_tickets_lists_blocked_and_questioned_tasks_and_no_done_one(arrange: &dyn
     assert!(open.iter().all(|ticket| ticket.epic == Some(epic)));
     // The question is closed by its ruling, so the check leaves nothing open.
     board
-        .record_ruling(question, "this way")
+        .record_ruling(question, &RulingRecord::engineer("this way"))
         .expect("the ruling closes it");
 }
 
@@ -419,7 +451,10 @@ fn a_ruling_closes_its_question_and_frees_the_task(arrange: &dyn Arrange) {
     );
     assert_eq!(NewQuestion::raised_on(listed.body.as_str()), Some(task));
 
-    assert_eq!(board.record_ruling(question, "this way"), Ok(Some(task)));
+    assert_eq!(
+        board.record_ruling(question, &RulingRecord::engineer("this way")),
+        Ok(Some(task))
+    );
     let ticket = board.task(task).expect("the task reads");
     assert_eq!(ticket.state, Some(TicketState::Ready));
     let open = settled(
@@ -428,8 +463,12 @@ fn a_ruling_closes_its_question_and_frees_the_task(arrange: &dyn Arrange) {
         |open| open.iter().all(|ticket| ticket.id != question),
     );
     assert!(open.iter().all(|ticket| ticket.id != question));
-    assert!(board.record_ruling(question, "this way").is_ok());
-    let changed = board.record_ruling(question, "the other way");
+    assert!(
+        board
+            .record_ruling(question, &RulingRecord::engineer("this way"))
+            .is_ok()
+    );
+    let changed = board.record_ruling(question, &RulingRecord::engineer("the other way"));
     assert!(
         matches!(changed, Err(PortError::Conflict(_))),
         "got {changed:?}"
@@ -547,6 +586,94 @@ fn a_challengers_report_challenges_its_epic(arrange: &dyn Arrange) {
         |read| read.as_ref().is_ok_and(|read| read.challenged()),
     );
     assert!(read.expect("the epic reads").challenged());
+}
+
+/// Posts plan record `k` on `epic` and its filing mark, as `plan file` does, and returns the hash
+/// of the epic's graph as it then reads.
+fn file_plan(arrange: &dyn Arrange, epic: TicketId, k: u64, tasks: usize) -> GraphHash {
+    let board = arrange.board();
+    let read = || board.epic(epic);
+    let before = settled(arrange, read, |read| {
+        read.as_ref().is_ok_and(|read| read.tasks.len() == tasks)
+    })
+    .expect("the epic reads");
+    let record = PlanRecord {
+        k,
+        design: BodyHash::of(&before.body),
+        dropped: Vec::new(),
+        plan: format!("plan {k}\n"),
+    };
+    board
+        .comment(epic, &record.to_string())
+        .expect("the record");
+    let filed = |read: &Result<Epic, PortError>| {
+        read.as_ref()
+            .is_ok_and(|read| read.records.last().is_some_and(|last| last.record.k == k))
+    };
+    let recorded = settled(arrange, read, filed).expect("the epic reads");
+    let graph = PlanGraph::read(&recorded, &[]).hash();
+    let mark = FilingMark {
+        k,
+        graph: graph.clone(),
+    }
+    .to_string();
+    board.comment(epic, &mark).expect("the mark");
+    settled(arrange, read, |read| {
+        read.as_ref().is_ok_and(Epic::plan_filed)
+    })
+    .expect("the epic reads");
+    graph
+}
+
+/// A plan record posted after a challenger's report voids that challenge, though the report
+/// carries the graph's hash: the epic reads as planned again and its signature holds (D18).
+fn a_plan_record_voids_an_earlier_challenge(arrange: &dyn Arrange) {
+    let epic = arrange.epic("contract epic to re-plan");
+    let board = arrange.board();
+    let read = || board.epic(epic);
+    let body = settled(arrange, read, Result::is_ok)
+        .expect("the epic reads")
+        .body;
+    board
+        .sign(epic, &Signature::of(&body, SystemTime::now()))
+        .expect("the epic is signed");
+    arrange.task(epic, "planned", BODY, TicketState::Ready);
+    let graph = file_plan(arrange, epic, 1, 1);
+    let challenger = role_instance("challenger", 906, epic);
+    let report = format!("Every task is exact.\ngraph sha256:{graph}");
+    board
+        .report(epic, &challenger, &report)
+        .expect("the challenger reports");
+    let challenged = settled(arrange, read, |read| {
+        read.as_ref().is_ok_and(|read| read.challenged())
+    })
+    .expect("the epic reads");
+    assert_eq!(challenged.stage(), EpicStage::Challenged);
+
+    // The re-plan files no new task, so the graph hashes as the report says: only its time
+    // against the plan voids the challenge.
+    file_plan(arrange, epic, 2, 1);
+    let replanned = settled(arrange, read, |read| {
+        read.as_ref()
+            .is_ok_and(|read| read.records.len() == 2 && !read.challenged())
+    })
+    .expect("the epic reads");
+    assert!(replanned.signed(), "the re-plan leaves the body as signed");
+    assert!(!replanned.challenged());
+    assert!(replanned.voided(), "its tasks in their phases go on");
+    assert_eq!(replanned.stage(), EpicStage::Planned);
+
+    let again = role_instance("challenger", 907, epic);
+    let graph = PlanGraph::read(&replanned, &[]).hash();
+    let report = format!("Still exact.\ngraph sha256:{graph}");
+    board
+        .report(epic, &again, &report)
+        .expect("it reports again");
+    let read = settled(arrange, read, |read| {
+        read.as_ref().is_ok_and(|read| read.challenged())
+    })
+    .expect("the epic reads");
+    assert_eq!(read.stage(), EpicStage::Challenged);
 }
 
 fn a_ticket_that_is_no_open_epic_is_not_one(arrange: &dyn Arrange) {
@@ -706,7 +833,14 @@ impl Arrange for FakeArrange {
         self.board.add_label(id, name);
     }
 
-    fn adopt(&self, _: TicketId) {}
+    /// The board numbered it itself, so the arranger numbers past it.
+    fn adopt(&self, id: TicketId) {
+        self.next.set(self.next.get().max(id.get() + 1));
+    }
+
+    fn escalation_comments(&self, id: TicketId) -> usize {
+        self.board.escalation_comments(id)
+    }
 
     fn missing(&self) -> TicketId {
         TicketId::from(999_999)
@@ -714,6 +848,24 @@ impl Arrange for FakeArrange {
 
     fn patience(&self) -> Duration {
         Duration::ZERO
+    }
+
+    fn let_time_pass(&self) {
+        self.board.advance_clock(Duration::from_secs(1));
+    }
+
+    fn edit_ruling(&self, question: TicketId, _: &str) {
+        self.board.edit_ruling(question);
+    }
+
+    fn half_rule(&self, question: TicketId, text: &str) {
+        self.board
+            .ruling_left_open(question, &RulingRecord::engineer(text));
+    }
+
+    fn mark_again(&self, question: TicketId, text: &str) {
+        self.board
+            .comment_as(question, "mallory", &format!("{RULING_MARKER}\n{text}"));
     }
 }
 
@@ -839,12 +991,47 @@ impl Arrange for LocalArrange {
 
     fn adopt(&self, _: TicketId) {}
 
+    /// The `comment` changes that open with the marker: on disk an escalation is no new kind.
+    fn escalation_comments(&self, id: TicketId) -> usize {
+        let changes = self
+            .store
+            .replay(TicketNumber::from(id.get()))
+            .expect("the ticket replays");
+        count_escalations(
+            changes
+                .iter()
+                .filter(|change| change.kind == ChangeKind::Comment)
+                .map(|change| change.body.as_str()),
+        )
+    }
+
     fn missing(&self) -> TicketId {
         TicketId::from(999_999)
     }
 
     fn patience(&self) -> Duration {
         Duration::ZERO
+    }
+
+    /// A change file's time is kept to the second.
+    fn let_time_pass(&self) {
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+
+    /// A second `ruling` change file: the first still stands as the ruling, the newest one's time
+    /// is when it last changed.
+    fn edit_ruling(&self, question: TicketId, text: &str) {
+        self.add(question, ChangeKind::Ruling, &format!("{text}\n"));
+    }
+
+    /// A `ruling` change file and no `close` one.
+    fn half_rule(&self, question: TicketId, text: &str) {
+        self.add(question, ChangeKind::Ruling, text);
+    }
+
+    /// A second `ruling` change file, saying something else.
+    fn mark_again(&self, question: TicketId, text: &str) {
+        self.add(question, ChangeKind::Ruling, text);
     }
 }
 
@@ -1044,12 +1231,65 @@ impl Arrange for GithubArrange {
         self.opened.borrow_mut().push(id);
     }
 
+    fn escalation_comments(&self, id: TicketId) -> usize {
+        let number = id.get().to_string();
+        let read = gh(&[
+            "issue", "view", &number, "--repo", &self.repo, "--json", "comments",
+        ]);
+        let read: serde_json::Value = serde_json::from_str(&read).expect("gh prints JSON");
+        let comments = read["comments"].as_array().cloned().unwrap_or_default();
+        count_escalations(
+            comments
+                .iter()
+                .filter_map(|comment| comment["body"].as_str()),
+        )
+    }
+
     fn missing(&self) -> TicketId {
         TicketId::from(999_999_999)
     }
 
     fn patience(&self) -> Duration {
         Duration::from_secs(60)
+    }
+
+    /// GitHub keeps a comment's time to the second.
+    fn let_time_pass(&self) {
+        std::thread::sleep(Duration::from_millis(2100));
+    }
+
+    fn edit_ruling(&self, question: TicketId, text: &str) {
+        let comments = gh(&[
+            "api",
+            &format!("repos/{}/issues/{}/comments", self.repo, question.get()),
+            "--jq",
+            r#"[.[] | select(.body | startswith("<!-- zaf:ruling -->"))][0].id"#,
+        ]);
+        let body = format!("<!-- zaf:ruling -->\n{text}\n");
+        gh(&[
+            "api",
+            "-X",
+            "PATCH",
+            &format!("repos/{}/issues/comments/{}", self.repo, comments.trim()),
+            "-f",
+            &format!("body={body}"),
+        ]);
+    }
+
+    /// The ruling's comment, and no close.
+    fn half_rule(&self, question: TicketId, text: &str) {
+        self.mark_again(question, text);
+    }
+
+    fn mark_again(&self, question: TicketId, text: &str) {
+        gh(&[
+            "api",
+            "-X",
+            "POST",
+            &format!("repos/{}/issues/{}/comments", self.repo, question.get()),
+            "-f",
+            &format!("body={RULING_MARKER}\n{text}"),
+        ]);
     }
 }
 
@@ -1287,12 +1527,67 @@ impl Arrange for ForgejoArrange {
         self.opened.borrow_mut().push(id);
     }
 
+    fn escalation_comments(&self, id: TicketId) -> usize {
+        let comments: Vec<serde_json::Value> = self
+            .api
+            .get(&format!("issues/{}/comments", id.get()))
+            .expect("the comments read");
+        count_escalations(
+            comments
+                .iter()
+                .filter_map(|comment| comment["body"].as_str()),
+        )
+    }
+
     fn missing(&self) -> TicketId {
         TicketId::from(999_999_999)
     }
 
     fn patience(&self) -> Duration {
         Duration::from_secs(10)
+    }
+
+    /// Forgejo keeps a comment's time to the second.
+    fn let_time_pass(&self) {
+        std::thread::sleep(Duration::from_millis(2100));
+    }
+
+    fn edit_ruling(&self, question: TicketId, text: &str) {
+        let comments: Vec<serde_json::Value> = self
+            .api
+            .get(&format!("issues/{}/comments", question.get()))
+            .expect("the comments read");
+        let ruling = comments
+            .iter()
+            .find(|comment| {
+                comment["body"]
+                    .as_str()
+                    .is_some_and(|body| body.starts_with("<!-- zaf:ruling -->"))
+            })
+            .expect("the question holds a ruling comment");
+        let body = format!("<!-- zaf:ruling -->\n{text}\n");
+        self.api
+            .send::<serde_json::Value>(
+                Method::Patch,
+                &format!("issues/comments/{}", ruling["id"]),
+                Some(&json!({ "body": body })),
+            )
+            .expect("the ruling is edited");
+    }
+
+    /// The ruling's comment, and no close.
+    fn half_rule(&self, question: TicketId, text: &str) {
+        self.mark_again(question, text);
+    }
+
+    fn mark_again(&self, question: TicketId, text: &str) {
+        self.api
+            .send::<serde_json::Value>(
+                Method::Post,
+                &format!("issues/{}/comments", question.get()),
+                Some(&json!({ "body": format!("{RULING_MARKER}\n{text}") })),
+            )
+            .expect("the comment is posted");
     }
 }
 
@@ -1360,7 +1655,502 @@ fn open_tickets_carries_the_priority_label(arrange: &dyn Arrange) {
     assert_eq!(listed, expected, "the priority label stays");
 }
 
-/// One test per check and backend: `fake::<check>` always, `github::<check>` when
+/// An escalation by the Bookkeeper, resting on `rests_on`.
+fn bookkeeper_escalation(rests_on: &[TicketId]) -> Escalation {
+    Escalation {
+        by: Escalator::Bookkeeper(InstanceName::from("bookkeeper instance 1 on #1850")),
+        reason: EscalationReason::from("It changes the signed design's D9 (one launcher)."),
+        recommended: RulingText::from(
+            "Keep D9: implement starts its programmer through zaf launch.",
+        ),
+        rests_on: rests_on.to_vec(),
+    }
+}
+
+/// An escalation zaf makes itself, resting on nothing.
+fn zaf_escalation() -> Escalation {
+    Escalation {
+        by: Escalator::Zaf,
+        reason: EscalationReason::from("A gate question: No check: 3e94591b."),
+        recommended: RulingText::from(
+            "Look at the runner and the workflow's path filter first; rule it only if this change \
+             truly needs no check.",
+        ),
+        rests_on: Vec::new(),
+    }
+}
+
+/// A task waiting on a question, and the question, opened by the board and adopted.
+fn waiting_question(arrange: &dyn Arrange, text: &str) -> (TicketId, TicketId) {
+    let epic = arrange.epic("contract epic with an escalation");
+    let task = arrange.task(epic, "waiting", BODY, TicketState::Question);
+    let question = arrange
+        .board()
+        .open_question(&NewQuestion {
+            on: task,
+            text: text.to_owned(),
+            door: false,
+        })
+        .expect("the question opens");
+    arrange.adopt(question);
+    (task, question)
+}
+
+/// The escalations the board lists among `questions`, in id order.
+fn escalations_of(arrange: &dyn Arrange, questions: &[TicketId]) -> Vec<Escalated> {
+    arrange
+        .board()
+        .escalations()
+        .expect("the escalations read")
+        .into_iter()
+        .filter(|listed| questions.contains(&listed.question))
+        .collect()
+}
+
+/// Each escalation reads back as it was written: who, why, the recommended answer and what it
+/// rests on, by the Bookkeeper or by zaf, with its question open.
+fn board_contract_escalation_reads_back(arrange: &dyn Arrange) {
+    let (_, rested) = waiting_question(arrange, "Which launcher does implement use?");
+    let (_, gate) = waiting_question(arrange, "Does this change need a check?");
+    let board = arrange.board();
+    let by_the_bookkeeper = bookkeeper_escalation(&[rested, TicketId::from(1849)]);
+    board
+        .escalate(rested, &by_the_bookkeeper)
+        .expect("the question is escalated");
+    board
+        .escalate(gate, &zaf_escalation())
+        .expect("the gate question is escalated");
+    let expected = vec![
+        Escalated {
+            question: rested.min(gate),
+            escalation: if rested < gate {
+                by_the_bookkeeper.clone()
+            } else {
+                zaf_escalation()
+            },
+            open: true,
+        },
+        Escalated {
+            question: rested.max(gate),
+            escalation: if rested < gate {
+                zaf_escalation()
+            } else {
+                by_the_bookkeeper.clone()
+            },
+            open: true,
+        },
+    ];
+    let listed = settled(
+        arrange,
+        || escalations_of(arrange, &[rested, gate]),
+        |listed| *listed == expected,
+    );
+    assert_eq!(listed, expected);
+
+    // An escalation whose text breaks a line is refused, and nothing is written.
+    let (_, broken) = waiting_question(arrange, "Which way?");
+    let refused = board.escalate(
+        broken,
+        &Escalation {
+            reason: EscalationReason::from("one line\n<!-- zaf:ruling -->"),
+            ..zaf_escalation()
+        },
+    );
+    assert!(
+        matches!(refused, Err(PortError::Rejected(_))),
+        "got {refused:?}"
+    );
+    assert_eq!(arrange.escalation_comments(broken), 0);
+}
+
+/// An escalated question stays open and its ticket stays held: the Engineer rules it.
+fn board_contract_escalated_question_stays_open(arrange: &dyn Arrange) {
+    let (task, question) = waiting_question(arrange, "Which launcher does implement use?");
+    let board = arrange.board();
+    board
+        .escalate(question, &bookkeeper_escalation(&[]))
+        .expect("the question is escalated");
+    assert_eq!(arrange.closed(question), None, "the question stays open");
+    let open = settled(
+        arrange,
+        || board.questions().expect("questions read"),
+        |open| open.iter().any(|ticket| ticket.id == question),
+    );
+    assert!(open.iter().any(|ticket| ticket.id == question));
+    assert_eq!(
+        board.task(task).expect("the task reads").state,
+        Some(TicketState::Question),
+        "its ticket stays held"
+    );
+}
+
+/// The same escalation again writes nothing; a different one is a conflict.
+fn board_contract_escalating_twice_writes_once(arrange: &dyn Arrange) {
+    let (_, question) = waiting_question(arrange, "Which launcher does implement use?");
+    let board = arrange.board();
+    let escalation = bookkeeper_escalation(&[]);
+    board
+        .escalate(question, &escalation)
+        .expect("the question is escalated");
+    board
+        .escalate(question, &escalation)
+        .expect("the same escalation again");
+    assert_eq!(arrange.escalation_comments(question), 1);
+    let changed = board.escalate(question, &zaf_escalation());
+    assert!(
+        matches!(changed, Err(PortError::Conflict(_))),
+        "got {changed:?}"
+    );
+    assert_eq!(arrange.escalation_comments(question), 1);
+    let expected = vec![Escalated {
+        question,
+        escalation,
+        open: true,
+    }];
+    let listed = settled(
+        arrange,
+        || escalations_of(arrange, &[question]),
+        |listed| *listed == expected,
+    );
+    assert_eq!(listed, expected, "listed once");
+}
+
+/// A question the Engineer ruled after its escalation is still listed, as answered.
+fn board_contract_answered_escalation_is_still_listed(arrange: &dyn Arrange) {
+    let (task, question) = waiting_question(arrange, "Which launcher does implement use?");
+    let board = arrange.board();
+    let escalation = bookkeeper_escalation(&[]);
+    board
+        .escalate(question, &escalation)
+        .expect("the question is escalated");
+    assert_eq!(
+        board.record_ruling(question, &RulingRecord::engineer("Keep D9.")),
+        Ok(Some(task))
+    );
+    let expected = vec![Escalated {
+        question,
+        escalation,
+        open: false,
+    }];
+    let listed = settled(
+        arrange,
+        || escalations_of(arrange, &[question]),
+        |listed| *listed == expected,
+    );
+    assert_eq!(listed, expected);
+}
+
+/// A ruling filed again with a different mark is the same ruling: it changes nothing, and it
+/// reads back as its text alone, with no machine line (design 0.6.2, D12).
+fn board_contract_same_ruling_again_ignores_the_mark(arrange: &dyn Arrange) {
+    let (task, question) = waiting_question(arrange, "Which launcher does implement use?");
+    let board = arrange.board();
+    let text = "Keep D9.\nRe-plan scope: One launcher.";
+    let by_the_bookkeeper = RulingRecord {
+        text: RulingText::from(text),
+        by: RulingBy::Bookkeeper(InstanceName::from("bookkeeper instance 1 on #1850")),
+        replan: Some(Replan {
+            epic: TicketId::from(1850),
+            scope: ScopeLine::from("One launcher."),
+        }),
+    };
+    assert_eq!(
+        board.record_ruling(question, &by_the_bookkeeper),
+        Ok(Some(task))
+    );
+    assert!(
+        board
+            .record_ruling(question, &RulingRecord::engineer(text))
+            .is_ok(),
+        "the same text with another mark is the same ruling"
+    );
+    let changed = board.record_ruling(question, &RulingRecord::engineer("Drop D9."));
+    assert!(
+        matches!(changed, Err(PortError::Conflict(_))),
+        "got {changed:?}"
+    );
+    let read = || -> Vec<Option<String>> {
+        let raised = board.questions_on(task).expect("questions on the task");
+        raised.into_iter().map(|(_, ruling)| ruling).collect()
+    };
+    let expected = [Some(text.to_owned())];
+    assert_eq!(settled(arrange, read, |read| read == &expected), expected);
+}
+
+/// The Bookkeeper the ruling checks name as the ruler.
+const RULER: &str = "bookkeeper instance 1 on #1850";
+
+/// The ruled questions the board lists since `since` among `questions`, in the order it lists them.
+fn rulings_among(
+    arrange: &dyn Arrange,
+    since: Option<SystemTime>,
+    questions: &[TicketId],
+) -> Vec<RuledQuestion> {
+    arrange
+        .board()
+        .rulings(since)
+        .expect("the rulings read")
+        .into_iter()
+        .filter(|ruled| questions.contains(&ruled.question))
+        .collect()
+}
+
+/// A question on a waiting task, ruled with `record`: the task, the question and what the board
+/// lists for it once it shows.
+fn ruled_with(arrange: &dyn Arrange, record: &RulingRecord) -> (TicketId, TicketId, RuledQuestion) {
+    let (task, question) = waiting_question(arrange, "Which launcher does implement use?");
+    assert_eq!(
+        arrange.board().record_ruling(question, record),
+        Ok(Some(task))
+    );
+    let listed = settled(
+        arrange,
+        || rulings_among(arrange, None, &[question]),
+        |listed| !listed.is_empty(),
+    );
+    let [ruled] = <[RuledQuestion; 1]>::try_from(listed)
+        .unwrap_or_else(|listed| panic!("one ruled question expected, got {listed:?}"));
+    (task, question, ruled)
+}
+
+/// A ruling by the Bookkeeper reads back with its ruler, and with the question, what it was
+/// asked on and a time; the board lists the ruler it was recorded with.
+fn board_contract_ruling_keeps_its_ruler(arrange: &dyn Arrange) {
+    let record = RulingRecord {
+        text: RulingText::from("Keep D9."),
+        by: RulingBy::Bookkeeper(InstanceName::from(RULER)),
+        replan: None,
+    };
+    let (task, question, ruled) = ruled_with(arrange, &record);
+    assert_eq!(ruled.question, question);
+    assert_eq!(ruled.raised_on, Some(task));
+    assert_eq!(
+        ruled.asked.as_str(),
+        "Which launcher does implement use?",
+        "the question as it was asked"
+    );
+    assert_eq!(ruled.ruling, record);
+    assert!(ruled.at.is_some(), "the board tells when it ruled");
+}
+
+/// A re-plan a Bookkeeper's ruling asks for reads back with it: the epic and what it is for.
+fn board_contract_ruling_keeps_its_replan(arrange: &dyn Arrange) {
+    let record = RulingRecord {
+        text: RulingText::from("Keep D9.\nRe-plan scope: One launcher."),
+        by: RulingBy::Bookkeeper(InstanceName::from(RULER)),
+        replan: Some(Replan {
+            epic: TicketId::from(1850),
+            scope: ScopeLine::from("One launcher."),
+        }),
+    };
+    let (_, _, ruled) = ruled_with(arrange, &record);
+    assert_eq!(ruled.ruling, record);
+}
+
+/// A ruling with no mark, as every ruling was before the Bookkeeper, reads as the Engineer's, with
+/// no re-plan.
+fn board_contract_old_ruling_reads_as_the_engineers(arrange: &dyn Arrange) {
+    let record = RulingRecord::engineer("Keep D9.");
+    let (_, _, ruled) = ruled_with(arrange, &record);
+    assert_eq!(ruled.ruling.by, RulingBy::Engineer);
+    assert_eq!(ruled.ruling.replan, None);
+    assert_eq!(ruled.ruling, record);
+}
+
+/// Every question that was ruled is listed, in question order, and one still open is not.
+fn board_contract_rulings_lists_every_ruled_question(arrange: &dyn Arrange) {
+    let (_, first) = waiting_question(arrange, "Which launcher does implement use?");
+    let (_, open) = waiting_question(arrange, "Which gate does the merge go through?");
+    let (_, second) = waiting_question(arrange, "Does this change need a check?");
+    let board = arrange.board();
+    board
+        .record_ruling(second, &RulingRecord::engineer("No."))
+        .expect("the second is ruled");
+    board
+        .record_ruling(first, &RulingRecord::engineer("One launcher."))
+        .expect("the first is ruled");
+    let all = [first, open, second];
+    let expected = vec![
+        (first, RulingText::from("One launcher.")),
+        (second, RulingText::from("No.")),
+    ];
+    let read = || -> Vec<(TicketId, RulingText)> {
+        rulings_among(arrange, None, &all)
+            .into_iter()
+            .map(|ruled| (ruled.question, ruled.ruling.text))
+            .collect()
+    };
+    assert_eq!(settled(arrange, read, |read| *read == expected), expected);
+}
+
+/// `since` lists the rulings newer than it and no other, an edited ruling comes back with the
+/// time it was changed at, and none lists them all.
+fn board_contract_rulings_since_lists_only_newer(arrange: &dyn Arrange) {
+    let (_, older) = waiting_question(arrange, "Which launcher does implement use?");
+    let (_, newer) = waiting_question(arrange, "Does this change need a check?");
+    let both = [older, newer];
+    let board = arrange.board();
+    board
+        .record_ruling(older, &RulingRecord::engineer("One launcher."))
+        .expect("the older is ruled");
+    arrange.let_time_pass();
+    board
+        .record_ruling(newer, &RulingRecord::engineer("No."))
+        .expect("the newer is ruled");
+    let all = settled(
+        arrange,
+        || rulings_among(arrange, None, &both),
+        |listed| listed.len() == 2,
+    );
+    assert_eq!(
+        all.iter().map(|ruled| ruled.question).collect::<Vec<_>>(),
+        [older, newer],
+        "none lists every ruling"
+    );
+    let times: Vec<SystemTime> = all
+        .iter()
+        .map(|ruled| ruled.at.expect("the board tells when it ruled"))
+        .collect();
+    assert!(times[0] < times[1], "the newer ruling is later: {times:?}");
+
+    // Newer than the older one's time: the newer alone, the older one's own time not counted.
+    let newer_than_older = settled(
+        arrange,
+        || rulings_among(arrange, Some(times[0]), &both),
+        |listed| !listed.is_empty(),
+    );
+    assert_eq!(
+        newer_than_older
+            .iter()
+            .map(|ruled| ruled.question)
+            .collect::<Vec<_>>(),
+        [newer]
+    );
+    // Newer than the newer one's time: none.
+    assert_eq!(rulings_among(arrange, Some(times[1]), &both), []);
+
+    // An edited ruling comes back from `since` with the time it was changed, and says the same.
+    arrange.let_time_pass();
+    arrange.edit_ruling(older, "One launcher.");
+    let edited = settled(
+        arrange,
+        || rulings_among(arrange, Some(times[1]), &both),
+        |listed| !listed.is_empty(),
+    );
+    assert_eq!(
+        edited
+            .iter()
+            .map(|ruled| ruled.question)
+            .collect::<Vec<_>>(),
+        [older],
+        "the edited ruling is newer than the newer one"
+    );
+    assert!(edited[0].at > Some(times[1]));
+    assert_eq!(edited[0].ruling, all[0].ruling, "it says the same");
+}
+
+/// A question's ruling is its first ruling note: a later note opening with the ruling marker, by
+/// anyone, changes nothing the board lists for it, whatever `since` is (design 0.6.2, D12, D14).
+fn board_contract_a_later_marked_comment_is_not_the_ruling(arrange: &dyn Arrange) {
+    let record = RulingRecord {
+        text: RulingText::from("Keep D9.\nRe-plan scope: One launcher."),
+        by: RulingBy::Bookkeeper(InstanceName::from(RULER)),
+        replan: Some(Replan {
+            epic: TicketId::from(1850),
+            scope: ScopeLine::from("One launcher."),
+        }),
+    };
+    let (_, question, first) = ruled_with(arrange, &record);
+    arrange.let_time_pass();
+    arrange.mark_again(question, "Drop D9.");
+    arrange.let_time_pass();
+    for since in [None, first.at] {
+        let listed = rulings_among(arrange, since, &[question]);
+        assert!(
+            listed.iter().all(|ruled| ruled.ruling == record),
+            "since {since:?}: {listed:?}"
+        );
+    }
+    assert_eq!(rulings_among(arrange, None, &[question]).len(), 1);
+}
+
+/// A ruling whose write died before the close is listed, its question still open; the same
+/// ruling again closes the question and frees its task.
+fn board_contract_a_half_written_ruling_is_finished_by_the_same_ruling(arrange: &dyn Arrange) {
+    let (task, question) = waiting_question(arrange, "Which launcher does implement use?");
+    arrange.half_rule(question, "Keep D9.");
+    let listed = settled(
+        arrange,
+        || rulings_among(arrange, None, &[question]),
+        |listed| !listed.is_empty(),
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .map(|ruled| ruled.ruling.clone())
+            .collect::<Vec<_>>(),
+        [RulingRecord::engineer("Keep D9.")]
+    );
+    assert_eq!(arrange.closed(question), None, "the question is still open");
+    let board = arrange.board();
+    assert_eq!(
+        board.record_ruling(question, &RulingRecord::engineer("Keep D9.")),
+        Ok(Some(task))
+    );
+    assert_eq!(
+        arrange.closed(question),
+        Some(true),
+        "the question is closed"
+    );
+}
+
+/// A re-plan mark with no `Re-plan scope:` line in the text, or an empty one, is no re-plan: the
+/// ruling reads back with none.
+fn board_contract_a_replan_without_its_scope_is_none(arrange: &dyn Arrange) {
+    let record = RulingRecord {
+        text: RulingText::from("Keep D9.\nRe-plan scope:"),
+        by: RulingBy::Bookkeeper(InstanceName::from(RULER)),
+        replan: Some(Replan {
+            epic: TicketId::from(1850),
+            scope: ScopeLine::from("One launcher."),
+        }),
+    };
+    let (_, _, ruled) = ruled_with(arrange, &record);
+    assert_eq!(ruled.ruling.by, record.by);
+    assert_eq!(ruled.ruling.replan, None);
+}
+
+/// A door question reads as one by its own label, open or ruled and closed; another question,
+/// and a task, do not; a missing ticket is not found.
+fn board_contract_a_door_reads_as_one_closed_too(arrange: &dyn Arrange) {
+    let (task, plain) = waiting_question(arrange, "Which launcher does implement use?");
+    let board = arrange.board();
+    let door = board
+        .open_question(&NewQuestion {
+            on: task,
+            text: "Is this a stored format?".to_owned(),
+            door: true,
+        })
+        .expect("the door opens");
+    arrange.adopt(door);
+    assert_eq!(board.is_door(door), Ok(true));
+    board
+        .record_ruling(
+            door,
+            &RulingRecord::engineer("A stored format is the Engineer's."),
+        )
+        .expect("the door is ruled");
+    assert!(arrange.closed(door).is_some(), "the door is closed");
+    assert_eq!(board.is_door(door), Ok(true), "closed, it is a door still");
+    assert_eq!(board.is_door(plain), Ok(false));
+    assert_eq!(board.is_door(task), Ok(false));
+    assert!(matches!(
+        board.is_door(arrange.missing()),
+        Err(PortError::NotFound(_))
+    ));
+}
+
+/// One test per check and backend:`fake::<check>` always, `github::<check>` when
 /// `ZAF_CONTRACT_REPO` is set, `projects::<check>` when `ZAF_CONTRACT_PROJECT` is set too,
 /// `forgejo::<check>` when the three `ZAF_CONTRACT_FORGEJO_*` variables are set.
 macro_rules! contract {
@@ -1440,9 +2230,24 @@ contract![
     an_open_epic_lists_its_tasks_closed_ones_too,
     a_signature_holds_until_the_body_changes,
     a_challengers_report_challenges_its_epic,
+    a_plan_record_voids_an_earlier_challenge,
     a_ticket_that_is_no_open_epic_is_not_one,
     a_filed_task_reads_back_under_its_epic,
     a_filed_task_is_a_task_by_default,
     a_filed_task_takes_the_named_type,
     open_tickets_carries_the_priority_label,
+    board_contract_escalation_reads_back,
+    board_contract_escalated_question_stays_open,
+    board_contract_escalating_twice_writes_once,
+    board_contract_answered_escalation_is_still_listed,
+    board_contract_same_ruling_again_ignores_the_mark,
+    board_contract_ruling_keeps_its_ruler,
+    board_contract_ruling_keeps_its_replan,
+    board_contract_old_ruling_reads_as_the_engineers,
+    board_contract_rulings_lists_every_ruled_question,
+    board_contract_rulings_since_lists_only_newer,
+    board_contract_a_later_marked_comment_is_not_the_ruling,
+    board_contract_a_half_written_ruling_is_finished_by_the_same_ruling,
+    board_contract_a_replan_without_its_scope_is_none,
+    board_contract_a_door_reads_as_one_closed_too,
 ];

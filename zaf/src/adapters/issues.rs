@@ -39,6 +39,9 @@ pub(super) const EPIC_LABEL: &str = "epic";
 pub(super) const QUESTION_LABEL: &str = "question";
 /// The label a question raised as a one-way decision carries beside `question`.
 pub(super) const DOOR_LABEL: &str = "door";
+/// The label a question escalated to the Engineer carries, put on after its escalation's comment
+/// (design 0.6.2, D13).
+pub(super) const ESCALATED_LABEL: &str = "escalated";
 /// The prefix of the label that puts a task in a group.
 pub(super) const GROUP_PREFIX: &str = "group:";
 /// The colour a group label is created in.

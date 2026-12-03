@@ -519,7 +519,7 @@ impl Board for BrokenBoard<'_> {
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        ruling: &crate::domain::RulingRecord,
     ) -> Result<Option<TicketId>, PortError> {
         self.inner.record_ruling(question, ruling)
     }

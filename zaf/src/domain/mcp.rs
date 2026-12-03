@@ -16,6 +16,45 @@ const RELEASE_ROLE: &str = "release";
 /// phases, whose programmer runs under the phase's role.
 const TESTING_ROLES: &[&str] = &["programmer", "implement", "fix"];
 
+/// The role that rules a batch of questions (release 0.6.2, D4).
+const BOOKKEEPER_ROLE: &str = "bookkeeper";
+
+/// What the Bookkeeper may run (0.6.2 D15): the verbs that only read, then `bookkeeper file` and
+/// `bookkeeper check`. An allowlist, as its launch's tools are (D4), so a verb added later is
+/// refused to it until it is named here.
+const BOOKKEEPER_MAY_RUN: &[&[&str]] = &[
+    &["board", "ready"],
+    &["board", "lint"],
+    &["epic", "list"],
+    &["epic", "show"],
+    &["epic", "wait"],
+    &["plan", "check"],
+    &["plan", "show"],
+    &["plan", "verify"],
+    &["spawn", "trace"],
+    &["changes"],
+    &["status"],
+    &["asklog"],
+    &["report"],
+    &["guard"],
+    &["doctor"],
+    &["bookkeeper", "escalations"],
+    &["bookkeeper", "report"],
+    &["bookkeeper", "file"],
+    &["bookkeeper", "check"],
+];
+
+/// Whether the Bookkeeper is on for the project (0.6.2 D15, D22): a fact the composition hands
+/// the policy, which never reads the manifest itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BookkeeperState {
+    /// The Bookkeeper is off: the Engineer rules every question.
+    #[default]
+    Off,
+    /// The Bookkeeper is on: it rules, and an escalated question is the Engineer's.
+    On,
+}
+
 /// Who calls the MCP server, as the server read it once at start (D7).
 ///
 /// A caller it cannot tell is no `McpCaller`: the probe refuses instead, so a call is never
@@ -231,20 +270,28 @@ enum Refused {
     Roles(&'static [&'static str]),
     /// An instance of any role but these; an outside caller runs it.
     AllInstancesBut(&'static [&'static str]),
+    /// Every caller but an instance of this role, the Engineer's own session included.
+    EveryoneBut(&'static str),
+    /// The outside caller while the Bookkeeper is on; an instance is not judged by this row.
+    OutsideWhileBookkeeperOn,
 }
 
 impl Refused {
-    /// Whether a row refusing `self` applies to `caller`.
-    fn applies(self, caller: &McpCaller) -> bool {
+    /// Whether a row refusing `self` applies to `caller`, with the Bookkeeper `bookkeeper`.
+    fn applies(self, caller: &McpCaller, bookkeeper: BookkeeperState) -> bool {
         match (self, caller) {
             (Self::Everyone, _) | (Self::Instance, McpCaller::Instance(_)) => true,
             (Self::Roles(roles), McpCaller::Instance(role)) => roles.contains(&role.as_str()),
             (Self::AllInstancesBut(roles), McpCaller::Instance(role)) => {
                 !roles.contains(&role.as_str())
             }
-            (Self::Instance | Self::Roles(_) | Self::AllInstancesBut(_), McpCaller::Outside) => {
-                false
+            (Self::EveryoneBut(kept), McpCaller::Instance(role)) => role.as_str() != kept,
+            (Self::EveryoneBut(_), McpCaller::Outside) => true,
+            (Self::OutsideWhileBookkeeperOn, McpCaller::Outside) => {
+                bookkeeper == BookkeeperState::On
             }
+            (Self::Instance | Self::Roles(_) | Self::AllInstancesBut(_), McpCaller::Outside)
+            | (Self::OutsideWhileBookkeeperOn, McpCaller::Instance(_)) => false,
         }
     }
 }
@@ -259,6 +306,8 @@ enum Names {
         path: &'static [&'static str],
         except: &'static [&'static str],
     },
+    /// Every path whose words begin with none of these.
+    AllBut(&'static [&'static [&'static str]]),
     /// `hub` serving (`--port`).
     Serving,
     /// `spawn --watch`.
@@ -283,6 +332,7 @@ impl Names {
                 path: prefix,
                 except,
             } => starts(prefix) && !starts(except),
+            Self::AllBut(kept) => !kept.iter().any(|prefix| starts(prefix)),
             Self::Serving => path.serves,
             Self::Watching => path.watch,
             Self::Forbidden => forbidden.forbids(path),
@@ -297,10 +347,26 @@ struct Row {
     way_on: &'static str,
 }
 
-/// D9's table, in the order a call is judged: the rows refused to every caller first, so a
+/// D9's table, in the order a call is judged. The Bookkeeper's row comes first, so every write
+/// refused to it gets its one way on (0.6.2 D15); then the rows refused to every caller, so a
 /// command both of them name gets the way on that holds for the Engineer too. `do release` and
 /// `do ship` have no row (Q5); they stay under the action modes and `[forbidden]`.
-const ROWS: [Row; 13] = [
+const ROWS: [Row; 17] = [
+    Row {
+        names: &[Names::AllBut(BOOKKEEPER_MAY_RUN)],
+        refused: Refused::Roles(&[BOOKKEEPER_ROLE]),
+        way_on: "The Bookkeeper rules or escalates through `bookkeeper file`.",
+    },
+    Row {
+        names: &[Names::Path(&["bookkeeper", "file"])],
+        refused: Refused::EveryoneBut(BOOKKEEPER_ROLE),
+        way_on: "Only the Bookkeeper files an answer set; rule with `board ruling` in your own terminal, or in zaf's chair.",
+    },
+    Row {
+        names: &[Names::Path(&["board", "ruling"])],
+        refused: Refused::OutsideWhileBookkeeperOn,
+        way_on: "The Bookkeeper rules; an escalated question is yours: answer it in zaf's chair.",
+    },
     Row {
         names: &[Names::Path(&["epic", "sign"])],
         refused: Refused::Everyone,
@@ -324,6 +390,11 @@ const ROWS: [Row; 13] = [
         way_on: "they never end, or are the hook's own; `spawn start --version <v>` starts the scheduler",
     },
     Row {
+        names: &[Names::Path(&["hub", "link"])],
+        refused: Refused::Everyone,
+        way_on: "The control link carries the hub's key, which is the Engineer's: run `zaf hub link` in a terminal of your own.",
+    },
+    Row {
         names: &[Names::Forbidden],
         refused: Refused::Instance,
         way_on: "Forbidden by the manifest; only `slice-merge` and `release` merge.",
@@ -338,7 +409,6 @@ const ROWS: [Row; 13] = [
             Names::Path(&["update"]),
             Names::Path(&["setup"]),
             Names::Path(&["profile"]),
-            Names::Path(&["hub", "link"]),
             Names::Path(&["hub", "service"]),
         ],
         refused: Refused::Instance,
@@ -403,10 +473,15 @@ pub struct Policy;
 
 impl Policy {
     /// Judges one call by its caller and its parsed command path, against the manifest's
-    /// `[forbidden]`.
-    pub fn judge(caller: &McpCaller, path: &CommandPath, forbidden: &ForbiddenSection) -> Verdict {
+    /// `[forbidden]`, with the Bookkeeper `bookkeeper` as the composition read it.
+    pub fn judge(
+        caller: &McpCaller,
+        path: &CommandPath,
+        forbidden: &ForbiddenSection,
+        bookkeeper: BookkeeperState,
+    ) -> Verdict {
         for row in &ROWS {
-            if row.refused.applies(caller)
+            if row.refused.applies(caller, bookkeeper)
                 && row.names.iter().any(|names| names.hits(path, forbidden))
             {
                 return Verdict::Refuse {
@@ -502,6 +577,7 @@ mod tests {
     const FORBIDDEN: &str = "Forbidden by the manifest; only `slice-merge` and `release` merge.";
     const RULING: &str = "Rulings are the Engineer's: raise a question.";
     const MACHINE: &str = "It changes the machine; the Engineer runs it.";
+    const HUB_LINK: &str = "The control link carries the hub's key, which is the Engineer's: run `zaf hub link` in a terminal of your own.";
     const LANE: &str = "zaf moves tickets; nobody moves themselves.";
     const LAUNCH: &str = "zaf starts every instance through its own actions; nobody starts one.";
     const CLEAN: &str =
@@ -519,7 +595,11 @@ mod tests {
     }
 
     fn judge(caller: &McpCaller, path: &CommandPath) -> Verdict {
-        Policy::judge(caller, path, &ForbiddenSection::new(WAYS))
+        judge_with(caller, path, BookkeeperState::Off)
+    }
+
+    fn judge_with(caller: &McpCaller, path: &CommandPath, bookkeeper: BookkeeperState) -> Verdict {
+        Policy::judge(caller, path, &ForbiddenSection::new(WAYS), bookkeeper)
     }
 
     fn watching(words: &[&str]) -> CommandPath {
@@ -590,8 +670,8 @@ mod tests {
             (
                 CommandPath::new(["hub", "link"]),
                 "zaf hub link",
-                MACHINE,
-                false,
+                HUB_LINK,
+                true,
             ),
             (
                 CommandPath::new(["hub", "service", "install"]),
@@ -660,7 +740,10 @@ mod tests {
         // With no `[forbidden]` line, the same command runs for an instance.
         let none = ForbiddenSection::default();
         let path = CommandPath::new(["forge", "merge"]);
-        assert_eq!(Policy::judge(&instance(), &path, &none), Verdict::Run);
+        assert_eq!(
+            Policy::judge(&instance(), &path, &none, BookkeeperState::Off),
+            Verdict::Run
+        );
     }
 
     #[test]
@@ -678,7 +761,10 @@ mod tests {
         ];
         for path in &open {
             for caller in [McpCaller::Outside, instance()] {
-                assert_eq!(Policy::judge(&caller, path, &section), Verdict::Run);
+                assert_eq!(
+                    Policy::judge(&caller, path, &section, BookkeeperState::Off),
+                    Verdict::Run
+                );
             }
         }
         // `do release` and `do ship` also run under ways' own `[forbidden]` for Outside.
@@ -813,5 +899,163 @@ mod tests {
             judge(&instance(), &CommandPath::new(["epic", "show"])),
             Verdict::Run
         );
+    }
+
+    const BOOKKEEPER_WRITES: &str = "The Bookkeeper rules or escalates through `bookkeeper file`.";
+    const ONLY_THE_BOOKKEEPER_FILES: &str = "Only the Bookkeeper files an answer set; rule with `board ruling` in your own terminal, or in zaf's chair.";
+    const THE_BOOKKEEPER_RULES: &str =
+        "The Bookkeeper rules; an escalated question is yours: answer it in zaf's chair.";
+
+    const BOTH_STATES: [BookkeeperState; 2] = [BookkeeperState::Off, BookkeeperState::On];
+
+    #[test]
+    fn mcp_bookkeeper_may_only_read_file_and_check() {
+        let bookkeeper = role("bookkeeper");
+        let runs: &[&[&str]] = &[
+            &["board", "ready"],
+            &["board", "lint"],
+            &["epic", "list"],
+            &["epic", "show"],
+            &["epic", "wait"],
+            &["plan", "check"],
+            &["plan", "show"],
+            &["plan", "verify"],
+            &["spawn", "trace"],
+            &["changes"],
+            &["status"],
+            &["asklog"],
+            &["report"],
+            &["guard"],
+            &["doctor"],
+            &["bookkeeper", "escalations"],
+            &["bookkeeper", "report"],
+            &["bookkeeper", "file"],
+            &["bookkeeper", "check"],
+        ];
+        for state in BOTH_STATES {
+            for words in runs {
+                let path = CommandPath::new(words.iter().copied());
+                assert_eq!(
+                    judge_with(&bookkeeper, &path, state),
+                    Verdict::Run,
+                    "{words:?}"
+                );
+            }
+        }
+        let refused: &[&[&str]] = &[
+            &["board", "question"],
+            &["board", "report"],
+            &["board", "ruling"],
+            &["board", "claim"],
+            &["board", "handoff"],
+            &["board", "done"],
+            &["board", "file"],
+            &["plan", "file"],
+            &["epic", "file"],
+            &["epic", "sign"],
+            &["begin"],
+            &["progress", "plan"],
+            &["progress", "at"],
+            &["ask"],
+            &["brief"],
+            &["check"],
+            &["verify"],
+            &["test"],
+            &["slice", "open"],
+            &["do", "slice-pr"],
+            &["do"],
+            &["forge", "merge"],
+            &["forge", "open"],
+            &["spawn"],
+            &["hub"],
+            &["launch"],
+            &["clean"],
+            &["setup"],
+            &["update"],
+            &["bookkeeper"],
+            &["bookkeeper", "anything-new"],
+            &[],
+        ];
+        for state in BOTH_STATES {
+            for words in refused {
+                let path = CommandPath::new(words.iter().copied());
+                let what = Policy::what(&path);
+                assert_eq!(
+                    judge_with(&bookkeeper, &path, state),
+                    refuse(&what, BOOKKEEPER_WRITES),
+                    "{words:?}"
+                );
+            }
+        }
+        // A read with a flag that never ends is refused too, by its own row.
+        let watching_trace = watching(&["spawn", "trace"]);
+        assert_eq!(
+            judge(&bookkeeper, &watching_trace),
+            refuse("zaf spawn trace --watch", NEVER_END)
+        );
+        // The allowlist is the Bookkeeper's alone: another role keeps its own rows.
+        assert_eq!(
+            judge(&instance(), &CommandPath::new(["board", "question"])),
+            Verdict::Run
+        );
+    }
+
+    #[test]
+    fn mcp_bookkeeper_file_refused_to_every_other_caller() {
+        let path = CommandPath::new(["bookkeeper", "file"]);
+        let want = refuse("zaf bookkeeper file", ONLY_THE_BOOKKEEPER_FILES);
+        for state in BOTH_STATES {
+            assert_eq!(judge_with(&McpCaller::Outside, &path, state), want);
+            for name in [
+                "programmer",
+                "implement",
+                "fix",
+                "team",
+                "release",
+                "planning",
+                "challenger",
+                "keeper",
+                "merge",
+            ] {
+                assert_eq!(judge_with(&role(name), &path, state), want, "{name}");
+            }
+            assert_eq!(judge_with(&role("bookkeeper"), &path, state), Verdict::Run);
+        }
+        // `bookkeeper check` files nothing: the row names `file` alone.
+        let check = CommandPath::new(["bookkeeper", "check"]);
+        assert_eq!(judge(&McpCaller::Outside, &check), Verdict::Run);
+        assert_eq!(judge(&instance(), &check), Verdict::Run);
+    }
+
+    #[test]
+    fn mcp_outside_caller_rules_nothing_while_the_bookkeeper_is_on() {
+        let path = CommandPath::new(["board", "ruling"]);
+        assert_eq!(
+            judge_with(&McpCaller::Outside, &path, BookkeeperState::On),
+            refuse("zaf board ruling", THE_BOOKKEEPER_RULES)
+        );
+        // Off, the Engineer's session rules as before.
+        assert_eq!(
+            judge_with(&McpCaller::Outside, &path, BookkeeperState::Off),
+            Verdict::Run
+        );
+        // An instance's refusal stands unchanged, on or off.
+        for state in BOTH_STATES {
+            assert_eq!(
+                judge_with(&instance(), &path, state),
+                refuse("zaf board ruling", RULING)
+            );
+        }
+        // Being on refuses the outside caller nothing else.
+        for words in [["board", "question"], ["epic", "show"], ["board", "file"]] {
+            assert_eq!(
+                judge_with(
+                    &McpCaller::Outside,
+                    &CommandPath::new(words),
+                    BookkeeperState::On
+                ),
+                Verdict::Run
+            );
+        }
     }
 }

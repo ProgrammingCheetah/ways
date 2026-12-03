@@ -19,6 +19,7 @@ pub mod ask;
 pub mod asklog;
 pub mod begin;
 pub mod board;
+pub mod bookkeeper;
 pub mod brief;
 pub mod chair;
 pub mod changes;
@@ -39,6 +40,7 @@ pub mod progress;
 pub mod report;
 pub mod scheduler;
 pub mod screen;
+pub mod seat;
 pub mod setup;
 pub mod slice;
 pub mod spawn;
@@ -274,6 +276,13 @@ pub enum Verb {
         #[command(subcommand)]
         action: ForgeAction,
     },
+    /// The Bookkeeper's answer set: file it (the Bookkeeper's alone) or check it; list the open
+    /// escalations, or report a version's questions and the Bookkeeper's runs.
+    Bookkeeper {
+        /// What to do: with the answer set on stdin, or a read of the board.
+        #[command(subcommand)]
+        action: BookkeeperAction,
+    },
     /// Serve zaf's verbs as MCP tools over stdin and stdout, for a client that starts it.
     ///
     /// Each visible verb is a tool, `mcp__zaf__<verb>`, taking `args`, `stdin`, `json` and
@@ -284,6 +293,35 @@ pub enum Verb {
     /// docs/zaf-actions.md (§5.4).
     #[command(hide = true)]
     Mcp,
+}
+
+/// `zaf bookkeeper …`.
+#[derive(Debug, clap::Subcommand, strum::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
+pub enum BookkeeperAction {
+    /// File the answer set on stdin: each escalation, then each ruling with the Bookkeeper's mark,
+    /// or nothing and one line per refusal. Refused to every caller but the Bookkeeper.
+    File,
+    /// Run `file`'s checks on the answer set on stdin and file nothing, against the caller's own
+    /// run, or the named one.
+    Check {
+        /// The Bookkeeper run to check against, as `bookkeeper instance <n> on #<epic>`.
+        #[arg(long, value_name = "INSTANCE")]
+        run: Option<String>,
+    },
+    /// Print each open escalated question with what the Engineer needs to answer it, worked out
+    /// from the board on each call: the question, the ticket it holds, why it was escalated, the
+    /// recommended answer, the questions that rest on it and how to answer. Open to every caller.
+    Escalations,
+    /// Report the version's questions, each in one section (ruled by the Bookkeeper, escalated,
+    /// ruled by the Engineer without escalation, still open) with a count line, and each Bookkeeper
+    /// run against its batch: worked out from the board and the run folders on each call. Open to
+    /// every caller.
+    Report {
+        /// The version whose questions are reported.
+        #[arg(long)]
+        version: String,
+    },
 }
 
 /// `zaf forge …`.
@@ -707,6 +745,7 @@ impl Verb {
             Self::Epic { action } => Some(action.into()),
             Self::Plan { action } => Some(action.into()),
             Self::Forge { action } => Some(action.into()),
+            Self::Bookkeeper { action } => Some(action.into()),
             Self::Begin { action, .. } => action.as_ref().map(Into::into),
             _ => None,
         };
@@ -946,6 +985,7 @@ fn run_verb(cli: &Cli) -> u8 {
             phase,
         } => begin::run(cli, version.as_deref().unwrap_or_default(), *phase),
         Verb::Forge { action } => forge::run(cli, action),
+        Verb::Bookkeeper { action } => bookkeeper::run(cli, action),
         Verb::Mcp => mcp::run(cli),
     }
 }

@@ -7,8 +7,9 @@ use super::model::{Chair, Tab};
 use super::theme::Theme;
 use crate::app::chair::gatherer::GatherEvent;
 use crate::app::chair::{
-    ChairState, EpicView, InboxItem, NowView, ProblemItem, QuestionView, ReleaseDue,
-    ReleaseVersion, RunningLine, SlotsView, Square, SquareState, TroubleKind, WatchView,
+    BookkeeperView, ChairState, EpicView, InboxItem, NowView, ProblemItem, QuestionView,
+    ReleaseDue, ReleaseVersion, RunningLine, SlotsView, Square, SquareState, TroubleKind,
+    WatchView,
 };
 use crate::app::hub::next::NextKind;
 use crate::app::hub::state::{FixVerb, ProblemKind, TicketCost, WaitKind, WaitState};
@@ -45,6 +46,7 @@ fn ask(
             raised_on: Some(TicketId::from(on)),
             door: false,
             proposal: proposal.map(str::to_owned),
+            escalation: None,
             holds: holds.iter().copied().map(TicketId::from).collect(),
         }),
         begins: None,
@@ -238,6 +240,7 @@ pub fn ways() -> ChairState {
                 ],
             },
         ],
+        bookkeeper: BookkeeperView::default(),
     }
 }
 

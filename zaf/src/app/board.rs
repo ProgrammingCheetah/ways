@@ -9,8 +9,8 @@ use crate::app::actions::{
 use crate::app::spawn::runs;
 use crate::domain::plan::read::PlanGraph;
 use crate::domain::{
-    CHALLENGER_ROLE, Instance, NewTask, TaskBody, TaskProblem, TaskTemplateError, Ticket, TicketId,
-    TicketState, TicketType,
+    CHALLENGER_ROLE, Instance, NewTask, RulingRecord, TaskBody, TaskProblem, TaskTemplateError,
+    Ticket, TicketId, TicketState, TicketType, holds_a_zaf_line,
 };
 use crate::ports::{Board, ClaimOutcome, Forge, NewQuestion, PortError, PrNumber, Vcs};
 
@@ -81,6 +81,18 @@ pub enum BoardError {
     /// The challenger's launch record cannot be read, so its report was not checked or written.
     #[error("the launch record cannot be read: {0}")]
     LaunchUnreadable(String),
+    /// `board ruling` on an escalated question from a seat that is not the Engineer's: inside
+    /// Claude Code or with no terminal (D17); nothing was written.
+    #[error(
+        "{0} is escalated to the Engineer, who rules it in zaf's chair or a terminal of their own; nothing was written"
+    )]
+    EscalatedElsewhere(TicketId),
+    /// `board ruling` while the Bookkeeper is on, from a seat that is not the Engineer's: inside
+    /// Claude Code or with no terminal (D17); nothing was written.
+    #[error(
+        "the Bookkeeper is on, so no ruling is taken inside Claude Code or with no terminal; rule in zaf's chair or a terminal of your own; nothing was written"
+    )]
+    BookkeeperOn,
     /// The board refused or failed.
     #[error(transparent)]
     Port(#[from] PortError),
@@ -288,8 +300,52 @@ pub struct RulingCommand {
 /// `zaf board ruling`: records the ruling, closes the question and returns the task
 /// it was raised on to `ready`; that task is the one returned, if there was one.
 /// The same ruling again succeeds quietly; a different one is a conflict.
+///
+/// A ruling holding a zaf machine line (`<!-- zaf:`) is [`PortError::Rejected`] and nothing is
+/// written, whichever seat sent it: no text may forge a mark (D12, D17).
 pub fn ruling(board: &dyn Board, command: &RulingCommand) -> Result<Option<TicketId>, BoardError> {
-    Ok(board.record_ruling(command.question, &command.ruling)?)
+    if holds_a_zaf_line(&command.ruling) {
+        return Err(BoardError::Port(PortError::Rejected(format!(
+            "the ruling of {} holds a zaf machine line (`<!-- zaf:`), which no ruling may",
+            command.question
+        ))));
+    }
+    let record = RulingRecord::engineer(command.ruling.as_str());
+    Ok(board.record_ruling(command.question, &record)?)
+}
+
+/// Where a typed ruling comes from, as its guard reads it (design 0.6.2, D17): facts the command
+/// line reads once, so the guard is tested without a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RulingSeat {
+    /// The seat refuses the Engineer's word: inside Claude Code, or with no terminal on stdin.
+    pub refuses_the_engineers_word: bool,
+    /// The project's questions go to the Bookkeeper.
+    pub bookkeeper_on: bool,
+}
+
+/// `zaf board ruling` as typed at `seat`: [`ruling`], once the seat may rule `command`'s
+/// question (D17). A seat that refuses the Engineer's word (inside Claude Code, or with no
+/// terminal) takes no ruling while the Bookkeeper is on, and may not rule an escalated question,
+/// open or answered, while it is off. The board's escalations are read only for such a seat, and
+/// a read that fails refuses the ruling. The chair and the hub rule through [`ruling`] directly.
+pub fn ruling_at(
+    board: &dyn Board,
+    command: &RulingCommand,
+    seat: RulingSeat,
+) -> Result<Option<TicketId>, BoardError> {
+    if seat.bookkeeper_on && seat.refuses_the_engineers_word {
+        return Err(BoardError::BookkeeperOn);
+    }
+    if seat.refuses_the_engineers_word
+        && board
+            .escalations()?
+            .iter()
+            .any(|escalated| escalated.question == command.question)
+    {
+        return Err(BoardError::EscalatedElsewhere(command.question));
+    }
+    ruling(board, command)
 }
 
 /// What `zaf board done` did.

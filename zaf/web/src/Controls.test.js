@@ -125,6 +125,41 @@ describe('the control buttons', () => {
     expect(posts[1].init.headers['X-Zaf-Key']).toBe(KEY);
   });
 
+  it('escalated answer is prefilled', async () => {
+    const escalated = {
+      ...project,
+      questions: [
+        {
+          ...project.questions[0],
+          escalation: {
+            by: 'bookkeeper instance 1 on #1850',
+            reason: "It changes the signed design's D9.",
+            recommended: 'Keep D9.',
+            rests_on: [],
+          },
+        },
+      ],
+    };
+    const posts = hub({ projects: [escalated], reply: { '/api/answer': { status: 200, body: { answer: '#31 ruled' } } } });
+    open();
+    render(App);
+    const card = await section();
+    // The field opens filled with the recommended answer, not the text's own proposal.
+    const text = within(card).getByTestId('answer-text');
+    expect(text.value).toBe('Keep D9.');
+    expect(within(card).getByTestId('escalation').textContent).toContain("It changes the signed design's D9.");
+    expect(within(card).queryByTestId('answer-accept')).toBeNull();
+    await fireEvent.click(within(card).getByTestId('answer-send'));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({ project: ROOT, issue: 31, ruling: 'Keep D9.' });
+
+    // Changed, the Engineer's own text is sent.
+    await fireEvent.input(text, { target: { value: 'Drop D9.' } });
+    await fireEvent.click(within(card).getByTestId('answer-send'));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1].body).toEqual({ project: ROOT, issue: 31, ruling: 'Drop D9.' });
+  });
+
   it('tick asks version once', async () => {
     const posts = hub({
       reply: {

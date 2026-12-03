@@ -183,6 +183,7 @@ fn status_output_unchanged() {
          waiting   1 (#101)\n\
          claimed   0\n\
          epic      #100 challenged 0 of 1  The epic\n\
+         bookkeeper off\n\
          slots     2 free of 2\n\
          budget: no machine cap\n\
          guard     not computed (run `zaf guard`)"

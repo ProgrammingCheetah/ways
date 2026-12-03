@@ -106,6 +106,26 @@ fn epic_check_is_an_mcp_word() {
     );
 }
 
+/// `bookkeeper report --version <v>` is a verb the MCP's `bookkeeper` tool runs (0.6.2 D20).
+#[test]
+fn bookkeeper_report_is_an_mcp_word() {
+    let argv: Vec<String> = ["zaf", "bookkeeper", "report", "--version", "0.6.2"]
+        .map(str::to_owned)
+        .to_vec();
+    let path = Catalog::new(Cli::command()).check(&argv).expect("parses");
+    assert_eq!(path.words, ["bookkeeper", "report"]);
+    let spec = specs()
+        .into_iter()
+        .find(|spec| spec.name == "bookkeeper")
+        .expect("bookkeeper tool");
+    assert!(
+        spec.description
+            .contains("Usage: zaf bookkeeper report [OPTIONS] --version <VERSION>"),
+        "{}",
+        spec.description
+    );
+}
+
 #[test]
 fn report_times_is_an_mcp_word() {
     let argv: Vec<String> = ["zaf", "report", "--times"].map(str::to_owned).to_vec();

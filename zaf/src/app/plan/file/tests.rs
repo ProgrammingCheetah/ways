@@ -546,7 +546,7 @@ impl Board for Overlapped<'_> {
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        ruling: &crate::domain::RulingRecord,
     ) -> Result<Option<TicketId>, PortError> {
         self.board.record_ruling(question, ruling)
     }

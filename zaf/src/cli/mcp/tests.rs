@@ -74,3 +74,60 @@ fn mcp_with_instance_but_no_key_refuses() {
         }
     }
 }
+
+/// A probe that answers the Engineer's own session.
+struct Outside;
+
+impl CallerProbe for Outside {
+    fn caller(&self) -> Result<crate::domain::McpCaller, crate::app::mcp::caller::Refusal> {
+        Ok(crate::domain::McpCaller::Outside)
+    }
+}
+
+const PROJECT: &str =
+    "[project]\nname = \"p\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n";
+
+const BOOKKEEPER_ON: &str = "\n[bookkeeper]\nenabled = true\n\n[roles.bookkeeper]\nmodel = \"fable\"\n\
+                             effort = \"high\"\nprofile = \"build\"\nturns = 80\n";
+
+/// The server reads `[bookkeeper] enabled` at its start and judges by it: with the Bookkeeper on,
+/// the Engineer's session is refused `board ruling` before any child starts (0.6.2 D15, D22).
+#[test]
+fn mcp_reads_the_bookkeeper_from_the_manifest() {
+    let ruling = ToolCall {
+        tool: "board".to_owned(),
+        args: vec!["ruling".to_owned(), "7".to_owned(), "Yes.".to_owned()],
+        stdin: None,
+        json: false,
+        more: false,
+    };
+    for (manifest, state) in [
+        (PROJECT.to_owned(), BookkeeperState::Off),
+        (format!("{PROJECT}{BOOKKEEPER_ON}"), BookkeeperState::On),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join(".zaf.toml"), manifest).expect("manifest");
+        let start = Start::read(dir.path(), |_| Box::new(Outside));
+        assert_eq!(start.bookkeeper, state);
+        if state == BookkeeperState::Off {
+            continue;
+        }
+        let host = Host::new(
+            &crate::cli::Cli::command(),
+            VerbProcess::new(),
+            dir.path().to_owned(),
+            start,
+        );
+        let refused = host.call(ruling.clone(), &|_| {}, &Cancel::new());
+        assert_eq!(
+            refused,
+            ToolResult {
+                text: "zaf board ruling is refused: The Bookkeeper rules; an escalated question \
+                       is yours: answer it in zaf's chair.\nexit 1"
+                    .to_owned(),
+                is_error: true,
+                exit: 1,
+            }
+        );
+    }
+}

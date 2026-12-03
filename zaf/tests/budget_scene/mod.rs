@@ -304,6 +304,12 @@ fn answer_board(curl: &mut Curl, pulls: u64) {
         200,
         &json(json!([])),
     );
+    // No question was ever escalated: the hub lists the escalated ones, open and closed, once.
+    curl.on(
+        &format!("GET {API}/issues?state=all&type=issues&labels=escalated&*"),
+        200,
+        &json(json!([])),
+    );
     for index in 0..EPICS {
         curl.on(
             &format!("GET {API}/issues/{}/dependencies?*", epic(index)),

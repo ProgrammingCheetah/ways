@@ -45,6 +45,10 @@ struct Fake {
     built: bool,
     /// What each run of the fake action `release-open` ends in, in turn; the last one repeats.
     release_open: Vec<Result<Opened, String>>,
+    /// The batch rule's answer after each tick, by tick number; nothing due otherwise.
+    batch: BTreeMap<u64, BatchDue>,
+    /// The tick that ended last.
+    ticked: u64,
     log: Vec<String>,
 }
 
@@ -73,6 +77,8 @@ impl Fake {
             startup: Vec::new(),
             built: false,
             release_open: Vec::new(),
+            batch: BTreeMap::new(),
+            ticked: 0,
             log: Vec::new(),
         }
     }
@@ -179,6 +185,7 @@ impl Host for Fake {
             self.stopped = true;
         }
         memory.keep(Placement::default(), SystemTime::UNIX_EPOCH);
+        self.ticked = number;
         self.in_tick = false;
         self.codes.get(&number).copied().unwrap_or(0)
     }
@@ -198,6 +205,12 @@ impl Host for Fake {
 
     fn built(&mut self, version: &Version, released: &Released) {
         self.log.push(built_line(version, released));
+    }
+
+    fn next_batch(&mut self) -> Option<Duration> {
+        // The wall clock starts at the epoch and moves with the fake's.
+        let due = self.batch.get(&self.ticked).copied()?;
+        until_batch(due, SystemTime::UNIX_EPOCH + self.elapsed)
     }
 
     fn next_tick(&mut self, interval: Duration) {
@@ -332,6 +345,63 @@ fn the_timer_asks_once_the_interval_has_passed_since_the_last_tick() {
         ]
     );
     assert!(fake.log.contains(&"next tick in 60s".to_owned()));
+}
+
+#[test]
+fn scheduler_ticks_at_the_batch_deadline() {
+    // The timer is an hour away; after the first tick the batch rule names a deadline 90 seconds
+    // on, and after the second nothing.
+    let mut fake = Fake::new();
+    fake.batch.insert(
+        1,
+        BatchDue::At(SystemTime::UNIX_EPOCH + Duration::from_secs(90)),
+    );
+    fake.stop_at = 95;
+
+    run(&mut fake, MINUTE * 60, start());
+
+    assert_eq!(
+        fake.ticks(),
+        ["tick 1: asked by: start", "tick 2: asked by: timer"]
+    );
+    let next: Vec<&str> = fake
+        .log
+        .iter()
+        .filter(|line| line.starts_with("next tick"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(next, ["next tick in 90s", "next tick in 3600s"]);
+}
+
+#[test]
+fn a_batch_deadline_later_than_the_interval_leaves_the_timer_as_it_is() {
+    let mut fake = Fake::new();
+    fake.batch.insert(
+        1,
+        BatchDue::At(SystemTime::UNIX_EPOCH + Duration::from_secs(7_200)),
+    );
+    fake.stop_at = 3;
+
+    run(&mut fake, MINUTE, start());
+
+    assert_eq!(count(&fake, "next tick in 60s"), 1, "{:?}", fake.log);
+}
+
+#[test]
+fn only_a_named_time_moves_the_timer() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+
+    assert_eq!(
+        until_batch(BatchDue::At(now + Duration::from_secs(30)), now),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        until_batch(BatchDue::At(now - Duration::from_secs(30)), now),
+        Some(Duration::ZERO),
+        "a deadline passed wakes at once"
+    );
+    assert_eq!(until_batch(BatchDue::Now, now), None);
+    assert_eq!(until_batch(BatchDue::Nothing, now), None);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use super::*;
 use crate::app::schedule::gather::gather_listing as gather;
 use crate::app::spawn::outcome::{Launched, Ran, Started};
 use crate::app::spawn::phase::{self, PhaseError, Ports};
-use crate::domain::{Instance, RoleName, Ticket, TicketState};
+use crate::domain::{Instance, RoleName, RulingRecord, Ticket, TicketState};
 use crate::fakes::{FakeBoard, FakeForge, FakeVcs, PrRequest};
 use crate::manifest::Manifest;
 use crate::ports::{
@@ -370,6 +370,7 @@ fn run_on(
             branch_head: &mut || None,
             group: &mut |_| {},
             log: &mut log,
+            bookkeeper: None,
         },
     );
     let calls = Calls {
@@ -961,7 +962,10 @@ fn a_ruled_question_lets_the_phase_start_again() {
     let question = scene.board.questions().expect("lists")[0].id;
     scene
         .board
-        .record_ruling(question, "Fix the spec path, then go on.")
+        .record_ruling(
+            question,
+            &RulingRecord::engineer("Fix the spec path, then go on."),
+        )
         .expect("rules");
 
     let (tick, calls) = run(&scene.board, &scene.gather(), Ok(()));
@@ -1192,7 +1196,10 @@ fn a_ruling_lets_it_try_again() {
     let question = scene.board.questions().expect("lists")[0].id;
     scene
         .board
-        .record_ruling(question, "The test is flaky; try once more.")
+        .record_ruling(
+            question,
+            &RulingRecord::engineer("The test is flaky; try once more."),
+        )
         .expect("rules");
 
     let (tick, calls) = run(&scene.board, &scene.gather(), Ok(()));
@@ -2212,6 +2219,7 @@ mod one_merge_a_tick {
                 branch_head: &mut || None,
                 group: &mut |_| {},
                 log: &mut |line: &str| logged.push(line.to_owned()),
+                bookkeeper: None,
             },
         );
         ((tick, ran), logged)
@@ -2294,6 +2302,7 @@ mod one_merge_a_tick {
                 branch_head: &mut || heads.borrow_mut().pop().map(CommitId::from),
                 group: &mut |own: Option<GroupBase>| kept.borrow_mut().push(own),
                 log: &mut |_: &str| {},
+                bookkeeper: None,
             },
         );
         let own = |head: &str| {
@@ -2370,6 +2379,7 @@ mod one_merge_a_tick {
                 branch_head: &mut || None,
                 group: &mut |_| {},
                 log: &mut |line: &str| logged.push(line.to_owned()),
+                bookkeeper: None,
             },
         );
         assert_eq!(
@@ -2410,6 +2420,7 @@ mod one_merge_a_tick {
                 branch_head: &mut || None,
                 group: &mut |_| {},
                 log: &mut |line: &str| logged.push(line.to_owned()),
+                bookkeeper: None,
             },
         );
         assert!(
@@ -2779,3 +2790,5 @@ fn the_count_restarts_when_the_phase_is_not_passed_over() {
     }
     assert_eq!(owed(&recent()), None);
 }
+
+mod bookkeeper;

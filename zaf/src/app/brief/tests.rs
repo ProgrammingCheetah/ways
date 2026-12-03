@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use super::*;
-use crate::domain::{PageStatus, TicketState};
+use crate::domain::{PageStatus, RulingRecord, TicketState};
 use crate::fakes::{FakeBoard, FakeDesign};
 
 const BODY: &str = "\
@@ -196,7 +196,7 @@ fn a_ruled_question_is_in_the_brief_so_it_is_not_asked_again() {
     });
     let ruled = raise(&board, 80, 12, "Which columns does the export carry?");
     board
-        .record_ruling(ruled, "Title and author.")
+        .record_ruling(ruled, &RulingRecord::engineer("Title and author."))
         .expect("ruling");
     raise(&board, 81, 12, "Is the header row quoted?");
     raise(&board, 82, 13, "A question on another task");
@@ -244,7 +244,9 @@ fn brief_prints_the_whole_question() {
 fn the_rulings_come_after_the_ticket_and_before_the_design_pages() {
     let board = board_with(BODY);
     let ruled = raise(&board, 80, 12, "Which columns?");
-    board.record_ruling(ruled, "Title only.").expect("ruling");
+    board
+        .record_ruling(ruled, &RulingRecord::engineer("Title only."))
+        .expect("ruling");
     let state = tempfile::tempdir().expect("temp dir");
     let design = design();
     let ports = BriefPorts {
@@ -328,7 +330,7 @@ fn a_board_that_cannot_list_questions_is_a_board_error() {
         fn record_ruling(
             &self,
             question: TicketId,
-            ruling: &str,
+            ruling: &RulingRecord,
         ) -> Result<Option<TicketId>, PortError> {
             self.0.record_ruling(question, ruling)
         }

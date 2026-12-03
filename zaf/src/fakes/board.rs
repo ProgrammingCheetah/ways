@@ -5,11 +5,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use super::calls::Calls;
+use crate::domain::plan::record::GraphHash;
 use crate::domain::schedule::Priority;
 use crate::domain::{
-    CHALLENGER_ROLE, Epic, EpicRecord, EpicTask, GroupName, Instance, NewEpic, NewTask, OpenTicket,
-    RecordComment, Signature, Standing, StandingAt, Ticket, TicketId, TicketState, TicketType,
-    report_graph,
+    CHALLENGER_ROLE, Epic, EpicRecord, EpicTask, Escalated, Escalation, GroupName, Instance,
+    NewEpic, NewTask, OpenTicket, RecordComment, Replan, RuledQuestion, RulingBy, RulingRecord,
+    RulingText, ScopeLine, Signature, Standing, StandingAt, Ticket, TicketId, TicketState,
+    TicketType, report_graph, stale_challenges,
 };
 use crate::ports::{
     AccessCheck, Board, ClaimOutcome, ClaimRecord, IssueTypes, Login, NewQuestion, PortError,
@@ -27,17 +29,29 @@ pub struct FakeComment {
 /// The login the in-memory board posts as until told otherwise ([`FakeBoard::set_own_login`]).
 pub const OWN_LOGIN: &str = "zaf-bot";
 
+/// The label an escalated question carries, as the issue boards name it.
+pub const ESCALATED_LABEL: &str = "escalated";
+
 /// One issue and everything written on it.
 #[derive(Debug, Clone)]
 struct Issue {
     ticket: Ticket,
     comments: Vec<FakeComment>,
-    /// Each status report: who posted it, for which instance, and its text.
-    reports: Vec<(Login, Instance, String)>,
+    /// Each status report: who posted it, for which instance, its text, and how many comments
+    /// were on the issue when it was first posted (its place among them, which an edit keeps).
+    reports: Vec<(Login, Instance, String, usize)>,
     claim: Option<ClaimRecord>,
     door: bool,
     question: bool,
     ruling: Option<String>,
+    /// Who ruled it, as the ruling's record said.
+    ruled_by: Option<RulingBy>,
+    /// The re-plan the ruling's record asked for.
+    replan: Option<Replan>,
+    /// The login that posted the ruling; its marks count only when it is trusted.
+    ruled_author: Option<Login>,
+    /// When the ruling last changed, as the board's clock then read.
+    ruled_at: Option<SystemTime>,
     closed: bool,
     /// Closed as not planned (or as a duplicate), not as completed.
     not_planned: bool,
@@ -51,6 +65,9 @@ struct Issue {
     opened_at: Option<SystemTime>,
     /// When it was closed; none unless told, and none while it is open.
     closed_at: Option<SystemTime>,
+    /// Each escalation's comment and who posted it, oldest first; the label `escalated` is kept
+    /// in `labels`, as the forge keeps it apart from the comment.
+    escalations: Vec<(Login, Escalation)>,
 }
 
 impl Issue {
@@ -64,6 +81,10 @@ impl Issue {
             door: false,
             question: false,
             ruling: None,
+            ruled_by: None,
+            replan: None,
+            ruled_author: None,
+            ruled_at: None,
             closed: false,
             not_planned: false,
             epic: false,
@@ -72,6 +93,7 @@ impl Issue {
             labels: Vec::new(),
             opened_at: None,
             closed_at: None,
+            escalations: Vec::new(),
         }
     }
 
@@ -100,11 +122,20 @@ struct State {
     question_reads_fail: bool,
     /// How many reads of the questions raised on a ticket were made.
     question_reads: usize,
+    /// How many more rulings are recorded before [`Board::record_ruling`] fails; none while it
+    /// never does ([`FakeBoard::fail_rulings_after`]).
+    rulings_before_failure: Option<usize>,
     /// The login the board posts as; [`OWN_LOGIN`] when none is set.
     own_login: Option<Login>,
     /// The logins the manifest lists for the board; none lists none.
     trusted: Vec<Login>,
+    /// The board's clock, which stamps each ruling it records; [`CLOCK_START`] seconds after the
+    /// epoch until [`FakeBoard::set_clock`] or [`FakeBoard::advance_clock`].
+    clock: Option<SystemTime>,
 }
+
+/// Seconds after the epoch the in-memory board's clock starts at.
+const CLOCK_START: u64 = 1_700_000_000;
 
 /// The issue types the in-memory repository defines until told otherwise: GitHub's own.
 pub const DEFAULT_ISSUE_TYPES: [&str; 3] = ["Task", "Bug", "Feature"];
@@ -149,6 +180,24 @@ impl FakeBoard {
             .get(&id)
             .map(|issue| issue.labels.clone())
             .unwrap_or_default()
+    }
+
+    /// Posts an escalation's comment on an issue as `author`, without the label, as that user
+    /// would on the forge, or as a write that died before its label would leave it. An escalation
+    /// the board writes itself ([`Board::escalate`]) is by its own login.
+    pub fn escalation_as(&self, issue: TicketId, author: &str, escalation: &Escalation) {
+        if let Some(issue) = self.state().issues.get_mut(&issue) {
+            let posted = (Login::from(author), trimmed(escalation));
+            issue.escalations.push(posted);
+        }
+    }
+
+    /// How many escalation comments an issue holds, from any login.
+    pub fn escalation_comments(&self, issue: TicketId) -> usize {
+        self.state()
+            .issues
+            .get(&issue)
+            .map_or(0, |issue| issue.escalations.len())
     }
 
     /// Records when an issue was opened, as the forge would.
@@ -207,7 +256,10 @@ impl FakeBoard {
                 epic: number,
                 number: 1.into(),
             };
-            issue.reports.push((own, challenger, "pass".to_owned()));
+            let place = issue.comments.len();
+            issue
+                .reports
+                .push((own, challenger, "pass".to_owned(), place));
         }
     }
 
@@ -291,6 +343,83 @@ impl FakeBoard {
         }
     }
 
+    /// Lets `count` more rulings be recorded, then makes [`Board::record_ruling`] fail as an
+    /// unreachable board does, until [`FakeBoard::heal_rulings`].
+    pub fn fail_rulings_after(&self, count: usize) {
+        self.state().rulings_before_failure = Some(count);
+    }
+
+    /// Makes [`Board::record_ruling`] work again.
+    pub fn heal_rulings(&self) {
+        self.state().rulings_before_failure = None;
+    }
+
+    /// Sets the board's clock, which stamps each ruling recorded from then on.
+    pub fn set_clock(&self, at: SystemTime) {
+        self.state().clock = Some(at);
+    }
+
+    /// Moves the board's clock on by `by`.
+    pub fn advance_clock(&self, by: std::time::Duration) {
+        let mut state = self.state();
+        state.clock = Some(state.now() + by);
+    }
+
+    /// Sets the time a question's ruling last changed, as the forge's `updated_at` would say.
+    pub fn set_ruled_at(&self, question: TicketId, at: SystemTime) {
+        if let Some(issue) = self.state().issues.get_mut(&question) {
+            issue.ruled_at = Some(at);
+        }
+    }
+
+    /// Edits a question's ruling without changing what it says, as a person editing its comment
+    /// would: its time becomes the clock's now.
+    pub fn edit_ruling(&self, question: TicketId) {
+        let mut state = self.state();
+        let now = state.now();
+        if let Some(issue) = state.issues.get_mut(&question)
+            && issue.ruling.is_some()
+        {
+            issue.ruled_at = Some(now);
+        }
+    }
+
+    /// Posts a ruling on a question as `author`, as that user would on the forge, in place of the
+    /// board's own login: a ruling's marks count only from a trusted login. A question that is
+    /// ruled already keeps its ruling.
+    pub fn ruling_as(&self, question: TicketId, author: &str, record: &RulingRecord) {
+        let mut state = self.state();
+        let now = state.now();
+        if let Some(issue) = state.issues.get_mut(&question)
+            && issue.ruling.is_none()
+        {
+            issue.ruling = Some(record.text.as_str().to_owned());
+            issue.ruled_by = Some(record.by.clone());
+            issue.replan = record.replan.clone();
+            issue.ruled_author = Some(Login::from(author));
+            issue.ruled_at = Some(now);
+            issue.closed = true;
+        }
+    }
+
+    /// Records `record` on a question as the board's own login and leaves the question open, as a
+    /// [`Board::record_ruling`] that died between its comment and its close leaves it: the ruling
+    /// is listed, the question is still open and its ticket still waits. A question that is ruled
+    /// already keeps its ruling.
+    pub fn ruling_left_open(&self, question: TicketId, record: &RulingRecord) {
+        let mut state = self.state();
+        let (own, now) = (state.own(), state.now());
+        if let Some(issue) = state.issues.get_mut(&question)
+            && issue.ruling.is_none()
+        {
+            issue.ruling = Some(record.text.as_str().to_owned());
+            issue.ruled_by = Some(record.by.clone());
+            issue.replan = record.replan.clone();
+            issue.ruled_author = Some(own);
+            issue.ruled_at = Some(now);
+        }
+    }
+
     /// The comments on an issue, oldest first.
     pub fn comments(&self, issue: TicketId) -> Vec<String> {
         self.state()
@@ -334,7 +463,13 @@ impl FakeBoard {
     /// itself ([`Board::report`]) is by its own login.
     pub fn report_as(&self, issue: TicketId, author: &str, instance: &Instance, body: &str) {
         if let Some(issue) = self.state().issues.get_mut(&issue) {
-            let report = (Login::from(author), instance.clone(), body.to_owned());
+            let place = issue.comments.len();
+            let report = (
+                Login::from(author),
+                instance.clone(),
+                body.to_owned(),
+                place,
+            );
             issue.reports.push(report);
         }
     }
@@ -357,7 +492,7 @@ impl FakeBoard {
             .map(|issue| {
                 let reports = issue.reports.iter();
                 reports
-                    .map(|(_, instance, body)| (instance.clone(), body.clone()))
+                    .map(|(_, instance, body, _)| (instance.clone(), body.clone()))
                     .collect()
             })
             .unwrap_or_default()
@@ -369,6 +504,22 @@ impl FakeBoard {
             .issues
             .get(&question)
             .map(|issue| (issue.door, issue.ruling.clone()))
+    }
+
+    /// Who ruled a question, as its recorded ruling says; none while it is not ruled.
+    pub fn ruled_by(&self, question: TicketId) -> Option<RulingBy> {
+        self.state()
+            .issues
+            .get(&question)
+            .and_then(|issue| issue.ruled_by.clone())
+    }
+
+    /// The re-plan a question's ruling asked for; none while it is not ruled or asked for none.
+    pub fn replan_of(&self, question: TicketId) -> Option<Replan> {
+        self.state()
+            .issues
+            .get(&question)
+            .and_then(|issue| issue.replan.clone())
     }
 
     /// Whether an issue is closed, as recording a ruling closes a question.
@@ -425,14 +576,7 @@ impl FakeBoard {
                     .map(|(_, signature)| signature.clone()),
                 // The fake keeps no time on a comment.
                 planned_at: None,
-                challengers: epic
-                    .reports
-                    .iter()
-                    .filter(|(author, instance, _)| {
-                        instance.role.as_str() == CHALLENGER_ROLE && trusted.contains(author)
-                    })
-                    .map(|(_, _, body)| report_graph(body))
-                    .collect(),
+                challengers: epic_challengers(epic, &trusted),
                 records: epic_records(epic, &trusted),
             })
             .collect()
@@ -486,6 +630,67 @@ fn epic_records(epic: &Issue, trusted: &[Login]) -> Vec<EpicRecord> {
     records
 }
 
+/// `escalation` as its mark reads back: each text trimmed, as an issue board writes it.
+fn trimmed(escalation: &Escalation) -> Escalation {
+    Escalation {
+        reason: escalation.reason.as_str().trim().into(),
+        recommended: escalation.recommended.as_str().trim().into(),
+        ..escalation.clone()
+    }
+}
+
+/// The escalation `issue` records: the first comment a trusted login posted, else none.
+fn recorded_escalation(issue: &Issue, trusted: &[Login]) -> Option<Escalation> {
+    issue
+        .escalations
+        .iter()
+        .find(|(author, _)| trusted.contains(author))
+        .map(|(_, escalation)| escalation.clone())
+}
+
+/// The challenger reports on `epic` that one of `trusted` posted, oldest first, as a real board
+/// reads them among its comments: a plan record posted after a report voids it
+/// ([`stale_challenges`]).
+fn epic_challengers(epic: &Issue, trusted: &[Login]) -> Vec<Option<GraphHash>> {
+    let mut challengers = Vec::new();
+    let mut reports = epic
+        .reports
+        .iter()
+        .filter(|(author, instance, _, _)| {
+            instance.role.as_str() == CHALLENGER_ROLE && trusted.contains(author)
+        })
+        .peekable();
+    for place in 0..=epic.comments.len() {
+        while let Some((_, _, body, _)) = reports.next_if(|report| report.3 <= place) {
+            challengers.push(report_graph(body));
+        }
+        let record = epic.comments.get(place).is_some_and(|comment| {
+            trusted.contains(&comment.author)
+                && matches!(
+                    RecordComment::read(&comment.body),
+                    Some(RecordComment::Record(_))
+                )
+        });
+        if record {
+            stale_challenges(&mut challengers);
+        }
+    }
+    challengers
+}
+
+/// The line of a ruling's text that says what a re-plan is for, as the other boards read it.
+const REPLAN_SCOPE_LABEL: &str = "Re-plan scope:";
+
+/// What a ruling's text says a re-plan is for: its first `Re-plan scope:` line's words, trimmed;
+/// none when it has no such line or the line says nothing.
+fn scope_of(text: &str) -> Option<&str> {
+    let scope = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(REPLAN_SCOPE_LABEL))?
+        .trim();
+    (!scope.is_empty()).then_some(scope)
+}
+
 fn not_found(issue: TicketId) -> PortError {
     PortError::NotFound(format!("issue {issue}"))
 }
@@ -495,6 +700,12 @@ impl State {
     fn next_id(&self) -> TicketId {
         let highest = self.issues.keys().next_back().map_or(0, |id| id.get());
         TicketId::from(highest + 1)
+    }
+
+    /// What the board's clock reads.
+    fn now(&self) -> SystemTime {
+        self.clock
+            .unwrap_or_else(|| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(CLOCK_START))
     }
 
     /// The login the board posts as.
@@ -803,10 +1014,15 @@ impl Board for FakeBoard {
         let existing = issue
             .reports
             .iter_mut()
-            .find(|(_, reporter, _)| reporter == instance);
+            .find(|(_, reporter, _, _)| reporter == instance);
         match existing {
-            Some((_, _, report)) => *report = body.to_owned(),
-            None => issue.reports.push((own, instance.clone(), body.to_owned())),
+            Some((_, _, report, _)) => *report = body.to_owned(),
+            None => {
+                let place = issue.comments.len();
+                issue
+                    .reports
+                    .push((own, instance.clone(), body.to_owned(), place));
+            }
         }
         Ok(())
     }
@@ -834,6 +1050,16 @@ impl Board for FakeBoard {
             .collect();
         doors.sort();
         Ok(doors)
+    }
+
+    fn is_door(&self, question: TicketId) -> Result<bool, PortError> {
+        self.calls.record("is_door");
+        let state = self.state();
+        let issue = state
+            .issues
+            .get(&question)
+            .ok_or_else(|| not_found(question))?;
+        Ok(issue.question && issue.door)
     }
 
     fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
@@ -884,10 +1110,17 @@ impl Board for FakeBoard {
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        record: &RulingRecord,
     ) -> Result<Option<TicketId>, PortError> {
+        let ruling = record.text.as_str();
         self.calls.record("record_ruling");
         let mut state = self.state();
+        match state.rulings_before_failure {
+            Some(0) => return Err(PortError::Unavailable("the board is down".to_owned())),
+            Some(left) => state.rulings_before_failure = Some(left - 1),
+            None => {}
+        }
+        let (own, now) = (state.own(), state.now());
         let issue = state.issue_mut(question)?;
         match &issue.ruling {
             Some(existing) if existing != ruling => {
@@ -898,9 +1131,15 @@ impl Board for FakeBoard {
             Some(_) => {}
             None => {
                 issue.ruling = Some(ruling.to_owned());
-                issue.closed = true;
+                issue.ruled_by = Some(record.by.clone());
+                issue.replan = record.replan.clone();
+                issue.ruled_author = Some(own);
+                issue.ruled_at = Some(now);
             }
         }
+        // A question whose ruling is there but which is still open, as a write that died
+        // between its comment and its close leaves it, is closed now, as the forge boards do.
+        issue.closed = true;
         let Some(task) = NewQuestion::raised_on(issue.ticket.body.as_str()) else {
             return Ok(None);
         };
@@ -911,6 +1150,128 @@ impl Board for FakeBoard {
         waiting.ticket.state = Some(TicketState::Ready);
         waiting.claim = None;
         Ok(Some(task))
+    }
+
+    /// The ruled questions in number order, each ruling kept as recorded, its time the clock's
+    /// when it was recorded or edited (or what a test set). A ruling's `by` and re-plan count only
+    /// when a trusted login posted it; any other's reads as the Engineer's. A re-plan is read back
+    /// as the other boards read it: a Bookkeeper's, its epic from the record and its scope from
+    /// the text's `Re-plan scope:` line, and none when that line is missing or empty. A ruling the
+    /// fake holds with no time stays listed whatever `since` is.
+    fn rulings(&self, since: Option<SystemTime>) -> Result<Vec<RuledQuestion>, PortError> {
+        self.calls.record("rulings");
+        let state = self.state();
+        let trusted = state.trusted();
+        let ruled = state
+            .issues
+            .values()
+            .filter(|issue| issue.question)
+            .filter(|issue| match (since, issue.ruled_at) {
+                (Some(since), Some(at)) => at > since,
+                _ => true,
+            })
+            .filter_map(|issue| {
+                let text = issue.ruling.as_ref()?;
+                let counts = issue
+                    .ruled_author
+                    .as_ref()
+                    .is_some_and(|author| trusted.contains(author));
+                let (by, replan) = match &issue.ruled_by {
+                    Some(by @ RulingBy::Bookkeeper(_)) if counts => {
+                        let replan = issue.replan.as_ref().and_then(|replan| {
+                            let scope = scope_of(text)?;
+                            Some(Replan {
+                                epic: replan.epic,
+                                scope: ScopeLine::from(scope),
+                            })
+                        });
+                        (by.clone(), replan)
+                    }
+                    _ => (RulingBy::Engineer, None),
+                };
+                Some(RuledQuestion {
+                    question: issue.ticket.id,
+                    raised_on: NewQuestion::raised_on(issue.ticket.body.as_str()),
+                    asked: NewQuestion::text_of(&issue.ticket).into(),
+                    ruling: RulingRecord {
+                        text: RulingText::from(text.as_str()),
+                        by,
+                        replan,
+                    },
+                    at: issue.ruled_at,
+                })
+            })
+            .collect();
+        Ok(ruled)
+    }
+
+    /// The escalation's comment by the board's own login, unless a trusted login already posted
+    /// the same one, then the label `escalated`, unless it is on.
+    fn escalate(&self, question: TicketId, escalation: &Escalation) -> Result<(), PortError> {
+        self.calls.record("escalate");
+        let mut state = self.state();
+        let (own, trusted) = (state.own(), state.trusted());
+        let issue = state.issue_mut(question)?;
+        if escalation.breaks_a_line() {
+            let broken_line_error = PortError::Rejected(format!(
+                "the escalation of {question} has a line break in who escalated it, why or the \
+                 recommended answer; each is one line"
+            ));
+            return Err(broken_line_error);
+        }
+        let escalation = trimmed(escalation);
+        match recorded_escalation(issue, &trusted) {
+            None => issue.escalations.push((own, escalation)),
+            Some(existing) if existing == escalation => {}
+            Some(_) => {
+                return Err(PortError::Conflict(format!(
+                    "{question} is already escalated with a different escalation"
+                )));
+            }
+        }
+        if !issue.labels.iter().any(|label| label == ESCALATED_LABEL) {
+            issue.labels.push(ESCALATED_LABEL.to_owned());
+        }
+        Ok(())
+    }
+
+    /// The issues labelled `escalated`, open and closed, in number order, each escalation read
+    /// from a trusted login alone.
+    fn escalations(&self) -> Result<Vec<Escalated>, PortError> {
+        self.calls.record("escalations");
+        let state = self.state();
+        let trusted = state.trusted();
+        let escalated = state
+            .issues
+            .values()
+            .filter(|issue| issue.labels.iter().any(|label| label == ESCALATED_LABEL))
+            .map(|issue| Escalated {
+                question: issue.ticket.id,
+                escalation: recorded_escalation(issue, &trusted)
+                    .unwrap_or_else(Escalation::not_recorded),
+                open: !issue.closed,
+            })
+            .collect();
+        Ok(escalated)
+    }
+
+    /// The open questions without the label `escalated` that record an escalation from a
+    /// trusted login, in number order.
+    fn unlabelled_escalations(&self) -> Result<Vec<(TicketId, Escalation)>, PortError> {
+        self.calls.record("unlabelled_escalations");
+        let state = self.state();
+        let trusted = state.trusted();
+        let found = state
+            .issues
+            .values()
+            .filter(|issue| {
+                issue.question
+                    && !issue.closed
+                    && !issue.labels.iter().any(|label| label == ESCALATED_LABEL)
+            })
+            .filter_map(|issue| Some((issue.ticket.id, recorded_escalation(issue, &trusted)?)))
+            .collect();
+        Ok(found)
     }
 }
 

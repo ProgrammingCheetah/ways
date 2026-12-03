@@ -598,3 +598,35 @@ fn an_event_that_counts_asks_the_running_scheduler_for_a_tick() {
         ["ruling #45", "question on #7", "claimed #7", "merged #7"]
     );
 }
+
+/// `zaf hub link` hands the key out only at the Engineer's own seat: inside Claude Code or with no
+/// terminal on stdin it is refused before the hub is asked (0.6.2 D17).
+#[test]
+fn hub_link_refused_at_a_seat_that_is_not_the_engineers() {
+    let home = tempfile::tempdir().expect("home");
+    let guard = Guard::start(false).expect("a key");
+    let control = guard.link("http://127.0.0.1:7777").expect("a link");
+    let socket = hub_link::LinkSocket::serve(
+        home.path(),
+        Some(control),
+        std::sync::Arc::new(|_| hub_link::Standing::Outside),
+    )
+    .expect("serves");
+    let seat = |claude_code, stdin_terminal| Seat {
+        claude_code,
+        stdin_terminal,
+    };
+    for refusing in [seat(true, true), seat(false, false), seat(true, false)] {
+        assert_eq!(
+            link("hub link", refusing, Some(home.path().to_owned())),
+            REFUSED,
+            "{refusing:?}"
+        );
+    }
+    assert_eq!(
+        link("hub link", seat(false, true), Some(home.path().to_owned())),
+        OK,
+        "the Engineer's own terminal gets the link"
+    );
+    socket.release();
+}

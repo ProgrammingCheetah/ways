@@ -1,5 +1,6 @@
 //! zaf's Vocabulary memory note (`zaf/memory/domain/vocabulary.md`) defines the terms of the plan
-//! graph and the four words for how its nodes relate, and names each concept 0.6.1 adds.
+//! graph and the four words for how its nodes relate, and names each concept 0.6.1 and 0.6.2 add;
+//! the MCP note (`zaf/memory/domain/the-mcp.md`) names 0.6.2's two policy rows.
 
 mod memory_vocabulary {
     use std::fs;
@@ -35,9 +36,56 @@ mod memory_vocabulary {
         ("zaf clean", "0.6.1 D15"),
     ];
 
+    /// The concepts 0.6.2 adds (its design's E6 part 2), each with the design page it comes from.
+    const BOOKKEEPER_TERMS: [(&str, &str); 4] = [
+        ("Bookkeeper", "0.6.2 D1"),
+        ("Batch", "0.6.2 D2"),
+        ("Answer set", "0.6.2 D6"),
+        ("Escalation", "0.6.2 D13"),
+    ];
+
     fn note() -> String {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("memory/domain/vocabulary.md");
-        fs::read_to_string(&path).expect("the Vocabulary note")
+        memory_note("domain/vocabulary.md")
+    }
+
+    fn memory_note(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("memory")
+            .join(name);
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("the memory note {name}: {e}"))
+    }
+
+    #[test]
+    fn memory_vocabulary_names_the_bookkeeper() {
+        let note = note();
+        for (term, source) in BOOKKEEPER_TERMS {
+            let line = defined(&note, term);
+            assert!(
+                line.contains(source),
+                "the term `{term}` does not name where it comes from (`{source}`): {line}"
+            );
+        }
+        let answer_set = defined(&note, "Answer set");
+        assert!(
+            answer_set.contains("not the keeper's answer"),
+            "the answer set is not told apart from the keeper's answer: {answer_set}"
+        );
+        let engineer = defined(&note, "Engineer");
+        assert!(
+            engineer.contains("Signs epics and rules what the Bookkeeper escalates"),
+            "the Engineer's row does not say they rule what the Bookkeeper escalates: {engineer}"
+        );
+
+        let mcp = memory_note("domain/the-mcp.md");
+        for row in [
+            "The Bookkeeper rules or escalates through `bookkeeper file`.",
+            "Only the Bookkeeper files an answer set; rule with `board ruling` in your own terminal, or in zaf's chair.",
+        ] {
+            assert!(
+                mcp.contains(row),
+                "the MCP note does not name the policy row refusing with: {row}"
+            );
+        }
     }
 
     fn defined<'a>(note: &'a str, term: &str) -> &'a str {

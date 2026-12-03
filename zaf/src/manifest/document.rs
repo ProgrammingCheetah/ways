@@ -5,19 +5,22 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use super::sections::{
-    ActionName, ActionsSection, AskSection, BoardKind, BoardSection, BranchesSection,
-    ChecksSection, ContainerSection, DesignKind, DesignSection, EnvSection, EnvVarName,
-    EnvironmentSection, ForbiddenSection, ForgeKind, ForgeSection, ForgeUrl, GateSection,
-    ISOLATED_RELEASE_FOLDER, IsolatedSection, IsolationKind, IsolationSection, MergeSection,
-    PackSection, ProfilesSection, ProjectSection, ReleaseSection, RoleSection, RunnerName,
-    RunnerSection, SpawnSection, StateSection, StyleSection, ToolName, VcsKind, VcsSection,
-    WorkspacesSection, scheduler_drop_rule, scheduler_drops,
+    ActionName, ActionsSection, AskSection, BoardKind, BoardSection, BookkeeperSection,
+    BranchesSection, ChecksSection, ContainerSection, DesignKind, DesignSection, EnvSection,
+    EnvVarName, EnvironmentSection, ForbiddenSection, ForgeKind, ForgeSection, ForgeUrl,
+    GateSection, ISOLATED_RELEASE_FOLDER, IsolatedSection, IsolationKind, IsolationSection,
+    MergeSection, PackSection, ProfilesSection, ProjectSection, ReleaseSection, RoleSection,
+    RunnerName, RunnerSection, SpawnSection, StateSection, StyleSection, ToolName, VcsKind,
+    VcsSection, WorkspacesSection, scheduler_drop_rule, scheduler_drops,
 };
 use super::{ManifestError, Requirement, layers};
 use crate::domain::{MAX_QUESTIONS, RoleName};
 
 /// The key of an `[actions.<name>]` table that names its token's variable.
 const TOKEN_ENV_KEY: &str = "token_env";
+
+/// The role the Bookkeeper runs as, `[roles.bookkeeper]`.
+const BOOKKEEPER_ROLE: &str = "bookkeeper";
 
 /// A project's `ZAF.toml`. Only `[project]` and `[board]` are required.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -72,6 +75,9 @@ pub struct Manifest {
     /// `[ask]`.
     #[serde(default)]
     pub ask: AskSection,
+    /// `[bookkeeper]`: absent means every default, the Bookkeeper off (release 0.6.2, D22).
+    #[serde(default)]
+    pub bookkeeper: BookkeeperSection,
     /// `[spawn]`.
     #[serde(default)]
     pub spawn: SpawnSection,
@@ -178,7 +184,25 @@ impl Manifest {
         self.validate_paths()?;
         self.validate_limits()?;
         self.validate_isolated()?;
+        self.validate_bookkeeper()?;
         self.validate_phases()
+    }
+
+    /// An enabled Bookkeeper with no `[roles.bookkeeper]`: the pack gives the role no default,
+    /// so nothing would say how it runs (D22).
+    fn validate_bookkeeper(&self) -> Result<(), ManifestError> {
+        if self.bookkeeper.enabled && !self.roles.contains_key(&RoleName::from(BOOKKEEPER_ROLE)) {
+            return Err(invalid(
+                "bookkeeper",
+                "enabled",
+                &format!(
+                    "is true, but there is no `[roles.{BOOKKEEPER_ROLE}]`: the pack has no default \
+                     for the role, so set its `model`, `effort`, `profile` and `turns`, or leave \
+                     `enabled` out"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// An `[isolated]` section zaf could not honour: a board or forge that is not `local` (D2),

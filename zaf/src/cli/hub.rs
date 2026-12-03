@@ -10,12 +10,13 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, SystemTime};
 
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::seat::Seat;
 use super::{Cli, HubAction, Verb};
 use crate::adapters::process;
 use crate::app::check::Target;
@@ -57,7 +58,7 @@ pub mod watch;
 pub fn run(cli: &Cli, action: Option<&HubAction>, port: Option<u16>, read_only: bool) -> u8 {
     match action {
         Some(HubAction::Report) => hook(),
-        Some(HubAction::Link) => link(&cli.verb.path()),
+        Some(HubAction::Link) => link(&cli.verb.path(), Seat::here(), zaf_home()),
         Some(HubAction::Service { action }) => service::run(action, &cli.verb.path()),
         None => show(cli, port, read_only),
     }
@@ -113,10 +114,20 @@ pub fn leave_tool_report(payload: &str, here: Option<&Path>, home: Option<&Path>
 
 // The link.
 
-/// `zaf hub link`: asks the running hub for its control link and prints it. Inside an instance, with
-/// no hub running, or with a hub that gives none, it prints no key and exits 1.
-fn link(path: &str) -> u8 {
-    let Some(home) = zaf_home() else {
+/// What `zaf hub link` says at a seat that is not the Engineer's (0.6.2 D17).
+const NOT_THE_ENGINEERS_SEAT: &str = "refused inside Claude Code or with no terminal on stdin: the \
+     control key is the Engineer's; run `zaf hub link` in a terminal of your own";
+
+/// `zaf hub link`: asks the running hub of the zaf home `home` for its control link and prints it.
+/// At a `seat` that refuses the Engineer's word (inside Claude Code, or with no terminal on stdin),
+/// inside an instance, with no hub running, or with a hub that gives none, it prints no key and
+/// exits 1; the seat is judged before anything is read (D17).
+fn link(path: &str, seat: Seat, home: Option<PathBuf>) -> u8 {
+    if seat.refuses_the_engineers_word() {
+        crate::eprintln_zaf!("zaf {path}: {NOT_THE_ENGINEERS_SEAT}");
+        return REFUSED;
+    }
+    let Some(home) = home else {
         crate::eprintln_zaf!("zaf {path}: this machine has no zaf home, so no hub runs");
         return REFUSED;
     };

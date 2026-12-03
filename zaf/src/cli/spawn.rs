@@ -77,6 +77,8 @@ use crate::app::actions::{
     RunRequest as ActionRequest, RunResult, RunStep, Terminal, hook, last_lines,
     run_hook_with_input,
 };
+use crate::app::bookkeeper::due::{BatchLaunched, DueStep};
+use crate::app::chair::ReleaseVersion;
 use crate::app::profile;
 use crate::app::schedule::gather::Gathered;
 use crate::app::schedule::labels::{self, Labelling};
@@ -94,7 +96,9 @@ use crate::app::spawn::{
 };
 use crate::composition::Composition;
 use crate::domain::schedule::{GroupBase, Placement};
-use crate::domain::{Budget, CHALLENGER_ROLE, CommitId, Instance, RoleName, TicketId};
+use crate::domain::{
+    Budget, CHALLENGER_ROLE, CommitId, Instance, RoleName, RuledQuestion, TicketId,
+};
 use crate::ports::{Board, Holder, PortError, PrNumber, RunRequest, e_is_live, live_use};
 
 /// Runs one tick; refuses without `--once` or `--version`. With `dry_run`, launches
@@ -474,12 +478,13 @@ fn tick(
             return failed(&path, &error);
         }
     };
-    let prepared = match spawn::prepare(
+    let prepared = match spawn::prepare_reading(
         board.as_ref(),
         &state_dir,
         manifest,
         &process::alive,
         &holder,
+        &|| tick_rulings(&path, composition, version),
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -509,6 +514,18 @@ fn tick(
             .iter()
             .map(|released| format!("released {} from {}", released.task, released.instance)),
     );
+    // A re-plan planning did not file, escalated (D18); a failed escalation is named and the next
+    // tick tries it again.
+    block.did.extend(
+        prepared
+            .escalated
+            .raised
+            .iter()
+            .map(spawn::escalations::ReplanEscalated::line),
+    );
+    block
+        .warnings
+        .extend(prepared.escalated.failed.iter().cloned());
     // The epic sweep (D15): each done epic's merged or dropped tasks whose recorded workspace is
     // still there are cleaned; a failure is named and the tick goes on.
     let records = composition.slice_records();
@@ -550,8 +567,15 @@ fn tick(
         traced.placement = Some(Placement::default());
         (None, none, labelling)
     } else {
-        let (tick, phase_code, observed, labelling) =
-            phase_tick(&path, composition, board.as_ref(), &prepared, version);
+        let (tick, phase_code, observed, labelling) = phase_tick(
+            &path,
+            composition,
+            board.as_ref(),
+            &prepared,
+            version,
+            // Only the scheduler's own tick runs under the broker it serves (0.6.2 D3).
+            when.asked.is_some(),
+        );
         code = code.max(phase_code);
         match &observed.seen {
             Ok(_) => traced.placement = Some(tick.placement.clone()),
@@ -577,6 +601,9 @@ fn tick(
         block
             .did
             .extend(steps.outcome.render_text().lines().map(str::to_owned));
+        block
+            .did
+            .extend(steps.bookkeeper.iter().map(BatchLaunched::line));
         // The tickets their epic or a question holds back, as the old gate worded them.
         block.skipped.extend(steps.held.iter().map(Held::line));
         held.clone_from(&steps.held);
@@ -641,7 +668,7 @@ fn tick(
         }
     }
     if !cli.json {
-        read_block(composition, board.as_ref(), &mut block);
+        read_block(composition, board.as_ref(), version, &mut block);
         print!("{}", block.tail());
     }
     if cli.json {
@@ -682,10 +709,15 @@ fn held_json(held: &[Held]) -> serde_json::Value {
         .collect()
 }
 
-/// Fills the block's reads: what runs now, the open questions and the unsigned epics. These are
-/// the reads `zaf status` makes; one that fails becomes a `could not read` line and never fails
-/// the tick.
-fn read_block(composition: &Composition, board: &dyn Board, block: &mut spawn::digest::Block) {
+/// Fills the block's reads: what runs now, the open questions, whom each waits on for `version`
+/// and the unsigned epics. These are the reads `zaf status` makes; one that fails becomes a
+/// `could not read` line and never fails the tick.
+fn read_block(
+    composition: &Composition,
+    board: &dyn Board,
+    version: &str,
+    block: &mut spawn::digest::Block,
+) {
     let now = std::time::SystemTime::now();
     let state = spawn::derive(&composition.state_dir(), &process::alive)
         .map(|(state, _)| state)
@@ -709,8 +741,16 @@ fn read_block(composition: &Composition, board: &dyn Board, block: &mut spawn::d
         Err(PortError::Rejected(_)) => Ok(Vec::new()),
         Err(error) => Err(error.to_string()),
     };
-    block.read_waiting(
+    // Who each question waits on (D21): with the Bookkeeper off nothing more is read.
+    let waits = crate::app::bookkeeper::waits::Waits::read(
+        board,
+        composition.bookkeeper_on(),
+        &ReleaseVersion::from(version),
+    )
+    .map_err(|error| error.to_string());
+    block.read_waits(
         questions.as_deref().map_err(Clone::clone),
+        waits.as_ref().map_err(Clone::clone),
         unsigned.as_deref().map_err(Clone::clone),
     );
 }
@@ -915,6 +955,7 @@ fn phase_tick(
     board: &dyn Board,
     prepared: &Prepared,
     version: &str,
+    under_broker: bool,
 ) -> (PhaseTick, u8, Observed, Labelling) {
     let forge = match composition.forge() {
         Ok(forge) => forge,
@@ -954,9 +995,41 @@ fn phase_tick(
         vcs: vcs.as_deref(),
     };
     let lists = schedule_gather::read_lists(board);
-    let gathered = match lists
-        .and_then(|(epics, questions)| schedule_gather::gather(&ports, &epics, &questions))
-    {
+    let gathered = match lists.and_then(|(epics, questions)| {
+        let gathered = schedule_gather::gather(&ports, &epics, &questions)?;
+        // With the Bookkeeper off, the gather is 0.6.1's: none of its escalations is made, and
+        // none reads the board or the rulings cache.
+        if !manifest.bookkeeper.enabled {
+            return Ok(gathered);
+        }
+        // Every gather escalates the gate questions and those the Bookkeeper did not run on
+        // (D9, D11), before the labels are set.
+        // First, an escalation comment a dying write left without its label (D13), so the
+        // question is read as escalated by the steps below and passed over.
+        let healed = spawn::escalations::heal_unlabelled_escalations(board);
+        let release = ReleaseVersion::from(version);
+        let cached = || crate::app::bookkeeper::rulings::read_cached(board, &state_dir, &release);
+        let on_sight = spawn::escalations::escalate_on_sight(
+            board,
+            &manifest.bookkeeper,
+            &questions,
+            &state_dir,
+            &process::alive,
+            &cached,
+        );
+        // A getting-nowhere question the Bookkeeper ruled once before (D10), after the above, so
+        // a question just escalated is read as escalated.
+        let again = spawn::escalations::escalate_nowhere_again(board, &questions, &cached);
+        for done in [&healed, &on_sight, &again] {
+            for line in &done.escalated {
+                crate::eprintln_zaf!("zaf {path}: {line}");
+            }
+            for failure in &done.failed {
+                crate::eprintln_zaf!("zaf {path}: {failure}");
+            }
+        }
+        Ok(gathered)
+    }) {
         Ok(gathered) => gathered,
         Err(error) => {
             crate::eprintln_zaf!("zaf {path}: the phase steps did not run: {error}");
@@ -1017,6 +1090,21 @@ fn phase_tick(
             .head
     };
     let keep = |own: Option<GroupBase>| *group.borrow_mut() = own;
+    // The Bookkeeper's step: only for a scheduler serving the broker, with the Bookkeeper on. A
+    // tick from `--once`, the hub or a phase's end gets none, and so does a project that left it
+    // off, whose tick reads nothing more (0.6.2 D3).
+    let release = ReleaseVersion::from(version);
+    let mut launch_batch = |batch: &[TicketId]| {
+        crate::app::bookkeeper::launch::launch_batch(composition, &release, batch)
+            .map_err(|error| error.to_string())
+    };
+    let bookkeeper = DueStep::when_due(
+        under_broker,
+        &manifest.bookkeeper,
+        &release,
+        &process::alive,
+        &mut launch_batch,
+    );
     let (tick, code) = phase_steps(
         board,
         &state_dir,
@@ -1033,6 +1121,7 @@ fn phase_tick(
             head: &branch_head,
             keep: &keep,
         },
+        bookkeeper,
     );
     for failure in &tick.failed {
         crate::eprintln_zaf!("zaf {path}: {failure}");
@@ -1084,6 +1173,7 @@ fn phase_steps(
     pr_of: &dyn Fn(TicketId) -> Option<PrNumber>,
     merged: &dyn Fn(PrNumber) -> bool,
     group: &GroupMemory<'_>,
+    mut bookkeeper: Option<DueStep<'_>>,
 ) -> (PhaseTick, u8) {
     let versioned = || -> Result<Command, String> {
         let mut command = zaf()?;
@@ -1115,6 +1205,13 @@ fn phase_steps(
             branch_head: &mut branch_head,
             group: &mut keep,
             log: &mut log,
+            // Reborrowed so the step's own lifetimes shrink to this call's.
+            bookkeeper: bookkeeper.as_mut().map(|step| DueStep {
+                version: step.version,
+                rule: step.rule,
+                alive: step.alive,
+                launch: &mut *step.launch,
+            }),
         },
     );
     let code = if tick.failed.is_empty() { OK } else { BACKEND };
@@ -1198,10 +1295,29 @@ fn jobs<'a>(
                 project: manifest.project.name.to_string(),
                 profile: spawn::role_profile(manifest, &planned.instance.role),
                 env: with_project_env(project_env, launch_env(&planned.instance, version)),
+                // The brief keeps only those on the launch's own epic (`replans::section`).
+                replans: prepared.replans.clone(),
             };
             (planned, context)
         })
         .collect()
+}
+
+/// The ruled questions the tick reads its re-plans from, through `rulings.cached` for `version`
+/// (D18). Rulings that cannot be read launch no re-plan this tick: that is said, and the tick goes
+/// on, its own board reads failing it as before. With the Bookkeeper off, none: only its rulings
+/// ask for a re-plan, and an off Bookkeeper costs the tick no read and no cache (0.6.1's tick).
+fn tick_rulings(path: &str, composition: &Composition, version: &str) -> Vec<RuledQuestion> {
+    if !composition.manifest().bookkeeper.enabled {
+        return Vec::new();
+    }
+    crate::app::bookkeeper::rulings::rulings(composition, &ReleaseVersion::from(version))
+        .unwrap_or_else(|error| {
+            crate::eprintln_zaf!(
+                "zaf {path}: the rulings could not be read, so no re-plan: {error}"
+            );
+            Vec::new()
+        })
 }
 
 /// The dry run: plans the tick without reserving it and prints what each launch would run.
@@ -1217,11 +1333,24 @@ fn dry(
         Err(error) => return exit::fail_composition(path, &error),
     };
     let manifest = composition.manifest();
+    // Read from the board itself, not through the rulings cache, so the dry run writes nothing;
+    // with the Bookkeeper off, not read at all, as the tick reads none.
+    let rulings = if manifest.bookkeeper.enabled {
+        board.rulings(None).unwrap_or_else(|error| {
+            crate::eprintln_zaf!(
+                "zaf {path}: the rulings could not be read, so no re-plan: {error}"
+            );
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
     let prepared = match spawn::plan_only(
         board.as_ref(),
         &composition.state_dir(),
         manifest,
         &process::alive,
+        rulings,
     ) {
         Ok(prepared) => prepared,
         Err(error) => return failed(path, &error),
@@ -1668,6 +1797,7 @@ mod tests {
             &|_| None,
             &|_| true,
             &no_group(),
+            None,
         );
         assert_eq!(code, BACKEND);
         assert_eq!(tick.outcome.started, None, "nothing is recorded as started");
@@ -1705,6 +1835,7 @@ mod tests {
             &|_| None,
             &|_| true,
             &no_group(),
+            None,
         );
         assert_eq!(code, OK);
         assert_eq!(std::fs::read_to_string(seen).expect("the version"), "0.3.0");
@@ -1735,6 +1866,7 @@ mod tests {
             &|_| None,
             &|_| true,
             &no_group(),
+            None,
         );
         assert_eq!(code, OK, "{:?}", tick.failed);
         assert_eq!(
@@ -1763,6 +1895,7 @@ mod tests {
             &|_| None,
             &|_| true,
             &no_group(),
+            None,
         );
         assert_eq!(code, OK);
         assert_eq!(
@@ -1829,6 +1962,7 @@ mod tests {
                 &pr_of,
                 &merged,
                 &no_group(),
+                None,
             )
         };
         assert_eq!(code, OK, "{:?}", tick.failed);

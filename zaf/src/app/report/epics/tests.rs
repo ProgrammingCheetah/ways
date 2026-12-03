@@ -484,7 +484,11 @@ fn a_board_failure_is_an_error_but_a_missing_task_is_not() {
         fn open_question(&self, _: &crate::ports::NewQuestion) -> Result<TicketId, PortError> {
             unreachable!()
         }
-        fn record_ruling(&self, _: TicketId, _: &str) -> Result<Option<TicketId>, PortError> {
+        fn record_ruling(
+            &self,
+            _: TicketId,
+            _: &crate::domain::RulingRecord,
+        ) -> Result<Option<TicketId>, PortError> {
             unreachable!()
         }
     }

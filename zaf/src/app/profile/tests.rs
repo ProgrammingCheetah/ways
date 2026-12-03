@@ -2738,13 +2738,13 @@ fn stale_line_of_one_profile_matches_its_line() {
 
 /// The generation and the hash of what `init` writes for [`GUARD_FIXTURE`], fixed together: the
 /// pair that was current when `GENERATION` was last raised. Raising `GENERATION` means updating both.
-const GUARDED_GENERATION: u32 = 13;
-const GUARDED_HASH: &str = "622a9c4f3003d54b7631fea22303911f379d998990961b4960f52704f7d917e0";
+const GUARDED_GENERATION: u32 = 15;
+const GUARDED_HASH: &str = "d8a911da8d7fc520e27aea3f39f8bd3284866e1d6105a0d67f1e639c5e591cfc";
 
 /// The generation and the hash of what `init` does for [`PACK_GUARD_FIXTURE`], fixed together as
 /// the first case's pair is: the commands the pack step ran, in order, and every file written.
-const GUARDED_PACK_GENERATION: u32 = 13;
-const GUARDED_PACK_HASH: &str = "2f65d62e8832797d6df340e90ac4e22f42e3774708194c2b1a25e09f2b86c6b0";
+const GUARDED_PACK_GENERATION: u32 = 15;
+const GUARDED_PACK_HASH: &str = "db89f2c936c5c5825701e1d3ae1a4402e48b2620d587a6608b64680719faa59d";
 
 /// A fixture manifest with a `[pack]` section, reaching the plugin commands, the pack's tag record
 /// and the settings written after the install.
@@ -3171,6 +3171,89 @@ fn profile_denies_the_state_folders_named_paths() {
             );
         }
     }
+}
+
+/// Every generated profile, over a state folder that is not the default `.zaf`, so each rule
+/// must follow the folder it is given.
+fn denying_profiles() -> (tempfile::TempDir, PathBuf, Vec<Value>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join("zaf-state");
+    init_here(&state, &manifest("")).expect("generates");
+    let profiles = ["lean", "build"]
+        .iter()
+        .map(|profile| settings(&state, profile))
+        .collect();
+    (dir, state, profiles)
+}
+
+/// 0.6.2 D16: a run folder's `batch` is zaf's to act on, so no instance writes it; it may still
+/// read it, as it reads the rest of its run folder.
+#[test]
+fn instance_may_not_write_a_runs_batch() {
+    let (_dir, state, profiles) = denying_profiles();
+    let batch = state.join("runs/bookkeeper-instance-3-on-12/batch");
+    for settings in &profiles {
+        for tool in ["Edit", "Write"] {
+            assert!(
+                file_denied(settings, tool, &batch),
+                "{tool} reaches {}",
+                batch.display()
+            );
+        }
+        // `echo` is allowed, so only the batch's own rule stops this line.
+        let line = format!("echo 7 > {}", batch.display());
+        assert!(!permitted(settings, &line), "`{line}` runs");
+        assert!(
+            !file_denied(settings, "Read", &batch),
+            "Read of {} is denied",
+            batch.display()
+        );
+    }
+}
+
+/// Asserts every profile denies reading and writing each of `paths`, by the file tools and in a
+/// Bash line naming it.
+fn assert_read_write_denied(profiles: &[Value], paths: &[PathBuf]) {
+    for settings in profiles {
+        for path in paths {
+            for tool in ["Read", "Edit", "Write"] {
+                assert!(
+                    file_denied(settings, tool, path),
+                    "{tool} reaches {}",
+                    path.display()
+                );
+            }
+            let line = format!("cat {}", path.display());
+            assert!(!permitted(settings, &line), "`{line}` runs");
+        }
+    }
+}
+
+/// 0.6.2 D16: the rulings cache is never a source, and no instance reads or writes it.
+#[test]
+fn instance_may_not_read_or_write_the_cache() {
+    let (_dir, state, profiles) = denying_profiles();
+    assert_read_write_denied(
+        &profiles,
+        &[
+            state.join("cache/rulings.jsonl"),
+            state.join("cache/any/deeper.txt"),
+        ],
+    );
+}
+
+/// 0.6.2 D16: zaf reads a role's standing brief from `roles/` and writes it into the run folder,
+/// so no instance reads or writes the overrides themselves.
+#[test]
+fn instance_may_not_read_or_write_the_role_briefs() {
+    let (_dir, state, profiles) = denying_profiles();
+    assert_read_write_denied(
+        &profiles,
+        &[
+            state.join("roles/bookkeeper.md"),
+            state.join("roles/programmer.md"),
+        ],
+    );
 }
 
 /// A shell whose `git config --global --get user.<key>` answers from `identity`, a key it does not

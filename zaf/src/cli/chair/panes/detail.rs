@@ -119,8 +119,20 @@ fn item_page(page: &mut Page<'_, '_>, item: &InboxItem) {
     if let Some(question) = &item.question {
         page.text(None, &question.text);
         page.blank();
+        if let Some(escalation) = &question.escalation {
+            page.text(
+                Some(Meaning::Waiting),
+                &format!("Escalated by {}: {}", escalation.by, escalation.reason),
+            );
+            page.blank();
+        }
         if let Some(proposal) = &question.proposal {
-            page.text(Some(Meaning::Dim), "Claude's answer:");
+            let who = if question.escalation.is_some() {
+                "Recommended answer:"
+            } else {
+                "Claude's answer:"
+            };
+            page.text(Some(Meaning::Dim), who);
             page.text(Some(Meaning::Waiting), &collapse_blank_lines(proposal));
             page.blank();
         }

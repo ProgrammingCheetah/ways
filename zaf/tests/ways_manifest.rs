@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
-use zaf::manifest::Manifest;
+use zaf::domain::{Profile, RoleName};
+use zaf::manifest::{BookkeeperSection, Manifest};
 
 /// The ways repository's root, one folder above the crate.
 fn ways_root() -> PathBuf {
@@ -89,6 +90,54 @@ fn ways_manifest_loads() {
         .as_array()
         .expect("[forbidden] commands");
     assert!(!forbidden.is_empty(), "[forbidden] lists nothing");
+}
+
+/// ways turns the Bookkeeper on (0.6.2 D22, I6): `[bookkeeper]` enabled over zaf's memory with
+/// every other key at its default, and `[roles.bookkeeper]` at fable in the build profile.
+#[test]
+fn ways_manifest_turns_the_bookkeeper_on() {
+    let root = ways_root();
+    let manifest = Manifest::load_layers(&root, None).expect("the ways manifest loads");
+    let bookkeeper = &manifest.bookkeeper;
+    assert!(bookkeeper.enabled, "[bookkeeper] is not enabled");
+    assert_eq!(
+        bookkeeper
+            .notes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["zaf/memory"],
+        "[bookkeeper] notes"
+    );
+    let defaults = BookkeeperSection::default();
+    assert_eq!(bookkeeper.start_at, defaults.start_at, "start_at");
+    assert_eq!(bookkeeper.quiet, defaults.quiet, "quiet_seconds");
+    assert_eq!(
+        bookkeeper.longest_wait, defaults.longest_wait,
+        "longest_wait_minutes"
+    );
+    assert_eq!(bookkeeper.timeout, defaults.timeout, "timeout_minutes");
+
+    let role = manifest
+        .roles
+        .get(&RoleName::from("bookkeeper"))
+        .expect("[roles.bookkeeper]");
+    assert_eq!(role.model.to_string(), "fable");
+    assert_eq!(role.profile, Profile::Build);
+
+    let text = fs::read_to_string(root.join(".zaf.toml")).expect("the manifest");
+    let document: toml::Table = text.parse().expect("the manifest is toml");
+    let keys: Vec<&str> = document["bookkeeper"]
+        .as_table()
+        .expect("[bookkeeper]")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["enabled", "notes"],
+        "[bookkeeper] sets only its two keys"
+    );
 }
 
 #[test]

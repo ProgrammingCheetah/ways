@@ -13,9 +13,9 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use super::{
-    ChairState, EpicView, GuardView, InboxItem, NowView, ProblemItem, QuestionView, ReleaseDue,
-    ReleaseVersion, RunningLine, SlotsView, Square, SquareState, TaskTrouble, TroubleKind,
-    WatchView,
+    BookkeeperFacts, BookkeeperView, ChairState, EpicView, EscalationView, GuardView, InboxItem,
+    NowView, ProblemItem, QuestionView, ReleaseDue, ReleaseVersion, RunningLine, SlotsView, Square,
+    SquareState, TaskTrouble, TroubleKind, WaitingQuestion, WatchView,
 };
 use crate::app::guard::Level;
 use crate::app::hub::LineState;
@@ -25,11 +25,24 @@ use crate::app::hub::state::{
     WaitState,
 };
 use crate::app::schedule::ask::is_nowhere;
-use crate::domain::{EpicStage, TicketId, TicketState, printable};
+use crate::domain::{EpicStage, TicketId, TicketState, WaitsOn, printable};
 use crate::manifest::ProjectName;
 
-/// The chair's state of `project`, its Next for you items being `next`.
+/// The chair's state of `project`, its Next for you items being `next`, with the Bookkeeper off:
+/// every question waits on the Engineer.
 pub fn build(project: &ProjectState, next: &[NextItem]) -> ChairState {
+    build_with(project, next, &BookkeeperFacts::off())
+}
+
+/// The chair's state of `project`, its Next for you items being `next`, the Bookkeeper's
+/// questions set apart by `facts` (design 0.6.2, D19): a question that waits on the Bookkeeper
+/// leaves the inbox for [`ChairState::bookkeeper`], and the escalated questions come first in
+/// the inbox, each with the recommended answer for its answer box.
+pub fn build_with(
+    project: &ProjectState,
+    next: &[NextItem],
+    facts: &BookkeeperFacts,
+) -> ChairState {
     let tasks: Vec<&LineTask> = project.epics.iter().flat_map(|epic| &epic.tasks).collect();
     let orphaned: BTreeSet<TicketId> = project
         .orphaned
@@ -51,10 +64,34 @@ pub fn build(project: &ProjectState, next: &[NextItem]) -> ChairState {
             })
         })
         .collect();
-    let mut inbox: Vec<InboxItem> = next
-        .iter()
-        .map(|item| inbox_item(item, &project.questions, &tasks))
-        .collect();
+    let mut inbox: Vec<InboxItem> = Vec::new();
+    let mut bookkeeper = BookkeeperView {
+        questions: Vec::new(),
+        due: facts.due,
+        running: facts.running,
+    };
+    for item in next {
+        let built = inbox_item(item, &project.questions, &tasks);
+        match (&built.question, built.number) {
+            // Whom a question waits on is `waits_on`'s alone, as the tick reads it: a failed
+            // phase's question is the Bookkeeper's too, which may rule it once (D10).
+            (Some(question), Some(number)) if facts.of(number) == WaitsOn::Bookkeeper => {
+                bookkeeper.questions.push(WaitingQuestion {
+                    number,
+                    headline: question.headline().to_owned(),
+                });
+            }
+            _ => inbox.push(built),
+        }
+    }
+    bookkeeper.questions.sort_by_key(|question| question.number);
+    // Escalated questions first; each group keeps the order it came in, most blocking first.
+    inbox.sort_by_key(|item| {
+        !item
+            .question
+            .as_ref()
+            .is_some_and(|question| question.escalation.is_some())
+    });
     inbox.extend(begin_offer(project));
     ChairState {
         project: ProjectName::from(printable(&project.project)),
@@ -70,6 +107,7 @@ pub fn build(project: &ProjectState, next: &[NextItem]) -> ChairState {
             .iter()
             .map(|epic| epic_view(epic, &orphaned, &pulls))
             .collect(),
+        bookkeeper,
     }
 }
 
@@ -204,7 +242,18 @@ fn inbox_item(item: &NextItem, questions: &[QuestionState], tasks: &[&LineTask])
             text: printable(&question.text),
             raised_on: question.raised_on.map(TicketId::from),
             door: question.door,
-            proposal: item.proposal.as_deref().map(printable),
+            // An escalated question proposes what the escalation recommends (D19).
+            proposal: match &question.escalation {
+                Some(escalation) => Some(printable(&escalation.recommended)),
+                None => item.proposal.as_deref().map(printable),
+            },
+            escalation: question
+                .escalation
+                .as_ref()
+                .map(|escalation| EscalationView {
+                    by: printable(&escalation.by),
+                    reason: printable(&escalation.reason),
+                }),
             holds: holding(tasks, WaitKind::Question, question.number),
         });
     InboxItem {
@@ -330,8 +379,7 @@ fn now_view(project: &ProjectState) -> NowView {
             running: watch.running,
             pid: watch.pid,
             version: watch
-                .version
-                .as_deref()
+                .building()
                 .map(|version| ReleaseVersion::from(printable(version))),
         }),
         slots: project.status.slots.map(|slots| SlotsView {

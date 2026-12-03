@@ -258,6 +258,16 @@ impl RecordComment {
     }
 }
 
+/// Voids the challenger reports read so far, as a plan record posted after them does: each keeps
+/// its place but carries no hash, so it no longer challenges the epic and the epic reads as voided
+/// (a re-plan from a ruling, D18). A challenger's report challenges only a plan it is newer than.
+///
+/// Interface: `stale_challenges(challengers)`; every board calls it on reading a plan record
+/// among an epic's comments, oldest first.
+pub fn stale_challenges(challengers: &mut [Option<GraphHash>]) {
+    challengers.iter_mut().for_each(|hash| *hash = None);
+}
+
 /// An open epic on the board, with everything its stage is derived from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Epic {
@@ -276,7 +286,8 @@ pub struct Epic {
     /// on it, or the board does not time its comments.
     pub planned_at: Option<SystemTime>,
     /// The challenger reports on it, oldest first, each as its last line's hash: `Some` for a
-    /// report ending in `graph sha256:<hex>`, `None` for one with no such line (D22).
+    /// report ending in `graph sha256:<hex>`, `None` for one with no such line (D22) and for one
+    /// older than its latest plan record (see [`stale_challenges`]).
     ///
     /// Interface: `Epic::challengers: Vec<Option<GraphHash>>`; [`Epic::challenged`] reads it.
     pub challengers: Vec<Option<GraphHash>>,
@@ -308,9 +319,10 @@ impl Epic {
     }
 
     /// Whether a challenger's report holds (D22, Q13). An epic with a plan record is challenged
-    /// while one of its challenger reports ends in the hash `PlanGraph::hash` gives its graph as
-    /// it reads now, so a body edit voids the challenge and a closed ticket does not. An epic
-    /// with no plan record is challenged once any challenger report is on it.
+    /// while one of its challenger reports is newer than its latest plan record and ends in the
+    /// hash `PlanGraph::hash` gives its graph as it reads now, so a re-plan or a body edit voids
+    /// the challenge and a closed ticket does not. An epic with no plan record is challenged once
+    /// any challenger report is on it.
     ///
     /// The graph is read from the epic alone: its hash holds no wait that another epic resolves.
     ///

@@ -1,6 +1,6 @@
 //! The comments both issue boards (GitHub's and Forgejo's) write and read back: claims,
-//! heartbeats, status reports, rulings and signatures, and what an epic's or a task's
-//! comments say when read together.
+//! heartbeats, status reports, rulings, escalations and signatures, and what an epic's or a
+//! task's comments say when read together. The board on disk writes the same texts.
 //!
 //! Claims and heartbeats are plain lines a person can read:
 //! `claimed by <instance> at <rfc3339>` and `heartbeat <instance> <rfc3339>`.
@@ -13,8 +13,9 @@ use std::time::SystemTime;
 
 use crate::domain::plan::record::GraphHash;
 use crate::domain::{
-    CHALLENGER_ROLE, EpicRecord, Instance, PLANNING_ROLE, RecordComment, Signature, TicketId,
-    report_graph,
+    CHALLENGER_ROLE, EpicRecord, Escalation, EscalationReason, Escalator, Instance, InstanceName,
+    PLANNING_ROLE, RecordComment, Replan, RulingBy, RulingRecord, RulingText, ScopeLine, Signature,
+    TicketId, report_graph, stale_challenges,
 };
 use crate::ports::{ClaimRecord, Login, PortError};
 
@@ -171,11 +172,320 @@ pub(super) fn unmarked<'a>(marker: &str, comment: &'a str) -> Option<&'a str> {
     (first_line.trim_end() == marker).then_some(rest)
 }
 
-/// The text of the ruling among a question's comments, when one was recorded.
-pub(super) fn recorded_ruling<'a>(comments: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+/// The text of the ruling among a question's comments, when one was recorded: what follows its
+/// machine lines, so a second mark never makes a ruling differ from itself.
+pub(super) fn recorded_ruling<'a>(comments: impl IntoIterator<Item = &'a str>) -> Option<String> {
     comments
         .into_iter()
-        .find_map(|comment| unmarked(RULING_MARKER, comment))
+        .find_map(read_ruling_comment)
+        .map(|read| read.text)
+}
+
+/// The opening of the machine line that names who ruled (design 0.6.2, I2).
+const RULING_BY_PREFIX: &str = "<!-- zaf:by ";
+
+/// The opening of the machine line that asks for a re-plan of an epic (design 0.6.2, I2).
+const RULING_REPLAN_PREFIX: &str = "<!-- zaf:replan #";
+
+/// The close of a machine line.
+const MACHINE_LINE_END: &str = " -->";
+
+/// The line of a ruling's text that says what a re-plan is for (D12).
+const REPLAN_SCOPE_LABEL: &str = "Re-plan scope:";
+
+/// The machine line that asks for a re-plan of `epic` (design 0.6.2, I2).
+pub(super) fn replan_line(epic: TicketId) -> String {
+    format!("{RULING_REPLAN_PREFIX}{}{MACHINE_LINE_END}", epic.get())
+}
+
+/// The comment that records `record` on a forge board: [`RULING_MARKER`], then the `by` line when
+/// a Bookkeeper ruled and the `replan` line when it asks for one, then the text (I2).
+pub(super) fn ruling_comment(record: &RulingRecord) -> String {
+    let mut lines = vec![RULING_MARKER.to_owned()];
+    if let RulingBy::Bookkeeper(name) = &record.by {
+        lines.push(format!("{RULING_BY_PREFIX}{name}{MACHINE_LINE_END}"));
+    }
+    if let Some(replan) = &record.replan {
+        lines.push(replan_line(replan.epic));
+    }
+    lines.push(record.text.as_str().to_owned());
+    lines.join("\n")
+}
+
+/// The body of a ruling's change on disk: the `replan` line when given, then the text.
+pub(super) fn ruling_body(record: &RulingRecord) -> String {
+    match &record.replan {
+        Some(replan) => format!("{}\n{}", replan_line(replan.epic), record.text.as_str()),
+        None => record.text.as_str().to_owned(),
+    }
+}
+
+/// The text of a ruling on disk, where the `replan` line opens it: the text after that line.
+pub(super) fn ruling_text_on_disk(stored: &str) -> &str {
+    let (first, rest) = stored.split_once('\n').unwrap_or((stored, ""));
+    let is_replan = first
+        .trim()
+        .strip_prefix(RULING_REPLAN_PREFIX)
+        .and_then(|inner| inner.strip_suffix(MACHINE_LINE_END))
+        .is_some_and(|epic| epic.trim().parse::<TicketId>().is_ok());
+    if is_replan {
+        rest.trim()
+    } else {
+        stored.trim()
+    }
+}
+
+/// A ruling comment as written, before any login is trusted with its marks.
+struct RulingComment {
+    by: Option<InstanceName>,
+    replan: Option<TicketId>,
+    text: String,
+}
+
+/// Reads a comment that opens with [`RULING_MARKER`]: the `by` and `replan` machine lines that
+/// follow it, then the text. A line of either kind that does not read is not a mark, and the
+/// reading stops there.
+fn read_ruling_comment(comment: &str) -> Option<RulingComment> {
+    let mut rest = unmarked(RULING_MARKER, comment)?;
+    let (mut by, mut replan) = (None, None);
+    loop {
+        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+        let line = line.trim();
+        if let Some(name) = line
+            .strip_prefix(RULING_BY_PREFIX)
+            .and_then(|inner| inner.strip_suffix(MACHINE_LINE_END))
+            && by.is_none()
+        {
+            by = Some(InstanceName::from(name.trim()));
+        } else if let Some(epic) = line
+            .strip_prefix(RULING_REPLAN_PREFIX)
+            .and_then(|inner| inner.strip_suffix(MACHINE_LINE_END))
+            .and_then(|epic| epic.trim().parse::<TicketId>().ok())
+            && replan.is_none()
+        {
+            replan = Some(epic);
+        } else {
+            break;
+        }
+        rest = after;
+    }
+    Some(RulingComment {
+        by,
+        replan,
+        text: rest.trim().to_owned(),
+    })
+}
+
+/// The ruling the first of `comments` (each with the login that posted it) that opens with
+/// [`RULING_MARKER`] records. The `by` and `replan` marks count only from a
+/// trusted login; any other login's ruling reads as a plain ruling by the Engineer, and one with
+/// no mark is the Engineer's (D12, D14). A re-plan needs a Bookkeeper's ruling and its
+/// `Re-plan scope:` line. `trusted` is asked at most once, and only when the comment has a mark
+/// and an author.
+pub(super) fn recorded_ruling_record<'a>(
+    comments: impl IntoIterator<Item = (&'a str, Option<&'a Login>)>,
+    trusted: impl FnOnce() -> Result<Vec<Login>, PortError>,
+) -> Result<Option<RulingRecord>, PortError> {
+    let Some((comment, author)) = comments
+        .into_iter()
+        .find_map(|(body, author)| read_ruling_comment(body).map(|read| (read, author)))
+    else {
+        return Ok(None);
+    };
+    let marked = comment.by.is_some() || comment.replan.is_some();
+    let counts = marked && {
+        let mut trust = Trust {
+            ask: Some(trusted),
+            logins: Vec::new(),
+        };
+        trust.holds(author)?
+    };
+    let RulingComment { by, replan, text } = comment;
+    let (by, replan) = match (counts, by) {
+        (true, Some(name)) => (RulingBy::Bookkeeper(name), replan),
+        _ => (RulingBy::Engineer, None),
+    };
+    let replan = replan.and_then(|epic| {
+        let scope = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(REPLAN_SCOPE_LABEL))?
+            .trim();
+        (!scope.is_empty()).then(|| Replan {
+            epic,
+            scope: ScopeLine::from(scope),
+        })
+    });
+    Ok(Some(RulingRecord {
+        text: RulingText::from(text),
+        by,
+        replan,
+    }))
+}
+
+/// The role whose instance's name in a ruling's header makes it the Bookkeeper's.
+const BOOKKEEPER_ROLE: &str = "bookkeeper";
+
+/// The ruling a ruling change on disk records: `stored` is its body ([`ruling_body`]), `by` the
+/// instance its header names, `author` the login that wrote it. It is read as the comment a
+/// forge board would hold, so one rule, [`recorded_ruling_record`], decides whether the marks
+/// count: from a trusted login alone. A header that names an instance of another role (any
+/// write through the broker names its instance) is no ruler: the ruling is the Engineer's.
+pub(super) fn recorded_ruling_on_disk(
+    stored: &str,
+    by: Option<&InstanceName>,
+    author: &Login,
+    trusted: impl FnOnce() -> Result<Vec<Login>, PortError>,
+) -> Result<RulingRecord, PortError> {
+    let by = by.filter(|name| {
+        name.as_str()
+            .parse::<Instance>()
+            .is_ok_and(|instance| instance.role.as_str() == BOOKKEEPER_ROLE)
+    });
+    let mut comment = RULING_MARKER.to_owned();
+    if let Some(name) = by {
+        comment.push_str(&format!("\n{RULING_BY_PREFIX}{name}{MACHINE_LINE_END}"));
+    }
+    comment.push('\n');
+    comment.push_str(stored);
+    recorded_ruling_record([(comment.as_str(), Some(author))], trusted)?.ok_or_else(|| {
+        PortError::Backend("a ruling change on disk does not read as a ruling".to_owned())
+    })
+}
+
+/// The first line of an escalation's comment (design 0.6.2, D13 and I3).
+pub(super) const ESCALATION_MARKER: &str = "<!-- zaf:escalation -->";
+
+/// The `By:` of an escalation zaf made itself.
+const BY_ZAF: &str = "zaf";
+
+/// The `Rests on:` of an escalation that rests on no question.
+const RESTS_ON_NOTHING: &str = "none";
+
+/// The comment that records `escalation`: [`ESCALATION_MARKER`], then its `By:`, `Why:`,
+/// `Recommended:` and `Rests on:` lines (I3). An escalation one of whose texts breaks a line is
+/// refused, as [`PortError::Rejected`]: its mark gives each one line, and could not read it back.
+pub(super) fn escalation_comment(
+    question: TicketId,
+    escalation: &Escalation,
+) -> Result<String, PortError> {
+    if escalation.breaks_a_line() {
+        let broken_line_error = PortError::Rejected(format!(
+            "the escalation of {question} has a line break in who escalated it, why or the \
+             recommended answer; each is one line"
+        ));
+        return Err(broken_line_error);
+    }
+    let by = match &escalation.by {
+        Escalator::Bookkeeper(name) => name.as_str(),
+        Escalator::Zaf => BY_ZAF,
+    };
+    let rests_on = if escalation.rests_on.is_empty() {
+        RESTS_ON_NOTHING.to_owned()
+    } else {
+        let questions: Vec<String> = escalation
+            .rests_on
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        questions.join(", ")
+    };
+    let lines = format!(
+        "By: {by}\nWhy: {}\nRecommended: {}\nRests on: {rests_on}",
+        escalation.reason.as_str().trim(),
+        escalation.recommended.as_str().trim(),
+    );
+    Ok(marked(ESCALATION_MARKER, &lines))
+}
+
+/// The escalation a comment records, when it opens with [`ESCALATION_MARKER`] and its `By:`,
+/// `Why:` and `Recommended:` lines read; `Rests on:` may be missing, for none. A comment that
+/// opens with the marker but does not read is none: its question's label still holds it
+/// escalated (D13).
+pub(super) fn read_escalation(comment: &str) -> Option<Escalation> {
+    let rest = unmarked(ESCALATION_MARKER, comment)?;
+    let (mut by, mut why, mut recommended, mut rests_on) = (None, None, None, None);
+    for line in rest.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (key, value) = line.split_once(':')?;
+        let value = value.trim();
+        let slot = match key {
+            "By" => &mut by,
+            "Why" => &mut why,
+            "Recommended" => &mut recommended,
+            "Rests on" => &mut rests_on,
+            _ => return None,
+        };
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+    let by = match by? {
+        "" => return None,
+        BY_ZAF => Escalator::Zaf,
+        name => Escalator::Bookkeeper(InstanceName::from(name)),
+    };
+    let rests_on = match rests_on.unwrap_or(RESTS_ON_NOTHING) {
+        "" | RESTS_ON_NOTHING => Vec::new(),
+        listed => listed
+            .split(',')
+            .map(|question| question.trim().parse::<TicketId>().ok())
+            .collect::<Option<Vec<TicketId>>>()?,
+    };
+    Some(Escalation {
+        by,
+        reason: EscalationReason::from(why?),
+        recommended: RulingText::from(recommended?),
+        rests_on,
+    })
+}
+
+/// The escalation a question's comments record, each with the login that posted it, when it
+/// is labelled `escalated`: the first that reads from a trusted login. With none, the question
+/// is still escalated, by [`Escalation::not_recorded`]: zaf fails closed (D13). `trusted` is
+/// asked at most once, and only when a comment with an author opens with the marker.
+pub(super) fn escalation_of<'a>(
+    comments: impl IntoIterator<Item = (&'a str, Option<&'a Login>)>,
+    trusted: impl FnOnce() -> Result<Vec<Login>, PortError>,
+) -> Result<Escalation, PortError> {
+    Ok(recorded_escalation(comments, trusted)?.unwrap_or_else(Escalation::not_recorded))
+}
+
+/// The first escalation among a question's comments that reads from a trusted login (see
+/// [`escalation_of`]); none when no such comment is there.
+pub(super) fn recorded_escalation<'a>(
+    comments: impl IntoIterator<Item = (&'a str, Option<&'a Login>)>,
+    trusted: impl FnOnce() -> Result<Vec<Login>, PortError>,
+) -> Result<Option<Escalation>, PortError> {
+    let mut trust = Trust {
+        ask: Some(trusted),
+        logins: Vec::new(),
+    };
+    for (body, author) in comments {
+        if let Some(escalation) = read_escalation(body)
+            && trust.holds(author)?
+        {
+            return Ok(Some(escalation));
+        }
+    }
+    Ok(None)
+}
+
+/// What escalating a question with `escalation` must write, given the escalation already
+/// recorded on it (see [`recorded_escalation`]): the comment, when none is recorded; nothing,
+/// when the same one is; and a different one is a [`PortError::Conflict`], as a different ruling
+/// is. The label is put on either way, so a comment left without its label is mended.
+pub(super) fn escalation_to_write(
+    question: TicketId,
+    escalation: &Escalation,
+    recorded: Option<Escalation>,
+) -> Result<Option<String>, PortError> {
+    let comment = escalation_comment(question, escalation)?;
+    match recorded {
+        None => Ok(Some(comment)),
+        Some(existing) if Some(existing.clone()) == read_escalation(&comment) => Ok(None),
+        Some(_) => Err(PortError::Conflict(format!(
+            "{question} is already escalated with a different escalation"
+        ))),
+    }
 }
 
 /// The live claim on `task`, read from its comments oldest first, while it is `claimed`: the
@@ -238,8 +548,8 @@ pub(super) struct EpicNotes {
     /// When the latest planning instance's exit marker was posted.
     pub planned_at: Option<SystemTime>,
     /// Each challenger instance's status report on it that a trusted login posted, oldest
-    /// first, as its last line's hash:
-    /// none for a report with no `graph sha256:<hex>` last line.
+    /// first, as its last line's hash: none for a report with no `graph sha256:<hex>` last
+    /// line, and for one posted before the latest plan record (see [`stale_challenges`]).
     pub challengers: Vec<Option<GraphHash>>,
     /// The plan records a trusted login posted, in posting order, each with its filing mark.
     pub records: Vec<EpicRecord>,
@@ -300,6 +610,9 @@ impl EpicNotes {
             if let Some(comment) = RecordComment::read(body)
                 && trust.holds(author)?
             {
+                if matches!(comment, RecordComment::Record(_)) {
+                    stale_challenges(&mut notes.challengers);
+                }
                 comment.file_into(&mut notes.records, posted);
             }
             let planned =

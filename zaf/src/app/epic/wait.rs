@@ -5,7 +5,9 @@
 //! interval and returns on the first read where:
 //!
 //! - a question waits on the Engineer, raised on the epic or on one of its tasks (an inbox item
-//!   that carries a question and names one of those tickets);
+//!   that carries a question and names one of those tickets); while the Bookkeeper is on and a
+//!   scheduler runs for the epic's version, only an escalated one does, and a question the
+//!   Bookkeeper has yet to rule does not end the wait (design 0.6.2, D21);
 //! - a problem shows: one naming the epic or one of its tasks, or a project-wide one that
 //!   appeared after the call began (ruling on #1087: a standing project problem would make every
 //!   call return at once);
@@ -20,16 +22,29 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use crate::app::bookkeeper::waits::Waits;
 use crate::app::chair::{ChairState, build};
 use crate::app::hub::next::next_for_project;
 use crate::app::hub::state::gather_project;
-use crate::domain::{EpicStage, TicketId};
+use crate::domain::{EpicStage, TicketId, WaitsOn};
 
 /// What reads the project's state each time the wait looks.
 pub trait Gather {
-    /// The project as the chair reads it; the reason in plain words when the board could not be
-    /// read.
-    fn read(&self) -> Result<ChairState, String>;
+    /// The project as the chair reads it, with the questions escalated to the Engineer at that
+    /// read; the reason in plain words when the board could not be read.
+    fn read(&self) -> Result<Seen, String>;
+}
+
+/// One read of the project.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    /// The project as the chair reads it.
+    pub state: ChairState,
+    /// The open questions escalated to the Engineer (design 0.6.2, D13). A board that cannot
+    /// list its escalations has every open question here
+    /// ([`ProjectState::escalated`](crate::app::hub::state::ProjectState::escalated)), so each
+    /// waits on the Engineer.
+    pub escalated: Vec<TicketId>,
 }
 
 /// What tells the time and lets it pass.
@@ -48,12 +63,21 @@ pub struct ProjectGather {
 }
 
 impl Gather for ProjectGather {
-    fn read(&self) -> Result<ChairState, String> {
+    fn read(&self) -> Result<Seen, String> {
         let project = gather_project(&self.root, SystemTime::now());
         if let Some(reason) = &project.reason {
             return Err(reason.clone());
         }
-        Ok(build(&project, &next_for_project(&project)))
+        let escalated = project
+            .questions
+            .iter()
+            .filter(|question| project.escalated(question))
+            .map(|question| TicketId::from(question.number))
+            .collect();
+        Ok(Seen {
+            state: build(&project, &next_for_project(&project)),
+            escalated,
+        })
     }
 }
 
@@ -178,11 +202,59 @@ fn problem_shows(state: &ChairState, epic: TicketId, baseline: &BTreeSet<String>
     })
 }
 
-/// Why `state` ends the wait, when it does.
-fn reason(state: &ChairState, epic: TicketId, baseline: &BTreeSet<String>) -> Option<Reason> {
-    if !open_questions(state, epic).is_empty() {
+/// Whom each question on the epic waits on, at one read (design 0.6.2, D21). The questions on
+/// the epic and its tasks are its version's when its body names one (D2), and they are the
+/// Bookkeeper's only while a scheduler runs for that version, as the tick reads them (the
+/// state's scheduler version is [`WatchState::building`](crate::app::hub::state::WatchState::building)).
+/// So while the Bookkeeper is on only an escalated one waits on the Engineer; on an epic that
+/// names no version, or one no running scheduler builds, every question does.
+fn waits(seen: &Seen, epic: TicketId, bookkeeper_on: bool) -> Waits {
+    if !bookkeeper_on {
+        return Waits::off();
+    }
+    let building = seen
+        .state
+        .now
+        .watch
+        .as_ref()
+        .and_then(|watch| watch.version.as_ref());
+    let names_version = seen
+        .state
+        .epic(epic)
+        .and_then(|view| view.release.as_ref())
+        .is_some_and(|release| Some(release) == building);
+    let version_questions = if names_version {
+        open_questions(&seen.state, epic)
+            .iter()
+            .map(|open| open.question)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Waits::new(true, version_questions, seen.escalated.clone())
+}
+
+/// The questions open on the epic and its tasks that wait on the Engineer, in the inbox's order:
+/// every one with the Bookkeeper off.
+fn engineers_questions(seen: &Seen, epic: TicketId, bookkeeper_on: bool) -> Vec<OpenQuestion> {
+    let waits = waits(seen, epic, bookkeeper_on);
+    open_questions(&seen.state, epic)
+        .into_iter()
+        .filter(|open| waits.of(open.question) == WaitsOn::Engineer)
+        .collect()
+}
+
+/// Why `seen` ends the wait, when it does.
+fn reason(
+    seen: &Seen,
+    epic: TicketId,
+    baseline: &BTreeSet<String>,
+    bookkeeper_on: bool,
+) -> Option<Reason> {
+    if !engineers_questions(seen, epic, bookkeeper_on).is_empty() {
         return Some(Reason::Question);
     }
+    let state = &seen.state;
     if problem_shows(state, epic, baseline) {
         return Some(Reason::Problem);
     }
@@ -197,27 +269,33 @@ fn reason(state: &ChairState, epic: TicketId, baseline: &BTreeSet<String>) -> Op
 ///
 /// The first read decides the epic exists (an unknown one is [`WaitError::NotAnEpic`]) and that
 /// the board can be read (else [`WaitError::Board`]); a later failed read is tried again at the
-/// next interval.
+/// next interval. While `bookkeeper_on`, a question returns only when it waits on the Engineer
+/// (design 0.6.2, D21), and the questions returned are those; with it off, every open question
+/// does, as before.
 pub fn wait(
     gather: &dyn Gather,
     clock: &dyn Clock,
     epic: TicketId,
     limit: Duration,
     every: Duration,
+    bookkeeper_on: bool,
 ) -> Result<Waited, WaitError> {
     let began = clock.now();
     let first = gather.read().map_err(WaitError::Board)?;
-    if first.epic(epic).is_none() {
+    if first.state.epic(epic).is_none() {
         return Err(WaitError::NotAnEpic(epic));
     }
-    let baseline: BTreeSet<String> = standing(&first).into_iter().map(str::to_owned).collect();
-    let mut state = first;
+    let baseline: BTreeSet<String> = standing(&first.state)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut seen = first;
     loop {
-        if let Some(reason) = reason(&state, epic, &baseline) {
-            let questions = open_questions(&state, epic);
+        if let Some(reason) = reason(&seen, epic, &baseline, bookkeeper_on) {
+            let questions = engineers_questions(&seen, epic, bookkeeper_on);
             return Ok(Waited::Returned {
                 reason,
-                state: Box::new(state),
+                state: Box::new(seen.state),
                 questions,
             });
         }
@@ -229,7 +307,7 @@ pub fn wait(
         loop {
             clock.sleep(every.min(left));
             if let Ok(read) = gather.read() {
-                state = read;
+                seen = read;
                 break;
             }
             if clock.now().saturating_sub(began) >= limit {

@@ -1273,7 +1273,7 @@ impl Board for AnsweringBoard {
     fn record_ruling(
         &self,
         _: crate::domain::TicketId,
-        _: &str,
+        _: &crate::domain::RulingRecord,
     ) -> Result<Option<crate::domain::TicketId>, crate::ports::PortError> {
         unreachable!("doctor rules nothing")
     }

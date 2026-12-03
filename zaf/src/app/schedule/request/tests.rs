@@ -71,6 +71,34 @@ fn with_a_scheduler_up_the_request_is_appended() {
 }
 
 #[test]
+fn bookkeeper_end_asks_for_a_tick() {
+    let instance = InstanceName::from("bookkeeper instance 2 on #61");
+    // With no scheduler up, nothing is written and nothing starts.
+    let idle = tempfile::tempdir().expect("a temporary directory");
+    let asked = bookkeeper_ended(idle.path(), &instance, at(1), &|_| true).expect("no failure");
+    assert_eq!(asked, None);
+    assert!(!idle.path().join(REQUEST_FILE).exists());
+
+    // With one up, the end, exited or timed out alike, is one request the scheduler serves.
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let (_lock, _) = SchedulerLock::take(dir.path(), &me(), "0.3.1", "0.4.0", at(1)).expect("lock");
+    let (mut requests, _) = Requests::start(dir.path()).expect("the scheduler's file");
+
+    let asked = bookkeeper_ended(dir.path(), &instance, at(2), &|_| true).expect("asked");
+
+    assert_eq!(asked.map(|holding| holding.pid), Some(4242));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(REQUEST_FILE)).expect("the file"),
+        "1970-01-01T00:00:02Z bookkeeper-end bookkeeper instance 2 on #61\n"
+    );
+    let looked = requests.look().expect("a look");
+    assert_eq!(
+        whos(&looked.requests),
+        ["bookkeeper-end bookkeeper instance 2 on #61"]
+    );
+}
+
+#[test]
 fn a_look_reads_each_complete_line_once() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let (mut requests, pending) = Requests::start(dir.path()).expect("started");

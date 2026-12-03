@@ -115,7 +115,11 @@ impl Board for Down {
     fn open_question(&self, _: &NewQuestion) -> Result<TicketId, PortError> {
         Err(down())
     }
-    fn record_ruling(&self, _: TicketId, _: &str) -> Result<Option<TicketId>, PortError> {
+    fn record_ruling(
+        &self,
+        _: TicketId,
+        _: &crate::domain::RulingRecord,
+    ) -> Result<Option<TicketId>, PortError> {
         Err(down())
     }
 }

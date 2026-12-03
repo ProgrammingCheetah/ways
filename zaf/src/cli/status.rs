@@ -7,13 +7,14 @@
 use super::Cli;
 use super::exit::{self, BACKEND, OK};
 use super::screen::Screen;
-use crate::adapters::process;
+use crate::adapters::{clock, process};
+use crate::app::chair::ReleaseVersion;
 use crate::app::release::{self, DueRelease};
 use crate::app::schedule::gather::{gather_for, read_lists};
-use crate::app::status::{self, Status, StatusError};
+use crate::app::status::{self, BookkeeperLine, Status, StatusError};
 use crate::app::{profile, workspaces};
 use crate::composition::Composition;
-use crate::domain::Epic;
+use crate::domain::{BatchRule, Epic, Ticket};
 use crate::ports::Board;
 
 /// Prints the screen.
@@ -62,6 +63,7 @@ fn screen(composition: &Composition, board: &dyn Board) -> Result<Status, Status
         composition.root(),
     );
     let screen = screen.with_releases(&due_releases(composition, &epics));
+    let screen = with_bookkeeper_line(composition, board, screen, &questions);
     Ok(
         match gather_for(composition, board, None, &epics, &questions) {
             Ok(Some(gathered)) => screen.with_placement(&gathered, std::time::SystemTime::now()),
@@ -72,6 +74,38 @@ fn screen(composition: &Composition, board: &dyn Board) -> Result<Status, Status
             }
         },
     )
+}
+
+/// The screen with its `bookkeeper` line: the version is the one the project's scheduler runs
+/// for, else `ZAF_VERSION`. A read that fails is the line's `could not read`, never the screen's.
+fn with_bookkeeper_line(
+    composition: &Composition,
+    board: &dyn Board,
+    screen: Status,
+    questions: &[Ticket],
+) -> Status {
+    let section = &composition.manifest().bookkeeper;
+    let rule = BatchRule {
+        start_at: section.start_at,
+        quiet: section.quiet,
+        longest_wait: section.longest_wait,
+    };
+    let version = screen
+        .scheduler_version()
+        .map(str::to_owned)
+        .or_else(|| std::env::var("ZAF_VERSION").ok().filter(|v| !v.is_empty()))
+        .map(|version| ReleaseVersion::from(version.as_str()));
+    let now = std::time::SystemTime::now();
+    let line = BookkeeperLine::read(
+        board,
+        &rule,
+        composition.bookkeeper_on(),
+        version.as_ref(),
+        questions,
+        !screen.bookkeepers.is_empty(),
+        (now, clock::utc_offset(now)),
+    );
+    screen.with_bookkeeper(line)
 }
 
 /// The status as `terminal` draws it: each piece in its meaning's colour where colour is allowed,

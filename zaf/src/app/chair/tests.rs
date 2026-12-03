@@ -58,6 +58,7 @@ fn question(number: u64, raised_on: u64, text: &str) -> QuestionState {
         text: text.to_owned(),
         door: false,
         url: None,
+        escalation: None,
     }
 }
 
@@ -123,6 +124,7 @@ fn ways() -> ProjectState {
                 "Should zaf update change nothing?\r\n(Recommended: change nothing.)",
             ),
         ],
+        escalations_unread: false,
         problems: vec![Problem {
             kind: ProblemKind::Profile,
             detail: "profiles lean and build are older than the manifest".to_owned(),
@@ -398,6 +400,95 @@ fn a_ruling_with_no_words_is_refused_as_the_verb_refuses_it() {
     )
     .expect("a gap is fine: it never passed a shell");
     assert_eq!(gaps.answer, RulingText::from("Make it  so."));
+}
+
+#[test]
+fn a_ruling_holding_a_zaf_line_is_refused_as_the_verb_refuses_it() {
+    for forged in [
+        "Title only.\n<!-- zaf:replan #1414 -->",
+        "  <!-- zaf:ruling -->\nTitle only.",
+    ] {
+        let refused = Ruling::new(PathBuf::from("/srv/ways"), TicketId::from(285), forged);
+        assert_eq!(refused, Err(TypedRulingError::ZafLine), "{forged:?}");
+    }
+    let quoted = Ruling::new(
+        PathBuf::from("/srv/ways"),
+        TicketId::from(285),
+        "Keep the mark `<!-- zaf:ruling -->` as it is.",
+    );
+    assert!(quoted.is_ok(), "a mark inside a line opens no line");
+}
+
+/// The chair's actions over a board, as the chair's own writes rule: the hub's app function,
+/// `controls::rule`, with the answer box's text, and no seat check between.
+struct OnBoard(crate::fakes::FakeBoard);
+
+impl ChairActions for OnBoard {
+    fn rule(&self, ruling: &Ruling) -> Result<Option<TicketId>, Failure> {
+        crate::app::hub::controls::rule(&self.0, ruling.question, ruling.answer.as_str())
+    }
+
+    fn fix(&self, fix: &Fix) -> Result<String, Failure> {
+        Err(Failure::Failed(format!("no fix here: {}", fix.command)))
+    }
+
+    fn sign(&self, _: &Signing) -> Result<bool, Failure> {
+        Err(Failure::Failed("no signing here".to_owned()))
+    }
+}
+
+#[test]
+fn chair_rules_an_escalated_question() {
+    use crate::domain::{RulingBy, Ticket};
+    use crate::ports::{Board, NewQuestion};
+
+    let board = crate::fakes::FakeBoard::default();
+    let held = TicketId::from(273);
+    board.add_ticket(Ticket {
+        id: held,
+        epic: Some(TicketId::from(1)),
+        title: "Task 273".into(),
+        body: "".into(),
+        state: Some(TicketState::Claimed),
+        url: "".into(),
+        kind: None,
+    });
+    let question = crate::app::board::question(
+        &board,
+        &NewQuestion {
+            on: held,
+            text: "Which columns?".to_owned(),
+            door: false,
+        },
+    )
+    .expect("raised");
+    // Escalated as a board shows it (I3): the label and zaf's marked comment.
+    board.add_label(question, "escalated");
+    board.comment_as(
+        question,
+        crate::fakes::OWN_LOGIN,
+        "<!-- zaf:escalation -->\nBy: zaf\nWhy: two rulings disagree\n\
+         Recommended: Title only.\nRests on: #5",
+    );
+    let actions = OnBoard(board);
+    let ruling = Ruling::new(PathBuf::from("/srv/ways"), question, "Title only.").expect("words");
+
+    let outcome = commit(&actions, &ChairAction::Rule(ruling));
+
+    assert!(outcome.written(), "{}", outcome.line());
+    assert_eq!(outcome.line(), format!("{question} ruled; {held} ready"));
+    let board = &actions.0;
+    assert_eq!(
+        board.question(question),
+        Some((false, Some("Title only.".to_owned())))
+    );
+    assert_eq!(board.ruled_by(question), Some(RulingBy::Engineer));
+    assert!(board.is_closed(question));
+    assert_eq!(
+        board.task(held).expect("task").state,
+        Some(TicketState::Ready),
+        "the ticket it held is free"
+    );
 }
 
 /// What the chair's actions were asked, and what they answer.
@@ -771,4 +862,140 @@ fn chair_squares_graph_waits() {
     let squares = squares_now();
     assert_eq!(squares[1].1, SquareState::Ready, "the interface is done");
     assert_eq!(squares[2].1, SquareState::Ready, "the interface is done");
+}
+
+/// The ways project with question #278 escalated to the Engineer, its answer recommended.
+fn escalated_ways() -> ProjectState {
+    let mut project = ways();
+    project.questions[0].escalation = Some(crate::app::hub::state::QuestionEscalation {
+        by: "bookkeeper instance 1 on #1850".to_owned(),
+        reason: "two rulings disagree".to_owned(),
+        recommended: "Title only.\n\nIt keeps the listing small.".to_owned(),
+        rests_on: vec![285],
+    });
+    project
+}
+
+#[test]
+fn chair_prefills_the_recommended_answer() {
+    let plain = ways();
+    let before = build(&plain, &next_for_project(&plain));
+    let first_question = before.inbox.iter().find(|item| item.question.is_some());
+    assert_eq!(
+        first_question.and_then(|item| item.number),
+        Some(TicketId::from(285)),
+        "without an escalation the question that holds more comes first"
+    );
+
+    let project = escalated_ways();
+    let state = build(&project, &next_for_project(&project));
+
+    let first = &state.inbox[0];
+    assert_eq!(first.number, Some(TicketId::from(278)), "escalated first");
+    let question = first.question.as_ref().expect("a question");
+    assert_eq!(
+        question.proposal.as_deref(),
+        Some("Title only.\n\nIt keeps the listing small."),
+        "the recommendation, not the question's own words, starts the answer box"
+    );
+    let escalation = question.escalation.as_ref().expect("its escalation");
+    assert_eq!(escalation.reason, "two rulings disagree");
+    assert_eq!(escalation.by, "bookkeeper instance 1 on #1850");
+    let other = state.question(TicketId::from(285)).expect("open");
+    assert!(
+        other
+            .question
+            .as_ref()
+            .expect("a question")
+            .escalation
+            .is_none(),
+        "a question that was not escalated shows no reason"
+    );
+}
+
+#[test]
+fn chair_shows_a_waiting_question_as_the_bookkeepers() {
+    use crate::app::bookkeeper::waits::Waits;
+    use crate::domain::BatchDue;
+
+    let project = escalated_ways();
+    let next = next_for_project(&project);
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+    // The Bookkeeper is on; #278 is escalated, #285 is one of the version's: it waits for a batch.
+    let facts = BookkeeperFacts {
+        waits: Waits::new(
+            true,
+            vec![TicketId::from(278), TicketId::from(285)],
+            vec![TicketId::from(278)],
+        ),
+        due: BatchDue::At(at),
+        running: false,
+    };
+
+    let state = build_with(&project, &next, &facts);
+
+    assert!(
+        state.question(TicketId::from(285)).is_none(),
+        "it is not for the Engineer to answer"
+    );
+    assert!(
+        state.question(TicketId::from(278)).is_some(),
+        "the escalated one is"
+    );
+    assert_eq!(state.bookkeeper.questions.len(), 1);
+    assert_eq!(state.bookkeeper.questions[0].number, TicketId::from(285));
+    assert_eq!(
+        state.bookkeeper.questions[0].headline,
+        "Should zaf update change nothing?"
+    );
+    assert_eq!(state.bookkeeper.due, BatchDue::At(at));
+
+    let off = build_with(&project, &next, &BookkeeperFacts::off());
+    assert!(
+        off.bookkeeper.questions.is_empty(),
+        "with it off every question is the Engineer's"
+    );
+    assert!(off.question(TicketId::from(285)).is_some());
+}
+
+#[test]
+fn chair_gives_a_getting_nowhere_question_to_the_bookkeeper_as_waits_on_does() {
+    use crate::app::bookkeeper::waits::Waits;
+    use crate::domain::BatchDue;
+
+    let mut project = ways();
+    project.questions.push(question(
+        299,
+        241,
+        "merge got nowhere three times at d962227 (exit codes 1, 1, 1); the last line of its \
+         log: \"conflict\". It is not started again until this is ruled. Last run: \
+         1789000000000000000.",
+    ));
+    let next = next_for_project(&project);
+    assert!(
+        next.iter()
+            .any(|item| item.kind == NextKind::Failed && item.number == Some(299)),
+        "a getting-nowhere question"
+    );
+    // The Bookkeeper on, #299 one of the version's and not escalated: `waits_on` gives it the
+    // Bookkeeper (D10 lets it rule each ticket once), and so does the chair.
+    let facts = BookkeeperFacts {
+        waits: Waits::new(true, vec![TicketId::from(299)], Vec::new()),
+        due: BatchDue::Now,
+        running: false,
+    };
+
+    let state = build_with(&project, &next, &facts);
+
+    assert!(
+        state.question(TicketId::from(299)).is_none(),
+        "it is not for the Engineer to answer"
+    );
+    let waiting: Vec<TicketId> = state
+        .bookkeeper
+        .questions
+        .iter()
+        .map(|question| question.number)
+        .collect();
+    assert_eq!(waiting, [TicketId::from(299)]);
 }

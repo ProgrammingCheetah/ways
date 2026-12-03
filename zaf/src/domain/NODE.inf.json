@@ -41,6 +41,16 @@
       "node": false
     },
     {
+      "name": "bookkeeper.rs",
+      "role": "the Bookkeeper's backend-blind rules: the re-plan state a ruling asks for (ReplanState, replan_state)",
+      "node": false
+    },
+    {
+      "name": "bookkeeper/",
+      "role": "tests.rs",
+      "node": false
+    },
+    {
       "name": "budget.rs",
       "role": "the machine budget: whether a launch fits the machine and its project, in units a task size costs (`[spawn] budget` in the zaf home)",
       "node": false

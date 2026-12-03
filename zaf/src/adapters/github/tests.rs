@@ -9,7 +9,8 @@ use crate::adapters::notes::{
     LeaseNote, SIGNATURE_TEXT, marked, read_signature, report_marker, signature_marker,
 };
 use crate::domain::{
-    Instance, InstanceNumber, Location, RoleName, Ticket, TicketId, TicketState, TicketType,
+    Instance, InstanceName, InstanceNumber, Location, Replan, RoleName, RulingBy, RulingRecord,
+    Ticket, TicketId, TicketState, TicketType,
 };
 use crate::manifest::RepoName;
 use crate::ports::{
@@ -612,7 +613,9 @@ fn every_call_on_a_missing_issue_is_not_found() {
         board.set_state(missing, TicketState::Done),
         board.comment(missing, "Blocked."),
         board.report(missing, &instance(1), "working"),
-        board.record_ruling(missing, "Title only.").map(drop),
+        board
+            .record_ruling(missing, &RulingRecord::engineer("Title only."))
+            .map(drop),
     ];
     for result in results {
         assert!(matches!(result, Err(PortError::NotFound(_))), "{result:?}");
@@ -1213,13 +1216,19 @@ fn record_ruling_comments_and_closes_once() {
         .on("issue close *", "");
     let board = fake.board();
     board
-        .record_ruling(TicketId::from(7), "Title and author.")
+        .record_ruling(
+            TicketId::from(7),
+            &RulingRecord::engineer("Title and author."),
+        )
         .expect("ruling");
     board
-        .record_ruling(TicketId::from(8), "Title and author.")
+        .record_ruling(
+            TicketId::from(8),
+            &RulingRecord::engineer("Title and author."),
+        )
         .expect("the same ruling is quiet");
     assert!(matches!(
-        board.record_ruling(TicketId::from(8), "Title only."),
+        board.record_ruling(TicketId::from(8), &RulingRecord::engineer("Title only.")),
         Err(PortError::Conflict(_))
     ));
     let expected_calls = vec![
@@ -1241,6 +1250,31 @@ fn record_ruling_comments_and_closes_once() {
 }
 
 #[test]
+fn github_bookkeeper_ruling_keeps_the_ruling_first_line() {
+    let fake = FakeGh::new();
+    fake.on("issue view 7 *", &issue(7, &["question"], &[], "OPEN"))
+        .on("issue comment *", "")
+        .on("issue close *", "");
+    let by = "bookkeeper instance 1 on #1850";
+    let record = RulingRecord {
+        text: "Go on.\nRe-plan scope: Add a task.".into(),
+        by: RulingBy::Bookkeeper(InstanceName::from(by)),
+        replan: Some(Replan {
+            epic: TicketId::from(1414),
+            scope: "Add a task.".into(),
+        }),
+    };
+    fake.board()
+        .record_ruling(TicketId::from(7), &record)
+        .expect("the ruling");
+    let body = format!(
+        "<!-- zaf:ruling -->\n<!-- zaf:by {by} -->\n<!-- zaf:replan #1414 -->\nGo on.\nRe-plan scope: Add a task."
+    );
+    let comment = argv(&["issue", "comment", "7", "--body", &body, "--repo", REPO]);
+    assert!(fake.calls().contains(&comment), "{:?}", fake.calls());
+}
+
+#[test]
 fn a_ruling_returns_the_waiting_task_to_ready() {
     let fake = FakeGh::new();
     fake.on("issue view 7 *", &question_issue(7, &[], "OPEN", 2))
@@ -1251,9 +1285,10 @@ fn a_ruling_returns_the_waiting_task_to_ready() {
         .on("issue comment *", "")
         .on("issue close *", "")
         .on("issue edit *", "");
-    let returned = fake
-        .board()
-        .record_ruling(TicketId::from(7), "Title and author.");
+    let returned = fake.board().record_ruling(
+        TicketId::from(7),
+        &RulingRecord::engineer("Title and author."),
+    );
     assert_eq!(returned, Ok(Some(TicketId::from(2))));
     let expected_calls = vec![
         view("7"),
@@ -1298,12 +1333,18 @@ fn a_second_identical_ruling_changes_nothing_and_a_done_task_keeps_its_labels() 
         .on("issue close *", "");
     let board = fake.board();
     assert_eq!(
-        board.record_ruling(TicketId::from(8), "Title and author."),
+        board.record_ruling(
+            TicketId::from(8),
+            &RulingRecord::engineer("Title and author.")
+        ),
         Ok(None),
         "the task already returned"
     );
     assert_eq!(
-        board.record_ruling(TicketId::from(9), "Title and author."),
+        board.record_ruling(
+            TicketId::from(9),
+            &RulingRecord::engineer("Title and author.")
+        ),
         Ok(None),
         "a done task is left alone"
     );
@@ -1397,9 +1438,10 @@ fn a_ruling_on_a_question_raised_on_an_epic_edits_no_labels() {
         .on("issue comment *", "")
         .on("issue close *", "")
         .on("issue edit *", "");
-    let returned = fake
-        .board()
-        .record_ruling(TicketId::from(7), "Title and author.");
+    let returned = fake.board().record_ruling(
+        TicketId::from(7),
+        &RulingRecord::engineer("Title and author."),
+    );
     assert_eq!(returned, Ok(None), "an epic is never returned to ready");
     assert_eq!(edits(&fake), Vec::<Vec<String>>::new());
 }
@@ -1434,7 +1476,10 @@ fn questions_and_rulings_on_an_epic_and_unsigned_tasks_change_no_label() {
     }
     for question in [78, 79, 80] {
         assert_eq!(
-            board.record_ruling(TicketId::from(question), "Title and author."),
+            board.record_ruling(
+                TicketId::from(question),
+                &RulingRecord::engineer("Title and author.")
+            ),
             Ok(None),
             "ruling #{question} returns nothing to ready"
         );
@@ -2797,6 +2842,8 @@ fn ci_filter_unreadable_unsure_github() {
     assert_eq!(found[0].filter, PullRequestFilter::Unsure);
 }
 
+mod escalations;
 mod forge_writes;
 mod logins;
 mod projects;
+mod rulings;

@@ -141,6 +141,21 @@ impl<P: Processes> Controls for Machine<P> {
             Err(why) => Err(Failure::Failed(why)),
         }
     }
+
+    fn select(&self, root: &Path, version: &str) -> Result<String, Failure> {
+        use crate::app::release::{SelectRefusal, select_version};
+        let composition = crate::composition::Composition::load(root)
+            .map_err(|error| Failure::Failed(format!("the manifest does not read: {error}")))?;
+        let vcs = composition.vcs().ok();
+        match select_version(root, composition.manifest(), vcs.as_deref(), version) {
+            Ok(folder) => Ok(format!(
+                "{version} is the current version ({}): its objectives are due, o starts them",
+                shown(root, &folder)
+            )),
+            Err(error @ SelectRefusal::Io(..)) => Err(Failure::Failed(error.to_string())),
+            Err(refusal) => Err(Failure::Refused(refusal.to_string())),
+        }
+    }
 }
 
 /// This machine's processes.

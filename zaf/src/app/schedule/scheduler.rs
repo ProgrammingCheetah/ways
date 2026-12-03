@@ -17,8 +17,9 @@
 //!    one that lands then stops the new image as soon as it catches them, or this one when the
 //!    restart failed, before it takes a request.
 //! 3. The requests that arrived since the last look are taken ([`super::request`]), and the timer
-//!    asks too once `[spawn] tick_minutes` have passed since the last tick ended. Nothing asked:
-//!    the loop pauses (about a second) and looks again.
+//!    asks too once `[spawn] tick_minutes` have passed since the last tick ended, or sooner, at
+//!    the batch rule's next deadline when the last tick's facts named one ([`Host::next_batch`];
+//!    design 0.6.2, D2). Nothing asked: the loop pauses (about a second) and looks again.
 //! 4. While another process holds `spawn.lock` (a `zaf spawn phase` or `zaf spawn stop` between
 //!    its read and its write), the tick waits, its requests kept, and the loop says so once.
 //! 5. One tick runs for every request taken since the last tick began, its block naming who asked
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant, SystemTime};
 use semver::Version;
 
 use crate::app::build::Released;
+use crate::domain::BatchDue;
 use crate::domain::schedule::Placement;
 
 /// What the scheduler keeps between two ticks. A cache: each tick gathers the facts again, and
@@ -209,7 +211,15 @@ pub trait Host {
     fn built(&mut self, version: &Version, released: &Released) {
         let _ = (version, released);
     }
-    /// Says when the timer asks next, `interval` after the tick that just ended.
+    /// How long from now until the batch rule's next deadline (design 0.6.2, D2): the rule's
+    /// `At(t)` less now ([`until_batch`]), read once a tick has ended, from the facts that tick
+    /// read. None when the rule names no time (a batch due now, which the tick launches, or
+    /// nothing due), and none with the Bookkeeper off: the timer is then `tick_minutes` alone.
+    fn next_batch(&mut self) -> Option<Duration> {
+        None
+    }
+    /// Says when the timer asks next, `interval` after the tick that just ended: `tick_minutes`,
+    /// or less when the batch rule's next deadline comes sooner.
     fn next_tick(&mut self, interval: Duration);
     /// Says that the tick waits for `spawn.lock`.
     fn waits_for_lock(&mut self);
@@ -308,11 +318,24 @@ pub fn run(host: &mut dyn Host, interval: Duration, first: Vec<String>) -> Ended
                 "tick {ticks} failed with exit {code}; the watch goes on"
             ));
         }
-        timer = host.now() + interval;
+        // The earlier of `tick_minutes` and the batch rule's next deadline.
+        let wait = host
+            .next_batch()
+            .map_or(interval, |until| until.min(interval));
+        timer = host.now() + wait;
         if !opened {
             opened = open_release_once(host);
         }
-        host.next_tick(interval);
+        host.next_tick(wait);
+    }
+}
+
+/// How long from `now` until the batch rule's next deadline: `At(t)` gives `t` less `now`, zero
+/// once `t` has passed; `Now` and `Nothing` name no time for the timer to wake at.
+pub fn until_batch(due: BatchDue, now: SystemTime) -> Option<Duration> {
+    match due {
+        BatchDue::At(at) => Some(at.duration_since(now).unwrap_or(Duration::ZERO)),
+        BatchDue::Now | BatchDue::Nothing => None,
     }
 }
 

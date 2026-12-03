@@ -2,7 +2,8 @@
 //! `.zaf/tick.request` ([`REQUEST_FILE`]).
 //!
 //! An event only asks; the tick alone moves tickets. A verb that changed something the placement
-//! reads (a phase that ended, a ruling, a signature, a question, a claim, a merge) appends one line
+//! reads (a phase that ended, a Bookkeeper that ended, a ruling, a signature, a question, a claim,
+//! a merge) appends one line
 //! naming who asked and why ([`ask`]): `2026-11-12T17:15:03Z phase-end implement #7`. It writes
 //! only while a scheduler runs ([`super::lock::running`]); with none up nothing is written, the
 //! verb works by itself (R10), and the scheduler reads the change from the facts when it next
@@ -29,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::lock::{self, Holding};
+use crate::domain::InstanceName;
 use crate::ports::Holder;
 
 /// The request file, under the state folder.
@@ -130,6 +132,24 @@ pub fn ask(
             why,
         }),
     }
+}
+
+/// Who a Bookkeeper's end asks as: `bookkeeper-end <instance>`.
+pub fn bookkeeper_end(instance: &InstanceName) -> String {
+    format!("bookkeeper-end {instance}")
+}
+
+/// Asks the running scheduler for a tick once the Bookkeeper `instance` has ended, whether it
+/// exited or timed out (design 0.6.2, D2 and I9), as a phase's end does: one line,
+/// [`bookkeeper_end`], so the next batch can start at once. With no scheduler running nothing is
+/// written, and nothing starts, as for every other run. The launch calls it at the run's end.
+pub fn bookkeeper_ended(
+    state_dir: &Path,
+    instance: &InstanceName,
+    now: SystemTime,
+    alive: &dyn Fn(&Holder) -> bool,
+) -> Result<Option<Holding>, NotAsked> {
+    ask(state_dir, &bookkeeper_end(instance), now, alive)
 }
 
 /// Appends `request` to the request file under `state_dir`, in one write under its `flock`.

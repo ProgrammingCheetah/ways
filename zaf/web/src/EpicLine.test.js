@@ -579,6 +579,24 @@ describe('line prompt', () => {
     expect(posts[0].body).toEqual({ project: ROOT, issue: 20, ruling: 'The left one.' });
   });
 
+  it('line prompt fills the recommended answer', async () => {
+    withKey();
+    const posts = hub();
+    const escalation = { by: 'zaf', reason: 'A gate question.', recommended: 'Look at the runner first.', rests_on: [] };
+    render(EpicLine, {
+      epic: asked(),
+      project: ROOT,
+      controls: true,
+      questions: [{ number: 20, raised_on: 2, text: 'Which door?', door: false, url: null, escalation }],
+    });
+    await fireEvent.click(screen.getByTestId('ask-task'));
+    expect(screen.getByTestId('prompt-text').value).toBe('Look at the runner first.');
+    expect(screen.getByTestId('prompt-escalation').textContent).toContain('A gate question.');
+    await fireEvent.click(screen.getByTestId('prompt-send'));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({ project: ROOT, issue: 20, ruling: 'Look at the runner first.' });
+  });
+
   it('line prompt shows a refusal', async () => {
     withKey();
     hub({ status: 409, body: { refused: 'that question is already ruled' } });

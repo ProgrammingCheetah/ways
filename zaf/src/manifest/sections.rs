@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::domain::{
-    Budget, DEFAULT_RESERVE, ImageRef, Login, Profile, RepoPath, RuntimeKind, SizeTable, TaskSize,
-    VolumeName,
+    Budget, DEFAULT_RESERVE, ImageRef, Login, Profile, RepoPath, RuntimeKind, SizeTable, StartAt,
+    TaskSize, VolumeName,
 };
 use crate::newtype::text_newtype;
 
@@ -1012,6 +1013,119 @@ impl Default for AskSection {
             cache_hours: 24,
         }
     }
+}
+
+/// `[bookkeeper]`: whether the project's questions go to the Bookkeeper, when a batch starts,
+/// how long a run may take, and the design notes it reads (design 0.6.2, D22). The vocabulary's
+/// `bookkeeper.section`.
+///
+/// A project that leaves the section out takes every default, the Bookkeeper off. The load
+/// refuses a `start_at` or `timeout_minutes` of 0 and a `timeout_minutes` above
+/// `longest_wait_minutes`, which would break O4's bound; the manifest refuses `enabled` with no
+/// `[roles.bookkeeper]`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "RawBookkeeper")]
+pub struct BookkeeperSection {
+    /// `enabled`: whether this project's questions go to the Bookkeeper.
+    pub enabled: bool,
+    /// `start_at`: how many waiting questions start a batch.
+    pub start_at: StartAt,
+    /// `quiet_seconds`: once `start_at` questions wait, how long with no new question before the
+    /// batch starts.
+    pub quiet: Duration,
+    /// `longest_wait_minutes`: the longest a question waits before a batch takes it.
+    pub longest_wait: Duration,
+    /// `timeout_minutes`: a run's time limit, never longer than `longest_wait`.
+    pub timeout: Duration,
+    /// `notes`: the project's design notes the Bookkeeper reads, folders or files.
+    pub notes: Vec<RepoPath>,
+}
+
+/// `[bookkeeper] start_at` when the section leaves it out.
+const DEFAULT_BOOKKEEPER_START_AT: u32 = 10;
+/// `[bookkeeper] quiet_seconds` when the section leaves it out.
+const DEFAULT_BOOKKEEPER_QUIET_SECONDS: u64 = 120;
+/// `[bookkeeper] longest_wait_minutes` when the section leaves it out.
+const DEFAULT_BOOKKEEPER_LONGEST_WAIT_MINUTES: u64 = 20;
+/// `[bookkeeper] timeout_minutes` when the section leaves it out.
+const DEFAULT_BOOKKEEPER_TIMEOUT_MINUTES: u64 = 20;
+
+impl BookkeeperSection {
+    /// The settings the batch rule reads.
+    #[must_use]
+    pub const fn rule(&self) -> crate::domain::BatchRule {
+        crate::domain::BatchRule {
+            start_at: self.start_at,
+            quiet: self.quiet,
+            longest_wait: self.longest_wait,
+        }
+    }
+}
+
+impl Default for BookkeeperSection {
+    fn default() -> Self {
+        Self::try_from(RawBookkeeper::default()).expect("the defaults are within the bounds")
+    }
+}
+
+/// `[bookkeeper]` as written, each key defaulted (D22).
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawBookkeeper {
+    enabled: bool,
+    start_at: u32,
+    quiet_seconds: u64,
+    longest_wait_minutes: u64,
+    timeout_minutes: u64,
+    notes: Vec<RepoPath>,
+}
+
+impl Default for RawBookkeeper {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_at: DEFAULT_BOOKKEEPER_START_AT,
+            quiet_seconds: DEFAULT_BOOKKEEPER_QUIET_SECONDS,
+            longest_wait_minutes: DEFAULT_BOOKKEEPER_LONGEST_WAIT_MINUTES,
+            timeout_minutes: DEFAULT_BOOKKEEPER_TIMEOUT_MINUTES,
+            notes: Vec::new(),
+        }
+    }
+}
+
+impl TryFrom<RawBookkeeper> for BookkeeperSection {
+    type Error = String;
+
+    fn try_from(raw: RawBookkeeper) -> Result<Self, Self::Error> {
+        let start_at = NonZeroU32::new(raw.start_at)
+            .map(StartAt::from)
+            .ok_or("[bookkeeper] `start_at` must be at least 1")?;
+        if raw.timeout_minutes == 0 {
+            return Err("[bookkeeper] `timeout_minutes` must be at least 1".to_owned());
+        }
+        if raw.timeout_minutes > raw.longest_wait_minutes {
+            return Err(format!(
+                "[bookkeeper] `timeout_minutes` ({}) must not exceed `longest_wait_minutes` ({}): \
+                 O4's bound, that no question waits longer than the run limit plus one batch, \
+                 is `longest_wait_minutes + timeout_minutes` only while a run is no longer than \
+                 the longest wait",
+                raw.timeout_minutes, raw.longest_wait_minutes
+            ));
+        }
+        Ok(Self {
+            enabled: raw.enabled,
+            start_at,
+            quiet: Duration::from_secs(raw.quiet_seconds),
+            longest_wait: minutes(raw.longest_wait_minutes),
+            timeout: minutes(raw.timeout_minutes),
+            notes: raw.notes,
+        })
+    }
+}
+
+/// `count` minutes as a duration.
+const fn minutes(count: u64) -> Duration {
+    Duration::from_secs(count.saturating_mul(60))
 }
 
 /// `[spawn]`: how many instances run at once, when the budget guard steps in, and the

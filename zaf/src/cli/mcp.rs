@@ -25,7 +25,9 @@ use crate::app::launch::{BROKER_VAR, KEY_VAR};
 use crate::app::mcp::caller::{CallerProbe, ProcessProbe};
 use crate::app::mcp::{CallerAnswer, Forwarder, ToolService, VersionWatch};
 use crate::composition::{Composition, CompositionError, default_state_dir};
-use crate::domain::{Cancel, ForbiddenSection, Tick, ToolCall, ToolResult, ToolSpec};
+use crate::domain::{
+    BookkeeperState, Cancel, ForbiddenSection, Tick, ToolCall, ToolResult, ToolSpec,
+};
 use crate::ports::{INSTANCE_VAR, ToolHost};
 
 pub use catalog::Catalog;
@@ -45,42 +47,59 @@ struct Host {
     caller: CallerAnswer,
     /// The manifest's `[forbidden]`.
     forbidden: ForbiddenSection,
+    /// Whether the manifest turns the Bookkeeper on.
+    bookkeeper: BookkeeperState,
 }
 
-/// What the server reads once at its start, before it serves: who calls and what the manifest
-/// forbids. A manifest that cannot be read refuses every call, since `[forbidden]` is unknown.
+/// What the server reads once at its start, before it serves: who calls, what the manifest
+/// forbids and whether it turns the Bookkeeper on (0.6.2 D15, D22). A manifest that cannot be
+/// read refuses every call, since `[forbidden]` is unknown.
 struct Start {
     caller: CallerAnswer,
     forbidden: ForbiddenSection,
+    bookkeeper: BookkeeperState,
 }
 
 impl Start {
     /// Reads the manifest found from `cwd` and probes `probe` for the caller. A directory with
-    /// no project has no `[forbidden]`; the probe then reads the run folders of `cwd`'s `.zaf`.
+    /// no project has no `[forbidden]` and no Bookkeeper; the probe then reads the run folders of
+    /// `cwd`'s `.zaf`.
     fn read(cwd: &Path, probe: impl FnOnce(PathBuf) -> Box<dyn CallerProbe>) -> Self {
-        let (state_dir, forbidden) = match Composition::discover(cwd) {
+        let (state_dir, forbidden, bookkeeper) = match Composition::discover(cwd) {
             Ok(project) => {
                 let commands = &project.manifest().forbidden.commands;
                 let forbidden = ForbiddenSection::new(commands.iter().map(AsRef::as_ref));
-                (project.state_dir(), Ok(forbidden))
+                (
+                    project.state_dir(),
+                    Ok(forbidden),
+                    project.bookkeeper_state(),
+                )
             }
-            Err(CompositionError::NoProject { .. }) => {
-                (default_state_dir(cwd), Ok(ForbiddenSection::default()))
-            }
+            Err(CompositionError::NoProject { .. }) => (
+                default_state_dir(cwd),
+                Ok(ForbiddenSection::default()),
+                BookkeeperState::Off,
+            ),
             Err(error) => (
                 default_state_dir(cwd),
                 Err(format!("cannot read the manifest: {error}")),
+                BookkeeperState::Off,
             ),
         };
         let caller = probe(state_dir)
             .caller()
             .map_err(|refusal| refusal.to_string());
         match forbidden {
-            Ok(forbidden) => Self { caller, forbidden },
+            Ok(forbidden) => Self {
+                caller,
+                forbidden,
+                bookkeeper,
+            },
             // The caller's own refusal reads first; else the manifest's.
             Err(reason) => Self {
                 caller: caller.and(Err(reason)),
                 forbidden: ForbiddenSection::default(),
+                bookkeeper,
             },
         }
     }
@@ -98,6 +117,7 @@ impl Host {
             watch: VersionWatch::new(env!("CARGO_PKG_VERSION")),
             caller: start.caller,
             forbidden: start.forbidden,
+            bookkeeper: start.bookkeeper,
         }
     }
 
@@ -111,6 +131,7 @@ impl Host {
             self.caller.clone(),
             self.forbidden.clone(),
         )
+        .with_bookkeeper(self.bookkeeper)
     }
 }
 

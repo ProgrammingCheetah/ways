@@ -132,3 +132,24 @@ fn a_launch_with_no_task_holds_a_slot_and_carries_nothing() {
     assert_eq!(state.launches[0].task, None);
     assert!(state.tasks_of(&planning.instance).is_empty());
 }
+
+#[test]
+fn with_runs_leaves_out_the_bookkeeper() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut bookkeeper = planned(2, 9, &[]);
+    bookkeeper.instance.role = RoleName::from("bookkeeper");
+    runs::reserve(dir.path(), &planned(1, 3, &[]), &holder(100), AT).expect("reserves");
+    runs::reserve(dir.path(), &bookkeeper, &holder(101), AT).expect("reserves");
+    let all = runs::read_all(dir.path()).expect("reads");
+
+    let state = with_runs(&SpawnState::default(), &all, &|_| true);
+
+    assert_eq!(state.running(), 1);
+    assert_eq!(state.instances(), ["team instance 1 on #3"]);
+    assert_eq!(state.next_instance, 3, "its number is still taken");
+    let kept = bookkeeper_launches(&all, &|_| true);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].instance, "bookkeeper instance 2 on #9");
+    assert!(holds_slot("team instance 1 on #3"));
+    assert!(!holds_slot("bookkeeper instance 2 on #9"));
+}

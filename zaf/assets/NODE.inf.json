@@ -39,7 +39,7 @@
     },
     {
       "name": "spawn/",
-      "role": "launch prompts (team, and epic-prompt.txt for planning and the challenger) and the pack standing briefs of team, planning and challenger",
+      "role": "launch prompts (team, and epic-prompt.txt for planning and the challenger) and the pack standing briefs of team, planning, challenger and the Bookkeeper",
       "node": false
     }
   ],

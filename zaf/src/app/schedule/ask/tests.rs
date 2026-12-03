@@ -12,8 +12,8 @@ use crate::domain::schedule::{
     WaitingOn, place,
 };
 use crate::domain::{
-    BodyHash, Epic, EpicTask, Instance, InstanceNumber, RoleName, Signature, Standing, TaskSize,
-    Ticket, TicketState,
+    BodyHash, Epic, EpicTask, Instance, InstanceNumber, RoleName, RulingRecord, Signature,
+    Standing, TaskSize, Ticket, TicketState,
 };
 use crate::fakes::FakeBoard;
 use crate::ports::Holder;
@@ -448,7 +448,7 @@ fn failed_on(ticket: u64, head: &str, at: u64) -> Cause {
 fn rule_all(board: &FakeBoard) {
     for question in board.questions().expect("lists") {
         board
-            .record_ruling(question.id, "Seen; go on.")
+            .record_ruling(question.id, &RulingRecord::engineer("Seen; go on."))
             .expect("rules");
     }
 }
@@ -1297,7 +1297,7 @@ impl Board for Overlapping<'_> {
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        ruling: &RulingRecord,
     ) -> Result<Option<TicketId>, crate::ports::PortError> {
         self.board.record_ruling(question, ruling)
     }
@@ -1638,4 +1638,143 @@ fn a_new_head_of_the_branch_is_a_new_base_deadline() {
         "{:?}",
         asked(&board)
     );
+}
+
+// The marker each cause writes, read back by the one reader (design 0.6.2, D9 and D10).
+
+/// One cause of every kind, each kind of overdue check and of dead dependency apart, with the
+/// marker [`crate::domain::CauseMarker::of`] must read from its question.
+fn every_cause() -> Vec<(Cause, crate::domain::CauseMarker)> {
+    use crate::domain::CauseMarker as M;
+    let head = CommitId::from("d962227abc");
+    let overdue = |awaited: Awaited| Cause::OverdueCheck {
+        ticket: id(7),
+        overdue: OverdueCheck {
+            head: head.clone(),
+            since: time(100),
+            awaited,
+        },
+        waited: Duration::from_secs(3 * 3600),
+        branch: Some(BranchName::from("feature/0.6.2")),
+        file: Some(RepoPath::from("zaf/src/a. Red base: b.rs")),
+    };
+    let dead = |reason: DeadReason, name: Option<&str>| Cause::DeadDependency {
+        ticket: id(7),
+        dead: DeadDependency {
+            dependency: id(9),
+            reason,
+            name: name.map(crate::domain::plan::Name::from),
+        },
+    };
+    let mut causes = vec![
+        (
+            Cause::Nowhere(hold(&[1, 1, 1], Some("ended. No check: x."))),
+            M::Nowhere,
+        ),
+        (Cause::Nowhere(hold(&[1, 1, 1], None)), M::Nowhere),
+        (failed_on(7, "d962227abc", 100), M::FailedWait),
+        (
+            Cause::FailedWait(FailedWait {
+                ticket: id(7),
+                action: name("ci"),
+                failure: Failure {
+                    head: None,
+                    checks: Vec::new(),
+                    exit: None,
+                    at: None,
+                },
+            }),
+            M::FailedWait,
+        ),
+        (
+            overdue(Awaited::Base(vec![CheckName::from("gate")])),
+            M::BaseDeadline,
+        ),
+        (overdue(Awaited::NoCheck), M::NoCheck),
+        (overdue(Awaited::NoWorkflow), M::NoCheck),
+        (
+            overdue(Awaited::Pending(vec![CheckName::from("gate")])),
+            M::CheckDeadline,
+        ),
+        (
+            overdue(Awaited::Outside {
+                phase: name("review"),
+                ends: vec![PhaseEnd::ReviewPosted],
+            }),
+            M::CheckDeadline,
+        ),
+        (
+            Cause::Cycle {
+                lowest: id(3),
+                cycle: vec![id(3)],
+                across_epics: false,
+            },
+            M::Cycle,
+        ),
+        (
+            Cause::Cycle {
+                lowest: id(3),
+                cycle: vec![id(3), id(5), id(7)],
+                across_epics: false,
+            },
+            M::Cycle,
+        ),
+        (
+            Cause::Cycle {
+                lowest: id(3),
+                cycle: vec![id(3), id(5)],
+                across_epics: true,
+            },
+            M::Cycle,
+        ),
+        (
+            Cause::Unchallenged {
+                overdue: OverdueChallenge {
+                    epic: id(1),
+                    since: time(100),
+                },
+                waited: Duration::from_secs(25 * 3600),
+            },
+            M::ChallengeDeadline,
+        ),
+        (
+            Cause::RedBase {
+                epic: id(1),
+                branch: BranchName::from("feature/0.6.2"),
+                head: head.clone(),
+                checks: vec![CheckName::from("gate"), CheckName::from("lint")],
+                per_tick: 2,
+            },
+            M::RedBase,
+        ),
+    ];
+    for reason in [
+        DeadReason::ClosedNotPlanned,
+        DeadReason::Missing,
+        DeadReason::Cycle,
+        DeadReason::CycleAcrossEpics,
+    ] {
+        causes.push((dead(reason, None), M::DeadDependency));
+        causes.push((dead(reason, Some("token")), M::DeadDependency));
+    }
+    causes
+}
+
+#[test]
+fn cause_marker_reads_every_marker_ask_writes() {
+    use crate::domain::{CauseMarker, QuestionText};
+    let read = |text: &str| CauseMarker::of(&QuestionText::from(text));
+    for (cause, expected) in every_cause() {
+        let text = cause.text();
+        let marker = cause.marker();
+        assert!(
+            CauseMarker::ends_with(&text, &marker),
+            "{text:?} ends with {marker:?}"
+        );
+        assert_eq!(read(&text), Some(expected), "{text:?}");
+        assert_eq!(read(&marker), Some(expected), "{marker:?}");
+        // As the board can hand it back: padded, on lines of its own.
+        let padded = format!("\n{text}\n\n");
+        assert_eq!(read(&padded), Some(expected), "{padded:?}");
+    }
 }

@@ -7,6 +7,7 @@
 //! [`super::labels`]). Comments, claims, questions, rulings, signatures and the kind labels
 //! are the GitHub issues board's, read and written by the same shared code.
 
+use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use serde_json::json;
@@ -16,17 +17,18 @@ use super::api::{ForgejoApi, Method};
 use super::labels::{self, LabelSpec, RepoLabels};
 use super::rows::{CommentRow, IssueRow, LabelRow};
 use crate::adapters::issues::{
-    DOOR_LABEL, EPIC_LABEL, QUESTION_LABEL, TASK_LABEL, TrustedLogins, can_wait, group,
-    keeps_state_on_release, waits_on_ruling,
+    DOOR_LABEL, EPIC_LABEL, ESCALATED_LABEL, QUESTION_LABEL, TASK_LABEL, TrustedLogins, can_wait,
+    group, keeps_state_on_release, waits_on_ruling,
 };
 use crate::adapters::notes::{
-    EpicNotes, LeaseNote, RULING_MARKER, SIGNATURE_TEXT, held_by, live_claim, marked,
-    recorded_ruling, release_line, report_marker, signature_marker, unmarked,
+    EpicNotes, LeaseNote, RULING_MARKER, SIGNATURE_TEXT, escalation_of, escalation_to_write,
+    held_by, live_claim, marked, recorded_escalation, recorded_ruling, recorded_ruling_record,
+    release_line, report_marker, ruling_comment, signature_marker, unmarked,
 };
 use crate::domain::schedule::Priority;
 use crate::domain::{
-    Epic, EpicTask, Instance, NewEpic, NewTask, OpenTicket, Signature, Standing, StandingAt,
-    Ticket, TicketId, TicketState,
+    Epic, EpicTask, Escalated, Escalation, Instance, NewEpic, NewTask, OpenTicket, RuledQuestion,
+    RulingRecord, Signature, Standing, StandingAt, Ticket, TicketId, TicketState,
 };
 use crate::ports::{
     AccessCheck, Board, ClaimOutcome, ClaimRecord, IssueTypes, Login, NewQuestion, PortError,
@@ -639,6 +641,15 @@ impl Board for ForgejoBoard {
         Ok(rows.iter().map(|row| TicketId::from(row.number)).collect())
     }
 
+    /// One read of the issue: a question, no task and no pull request, labelled `door`.
+    fn is_door(&self, question: TicketId) -> Result<bool, PortError> {
+        let row = self.issue(question)?;
+        Ok(!row.is_pull()
+            && row.has_label(QUESTION_LABEL)
+            && row.has_label(DOOR_LABEL)
+            && !row.has_label(TASK_LABEL))
+    }
+
     /// Lists the `question` issues, open and closed, whose body says `Raised on #<task>`,
     /// oldest first, each with the text of its ruling comment when it has one.
     fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
@@ -653,8 +664,7 @@ impl Board for ForgejoBoard {
             .into_iter()
             .zip(all_comments)
             .map(|(ticket, comments)| {
-                let ruling = recorded_ruling(comments.iter().map(|c| c.body.as_str()))
-                    .map(|text| text.trim().to_owned());
+                let ruling = recorded_ruling(comments.iter().map(|c| c.body.as_str()));
                 (ticket, ruling)
             })
             .collect())
@@ -686,8 +696,9 @@ impl Board for ForgejoBoard {
     fn record_ruling(
         &self,
         question: TicketId,
-        ruling: &str,
+        record: &RulingRecord,
     ) -> Result<Option<TicketId>, PortError> {
+        let ruling = record.text.as_str();
         let row = self.issue(question)?;
         let comments = self.comments(question)?;
         match recorded_ruling(comments.iter().map(|c| c.body.as_str())) {
@@ -697,7 +708,7 @@ impl Board for ForgejoBoard {
                 return Err(different_ruling_error);
             }
             Some(_) => {}
-            None => self.post_comment(question, &marked(RULING_MARKER, ruling))?,
+            None => self.post_comment(question, &ruling_comment(record))?,
         }
         if row.is_open() {
             let endpoint = format!("issues/{}", question.get());
@@ -708,6 +719,148 @@ impl Board for ForgejoBoard {
             )?;
         }
         self.return_waiting_task(&row)
+    }
+
+    /// One paged list of the repository's comments updated since `since` (all of them when
+    /// none is given), keeping the issues where one that opens with the ruling marker changed;
+    /// then one read of each such issue, for its text and the ticket it held, and of each
+    /// question's comments (design 0.6.2, D14). The first ruling comment of an issue is its
+    /// ruling, as [`Board::record_ruling`] reads it, whichever marked comment the list found, and
+    /// its time is that comment's `updated_at`: a later marked comment on a ruled question
+    /// changes nothing, and lists nothing when the ruling itself did not change since `since`.
+    /// Its `by` and `replan` marks count only from a trusted login; any other login's ruling
+    /// reads as the Engineer's. A pull request, and an issue that is no question, is no ruled
+    /// question. In question order.
+    fn rulings(&self, since: Option<SystemTime>) -> Result<Vec<RuledQuestion>, PortError> {
+        let endpoint = match since {
+            Some(since) => format!(
+                "issues/comments?since={}",
+                super::api::query_value(&humantime::format_rfc3339_seconds(since).to_string())
+            ),
+            None => "issues/comments".to_owned(),
+        };
+        let listed: Vec<CommentRow> = self.api.list(&endpoint)?;
+        // The forge's `since` keeps a comment changed at that very time; a ruling counts only
+        // when it changed after it.
+        let changed_after = |comment: &CommentRow| match (since, comment.changed()) {
+            (Some(since), Some(at)) => at > since,
+            _ => true,
+        };
+        let found: BTreeSet<u64> = listed
+            .iter()
+            .filter(|comment| changed_after(comment))
+            .filter(|comment| unmarked(RULING_MARKER, &comment.body).is_some())
+            .filter_map(CommentRow::issue_number)
+            .collect();
+        let endpoints: Vec<String> = found
+            .iter()
+            .map(|issue| format!("issues/{issue}"))
+            .collect();
+        let mut rows: Vec<IssueRow> = self.api.get_all(&endpoints)?;
+        rows.retain(|row| {
+            !row.is_pull() && row.has_label(QUESTION_LABEL) && !row.has_label(TASK_LABEL)
+        });
+        let ids: Vec<TicketId> = rows.iter().map(|row| TicketId::from(row.number)).collect();
+        let all_comments = self.comments_of(&ids)?;
+        let mut ruled = Vec::new();
+        for (row, comments) in rows.iter().zip(all_comments) {
+            let Some(comment) = comments
+                .iter()
+                .find(|comment| unmarked(RULING_MARKER, &comment.body).is_some())
+                .filter(|comment| changed_after(comment))
+            else {
+                continue;
+            };
+            let Some(ruling) =
+                recorded_ruling_record([(comment.body.as_str(), comment.author.as_ref())], || {
+                    self.trusted_logins()
+                })?
+            else {
+                continue;
+            };
+            let ticket = ticket_of(row, None, None);
+            ruled.push(RuledQuestion {
+                question: ticket.id,
+                raised_on: NewQuestion::raised_on(&row.body),
+                asked: NewQuestion::text_of(&ticket).into(),
+                ruling,
+                at: comment.changed(),
+            });
+        }
+        Ok(ruled)
+    }
+
+    /// Posts the escalation's comment, unless a trusted login already posted the same one, then
+    /// puts on the label `escalated` (created when the repository lacks it), unless it is on.
+    /// The comment goes first: a call that dies between the two leaves a comment the next one
+    /// labels.
+    fn escalate(&self, question: TicketId, escalation: &Escalation) -> Result<(), PortError> {
+        let row = self.issue(question)?;
+        let comments = self.comments(question)?;
+        let recorded = recorded_escalation(
+            comments
+                .iter()
+                .map(|comment| (comment.body.as_str(), comment.author.as_ref())),
+            || self.trusted_logins(),
+        )?;
+        if let Some(comment) = escalation_to_write(question, escalation, recorded)? {
+            self.post_comment(question, &comment)?;
+        }
+        if row.has_label(ESCALATED_LABEL) {
+            return Ok(());
+        }
+        let mut repo = RepoLabels::read(&self.api)?;
+        let id = repo.ensure(&self.api, &LabelSpec::escalated())?;
+        let endpoint = format!("issues/{}/labels", question.get());
+        self.api
+            .send::<serde_json::Value>(Method::Post, &endpoint, Some(&json!({ "labels": [id] })))
+            .map(drop)
+    }
+
+    /// One list of the issues labelled `escalated`, open and closed, then their comments read
+    /// together; each escalation read from a trusted login alone.
+    fn escalations(&self) -> Result<Vec<Escalated>, PortError> {
+        let rows = self.issues(&[ESCALATED_LABEL], "all")?;
+        let ids: Vec<TicketId> = rows.iter().map(|row| TicketId::from(row.number)).collect();
+        let all_comments = self.comments_of(&ids)?;
+        rows.iter()
+            .zip(all_comments)
+            .map(|(row, comments)| {
+                let escalation = escalation_of(
+                    comments
+                        .iter()
+                        .map(|comment| (comment.body.as_str(), comment.author.as_ref())),
+                    || self.trusted_logins(),
+                )?;
+                Ok(Escalated {
+                    question: TicketId::from(row.number),
+                    escalation,
+                    open: row.is_open(),
+                })
+            })
+            .collect()
+    }
+
+    /// One list of the open `question` issues, then the comments of those without the label
+    /// `escalated`; each escalation read from a trusted login alone.
+    fn unlabelled_escalations(&self) -> Result<Vec<(TicketId, Escalation)>, PortError> {
+        let mut rows = self.issues(&[QUESTION_LABEL], "open")?;
+        rows.retain(|row| !row.has_label(TASK_LABEL) && !row.has_label(ESCALATED_LABEL));
+        let ids: Vec<TicketId> = rows.iter().map(|row| TicketId::from(row.number)).collect();
+        let all_comments = self.comments_of(&ids)?;
+        let mut found = Vec::new();
+        for (id, comments) in ids.into_iter().zip(all_comments) {
+            let recorded = recorded_escalation(
+                comments
+                    .iter()
+                    .map(|comment| (comment.body.as_str(), comment.author.as_ref())),
+                || self.trusted_logins(),
+            )?;
+            if let Some(escalation) = recorded {
+                found.push((id, escalation));
+            }
+        }
+        Ok(found)
     }
 
     /// The instance's version, then the token: whether it reads the repository and may write

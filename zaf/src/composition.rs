@@ -28,7 +28,7 @@ use crate::app::actions::{ActionPlaces, SliceRecords};
 use crate::app::brief::RUNS_DIR;
 use crate::app::environment::{Consumer, Env, environment_for};
 use crate::app::profile::{self, CONFIG_DIR_VAR};
-use crate::domain::{CHALLENGER_ROLE, Caller, Profile, RoleName};
+use crate::domain::{BookkeeperState, CHALLENGER_ROLE, Caller, Profile, RoleName};
 use crate::manifest::{
     BoardKind, CommandLine, DEFAULT_STATE_FIELD, DEFAULT_STATE_ROOT, DesignKind, Effort,
     FOLDER_FILE, ForgeKind, LEGACY_FILE, Manifest, ManifestError, ModelName, ProjectFiles,
@@ -87,8 +87,15 @@ const CHALLENGER_DISALLOWED_TOOLS: [&str; 7] = [
     "WebSearch",
 ];
 
+/// The role that rules a batch of questions (release 0.6.2, D4).
+const BOOKKEEPER_ROLE: &str = "bookkeeper";
+
+/// The only built-in tools a Bookkeeper's launch makes available (D4): an allowlist, so a tool
+/// Claude Code adds later is not given to it. The challenger's blocklist is not used for it.
+const BOOKKEEPER_TOOLS: [&str; 3] = ["Read", "Grep", "Glob"];
+
 /// The characters that end, wrap or redirect a shell command, or comment the rest of a line out.
-/// A challenger's tool limit is added to the end of the `[runners.claude]` command, so it lands on
+/// A role's tool limit is added to the end of the `[runners.claude]` command, so it lands on
 /// `claude` only when the command holds none of them. No shell is parsed: a quote is refused with
 /// the rest, since one can wrap the whole command (`sh -c '...'`).
 const ENDS_OR_WRAPS_A_COMMAND: [char; 14] = [
@@ -156,14 +163,18 @@ pub enum CompositionError {
     /// The manifest names no role by that name.
     #[error("no [roles.{0}] in the manifest")]
     NoRole(RoleName),
-    /// The claude runner's command is more than one plain command, so the challenger's tool limit
-    /// added to its end might not land on `claude`.
+    /// The claude runner's command is more than one plain command, so a role's tool limit added
+    /// to its end might not land on `claude`.
     #[error(
-        "[runners.{ROLE_RUNNER}] command holds `{found}`, so the challenger's tool limit (--disallowedTools, added to the end of the command) might not reach claude; make the command one plain command: no pipe, redirect, quote, `;`, `&`, `#` or subshell (a wrapper script may hold them)"
+        "[runners.{ROLE_RUNNER}] command holds `{found}`, so the {role}'s tool limit ({flag}, added to the end of the command) might not reach claude; make the command one plain command: no pipe, redirect, quote, `;`, `&`, `#` or subshell (a wrapper script may hold them)"
     )]
     ToolLimitMisplaced {
         /// The first character found that ends or wraps a command, as it prints.
         found: String,
+        /// The role whose limit it is.
+        role: RoleName,
+        /// The limit's first flag, as the line carries it.
+        flag: &'static str,
     },
 }
 
@@ -412,6 +423,22 @@ impl Composition {
     /// The project's manifest.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Whether the project's questions go to the Bookkeeper, `[bookkeeper] enabled` (design 0.6.2,
+    /// D22): the one value every view reads it through, such as the tick's waiting lines and
+    /// `zaf epic wait` (D21).
+    pub const fn bookkeeper_on(&self) -> bool {
+        self.manifest.bookkeeper.enabled
+    }
+
+    /// [`Self::bookkeeper_on`] as the MCP's policy and the watch view take it (D15, D19).
+    pub const fn bookkeeper_state(&self) -> BookkeeperState {
+        if self.bookkeeper_on() {
+            BookkeeperState::On
+        } else {
+            BookkeeperState::Off
+        }
     }
 
     /// The board the manifest names. `[board] kind = "local"` opens the board on disk at
@@ -896,7 +923,7 @@ impl Composition {
             Some(section.turns),
             root,
         )?;
-        if role.as_str() == CHALLENGER_ROLE {
+        if let Some((flag, limit)) = tool_limit(role) {
             // The limit must hold where zaf can test it: a command it might not land on is
             // refused before anything is launched. `process_runner` found the runner above.
             let template = self
@@ -911,13 +938,11 @@ impl Composition {
             {
                 return Err(CompositionError::ToolLimitMisplaced {
                     found: found.escape_default().to_string(),
+                    role: role.clone(),
+                    flag,
                 });
             }
-            // Last on the line: the flag takes every word after it.
-            runner = runner.with_command_suffix(&format!(
-                " --disallowedTools {}",
-                CHALLENGER_DISALLOWED_TOOLS.join(" ")
-            ));
+            runner = runner.with_command_suffix(&limit);
         }
         Ok(self
             .profile_env(section.profile)
@@ -1003,6 +1028,44 @@ impl Composition {
     /// inherited environment.
     pub fn shell_in_with_env(&self, dir: &Path, env: &BTreeMap<String, String>) -> Box<dyn Shell> {
         Box::new(SystemShell::new(dir, SHELL_TIMEOUT).with_env(env.clone()))
+    }
+}
+
+/// The tool limit a role's launch carries at the end of its command, with its first flag; `None`
+/// for a role that has none.
+///
+/// The challenger loses the shell, the web and every write (D22). The Bookkeeper gets only reads
+/// and zaf's own server (0.6.2 D4): `--strict-mcp-config` with an `--mcp-config` naming that
+/// server alone, so no other server starts, the repository's `.mcp.json` included.
+///
+/// Interface: bookkeeper.tools, the Bookkeeper's launch flags, which its launch carries.
+fn tool_limit(role: &RoleName) -> Option<(&'static str, String)> {
+    match role.as_str() {
+        // Last on the line: the flag takes every word after it.
+        CHALLENGER_ROLE => Some((
+            "--disallowedTools",
+            format!(
+                " --disallowedTools {}",
+                CHALLENGER_DISALLOWED_TOOLS.join(" ")
+            ),
+        )),
+        BOOKKEEPER_ROLE => {
+            let servers = format!(
+                r#"{{"mcpServers":{{"{}":{}}}}}"#,
+                profile::ZAF_MCP_NAME,
+                profile::ZAF_MCP_ENTRY
+            );
+            // `--mcp-config` is last: it takes every word after it.
+            Some((
+                "--tools",
+                format!(
+                    " --tools {} --strict-mcp-config --mcp-config {}",
+                    BOOKKEEPER_TOOLS.join(","),
+                    single_quote(&servers)
+                ),
+            ))
+        }
+        _ => None,
     }
 }
 

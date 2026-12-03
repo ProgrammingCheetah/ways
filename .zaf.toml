@@ -117,6 +117,21 @@ effort = "xhigh"
 profile = "build"
 turns = 200
 
+# The Bookkeeper rules the Engineer's questions in batches (release 0.6.2, D22): the build
+# profile, as the other judgment roles, at fable. The manifest refuses `[bookkeeper] enabled`
+# without this role, which the pack does not default.
+[roles.bookkeeper]
+model = "fable"
+effort = "xhigh"
+profile = "build"
+turns = 200
+
+# ways' questions go to the Bookkeeper, which reads zaf's memory beside the design pages. Every
+# other key keeps its default (D22).
+[bookkeeper]
+enabled = true
+notes = ["zaf/memory"]
+
 [check.pr]
 steps = ["ci"]
 

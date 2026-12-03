@@ -114,6 +114,42 @@ pub struct IssueCommentRow {
     pub author: Option<Login>,
 }
 
+/// A comment as `repos/{repo}/issues/{n}/comments` prints it in full: its times and who posted
+/// it, which `gh issue view --json comments` does not give for an edit.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct TimedCommentRow {
+    #[serde(default)]
+    pub body: Option<String>,
+    /// When it was posted, RFC 3339.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// When it was last edited, RFC 3339; the same as `created_at` until it is.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// The login that posted it; none for a deleted account.
+    #[serde(
+        default,
+        rename = "user",
+        deserialize_with = "crate::adapters::issues::author_login"
+    )]
+    pub author: Option<Login>,
+}
+
+impl TimedCommentRow {
+    /// The text, empty when GitHub printed none.
+    pub fn text(&self) -> &str {
+        self.body.as_deref().unwrap_or_default()
+    }
+
+    /// When the comment last changed: its edit's time, else the time it was posted.
+    pub fn changed(&self) -> Option<std::time::SystemTime> {
+        [&self.updated_at, &self.created_at]
+            .into_iter()
+            .flatten()
+            .find_map(|text| humantime::parse_rfc3339(text).ok())
+    }
+}
+
 /// A conversation comment as `repos/{repo}/issues/{n}/comments` prints it.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct ConversationCommentRow {

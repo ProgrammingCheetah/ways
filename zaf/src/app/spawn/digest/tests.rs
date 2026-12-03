@@ -124,6 +124,70 @@ fn waiting_names_the_questions_and_the_unsigned_epics() {
     assert!(waiting_lines(&[], &[]).is_empty());
 }
 
+/// The Bookkeeper on, the version's questions #30 to #32, and #31 escalated; #29 is another
+/// version's.
+fn bookkeeper_waits() -> Waits {
+    Waits::new(true, vec![id(30), id(31), id(32)], vec![id(31)])
+}
+
+/// The waiting lines of a block whose open questions are `questions`, set apart by `waits`.
+fn waits_text(questions: &[TicketId], waits: Result<&Waits, String>) -> String {
+    let mut block = Block::new(at(), 0);
+    block.read_waits(Ok(questions), waits, Ok(&[id(1)]));
+    block.tail()
+}
+
+#[test]
+fn tick_counts_only_escalated_questions_as_waiting_on_you() {
+    let text = waits_text(&[id(29), id(30), id(31), id(32)], Ok(&bookkeeper_waits()));
+    // The escalated #31 and #29 of another version wait on the Engineer, and the unsigned epic
+    // still does.
+    assert!(
+        text.contains("waiting on you: 2 questions (#29 #31)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("waiting on you: epic #1 is not signed\n"),
+        "{text}"
+    );
+    // With the Bookkeeper off the line is as before.
+    let off = waits_text(&[id(29), id(30), id(31), id(32)], Ok(&Waits::off()));
+    assert_eq!(
+        off,
+        "waiting on you: 4 questions (#29 #30 #31 #32)\n\
+         waiting on you: epic #1 is not signed\n"
+    );
+    let mut before = Block::new(at(), 0);
+    before.read_waiting(Ok(&[id(29), id(30), id(31), id(32)]), Ok(&[id(1)]));
+    assert_eq!(before.tail(), off);
+}
+
+#[test]
+fn tick_names_questions_waiting_on_the_bookkeeper() {
+    let text = waits_text(&[id(29), id(30), id(31), id(32)], Ok(&bookkeeper_waits()));
+    assert_eq!(
+        text,
+        "waiting on you: 2 questions (#29 #31)\n\
+         waiting on you: epic #1 is not signed\n\
+         waiting on the Bookkeeper: 2 questions (#30 #32)\n"
+    );
+    // Only the Bookkeeper's questions: no `waiting on you` line counts them.
+    let only = waits_text(&[id(30)], Ok(&bookkeeper_waits()));
+    assert_eq!(
+        only,
+        "waiting on you: epic #1 is not signed\n\
+         waiting on the Bookkeeper: 1 question (#30)\n"
+    );
+    // Whom they wait on could not be read: said, and every question stays with the Engineer.
+    let unread = waits_text(&[id(29), id(30)], Err("the board is down".to_owned()));
+    assert_eq!(
+        unread,
+        "waiting on you: 2 questions (#29 #30)\n\
+         waiting on you: epic #1 is not signed\n\
+         could not read the Bookkeeper's questions: the board is down\n"
+    );
+}
+
 #[test]
 fn an_idle_tick_with_nothing_running_or_waiting_has_nothing_to_do() {
     let mut block = Block::new(at(), 0);

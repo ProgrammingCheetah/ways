@@ -453,6 +453,7 @@ mod tests {
             epics,
             queue: Vec::new(),
             questions: Vec::new(),
+            escalations_unread: false,
             problems: Vec::new(),
             instances: Vec::new(),
             watch: Some(WatchState {

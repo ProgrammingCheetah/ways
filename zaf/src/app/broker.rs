@@ -25,7 +25,9 @@
 //! `ZAF_BROKERED` set, so it runs as [`crate::domain::Caller::Brokered`], and with `ZAF_RUN` set to
 //! the phase run the record names, so a question it raises is recorded there (#1791); a launch
 //! made outside a phase run gets no `ZAF_RUN`, whatever the scheduler's. `epic sign` and `board
-//! ruling` are refused through the broker always (QA C1), whatever the policy table says.
+//! ruling` are refused through the broker always (QA C1), whatever the policy table says, the
+//! Bookkeeper's key included; `bookkeeper file` runs only for a key whose record names the role
+//! `bookkeeper` (0.6.2 D15), since the key, not the caller's environment, is the real boundary.
 //!
 //! A brokered verb is stopped with what asked for it. Its process group, its own, is appended to
 //! the `groups` of the phase run the record names, so a stop of the build or of the task ends it
@@ -54,8 +56,8 @@ use crate::app::mcp::{LineChecker, PROGRAM, REFUSED_EXIT, USAGE_EXIT};
 use crate::app::schedule::record::record_led_group;
 use crate::composition::Composition;
 use crate::domain::{
-    Cancel, CommandPath, ForbiddenSection, Instance, McpCaller, McpVerdict, Policy, RoleName,
-    TicketId,
+    BookkeeperState, Cancel, CommandPath, ForbiddenSection, Instance, McpCaller, McpVerdict,
+    Policy, RoleName, TicketId,
 };
 use crate::ports::{RUN_VAR, VerbOutcome, VerbRun, VerbRunner};
 
@@ -78,6 +80,14 @@ const KEY_BYTES: usize = 32;
 /// The commands refused through the broker always (QA C1): signing and rulings are the
 /// Engineer's, whatever role a key names and whatever the policy table says.
 const NEVER_BROKERED: [&[&str]; 2] = [&["epic", "sign"], &["board", "ruling"]];
+
+/// The command the broker runs only for a key whose launch record names [`BOOKKEEPER_ROLE`]
+/// (0.6.2 D15): the Bookkeeper's one write, refused to every other key whatever the policy table
+/// says.
+const BOOKKEEPER_ONLY: &[&str] = &["bookkeeper", "file"];
+
+/// The role whose key may run [`BOOKKEEPER_ONLY`].
+const BOOKKEEPER_ROLE: &str = "bookkeeper";
 
 /// The longest request line read, stdin included; a longer one is refused unread.
 const MAX_REQUEST: u64 = 16 * 1024 * 1024;
@@ -547,6 +557,16 @@ fn failed(why: String) -> VerbOutcome {
     }
 }
 
+/// Whether `path` is the command `words` names, or one under it.
+fn names(path: &CommandPath, words: &[&str]) -> bool {
+    path.words.len() >= words.len()
+        && path
+            .words
+            .iter()
+            .zip(words)
+            .all(|(word, named)| word == named)
+}
+
 /// The watch on a connection while its call runs: it raises its [`Cancel`] once the client has
 /// gone away, read as the end of its stream or an error on it, and ends when it is dropped.
 ///
@@ -643,23 +663,25 @@ impl Service {
         (self.runner_for)(&record).run(run, &|_| {}, cancel).into()
     }
 
-    /// The one line that refuses `path` to `role`, if anything does.
+    /// The one line that refuses `path` to `role`, if anything does. `NEVER_BROKERED` holds for
+    /// every role, the Bookkeeper's included; `bookkeeper file` runs only for the Bookkeeper's
+    /// key, and then only as far as the policy table lets it.
     fn refusal(&self, role: &RoleName, path: &CommandPath) -> Option<String> {
-        if NEVER_BROKERED.iter().any(|never| {
-            path.words.len() >= never.len()
-                && path
-                    .words
-                    .iter()
-                    .zip(*never)
-                    .all(|(word, never)| word == never)
-        }) {
+        if NEVER_BROKERED.iter().any(|never| names(path, never)) {
             return Some(format!(
                 "zaf {} is refused through the broker: signing and rulings are the Engineer's, in zaf's chair",
                 path.words.join(" ")
             ));
         }
+        if names(path, BOOKKEEPER_ONLY) && role.as_str() != BOOKKEEPER_ROLE {
+            return Some(format!(
+                "zaf {} is refused through the broker to the role `{role}`: only the Bookkeeper files an answer set",
+                path.words.join(" ")
+            ));
+        }
         let caller = McpCaller::Instance(role.clone());
-        match Policy::judge(&caller, path, &self.forbidden) {
+        // The broker's caller is always an instance, which the Bookkeeper's state never judges.
+        match Policy::judge(&caller, path, &self.forbidden, BookkeeperState::Off) {
             McpVerdict::Run => None,
             McpVerdict::Refuse { what, way_on } => Some(format!("{what} is refused: {way_on}")),
         }

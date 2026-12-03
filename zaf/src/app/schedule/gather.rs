@@ -56,6 +56,7 @@ use crate::app::spawn::blockers::waits::{Wait, Waits};
 use crate::app::spawn::blockers::{blockers, finished_epic_standing};
 use crate::app::spawn::phase::{Ports, listed};
 use crate::composition::Composition;
+use crate::domain::CauseMarker;
 use crate::domain::plan::Name;
 use crate::domain::schedule::{
     ActionName, BaseFacts, CheckFact, CheckResult, Dependency, EpicFacts, EpicState, GroupBase,
@@ -413,9 +414,7 @@ fn ruled_ending(board: &dyn Board, task: TicketId, marker: &str) -> Result<bool,
         .iter()
         .filter(|(_, ruling)| ruling.is_some())
         .any(|(question, _)| {
-            crate::ports::NewQuestion::text_of(question)
-                .trim()
-                .ends_with(marker)
+            CauseMarker::ends_with(crate::ports::NewQuestion::text_of(question), marker)
         }))
 }
 

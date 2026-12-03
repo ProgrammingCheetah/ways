@@ -24,6 +24,11 @@
 //! beside the launches of the plan: a dead process, or a wait, holds none. A failed model start
 //! records nothing as started and tries no other entry; it is named in [`PhaseTick::failed`].
 //!
+//! Between step 5 and step 6 the Bookkeeper's step launches one Bookkeeper on the version's
+//! waiting questions when the batch rule says due ([`launch_due`], 0.6.2 D2 and D3): it holds no
+//! slot, is not the one model start and runs on a red budget, and it runs only when the caller
+//! hands in [`Steps::bookkeeper`], which only a scheduler serving the broker does.
+//!
 //! A ready model phase that finds no slot because this tick's launches took it is passed over,
 //! and named with why ([`TickOutcome::passed_over`]): in the tick's output, its trace line and
 //! `zaf status`. A ready `implement` phase the last [`PASSED_OVER_LIMIT`] trace lines each name so
@@ -42,6 +47,7 @@ use super::ask::{Cause, FailedWait, Hold, ask_outcome, hold_of, is_red, waiting_
 use super::gather::{Beside, Gathered};
 use super::trace::Recorded;
 use crate::app::actions::{ActionKind, ActionName, ListedPhase};
+use crate::app::bookkeeper::due::{BatchLaunched, DueStep, launch_due};
 use crate::app::spawn::inline::run_zaf_actions;
 use crate::app::spawn::outcome::{PassedOver, Ran, SLOT_TO_A_LAUNCH, Started, TickOutcome};
 use crate::app::spawn::start::{InUse, PlannedModel, start_planned};
@@ -326,6 +332,10 @@ pub struct Steps<'a> {
     pub group: &'a mut dyn FnMut(Option<GroupBase>),
     /// Where a wait that could not launch, and each merge of step 3, is logged.
     pub log: &'a mut dyn FnMut(&str),
+    /// The Bookkeeper's step, between steps 5 and 6 (0.6.2 D3): given only under a running
+    /// broker, with the Bookkeeper on. None, and nothing is read or launched, for a tick from
+    /// `--once`, the hub or a phase's end, and with the Bookkeeper off.
+    pub bookkeeper: Option<DueStep<'a>>,
 }
 
 /// The phase whose ticks passed over are counted: a ready `implement` phase passed over
@@ -436,6 +446,8 @@ pub struct PhaseTick {
     pub held: Vec<Held>,
     /// Where the tick placed every ticket before it acted: what the scheduler keeps between ticks.
     pub placement: Placement,
+    /// The Bookkeeper the tick launched on a due batch, if it did.
+    pub bookkeeper: Option<BatchLaunched>,
 }
 
 /// The lane of a placement as the gate sorts it: the entries it lets start, by the kind of their
@@ -726,6 +738,17 @@ pub fn tick(
         Err(error) => tick
             .failed
             .push(format!("cannot raise a question: {error}")),
+    }
+    // A step of its own after the questions and before the model start (0.6.2 D3): it reads
+    // neither the slots nor the guard, holds no slot and is not the one model start, so a red
+    // budget stops it no more than a full slot does. A failure fails the tick and stops no step.
+    if let Some(step) = steps.bookkeeper.as_mut() {
+        match launch_due(board, state_dir, step, now) {
+            Ok(launched) => tick.bookkeeper = launched,
+            Err(error) => tick
+                .failed
+                .push(format!("cannot launch the Bookkeeper: {error}")),
+        }
     }
     // The live model runs are counted from the run folders, so a run whose ticket could not be
     // read this tick still holds its slot; folders that cannot be counted start no model.

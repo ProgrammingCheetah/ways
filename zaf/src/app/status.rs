@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod bookkeeper;
+
 use super::epic::EpicLine;
 use super::guard::{self, GuardError, GuardState};
 use super::hub::next::{Inbox, InboxEpic, InboxTask, NextItem, NextKind, items};
@@ -36,6 +38,8 @@ use super::schedule::ticks;
 use super::schedule::trace::ShortPlace;
 use super::spawn::{self, blockers, blockers::DeadLine};
 use super::workspaces::UnknownWorkspace;
+pub use bookkeeper::{BookkeeperInstance, BookkeeperLine};
+
 use crate::domain::schedule::Place;
 use crate::domain::screen::{Line, Meaning, Text, clean};
 use crate::domain::{
@@ -64,6 +68,9 @@ pub enum StatusError {
     /// `.zaf/guard.json` is there but unreadable.
     #[error(transparent)]
     Guard(#[from] GuardError),
+    /// The Bookkeeper's runs could not be read.
+    #[error("{0}")]
+    Bookkeeper(String),
 }
 
 /// A ready task whose body does not follow the template, and what is wrong with it.
@@ -238,6 +245,14 @@ pub struct Status {
     pub instances: Vec<InstanceLine>,
     /// Every running launch, one per task.
     pub running: Vec<Launch>,
+    /// The Bookkeepers that run now, each once with its age and batch size. They hold no slot:
+    /// neither `running_count`, `instances` nor `slots` counts them (D3).
+    pub bookkeepers: Vec<BookkeeperInstance>,
+    /// Why the running Bookkeepers could not be read, when they could not: `bookkeepers` is
+    /// empty, and the screen says `could not read the running Bookkeepers: <why>` in its place.
+    pub bookkeepers_unread: Option<String>,
+    /// The `bookkeeper` line; off until [`Status::with_bookkeeper`].
+    pub bookkeeper: BookkeeperLine,
     /// The task phases that run now, read from `.zaf/phases/`; each holds one slot and is
     /// counted in `running_count`.
     pub phases: Vec<PhaseLine>,
@@ -409,6 +424,20 @@ pub fn status(
     open_questions: &[Ticket],
 ) -> Result<Status, StatusError> {
     let (state, runs) = read_spawn_state(state_dir, alive)?;
+    // A Bookkeeper runs outside the slots: its own row lists it and nothing else counts it. Rows
+    // that cannot be read are one `could not read` line in their place, as the tick's digest has
+    // it, and the rest of the screen stands.
+    let bookkeeper_launches = spawn::bookkeeper_launches(&runs, alive);
+    let (bookkeepers, bookkeepers_unread) = match bookkeeper::instances(
+        &bookkeeper_launches,
+        state_dir,
+        board,
+        alive,
+        SystemTime::now(),
+    ) {
+        Ok(found) => (found, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
     let epics = trees.iter().map(EpicLine::from).collect();
     let problems: Vec<Problem> = trees
         .iter()
@@ -466,6 +495,7 @@ pub fn status(
                 text: NewQuestion::text_of(ticket).trim().to_owned(),
                 door: doors.contains(&ticket.id),
                 url: Some(ticket.url.to_string()).filter(|url| !url.is_empty()),
+                escalation: None,
             })
             .collect(),
         watch: Some(WatchState::read(state_dir, alive)),
@@ -508,6 +538,9 @@ pub fn status(
         running_count: in_use,
         instances,
         running: state.launches,
+        bookkeepers,
+        bookkeepers_unread,
+        bookkeeper: BookkeeperLine::default(),
         phases,
         guard: guard::read(state_dir)?,
         questions,
@@ -714,6 +747,20 @@ impl Status {
         self.ready.sort_by_key(|summary| summary.number);
         self.waiting = Some(waiting);
         self
+    }
+
+    /// The screen with the `bookkeeper` line.
+    #[must_use]
+    pub fn with_bookkeeper(mut self, line: BookkeeperLine) -> Self {
+        self.bookkeeper = line;
+        self
+    }
+
+    /// The `--version` the scheduler of this project runs for, when one runs
+    /// ([`WatchState::building`]).
+    #[must_use]
+    pub fn scheduler_version(&self) -> Option<&str> {
+        self.inbox.watch.as_ref()?.building()
     }
 
     /// The screen with the releases whose objectives or design are due.
@@ -1007,6 +1054,21 @@ impl Status {
             }
             out.push(line);
         }
+        for bookkeeper in &self.bookkeepers {
+            out.push(vec![
+                piece(Meaning::Dim, "  "),
+                piece(Meaning::Noun, bookkeeper.text()),
+            ]);
+        }
+        if let Some(why) = &self.bookkeepers_unread {
+            out.push(vec![
+                piece(Meaning::Dim, "  "),
+                piece(
+                    Meaning::Failed,
+                    format!("could not read the running Bookkeepers: {}", clean(why)),
+                ),
+            ]);
+        }
         for instance in &self.instances {
             let mut line = vec![
                 piece(Meaning::Dim, "  "),
@@ -1022,6 +1084,10 @@ impl Status {
 
     /// The slots, the machine, the budget and the guard (a red guard went with the problems).
     fn board_lines(&self, out: &mut Vec<Line>) {
+        out.push(vec![
+            label("bookkeeper "),
+            piece(Meaning::Dim, self.bookkeeper.text().to_owned()),
+        ]);
         out.push(vec![
             label("slots     "),
             count(self.slots.free),
@@ -1139,23 +1205,27 @@ impl Status {
             .iter()
             .find(|detail| detail.number == question.number.get());
         let cut = detail.is_some_and(|detail| detail.text != question.title.as_str());
+        // An escalated question is marked, as the chair sets it first (D19).
+        let mut head = vec![
+            piece(Meaning::Waiting, "question  "),
+            piece(Meaning::Noun, question.number.to_string()),
+        ];
+        if self.bookkeeper.escalated.contains(&question.number.get()) {
+            head.push(piece(Meaning::Waiting, " (escalated)"));
+        }
         if !more {
-            let mut line = vec![
-                piece(Meaning::Waiting, "question  "),
-                piece(Meaning::Noun, question.number.to_string()),
+            let mut line = head;
+            line.extend([
                 piece(Meaning::Dim, " "),
                 piece(Meaning::Waiting, clean(question.title.as_str())),
-            ];
+            ]);
             if cut {
                 line.push(piece(Meaning::Dim, " …"));
             }
             out.push(line);
             return;
         }
-        out.push(vec![
-            piece(Meaning::Waiting, "question  "),
-            piece(Meaning::Noun, question.number.to_string()),
-        ]);
+        out.push(head);
         let text = detail.map_or(question.title.as_str(), |detail| detail.text.as_str());
         for text_line in text.lines() {
             out.push(if text_line.is_empty() {

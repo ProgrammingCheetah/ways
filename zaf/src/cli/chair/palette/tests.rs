@@ -15,6 +15,7 @@ fn every_action_of_the_chair_is_listed_once() {
         "Dependency graph of the epic",
         "Why is the ticket waiting",
         "Follow the ticket live",
+        "Select current version",
         "Start the due phase",
         "Leave the phase pane",
         "Start the build",

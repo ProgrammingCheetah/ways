@@ -9,7 +9,9 @@
 //! to the pid its lock names, which the scheduler takes as its stop. `x` stops the instance
 //! running a ticket and frees its claim, as the hub's stop control does (`zaf spawn stop`); `t`
 //! asks the running scheduler for a tick, as `zaf spawn --once` does while one runs. `q` stops
-//! none of it.
+//! none of it. `V` selects the current version: the status line takes the version typed, and its
+//! release folder is made, so its objectives are due and it waits on the Engineer
+//! ([`crate::app::release::select_version`]); a version released or already begun is refused.
 //!
 //! Each control is asked about on the status line first ([`Ask`]), and runs only on a yes. What
 //! is pure is here: which version, what is asked, what a key answers, the scheduler's command
@@ -32,8 +34,9 @@ use crate::app::spawn::scheduler::{log_name, watch_args};
 use crate::domain::screen::Meaning;
 use crate::domain::{EpicStage, TicketId};
 
-/// The keys that ask for a control: start and stop the build, tick now, stop a task.
-pub const KEYS: [char; 4] = ['b', 'B', 't', 'x'];
+/// The keys that ask for a control: start and stop the build, tick now, stop a task, select the
+/// current version.
+pub const KEYS: [char; 5] = ['b', 'B', 't', 'x', 'V'];
 
 /// A control the chair runs once the Engineer said yes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +67,13 @@ pub enum Control {
         /// The project's root.
         root: PathBuf,
     },
+    /// Select `version` as the current one: its release folder is made, so its objectives are due.
+    SelectVersion {
+        /// The project's root.
+        root: PathBuf,
+        /// The version typed, checked when it runs.
+        version: String,
+    },
 }
 
 impl Control {
@@ -73,6 +83,7 @@ impl Control {
             Self::StartBuild { root, .. }
             | Self::StopBuild { root, .. }
             | Self::StopTask { root, .. }
+            | Self::SelectVersion { root, .. }
             | Self::Tick { root } => root,
         }
     }
@@ -84,6 +95,7 @@ impl Control {
             Self::StopBuild { pid, .. } => format!("stopping the scheduler (pid {pid})…"),
             Self::StopTask { task, .. } => format!("stopping {task}…"),
             Self::Tick { .. } => "asking the scheduler for a tick…".to_owned(),
+            Self::SelectVersion { version, .. } => format!("selecting {version}…"),
         }
     }
 
@@ -94,6 +106,7 @@ impl Control {
             Self::StopBuild { .. } => "the scheduler was not stopped".to_owned(),
             Self::StopTask { task, .. } => format!("{task} was not stopped"),
             Self::Tick { .. } => "no tick was asked for".to_owned(),
+            Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
         }
     }
 
@@ -104,6 +117,7 @@ impl Control {
             Self::StopBuild { .. } => "the scheduler was not stopped".to_owned(),
             Self::StopTask { task, .. } => format!("{task} was not stopped"),
             Self::Tick { .. } => "no tick was asked for".to_owned(),
+            Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
         }
     }
 }
@@ -127,7 +141,20 @@ pub enum Ask {
         /// The versions whose epics are signed and open.
         versions: Vec<ReleaseVersion>,
     },
+    /// Which version is the current one, typed on the status line.
+    Select {
+        /// The project's root.
+        root: PathBuf,
+        /// What was typed so far.
+        typed: String,
+    },
 }
+
+/// What is said when no version is selected.
+const NOT_SELECTED: &str = "no version was selected";
+
+/// The longest version the status line takes.
+const TYPED_LIMIT: usize = 64;
 
 /// What a key does while the chair asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,8 +194,38 @@ pub fn answer(ask: &Ask, key: Key) -> Answered {
         (Ask::Version { .. }, Key::Esc | Key::Char('n' | 'N')) => {
             Answered::Cancelled("the build was not started".to_owned())
         }
+        (Ask::Select { .. }, Key::Esc) => Answered::Cancelled(NOT_SELECTED.to_owned()),
+        (Ask::Select { root, typed }, Key::Enter) if !typed.is_empty() => {
+            Answered::Run(Control::SelectVersion {
+                root: root.clone(),
+                version: typed.clone(),
+            })
+        }
+        (Ask::Select { root, typed }, Key::Char(c))
+            if !c.is_whitespace() && typed.chars().count() < TYPED_LIMIT =>
+        {
+            Answered::Ask(retyped(root, format!("{typed}{c}")))
+        }
+        (Ask::Select { root, typed }, Key::Backspace) => {
+            let mut shorter = typed.clone();
+            shorter.pop();
+            Answered::Ask(retyped(root, shorter))
+        }
+        (Ask::Select { root, .. }, Key::CtrlU) => Answered::Ask(retyped(root, String::new())),
         _ => Answered::Waiting,
     }
+}
+
+fn retyped(root: &Path, typed: String) -> Ask {
+    Ask::Select {
+        root: root.to_owned(),
+        typed,
+    }
+}
+
+/// What `V` asks on `state`: the version to select, typed.
+pub fn select(state: &ChairState) -> Ask {
+    retyped(&state.root, String::new())
 }
 
 /// The versions whose epics are signed and open (signed, planned or challenged, a `Release:`
@@ -326,6 +383,7 @@ pub fn asked(
         'B' => stop(state),
         't' => tick(state),
         'x' => stop_task(state, ticket),
+        'V' => Ok(select(state)),
         _ => return None,
     })
 }
@@ -336,6 +394,7 @@ pub fn hints(ask: &Ask) -> Vec<Hint> {
         Ask::Confirm { yes: true, .. } => vec![hint("Enter/y", "yes"), hint("n/Esc", "no")],
         Ask::Confirm { yes: false, .. } => vec![hint("y", "yes"), hint("Enter/n/Esc", "no")],
         Ask::Version { .. } => vec![hint("1-9", "build that version"), hint("Esc", "cancel")],
+        Ask::Select { .. } => vec![hint("Enter", "select"), hint("Esc", "cancel")],
     }
 }
 
@@ -370,6 +429,17 @@ pub fn spans(ask: &Ask, theme: Theme) -> Vec<Span<'static>> {
             }
             spans.push(paint(Meaning::Dim, "  · Esc cancels".to_owned()));
         }
+        Ask::Select { typed, .. } => {
+            spans.push(Span::styled(
+                "Select current version: ".to_owned(),
+                theme.bold(),
+            ));
+            spans.push(paint(Meaning::Noun, format!("{typed}▏")));
+            spans.push(paint(
+                Meaning::Dim,
+                "  · such as 0.7.0 · Enter selects · Esc cancels".to_owned(),
+            ));
+        }
     }
     spans
 }
@@ -385,6 +455,8 @@ pub trait Controls: Send + Sync {
     fn stop_task(&self, root: &Path, task: TicketId) -> Result<String, Failure>;
     /// Asks the running scheduler of the project at `root` for a tick.
     fn tick(&self, root: &Path) -> Result<String, Failure>;
+    /// Selects `version` as the current one of the project at `root`: makes its release folder.
+    fn select(&self, root: &Path, version: &str) -> Result<String, Failure>;
 }
 
 /// Runs `control` through `controls`: what it did, or why it did not, in a line.
@@ -394,6 +466,7 @@ pub fn carry_out(controls: &dyn Controls, control: &Control) -> Result<String, S
         Control::StopBuild { root, pid } => controls.stop(root, *pid),
         Control::StopTask { root, task } => controls.stop_task(root, *task),
         Control::Tick { root } => controls.tick(root),
+        Control::SelectVersion { root, version } => controls.select(root, version),
     };
     done.map_err(|(Failure::Refused(why) | Failure::Failed(why))| {
         format!("{}: {why}", control.failed_words())

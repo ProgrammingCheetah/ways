@@ -9,6 +9,7 @@ pub mod ask;
 pub mod asklog;
 pub mod begin;
 pub mod board;
+pub mod bookkeeper;
 pub mod brief;
 pub mod broker;
 pub mod build;

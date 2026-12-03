@@ -5,8 +5,12 @@
 //! `<role> instance <number> on #<epic>`.
 //!
 //! A `ruling` is checked as typed before the board is asked anything
-//! ([`check_typed_ruling`]): an empty one, or one with a gap a shell left, exits `1` and writes
-//! nothing; `--as-written` sends a gap as it is. The hub's answer ([`rule_in`]) is not checked so.
+//! ([`check_typed_ruling`]): an empty one, one holding a zaf machine line, or one with a gap a
+//! shell left, exits `1` and writes nothing; `--as-written` sends a gap as it is. The hub's
+//! answer ([`rule_in`]) is not checked for gaps. A `ruling` on an escalated question is then
+//! refused inside Claude Code or with no terminal on stdin ([`Seat`]), as any ruling is there
+//! while the manifest turns the Bookkeeper on; each exits `1` and names the chair or a terminal
+//! of the Engineer's own as the way on (D17).
 //!
 //! A `question` asked inside a phase run (`ZAF_RUN`, which the launcher sets) of the task it is
 //! raised on is also recorded in that run folder's `questions`; one that cannot be recorded exits
@@ -18,10 +22,12 @@ use serde_json::json;
 
 use super::exit::{BACKEND, OK, REFUSED, code_for, fail_composition};
 use super::screen::Screen;
+use super::seat::Seat;
 use super::slice::print;
 use super::{BoardAction, Cli};
 use crate::app::board::{
     self, BoardError, ClaimCommand, DoneOutcome, FileOutcome, ReportCommand, RulingCommand,
+    RulingSeat,
 };
 use crate::app::hub::controls::{self, Failure};
 use crate::app::schedule::record;
@@ -237,8 +243,8 @@ pub fn run(cli: &Cli, action: &BoardAction) -> u8 {
             text,
             as_written,
         } => {
-            // Only a ruling typed at a shell can have been eaten by one: the hub's answer goes
-            // to `controls::rule` unchecked.
+            // Only a ruling typed at a shell can have been eaten by one: the hub's answer is
+            // checked for a zaf machine line alone, at its own edge.
             if let Err(refusal) = check_typed_ruling(text, *as_written) {
                 crate::eprintln_zaf!("zaf {path}: {refusal}");
                 if let Some(way_on) = refusal.way_on() {
@@ -250,7 +256,11 @@ pub fn run(cli: &Cli, action: &BoardAction) -> u8 {
                 question: *question,
                 ruling: text.clone(),
             };
-            board::ruling(board, &command).map(|returned| {
+            let seat = RulingSeat {
+                refuses_the_engineers_word: Seat::here().refuses_the_engineers_word(),
+                bookkeeper_on: composition.bookkeeper_on(),
+            };
+            board::ruling_at(board, &command, seat).map(|returned| {
                 let json = json!({
                     "question": question.get(),
                     "ready": returned.map(TicketId::get),
@@ -337,7 +347,9 @@ pub(super) fn exit_code(error: &BoardError) -> u8 {
         | BoardError::NotAnOpeningState(_)
         | BoardError::PlannedAsGraph
         | BoardError::GraphChanged { .. }
-        | BoardError::NoSuchType { .. } => REFUSED,
+        | BoardError::NoSuchType { .. }
+        | BoardError::EscalatedElsewhere(_)
+        | BoardError::BookkeeperOn => REFUSED,
         // A read that failed is no answer about the task: exit 2, never a refusal.
         BoardError::Unreadable(_) | BoardError::Record(_) | BoardError::LaunchUnreadable(_) => {
             BACKEND

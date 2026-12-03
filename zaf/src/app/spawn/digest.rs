@@ -9,7 +9,8 @@
 //! `question on`, `launching`, `launched`); what
 //! runs now, `running  challenger instance 2 on #4, 6 min`; what the tick passed over, worded as
 //! the dry run words it; what waits on the Engineer, `waiting on you: 3 questions (#29 #30 #31)`
-//! and `waiting on you: epic #1 is not signed`; and, when none of that but the places and the
+//! and `waiting on you: epic #1 is not signed`, and, while the Bookkeeper is on, the questions it
+//! has yet to rule, `waiting on the Bookkeeper: 2 questions (#30 #32)`; and, when none of that but the places and the
 //! slots has a line, `nothing to do`. `zaf spawn --watch` ends each tick with `next tick 14:37` ([`next_tick_line`]), and says
 //! `tick 14:32 skipped: another tick holds spawn.lock` for a tick that found the lock held
 //! ([`skipped_line`]).
@@ -22,6 +23,7 @@ use std::time::{Duration, SystemTime};
 
 use super::SpawnState;
 use crate::app::actions::LivePhase;
+use crate::app::bookkeeper::waits::Waits;
 use crate::domain::{Epic, EpicStage, Instance, TicketId};
 
 /// The local time of day as `14:32`, `at` shifted by `utc_offset` seconds. A time before the
@@ -118,26 +120,39 @@ pub fn phase_lines(phases: &[LivePhase], now: SystemTime) -> Vec<String> {
 /// What waits on the Engineer: `waiting on you: 3 questions (#29 #30 #31)`, then one line for each
 /// epic the Engineer has not signed.
 pub fn waiting_lines(questions: &[TicketId], unsigned: &[TicketId]) -> Vec<String> {
-    let mut lines = Vec::new();
-    if !questions.is_empty() {
-        let numbers: Vec<String> = questions.iter().map(ToString::to_string).collect();
-        let noun = if questions.len() == 1 {
-            "question"
-        } else {
-            "questions"
-        };
-        lines.push(format!(
-            "waiting on you: {} {noun} ({})",
-            questions.len(),
-            numbers.join(" ")
-        ));
-    }
+    let mut lines: Vec<String> = questions_line("waiting on you", questions)
+        .into_iter()
+        .collect();
     lines.extend(
         unsigned
             .iter()
             .map(|epic| format!("waiting on you: epic {epic} is not signed")),
     );
     lines
+}
+
+/// What waits on the Bookkeeper while it is on (design 0.6.2, D21): `waiting on the Bookkeeper:
+/// 2 questions (#30 #32)`; none when no question does.
+pub fn bookkeeper_line(questions: &[TicketId]) -> Option<String> {
+    questions_line("waiting on the Bookkeeper", questions)
+}
+
+/// `<who>: 3 questions (#29 #30 #31)`; none for no question.
+fn questions_line(who: &str, questions: &[TicketId]) -> Option<String> {
+    if questions.is_empty() {
+        return None;
+    }
+    let numbers: Vec<String> = questions.iter().map(ToString::to_string).collect();
+    let noun = if questions.len() == 1 {
+        "question"
+    } else {
+        "questions"
+    };
+    Some(format!(
+        "{who}: {} {noun} ({})",
+        questions.len(),
+        numbers.join(" ")
+    ))
 }
 
 /// The open epics the Engineer has not signed, or has edited since.
@@ -208,12 +223,34 @@ impl Block {
     }
 
     /// What waits on the Engineer: the open questions and the unsigned epics, each a read that
-    /// may have failed.
+    /// may have failed. Every question waits on the Engineer, as with the Bookkeeper off.
     pub fn read_waiting(
         &mut self,
         questions: Result<&[TicketId], String>,
         unsigned: Result<&[TicketId], String>,
     ) {
+        self.read_waits(questions, Ok(&Waits::off()), unsigned);
+    }
+
+    /// What waits on the Engineer and what on the Bookkeeper (design 0.6.2, D21): the open
+    /// questions set apart by `waits`, then the unsigned epics. A question that waits on the
+    /// Engineer stays under `waiting on you:`, and the rest go on one `waiting on the
+    /// Bookkeeper:` line after them. A `waits` that could not be read is a `could not read` line,
+    /// and every question then waits on the Engineer, so none is hidden from them.
+    pub fn read_waits(
+        &mut self,
+        questions: Result<&[TicketId], String>,
+        waits: Result<&Waits, String>,
+        unsigned: Result<&[TicketId], String>,
+    ) {
+        let off = Waits::off();
+        let waits = match waits {
+            Ok(waits) => waits,
+            Err(why) => {
+                self.cannot_read("the Bookkeeper's questions", &why);
+                &off
+            }
+        };
         let questions = match questions {
             Ok(questions) => questions,
             Err(why) => {
@@ -228,7 +265,9 @@ impl Block {
                 &[]
             }
         };
-        self.waiting = waiting_lines(questions, unsigned);
+        let split = waits.split(questions);
+        self.waiting = waiting_lines(&split.engineer, unsigned);
+        self.waiting.extend(bookkeeper_line(&split.bookkeeper));
     }
 
     /// The task phases that run now, one `running` line each after the instances':

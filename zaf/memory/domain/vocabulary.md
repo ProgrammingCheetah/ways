@@ -28,7 +28,7 @@ The words of the scheduler direction, each with one meaning.
 | **Priority** | Optional, set by the Engineer on a ticket. zaf never changes it |
 | **Tick** | Not a length of time: the moment the next snapshot of the program exists |
 | **Fact** | Something zaf reads and does not decide: a dependency is done, a question is open, a check has ended, a process is alive |
-| **Engineer** | The person. Signs epics and rules questions; nothing else may |
+| **Engineer** | The person. Signs epics and rules what the Bookkeeper escalates; nothing else may sign an epic, and only the Bookkeeper rules besides (0.6.2 D15) |
 | **Plan** | The epic's tasks as the planner writes them, one section per task, before zaf files anything: the input of `plan check` and `plan file` (D2) |
 | **Node** | One task of the graph: the planner's key (`A`), `A+B` for a merge, `A.a` for a part, or `I@<epic>.<k>` for an interface task. It is a ticket once filed (D3) |
 | **Behaviour** | One thing a task does. A task is one behaviour; a merged ticket holds one section per behaviour (D2, D3) |
@@ -50,6 +50,10 @@ The words of the scheduler direction, each with one meaning.
 | **Broker** | The scheduler serving zaf's tools on `<state>/broker.sock` while it runs. An instance calls through it with its launch key and holds no token; with no broker answering, its launch is refused (0.6.1 D10) |
 | **Stopped build** | The build after `zaf spawn stop` with no task: the mark `<state>/build.stopped` is written and every run and the scheduler are ended. While the mark is there nothing starts and no tick runs; `zaf spawn start` removes it (0.6.1 D14; `tests/spawn_stop_build.rs`) |
 | **zaf clean** | Ends the processes with no terminal under a merged or dropped task's workspace, then drops the workspace; the slice record stays. The epic sweep runs it for a done epic's tasks (0.6.1 D15; `app/clean/tests.rs`) |
+| **Bookkeeper** | The role that rules a version's questions while its build runs, switched on per project with `[bookkeeper] enabled`. One fresh instance per batch, holding no slot; it rules or escalates each question through `zaf bookkeeper file` and keeps nothing between batches (0.6.2 D1) |
+| **Batch** | The questions one Bookkeeper takes: every waiting one, oldest first. It is due once the oldest has waited `longest_wait_minutes`, or once `start_at` wait and the newest has waited `quiet_seconds`; never while a Bookkeeper runs (0.6.2 D2) |
+| **Answer set** | The Bookkeeper's output, not the keeper's answer: TOML on stdin to `zaf bookkeeper file`, one `[[entry]]` per question that either rules or escalates. zaf checks it whole and files all of it or none (0.6.2 D6) |
+| **Escalation** | A question sent on to the Engineer, by the Bookkeeper or by zaf: a comment holding who escalated, why, the recommended answer and what it rests on, then the label `escalated`. The question stays open until the Engineer rules it (0.6.2 D13) |
 
 ## Relationship words
 

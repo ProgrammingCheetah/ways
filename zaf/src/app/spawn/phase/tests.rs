@@ -248,6 +248,82 @@ fn phase_run_uses_planned_ticket_model() {
     assert_eq!(body.model(), crate::domain::TaskModel::Sonnet);
 }
 
+/// A project where task 7 stands at `implement`, a model action, with one slot in all.
+fn one_slot_scene() -> Inline {
+    use std::os::unix::fs::PermissionsExt;
+    let mut scene = Inline::new();
+    let file = scene.state_dir.join("actions/implement");
+    std::fs::write(
+        &file,
+        "#!/bin/sh\n# zaf description: implement\n# zaf 1: failed\n# zaf kind: model\n# zaf ends: merged\nexit 0\n",
+    )
+    .expect("action");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    scene.manifest = "[project]\nname = \"bookshelf\"\n\n\
+                      [board]\nkind = \"github-issues\"\nrepo = \"example/board\"\n\n\
+                      [spawn]\nslots = 1\n\n\
+                      [phases]\nTask = [\"implement\"]\n"
+        .parse()
+        .expect("manifest parses");
+    scene
+}
+
+/// A live run of `role` on epic 2 in the scene's run folders.
+fn live_run(scene: &Inline, role: &str) {
+    let planned = crate::app::spawn::tick::PlannedLaunch {
+        instance: Instance {
+            role: crate::domain::RoleName::from(role),
+            epic: TicketId::from(2),
+            number: crate::domain::InstanceNumber::from(1),
+        },
+    };
+    crate::app::spawn::runs::reserve(
+        &scene.state_dir,
+        &planned,
+        &tick_process(4343),
+        "2026-12-01T01:00:00Z",
+    )
+    .expect("reserves");
+}
+
+fn start_implement(scene: &Inline) -> Result<Started, PhaseError> {
+    let ports = Ports {
+        board: &scene.board,
+        forge: &scene.forge,
+        ci_filter: None,
+        manifest: &scene.manifest,
+        root: &scene.root,
+        home: &scene.home,
+        state_dir: &scene.state_dir,
+        alive: &|_: &Holder| true,
+        version: None,
+        now: SystemTime::now(),
+        vcs: None,
+    };
+    start(&ports, TicketId::from(7), "implement", &|_| {
+        Ok(tick_process(1))
+    })
+}
+
+#[test]
+fn spawn_phase_slots_leave_out_the_bookkeeper() {
+    let scene = one_slot_scene();
+    live_run(&scene, "bookkeeper");
+    let started = start_implement(&scene);
+    assert!(started.is_ok(), "the only slot is free: {started:?}");
+}
+
+#[test]
+fn spawn_phase_slots_count_every_other_run() {
+    let scene = one_slot_scene();
+    live_run(&scene, "planning");
+    let refused = start_implement(&scene);
+    assert!(
+        matches!(&refused, Err(PhaseError::Refused(why)) if why.contains("every slot is in use (1 of 1)")),
+        "{refused:?}"
+    );
+}
+
 /// The mark the build stop writes, as of now.
 fn stop_mark() -> mark::Stopped {
     mark::Stopped {

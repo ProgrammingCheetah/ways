@@ -26,25 +26,24 @@ use crate::app::hub::controls::Failure;
 use crate::app::hub::next::NextKind;
 pub use crate::app::hub::state::FixVerb;
 use crate::app::hub::state::{ProblemKind, TicketCost, WaitState};
-use crate::domain::{EpicStage, TicketId, TypedRulingError, check_typed_ruling, printable};
+use crate::domain::{
+    BatchDue, EpicStage, RulingText, TicketId, TypedRulingError, check_typed_ruling, printable,
+};
 use crate::manifest::ProjectName;
 use crate::newtype::text_newtype;
 
 mod build;
+pub mod facts;
 pub mod gatherer;
 pub mod look;
 pub mod pending;
 
-pub use build::build;
+pub use build::{build, build_with};
+pub use facts::BookkeeperFacts;
 
 text_newtype! {
     /// A release's version as the chair names it: `0.5.3`.
     ReleaseVersion
-}
-
-text_newtype! {
-    /// The Engineer's ruling on a question, as typed into the answer box.
-    RulingText
 }
 
 text_newtype! {
@@ -71,6 +70,9 @@ pub struct ChairState {
     pub now: NowView,
     /// The open epics, in issue order.
     pub epics: Vec<EpicView>,
+    /// The questions that wait for a batch and are the Bookkeeper's, not the Engineer's (design
+    /// 0.6.2, D19).
+    pub bookkeeper: BookkeeperView,
 }
 
 impl ChairState {
@@ -168,10 +170,54 @@ pub struct QuestionView {
     pub raised_on: Option<TicketId>,
     /// Whether it was raised as a door, a one-way decision.
     pub door: bool,
-    /// The answer it proposes, which the answer box starts with; none when it proposes none.
+    /// The answer it proposes, which the answer box starts with; none when it proposes none. An
+    /// escalated question proposes the escalation's recommended answer (design 0.6.2, D19).
     pub proposal: Option<String>,
+    /// Its escalation to the Engineer, when it was escalated (design 0.6.2, D13 and D19).
+    pub escalation: Option<EscalationView>,
     /// The waiting tickets that name it among what they wait on, lowest first.
     pub holds: Vec<TicketId>,
+}
+
+/// Who escalated a question to the Engineer and why, as the chair shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscalationView {
+    /// Who escalated it: a Bookkeeper's instance, or `zaf`.
+    pub by: String,
+    /// Why it was escalated.
+    pub reason: String,
+}
+
+/// The questions that wait on the Bookkeeper while it is on, and when its next batch is due
+/// (design 0.6.2, D19): what [`ChairState`] shows apart from what waits on the Engineer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookkeeperView {
+    /// The questions that wait on the Bookkeeper, lowest first.
+    pub questions: Vec<WaitingQuestion>,
+    /// What the batch rule says about the next batch.
+    pub due: BatchDue,
+    /// Whether a Bookkeeper runs now, with the batch it holds.
+    pub running: bool,
+}
+
+impl Default for BookkeeperView {
+    /// The Bookkeeper off, or nothing known of it: nothing waits on it.
+    fn default() -> Self {
+        Self {
+            questions: Vec::new(),
+            due: BatchDue::Nothing,
+            running: false,
+        }
+    }
+}
+
+/// A question that waits on the Bookkeeper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingQuestion {
+    /// Its issue number.
+    pub number: TicketId,
+    /// Its first line that holds words.
+    pub headline: String,
 }
 
 impl QuestionView {

@@ -18,6 +18,7 @@ fn project(name: &str) -> ProjectState {
         epics: Vec::new(),
         queue: Vec::new(),
         questions: Vec::new(),
+        escalations_unread: false,
         problems: Vec::new(),
         instances: Vec::new(),
         orphaned: Vec::new(),
@@ -76,6 +77,7 @@ fn question(number: u64, raised_on: Option<u64>, text: &str, door: bool) -> Ques
         text: text.to_owned(),
         door,
         url: Some(format!("https://board.invalid/issues/{number}")),
+        escalation: None,
     }
 }
 

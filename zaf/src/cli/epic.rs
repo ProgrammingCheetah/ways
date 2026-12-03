@@ -38,6 +38,7 @@ use serde_json::json;
 use super::do_action::this_terminal;
 use super::exit::{self, BACKEND, OK, REFUSED};
 use super::screen::{DefaultAnswer, Screen, ask_yes};
+use super::seat::Seat;
 use super::setup::as_instance;
 use super::{Cli, EpicAction};
 use crate::adapters::process;
@@ -100,30 +101,17 @@ fn start_build(version: &str) -> u8 {
     BACKEND
 }
 
-/// Where `zaf epic sign` is run from, as its refusal reads it: the environment and the terminal
-/// are read once, here, so a test sets both without touching the process.
-#[derive(Debug, Clone, Copy)]
-struct Seat {
-    /// `CLAUDECODE` is set: this process runs inside Claude Code.
-    claude_code: bool,
-    /// Stdin is a terminal.
-    stdin_terminal: bool,
-}
-
-impl Seat {
-    /// This process's own seat.
-    fn here() -> Self {
-        use std::io::IsTerminal;
-        Self {
-            claude_code: std::env::var_os("CLAUDECODE").is_some(),
-            stdin_terminal: std::io::stdin().is_terminal(),
-        }
-    }
-
+/// `zaf epic sign`'s reading of the [`Seat`]: a signature is the Engineer's word, so it is
+/// refused where that word is.
+trait Signing {
     /// Whether signing is refused here: inside Claude Code, or with no terminal on stdin. Only
     /// the Engineer's own terminal signs, and the chair signs too.
+    fn refuses_signing(self) -> bool;
+}
+
+impl Signing for Seat {
     fn refuses_signing(self) -> bool {
-        self.claude_code || !self.stdin_terminal
+        self.refuses_the_engineers_word()
     }
 }
 
@@ -159,7 +147,9 @@ fn wait_verb(
     };
     let every = WAIT_EVERY.max(floor_of(composition.manifest().board.kind));
     let limit = Duration::from_secs(u64::from(minutes) * 60);
-    let waited = match wait::wait(&gather, &WallClock(Instant::now()), epic, limit, every) {
+    let bookkeeper_on = composition.bookkeeper_on();
+    let clock = WallClock(Instant::now());
+    let waited = match wait::wait(&gather, &clock, epic, limit, every, bookkeeper_on) {
         Ok(waited) => waited,
         Err(error @ wait::WaitError::NotAnEpic(_)) => {
             crate::eprintln_zaf!("zaf {path}: {error}");

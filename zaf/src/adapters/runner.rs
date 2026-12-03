@@ -94,6 +94,11 @@ impl ProcessRunner {
         }
     }
 
+    /// The time after which a run is killed.
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Appends `suffix` to the runner's own command template.
     #[must_use]
     pub fn with_command_suffix(mut self, suffix: &str) -> Self {

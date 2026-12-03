@@ -542,3 +542,59 @@ fn release_vocabulary_passes_a_parse_refusal_on() {
     assert!(matches!(error, VocabularyLoadError::Block { .. }));
     assert!(error.to_string().contains("neither signature"), "{error}");
 }
+
+#[test]
+fn a_selected_version_gets_its_folder_and_its_objectives_are_due() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let manifest = manifest("");
+
+    let folder = select_version(dir.path(), &manifest, None, "0.6.3").expect("selected");
+
+    assert!(folder.is_dir(), "{}", folder.display());
+    let due = due_releases(dir.path(), &manifest, &[], &|_| false);
+    assert_eq!(
+        due,
+        [DueRelease {
+            version: "0.6.3".to_owned(),
+            phase: Phase::Objectives,
+        }]
+    );
+}
+
+#[test]
+fn a_version_released_or_already_begun_is_not_selected_again() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let manifest = manifest("[release]\ntag = \"zaf-v{version}\"\n");
+    let vcs = FakeVcs::default();
+    vcs.tag("zaf-v0.6.0");
+
+    assert_eq!(
+        select_version(dir.path(), &manifest, Some(&vcs), "0.6.0"),
+        Err(SelectRefusal::Released("0.6.0".to_owned()))
+    );
+    assert!(
+        !ReleaseFolder::of(dir.path(), &manifest, "0.6.0")
+            .path()
+            .exists(),
+        "a refusal makes nothing"
+    );
+
+    select_version(dir.path(), &manifest, Some(&vcs), "0.7.0").expect("selected");
+    assert!(matches!(
+        select_version(dir.path(), &manifest, Some(&vcs), "0.7.0"),
+        Err(SelectRefusal::Begun(version, _)) if version == "0.7.0"
+    ));
+}
+
+#[test]
+fn a_text_that_is_no_version_is_not_selected() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let manifest = manifest("");
+    for text in ["", "next", "-0.7.0", "0.7.0/../x", "0.7 0", "0.7", "7"] {
+        assert_eq!(
+            select_version(dir.path(), &manifest, None, text),
+            Err(SelectRefusal::NotAVersion(text.to_owned())),
+            "{text:?}"
+        );
+    }
+}

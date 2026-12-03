@@ -1,8 +1,14 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use super::{Bounded, bounded, entries, fix_command, last_line, tabs};
+use super::{Bounded, bookkeeper_facts, bounded, entries, fix_command, last_line, tabs};
 use crate::app::chair::{Fix, FixVerb};
+use crate::app::hub::state::{WatchState, gather_project};
+use crate::app::projects::ProjectEntry;
+use crate::composition::Composition;
+use crate::domain::{NewEpic, TicketTitle, WaitsOn};
+use crate::ports::NewQuestion;
 
 #[test]
 fn the_project_here_is_a_tab_even_when_the_machine_does_not_list_it() {
@@ -105,4 +111,77 @@ fn a_fix_within_its_limit_says_what_it_printed() {
     assert_eq!(status.code(), Some(3));
     assert_eq!(stdout, b"out\n");
     assert_eq!(stderr, b"err\n");
+}
+
+/// A project on a board on disk with the Bookkeeper on.
+const BOOKKEEPER_ON: &str = "[project]\nname = \"ways\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\
+     [bookkeeper]\nenabled = true\n\
+     [roles.bookkeeper]\nmodel = \"fable\"\neffort = \"high\"\nprofile = \"build\"\nturns = 80\n";
+
+/// The scheduler as the hub reads its lock: running for `version`.
+fn running_for(version: &str) -> WatchState {
+    WatchState {
+        running: true,
+        pid: Some(4242),
+        since: None,
+        zaf: None,
+        version: Some(version.to_owned()),
+        last_tick: None,
+    }
+}
+
+#[test]
+fn the_chair_gives_the_bookkeeper_only_the_questions_of_the_version_a_running_scheduler_builds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path())
+        .expect("real path")
+        .join("ways");
+    std::fs::create_dir_all(&root).expect("project folder");
+    std::fs::write(root.join(".zaf.toml"), BOOKKEEPER_ON).expect("manifest");
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    let board = composition.board().expect("the board on disk");
+    let epic = board
+        .file_epic(&NewEpic {
+            title: TicketTitle::from("an epic"),
+            body: "Release: 0.6.2".into(),
+        })
+        .expect("the epic is filed");
+    let question = board
+        .open_question(&NewQuestion {
+            on: epic,
+            text: "Which way?".to_owned(),
+            door: false,
+        })
+        .expect("the question");
+    // The hub remembers 0.6.2 for the project, from a scheduler its controls once started.
+    let entry = ProjectEntry {
+        folder: root.clone(),
+        name: "ways".to_owned(),
+        missing: false,
+        version: Some("0.6.2".to_owned()),
+    };
+    let now = SystemTime::now();
+    let mut project = gather_project(&root, now);
+    assert!(
+        project.watch.as_ref().is_some_and(|watch| !watch.running),
+        "no scheduler runs"
+    );
+
+    assert_eq!(
+        bookkeeper_facts(&entry, &project, now).of(question),
+        WaitsOn::Engineer,
+        "with no scheduler running no Bookkeeper rules it, whatever the hub remembers"
+    );
+    project.watch = Some(running_for("0.6.3"));
+    assert_eq!(
+        bookkeeper_facts(&entry, &project, now).of(question),
+        WaitsOn::Engineer,
+        "a scheduler that builds another version leaves it with the Engineer"
+    );
+    project.watch = Some(running_for("0.6.2"));
+    assert_eq!(
+        bookkeeper_facts(&entry, &project, now).of(question),
+        WaitsOn::Bookkeeper,
+        "the running scheduler's version is the Bookkeeper's"
+    );
 }

@@ -258,6 +258,10 @@ impl Controls for Recorder {
         self.note("tick".to_owned());
         Ok("asked".to_owned())
     }
+
+    fn select(&self, _root: &Path, version: &str) -> Result<String, Failure> {
+        Ok(format!("{version} is the current version"))
+    }
 }
 
 #[test]
@@ -315,5 +319,47 @@ fn the_scheduler_runs_as_the_verb_and_logs_under_a_stamped_name() {
     assert_eq!(
         log_name(at, &version("0.5.2")),
         "20261119T031500Z_spawn-watch-0.5.2.log"
+    );
+}
+
+#[test]
+fn v_takes_the_version_typed_and_selects_it_on_enter() {
+    let state = idle();
+    let mut ask = asked('V', &state, None)
+        .expect("V is a control key")
+        .expect("something to ask");
+    assert_eq!(answer(&ask, Key::Enter), Answered::Waiting, "nothing typed");
+
+    for key in [
+        Key::Char('0'),
+        Key::Char('.'),
+        Key::Char('n'),
+        Key::Backspace,
+        Key::Char('7'),
+        Key::Char('.'),
+        Key::Char('0'),
+    ] {
+        let Answered::Ask(next) = answer(&ask, key) else {
+            panic!("{key:?} is typed, never an answer");
+        };
+        ask = next;
+    }
+    assert_eq!(
+        answer(&ask, Key::Enter),
+        Answered::Run(Control::SelectVersion {
+            root: root(),
+            version: "0.7.0".to_owned(),
+        })
+    );
+    assert_eq!(
+        answer(&ask, Key::Esc),
+        Answered::Cancelled("no version was selected".to_owned())
+    );
+    assert_eq!(
+        answer(&ask, Key::CtrlU),
+        Answered::Ask(Ask::Select {
+            root: root(),
+            typed: String::new(),
+        })
     );
 }

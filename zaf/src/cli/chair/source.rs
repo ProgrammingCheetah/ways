@@ -20,14 +20,15 @@ use crate::adapters::process;
 use crate::app::chair::gatherer::{Cadence, GatherEvent, Gatherer, floor_of};
 use crate::app::chair::look::{self, Look, Looked};
 use crate::app::chair::{
-    BudgetView, ChairAction, ChairActions, ChairState, Fix, Outcome, Ruling, Signing, build,
+    BookkeeperFacts, BudgetView, ChairAction, ChairActions, ChairState, Fix, Outcome,
+    ReleaseVersion, Ruling, Signing, build_with,
 };
 use crate::app::epic::{self, EpicError, SignGuard, SignOutcome};
 use crate::app::hub::Mark;
 use crate::app::hub::controls::Failure;
 use crate::app::hub::next::next_for_project;
 use crate::app::hub::state::machine::{READ_BOUND, Reader, budget_of};
-use crate::app::hub::state::{gather_one, gather_project};
+use crate::app::hub::state::{ProjectState, WatchState, gather_one, gather_project};
 use crate::app::projects::{ProjectEntry, Projects};
 use crate::app::schedule::request;
 use crate::cli::{BoardAction, Verb, board, hub};
@@ -107,7 +108,8 @@ pub fn gatherer(
         floor,
         move |at| {
             let project = gather_one(&entry, at, READ_BOUND, &reader);
-            let mut state = build(&project, &next_for_project(&project));
+            let facts = bookkeeper_facts(&entry, &project, at);
+            let mut state = build_with(&project, &next_for_project(&project), &facts);
             state.now.budget = Some(budget());
             state
         },
@@ -119,6 +121,37 @@ pub fn gatherer(
         },
         move |event| updates.send(Update::Gathered(index, event)).is_ok(),
     )
+}
+
+/// Who each question of `entry`'s project waits on, whether a Bookkeeper runs and when the next
+/// batch is due, read at `at` for the version the project's running scheduler builds, as
+/// `project`'s read of its lock says ([`WatchState::building`]); with no scheduler running there
+/// is none, and the Bookkeeper rules nothing. Whatever cannot be read leaves the Bookkeeper off
+/// here, so every question shows as the Engineer's and none is hidden from them.
+fn bookkeeper_facts(
+    entry: &ProjectEntry,
+    project: &ProjectState,
+    at: SystemTime,
+) -> BookkeeperFacts {
+    let read = || -> Result<BookkeeperFacts, String> {
+        let composition = Composition::discover_with_home(&entry.folder, zaf_home().as_deref())
+            .map_err(|error| error.to_string())?;
+        let board = composition.board().map_err(|error| error.to_string())?;
+        let version = project
+            .watch
+            .as_ref()
+            .and_then(WatchState::building)
+            .map(ReleaseVersion::from);
+        BookkeeperFacts::read(
+            board.as_ref(),
+            &composition.manifest().bookkeeper,
+            version.as_ref(),
+            &composition.state_dir(),
+            &process::alive,
+            at,
+        )
+    };
+    read().unwrap_or_else(|_| BookkeeperFacts::off())
 }
 
 /// The machine's budget and the units its live instances use, as `zaf status` reads them: the
