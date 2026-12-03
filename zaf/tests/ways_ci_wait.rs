@@ -572,7 +572,7 @@ fn ci_wait_on_a_forgejo_forge_names_a_failed_check_with_its_link() {
     let forgejo = MANIFEST.replace(
         "[forge]\nkind = \"github\"\nrepo = \"example/tracker\"\n",
         "[forge]\nkind = \"forgejo\"\nrepo = \"example/tracker\"\nurl = \"http://forgejo.test\"\n\
-         token_env = \"ZAF_TEST_FORGE_TOKEN\"\n",
+         token_env = \"TEST_FORGE_TOKEN\"\n",
     );
     let mut project = project();
     fs::write(project.root.join(".zaf.toml"), forgejo).expect("manifest");
@@ -608,7 +608,7 @@ fn ci_wait_on_a_forgejo_forge_names_a_failed_check_with_its_link() {
             &path_with_zaf(&[&fixtures().join("forgejo"), &fixtures()]),
         )
         .env("FAKE_CURL_DIR", &curl.dir.to_string_lossy())
-        .env("ZAF_TEST_FORGE_TOKEN", "test-token");
+        .env("TEST_FORGE_TOKEN", "test-token");
 
     let (code, log, said) = wait(&project, &["7"]);
 

@@ -1,4 +1,4 @@
-//! The plan graph's fixtures: 29 small plans, each with its options and its expected result (the
+//! The plan graph's fixtures: 30 small plans, each with its options and its expected result (the
 //! rewritten plan and its measures, or the refusal). The files in `tests/data/plan-graph/` are a
 //! copy of `.teams/releases/0.6.0/plan-graph/fixtures/`; the Rust optimiser must pass them all.
 //!
@@ -126,7 +126,7 @@ pub fn fixtures() -> Vec<(String, Fixture)> {
 #[test]
 fn plan_graph_fixtures_load() {
     let all = fixtures();
-    assert_eq!(all.len(), 29, "the folder holds 29 fixtures");
+    assert_eq!(all.len(), 30, "the folder holds 30 fixtures");
     for (file, fixture) in &all {
         assert_eq!(
             format!("{}.json", fixture.name),

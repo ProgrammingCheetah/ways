@@ -1,7 +1,9 @@
 //! The trace of where everything was (R24, docs/zaf-actions.md §5.1): one line of JSON per real
-//! tick, which [`super::ticks`] appends to `.zaf/ticks.jsonl`. It is output only: zaf writes it
-//! and never reads it back to decide anything; it reads it back only to say what moved and to
-//! show it (`zaf spawn trace`).
+//! tick, which [`super::ticks`] appends to `.zaf/ticks.jsonl`. zaf reads it back to say what
+//! moved and to show it (`zaf spawn trace`, and the last tick's passed-over phases in `zaf
+//! status`), and for one decision alone: a ready `implement` phase that the last three lines each
+//! name as passed over goes before any launch (D21, [`super::tick::owed`]). That count is derived
+//! from the lines, never stored: a line that cannot be read, or a stopped tick's, breaks the run.
 //!
 //! One line, its keys in this order:
 //!
@@ -20,7 +22,9 @@
 //!          "relabelled": [{"task": 27, "from": "ready", "to": "question",
 //!                          "why": "it waits on question #45"}],
 //!          "launched": ["planning instance 3 on #1"],
-//!          "released": [{"task": 4, "instance": "team instance 2 on #1"}], "lost": []},
+//!          "released": [{"task": 4, "instance": "team instance 2 on #1"}], "lost": [],
+//!          "passed_over": [{"task": 8, "phase": "implement",
+//!                           "reason": "its slot went to a launch"}]},
 //!  "skipped": ["#2 skipped: the challenger runs on it"],
 //!  "moved": [{"ticket": 7, "from": "lane(implement)", "to": "running(implement)"}]}
 //! ```
@@ -48,7 +52,7 @@ use super::gather::{Gathered, Unreadable};
 use super::labels::{Relabelled, Unblocked};
 use super::shadow::{self, Placed};
 use crate::app::actions::ActionName;
-use crate::app::spawn::outcome::{Asked, Launched};
+use crate::app::spawn::outcome::{Asked, Launched, PassedOver};
 use crate::app::spawn::{PlannedLaunch, Ran, Released, Started, TickOutcome};
 use crate::domain::schedule::{Place, WaitingOn};
 use crate::domain::{CommitId, TicketId, TicketState};
@@ -320,6 +324,30 @@ pub struct RelabelledStep {
     pub why: String,
 }
 
+/// A ready phase a tick passed over, and why ([`PassedOver`]): what `zaf status` shows of the last
+/// tick, and what the scheduler counts a ready `implement` phase's ticks passed over from
+/// ([`super::tick::owed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassedOverStep {
+    /// The task.
+    pub task: TicketId,
+    /// The phase it is ready at.
+    pub phase: ActionName,
+    /// Why, in a few words.
+    pub reason: String,
+}
+
+impl PassedOverStep {
+    /// The step as the tick's outcome holds it.
+    pub fn passed_over(&self) -> PassedOver {
+        PassedOver {
+            task: self.task,
+            phase: self.phase.clone(),
+            reason: self.reason.clone(),
+        }
+    }
+}
+
 /// A task a tick released from an instance that no longer runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasedStep {
@@ -354,6 +382,10 @@ pub struct Did {
     pub released: Vec<ReleasedStep>,
     /// The launches it found ended with nobody there to record it.
     pub lost: Vec<String>,
+    /// The ready phases it passed over because their slot went to a launch; left out of a line
+    /// that passed none over.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passed_over: Vec<PassedOverStep>,
 }
 
 impl Did {
@@ -410,6 +442,15 @@ impl Did {
                 .collect(),
             lost: lost.to_vec(),
             relabelled: Vec::new(),
+            passed_over: outcome
+                .passed_over
+                .iter()
+                .map(|passed| PassedOverStep {
+                    task: passed.task,
+                    phase: passed.phase.clone(),
+                    reason: passed.reason.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -508,6 +549,11 @@ impl Did {
                     }),
                     QuestionStep::Task(_) => None,
                 })
+                .collect(),
+            passed_over: self
+                .passed_over
+                .iter()
+                .map(PassedOverStep::passed_over)
                 .collect(),
         }
     }

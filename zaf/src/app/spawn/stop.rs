@@ -2,11 +2,16 @@
 //! tick can start it again (docs/zaf-actions.md §5.1, claims).
 //!
 //! The instance is a phase run folder in `.zaf/phases/` whose `task` is the task, with no `exit`
-//! recorded and a holder that is alive. [`stop`] asks it to end (`SIGTERM`, to the holder and to
-//! every process of its group), waits up to a grace for it to go, then kills what is left
-//! (`SIGKILL`), and only then releases the task's claim through the Board port, so the task reads
-//! ready again. The group is read before the first signal, since the holder's group is gone once
-//! the holder is.
+//! recorded and a holder that is alive. [`stop`] asks it to end (`SIGTERM`, to the holder, to
+//! every process of its group and to every group the run folder's `groups` records, the action
+//! body's among them), waits up to a grace for it to go, then kills what is left (`SIGKILL`), and
+//! only then releases the task's claim through the Board port, so the task reads ready again. The
+//! holder's group is read before the first signal, since it is gone once the holder is.
+//!
+//! A recorded group is signalled only while it can still be the one zaf recorded: a group whose
+//! leader was recorded with it ([`record_led_group`](crate::app::schedule::record::record_led_group))
+//! is skipped once a process with another start leads by its id, since the OS hands an id on only
+//! when no process of the group is left. A group recorded with no leader is signalled as before.
 //!
 //! A stopped run records no `exit`: the launcher shares the group and goes with the action, so
 //! nobody is left to record one, and a dead holder with no exit reads as no exit code, never as 0.
@@ -22,8 +27,14 @@ use std::time::Duration;
 
 use super::{Released, SpawnError, lock};
 use crate::app::actions::PHASES_DIR;
+use crate::app::schedule::record::{RecordedGroup, recorded_groups};
 use crate::domain::TicketId;
 use crate::ports::{Board, Holder, PortError};
+
+pub mod build;
+pub mod mark;
+
+pub use build::{mark_run_stopped, run_stopped};
 
 /// How long an instance gets to end after `SIGTERM` before it is killed.
 pub const GRACE: Duration = Duration::from_secs(5);
@@ -45,6 +56,45 @@ pub trait Processes {
     fn signal(&self, holder: &Holder, group: Option<u32>, signal: Signal);
     /// Waits `time` before the next look.
     fn pause(&self, time: Duration);
+    /// Whether the process group `group` still has a process: how a run known by its recorded
+    /// groups alone (a local CI run) is read as live. The default knows no group, so no such run
+    /// reads as live.
+    fn group_alive(&self, group: u32) -> bool {
+        let _ = group;
+        false
+    }
+    /// Sends the signal to every process of `group`, for a run known by its recorded groups
+    /// alone. The default sends nothing, as it knows no group.
+    fn signal_group(&self, group: u32, signal: Signal) {
+        let _ = (group, signal);
+    }
+    /// The start the OS reports for the process that runs as `pid` now; none when none does or it
+    /// cannot be read. The default reads none, so every recorded group is signalled.
+    fn started(&self, pid: u32) -> Option<String> {
+        let _ = pid;
+        None
+    }
+}
+
+/// The groups the run folder `run_dir` records that are still zaf's to signal: every one but a
+/// group whose recorded leader's id is now another process's, which leads a group of the same id
+/// that zaf never made. A leader that is gone leaves the group zaf's: the OS hands its id on only
+/// once no process of the group is left.
+pub(crate) fn owned_groups(run_dir: &Path, processes: &dyn Processes) -> Vec<u32> {
+    recorded_groups(run_dir)
+        .into_iter()
+        .filter(|recorded| owned(recorded, processes))
+        .map(|recorded| recorded.group.get())
+        .collect()
+}
+
+fn owned(recorded: &RecordedGroup, processes: &dyn Processes) -> bool {
+    let Some(leader) = &recorded.leader else {
+        return true;
+    };
+    processes
+        .started(leader.pid)
+        .is_none_or(|start| start == leader.start)
 }
 
 /// A signal [`Processes::signal`] sends.
@@ -104,12 +154,17 @@ pub enum StopError {
     Port(#[from] PortError),
 }
 
-/// A live run of the task, as read from its folder.
+/// A live run, as read from its folder.
 struct Live {
     run_dir: PathBuf,
+    task: TicketId,
     instance: String,
     holder: Holder,
 }
+
+/// The files of a run folder that name the process a task stop ends: the launcher's `pid` alone.
+/// An inline run has none, so the tick it is a step of is never ended by a task stop.
+const TASK_HOLDERS: &[&str] = &[super::phase::PID_FILE];
 
 /// Ends every instance running `task` and releases its claim.
 ///
@@ -125,13 +180,22 @@ pub fn stop(
     grace: Duration,
 ) -> Result<Stopped, StopError> {
     let _held = lock(state_dir)?;
-    let live = live_runs(&state_dir.join(PHASES_DIR), task, processes)?;
+    let live = live_runs(
+        &state_dir.join(PHASES_DIR),
+        Some(task),
+        TASK_HOLDERS,
+        processes,
+    )?;
     if live.is_empty() {
         return Err(StopError::NoInstance(task));
     }
+    let ending: Vec<(&Path, &Holder)> = live
+        .iter()
+        .map(|run| (run.run_dir.as_path(), &run.holder))
+        .collect();
+    let killed = end(&ending, processes, grace);
     let mut runs = Vec::new();
-    for run in live {
-        let killed = end(&run.holder, processes, grace);
+    for (run, killed) in live.into_iter().zip(killed) {
         if processes.alive(&run.holder) {
             return Err(StopError::Survived {
                 task,
@@ -161,24 +225,61 @@ pub fn stop(
     })
 }
 
-/// Ends one process and its group: `SIGTERM`, a wait of up to `grace`, then `SIGKILL`. Returns
-/// whether the kill was needed. Once the holder is gone the group's stragglers are killed too,
-/// since nothing of a stopped instance may go on.
-fn end(holder: &Holder, processes: &dyn Processes, grace: Duration) -> bool {
-    let group = processes.group_of(holder);
-    processes.signal(holder, group, Signal::Terminate);
-    let gone = wait_gone(holder, processes, grace);
-    processes.signal(holder, group, Signal::Kill);
-    if !gone {
-        wait_gone(holder, processes, KILL_WAIT);
+/// Ends the runs together, each named by its folder and its holder: each one's process, its
+/// process's group and every group its folder records ([`groups`]), the action body's among them
+/// (D14), get `SIGTERM`; then one wait of up to `grace` for every holder to be gone; then
+/// `SIGKILL`. Returns, for each run, whether the kill was needed. Once a holder is gone its groups'
+/// stragglers are killed too, since nothing of a stopped instance may go on.
+fn end(runs: &[(&Path, &Holder)], processes: &dyn Processes, grace: Duration) -> Vec<bool> {
+    let targets: Vec<Vec<Option<u32>>> = runs
+        .iter()
+        .map(|(run_dir, holder)| targets(run_dir, holder, processes))
+        .collect();
+    let send = |signal: Signal| {
+        for ((_, holder), groups) in runs.iter().zip(&targets) {
+            for group in groups {
+                processes.signal(holder, *group, signal);
+            }
+        }
+    };
+    let all_gone = || runs.iter().all(|(_, holder)| !processes.alive(holder));
+    send(Signal::Terminate);
+    wait_until(processes, grace, all_gone);
+    let killed: Vec<bool> = runs
+        .iter()
+        .map(|(_, holder)| processes.alive(holder))
+        .collect();
+    send(Signal::Kill);
+    if killed.contains(&true) {
+        wait_until(processes, KILL_WAIT, all_gone);
     }
-    !gone
+    killed
+}
+
+/// The groups a stop of the run signals, each once: the holder's own first, read before any
+/// signal since it is gone once the holder is, then each the run folder records that is still
+/// zaf's ([`owned_groups`]). A holder with no group to signal and none recorded is signalled
+/// alone.
+fn targets(run_dir: &Path, holder: &Holder, processes: &dyn Processes) -> Vec<Option<u32>> {
+    let own = processes.group_of(holder);
+    let mut targets = vec![own];
+    for group in owned_groups(run_dir, processes) {
+        if own != Some(group) {
+            targets.push(Some(group));
+        }
+    }
+    targets
 }
 
 /// Looks every [`POLL`] until the holder is gone or `limit` has passed; whether it is gone.
 fn wait_gone(holder: &Holder, processes: &dyn Processes, limit: Duration) -> bool {
+    wait_until(processes, limit, || !processes.alive(holder))
+}
+
+/// Looks every [`POLL`] until `done` holds or `limit` has passed; whether it holds.
+fn wait_until(processes: &dyn Processes, limit: Duration, done: impl Fn() -> bool) -> bool {
     let mut waited = Duration::ZERO;
-    while processes.alive(holder) {
+    while !done() {
         if waited >= limit {
             return false;
         }
@@ -188,11 +289,14 @@ fn wait_gone(holder: &Holder, processes: &dyn Processes, limit: Duration) -> boo
     true
 }
 
-/// The run folders under `dir` that run `task` now: no `exit` recorded and a holder that is
-/// alive. An absent folder is none; a folder with no `task` file is not a run folder.
+/// The run folders under `dir` that run now, of `task` when one is named and of every task when
+/// none is: no `exit` recorded and a holder that is alive, read from the first of `holders` the
+/// folder holds that names a live process. An absent folder is none; a folder with no `task` file
+/// is not a run folder.
 fn live_runs(
     dir: &Path,
-    task: TicketId,
+    task: Option<TicketId>,
+    holders: &[&str],
     processes: &dyn Processes,
 ) -> Result<Vec<Live>, SpawnError> {
     let entries = match std::fs::read_dir(dir) {
@@ -212,25 +316,33 @@ fn live_runs(
         let Some(text) = read_text(&path.join("task"))? else {
             continue;
         };
-        if text.trim().parse::<u64>().ok() != Some(task.get()) {
+        let Some(of) = text.trim().parse::<u64>().ok().map(TicketId::from) else {
+            continue;
+        };
+        if task.is_some_and(|task| task != of) {
             continue;
         }
         if path.join(super::phase::EXIT_FILE).exists() {
             continue;
         }
-        let Some(holder) =
-            read_text(&path.join(super::phase::PID_FILE))?.and_then(|text| Holder::parse(&text))
-        else {
+        let mut holder = None;
+        for file in holders {
+            if let Some(read) = read_text(&path.join(file))?.and_then(|text| Holder::parse(&text))
+                && processes.alive(&read)
+            {
+                holder = Some(read);
+                break;
+            }
+        }
+        let Some(holder) = holder else {
             continue;
         };
-        if !processes.alive(&holder) {
-            continue;
-        }
         let instance = read_text(&path.join(super::phase::INSTANCE_FILE))?
             .map(|text| text.trim().to_owned())
             .unwrap_or_default();
         live.push(Live {
             run_dir: path,
+            task: of,
             instance,
             holder,
         });

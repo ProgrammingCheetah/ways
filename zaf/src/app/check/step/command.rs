@@ -16,7 +16,7 @@ pub(super) fn run(
     context: &StepContext,
 ) -> Result<Vec<Finding>, PortError> {
     let gate_run = ports.run(line)?;
-    let log_path = log::keep(&context.root, source, &gate_run.output)?;
+    let log_path = log::keep(&context.logs, source, &gate_run.output)?;
     let mut findings = parse_report(source, &gate_run.output);
     let has_must_fix = findings
         .iter()

@@ -4,9 +4,11 @@
 //! `{"zaf": "<version>", "generation": <n>, "parts": {"<part>": "<digest>", ...}}`, the version
 //! of zaf that generated the profile, the [`GENERATION`] of what `init` writes and one digest per
 //! input the generator reads ([`PARTS`]). [`stale`] compares each generated profile's stamp with
-//! the live manifest and this zaf; doctor, status and the spawner call it, so a profile built
-//! from an older manifest (or an older generation) is named instead of run with yesterday's deny
-//! list.
+//! the live manifest, the project's place and this zaf; doctor, status and the spawner call it,
+//! so a profile built from an older manifest (or an older generation) is named instead of run
+//! with yesterday's deny list. The deny rules name the project root and the state folder by
+//! their absolute paths, so each is a part too: a project moved since its profiles were made
+//! has them stale, never guarding the old paths.
 //!
 //! A stamp is stale when its generation differs from this zaf's or is missing (stale once, for
 //! stamps written before the number existed), or when an input's digest differs. The zaf version
@@ -27,22 +29,34 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use super::{GENERATION, generated, home, read_project_rules};
+use super::{Boundary, GENERATION, generated, home, read_project_rules, rule_path};
 use crate::domain::Profile;
-use crate::manifest::{Manifest, VcsKind};
+use crate::manifest::{HomeKind, Manifest, VcsKind};
 
 /// The stamp file, under a profile's home.
 pub const STAMP_FILE: &str = ".zaf-stamp.json";
 
 /// The inputs the generator reads, one stamped part each.
-pub const PARTS: [&str; 6] = [
+pub const PARTS: [&str; 8] = [
     "requires",
     "gate",
     "forbidden",
     "roles",
     "pack",
     "roles/project.md",
+    ROOT_PART,
+    STATE_PART,
 ];
+
+/// The part of the project root, whose manifest files the deny rules name by absolute path.
+pub const ROOT_PART: &str = "root";
+
+/// The part of the state folder, whose named paths the deny rules name by absolute path.
+pub const STATE_PART: &str = "state";
+
+/// The part stamped beside [`PARTS`] only when `[profiles] home = "own"`: the own HOME and its
+/// links.
+pub const HOME_PART: &str = "home";
 
 /// What a profile records about what it was made from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -68,10 +82,16 @@ fn digest(text: &str) -> String {
 
 /// The digest of each input the generator reads, by part name.
 ///
-/// `project_rules` is the text of `roles/project.md`, when there is one. Only what the generator
-/// reads counts: the `[requires]` tool names, the gate lines, the forbidden commands, each
-/// role's profile, model and effort, the `[pack]` section and the project's rules.
-pub(super) fn parts(manifest: &Manifest, project_rules: Option<&str>) -> BTreeMap<String, String> {
+/// `project_rules` is the text of `roles/project.md`, when there is one, and `boundary` the
+/// project's root and state folder. Only what the generator reads counts: the `[requires]` tool
+/// names, the gate lines, the forbidden commands with `[profiles] deny`, each role's profile,
+/// model and effort, the `[pack]` section, the project's rules, the root and the state folder as
+/// the deny rules spell them, and with `[profiles] home = "own"` the [`HOME_PART`].
+pub(super) fn parts(
+    manifest: &Manifest,
+    project_rules: Option<&str>,
+    boundary: Boundary<'_>,
+) -> BTreeMap<String, String> {
     let mut requires: Vec<String> = manifest.requires.keys().map(ToString::to_string).collect();
     // A git project's rules differ from a jj or plain one's, so its profile is stale when the
     // kind changes. Only git adds a word, so every other project's digest stays what it was.
@@ -99,40 +119,69 @@ pub(super) fn parts(manifest: &Manifest, project_rules: Option<&str>) -> BTreeMa
         })
         .collect();
     let rules = project_rules.map(str::trim).unwrap_or_default();
-    BTreeMap::from([
+    // `[profiles] deny` is more of the deny list, so it counts with `[forbidden]`. Only a
+    // manifest that sets it adds to the text, so every other project's digest stays what it was.
+    let mut forbidden = format!("{:?}", manifest.forbidden.commands);
+    if !manifest.profiles.deny.is_empty() {
+        forbidden.push_str(&format!(" [profiles] deny {:?}", manifest.profiles.deny));
+    }
+    let mut parts = BTreeMap::from([
         ("requires", format!("{requires:?}")),
         ("gate", format!("{gate:?}")),
-        ("forbidden", format!("{:?}", manifest.forbidden.commands)),
+        ("forbidden", forbidden),
         ("roles", format!("{roles:?}")),
         ("pack", format!("{:?}", manifest.pack)),
         ("roles/project.md", rules.to_owned()),
-    ])
-    .into_iter()
-    .map(|(part, text)| (part.to_owned(), digest(&text)))
-    .collect()
+        // As the deny rules spell them, so a stamp moves exactly when its rules would.
+        (ROOT_PART, rule_path(boundary.root)),
+        (STATE_PART, rule_path(boundary.state_dir)),
+    ]);
+    // An own HOME is built by `init`, so a profile stamped without it is stale. Only a manifest
+    // that asks for one stamps the part, so every other project's stamp stays what it was.
+    if manifest.profiles.home == HomeKind::Own {
+        parts.insert(
+            HOME_PART,
+            format!(
+                "{} {:?}",
+                manifest.profiles.home, manifest.profiles.home_links
+            ),
+        );
+    }
+    parts
+        .into_iter()
+        .map(|(part, text)| (part.to_owned(), digest(&text)))
+        .collect()
 }
 
-/// The bytes of the stamp for a profile generated now by this zaf from `manifest`.
-pub(super) fn bytes(manifest: &Manifest, project_rules: Option<&str>) -> Vec<u8> {
+/// The bytes of the stamp for a profile generated now by this zaf from `manifest`, for the
+/// project `boundary` places.
+pub(super) fn bytes(
+    manifest: &Manifest,
+    project_rules: Option<&str>,
+    boundary: Boundary<'_>,
+) -> Vec<u8> {
     let stamp = Stamp {
         zaf: env!("CARGO_PKG_VERSION").to_owned(),
         generation: Some(GENERATION),
-        parts: parts(manifest, project_rules),
+        parts: parts(manifest, project_rules, boundary),
     };
     let mut text = serde_json::to_string_pretty(&stamp).unwrap_or_default();
     text.push('\n');
     text.into_bytes()
 }
 
-/// Stamps every generated profile of `manifest` under `state_dir` as `init` would, making each
-/// home as it goes: for tests of other verbs that need current profiles without running `init`.
+/// Stamps every generated profile of `manifest` under `state_dir`, for the project at `root`, as
+/// `init` would, making each home as it goes: for tests of other verbs that need current profiles
+/// without running `init`.
 #[cfg(test)]
-pub fn write_stamps(state_dir: &Path, manifest: &Manifest) {
+pub fn write_stamps(root: &Path, state_dir: &Path, manifest: &Manifest) {
     let rules = read_project_rules(state_dir).ok().flatten();
+    let boundary = Boundary { root, state_dir };
     for profile in generated(manifest) {
         let home = home(state_dir, profile);
         fs::create_dir_all(&home).expect("profile home");
-        fs::write(home.join(STAMP_FILE), bytes(manifest, rules.as_deref())).expect("stamp");
+        let stamp = bytes(manifest, rules.as_deref(), boundary);
+        fs::write(home.join(STAMP_FILE), stamp).expect("stamp");
     }
 }
 
@@ -273,16 +322,16 @@ fn names_in_words(names: &[String]) -> String {
     }
 }
 
-/// `profile::stale(state_dir, manifest) -> Vec<StaleProfile>`: the generated profiles whose stamp
-/// is missing or differs from what this zaf would write now from `manifest` and the project's
-/// rules under `state_dir`, in profile order, each with its reasons: `no stamp`,
-/// `written by zaf <old>`, `<part> changed`.
+/// `profile::stale(root, state_dir, manifest) -> Vec<StaleProfile>`: the generated profiles whose
+/// stamp is missing or differs from what this zaf would write now from `manifest` and the
+/// project's rules under `state_dir`, for the project at `root`, in profile order, each with its
+/// reasons: `no stamp`, `written by zaf <old>`, `<part> changed`.
 ///
 /// A stamp from another zaf version is current while its generation and every digest match; one
 /// of another generation, or with none, is stale for that alone: its digests mean nothing here.
-pub fn stale(state_dir: &Path, manifest: &Manifest) -> Vec<StaleProfile> {
+pub fn stale(root: &Path, state_dir: &Path, manifest: &Manifest) -> Vec<StaleProfile> {
     let rules = read_project_rules(state_dir).ok().flatten();
-    let live = parts(manifest, rules.as_deref());
+    let live = parts(manifest, rules.as_deref(), Boundary { root, state_dir });
     generated(manifest)
         .into_iter()
         .filter_map(|profile| {
@@ -296,8 +345,8 @@ pub fn stale(state_dir: &Path, manifest: &Manifest) -> Vec<StaleProfile> {
 /// that was never generated to their pack check and the worksheet, and name only one that exists
 /// and is out of date. The spawner uses [`stale`], which refuses a missing home too: an instance
 /// started in an empty home would run with no deny list.
-pub fn stale_homes(state_dir: &Path, manifest: &Manifest) -> Vec<StaleProfile> {
-    stale(state_dir, manifest)
+pub fn stale_homes(root: &Path, state_dir: &Path, manifest: &Manifest) -> Vec<StaleProfile> {
+    stale(root, state_dir, manifest)
         .into_iter()
         .filter(|stale| home(state_dir, stale.profile).is_dir())
         .collect()

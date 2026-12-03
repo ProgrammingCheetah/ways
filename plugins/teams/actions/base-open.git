@@ -4,7 +4,15 @@
 # zaf 2: a backend failed (git is missing or refused, the fetch failed, the forge could not say its default branch, or the push failed)
 # zaf mode: 750
 # zaf group: release
+# changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: the git version of `base-open`, which a git project takes in its place; it pushes the default branch's commit straight to the remote, with no checkout, switch or local branch
+
+# The git the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; git on PATH
+# when unset. Every git call below goes through it.
+git() {
+    command "${ZAF_VCS_PROGRAM:-git}" "$@"
+}
+
 branch=$ZAF_BASE
 remote=origin
 

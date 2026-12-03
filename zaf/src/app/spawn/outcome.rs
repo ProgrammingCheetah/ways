@@ -54,6 +54,29 @@ impl Ran {
     }
 }
 
+/// A ready phase the tick passed over, and why: its slot went to a launch (D21). The tick names
+/// it in its output and its trace line, and `zaf status` shows the last tick's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassedOver {
+    /// The task.
+    pub task: TicketId,
+    /// The phase it is ready at.
+    pub phase: ActionName,
+    /// Why it was passed over, in a few words: [`SLOT_TO_A_LAUNCH`].
+    pub reason: String,
+}
+
+/// Why a ready phase is passed over when a launch took the slot it would have had.
+pub const SLOT_TO_A_LAUNCH: &str = "its slot went to a launch";
+
+impl PassedOver {
+    /// The line the tick's output and `zaf status` name it by: `passed over implement #7: its
+    /// slot went to a launch`.
+    pub fn line(&self) -> String {
+        format!("passed over {} {}: {}", self.phase, self.task, self.reason)
+    }
+}
+
 /// A question the tick raised, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
@@ -77,7 +100,8 @@ impl Asked {
 ///
 /// TickOutcome { started: Option<Started { task, action, units }>, waits: Vec<Launched { task, action }>, ran: Vec<Ran { task, action, exit }>, questions: Vec<TaskId>, asked: Vec<Asked { task, question, cause }> }
 ///
-/// It is idle when all of them are empty.
+/// It is idle when all of them are empty. Beside them it names the ready phases it passed over
+/// ([`TickOutcome::passed_over`]), which is no act: a tick that only passed one over is idle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickOutcome {
     /// The model phase it started, if any: at most one.
@@ -91,6 +115,8 @@ pub struct TickOutcome {
     /// The questions raised, each with its cause, in order: the issue of each is in
     /// [`TickOutcome::questions`].
     pub asked: Vec<Asked>,
+    /// The ready phases it passed over because their slot went to a launch, lowest task first.
+    pub passed_over: Vec<PassedOver>,
 }
 
 impl TickOutcome {
@@ -109,7 +135,8 @@ impl TickOutcome {
         self.started.as_ref().map_or(0, |started| started.units)
     }
 
-    /// The outcome as `--json` prints it.
+    /// The outcome as `--json` prints it and the `post-tick` hook reads it. The phases passed over
+    /// are not in it: they are in the text and the trace line, and the hook's input keeps its shape.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "idle": self.is_idle(),
@@ -137,8 +164,9 @@ impl TickOutcome {
     }
 
     /// The outcome as text, one line each: what ran, what started, what waits and what was asked,
-    /// then each question with its cause ([`Asked::line`]). An idle tick gives no text: the tick's
-    /// block says `nothing to do` ([`super::digest`]).
+    /// then each question with its cause ([`Asked::line`]), then each phase passed over
+    /// ([`PassedOver::line`]). A tick that did nothing and passed nothing over gives no text: the
+    /// tick's block says `nothing to do` ([`super::digest`]).
     pub fn render_text(&self) -> String {
         let mut text = String::new();
         for ran in &self.ran {
@@ -161,6 +189,9 @@ impl TickOutcome {
         }
         for asked in &self.asked {
             text.push_str(&format!("{}\n", asked.line()));
+        }
+        for passed in &self.passed_over {
+            text.push_str(&format!("{}\n", passed.line()));
         }
         text
     }

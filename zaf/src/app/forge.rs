@@ -5,6 +5,8 @@
 //! Each use case checks what it is given, then makes one port call; the waiting and the retries
 //! stay in the actions.
 
+pub mod pr_templates;
+
 use crate::domain::screen::{Line, Meaning, Text, clean};
 use crate::ports::{
     BranchName, CheckBucket, CheckLink, CheckLog, CheckName, CheckRun, CommitId, Forge,

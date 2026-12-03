@@ -4,7 +4,8 @@
 //! `zaf forge open [--link] -- <head> <base> <title> <body>` prints the pull request's number alone, as 0.5.1 did, so every older `pr-open` keeps
 //! working; with `--link` it prints the number on line 1 and the link on line 2, and `--json`
 //! carries both. It says on stderr when one was already open for the head; with no base it opens
-//! into the forge's default branch. `merge` prints nothing, merged now or before. `checks` prints one line per check,
+//! into the forge's default branch. With `--task <n>` the title and body are rendered through
+//! `[forge] pr_title` and `pr_body` (0.6.1 D17); with none they go as given. `merge` prints nothing, merged now or before. `checks` prints one line per check,
 //! `<bucket>\t<name>\t<link>`, the bucket one of `pass`, `fail`, `pending`, `skipping` or
 //! `cancel` and the link empty when the forge gives none. `head` prints the head commit, or
 //! nothing when the forge reports none. `default-branch` prints the forge's default branch name
@@ -18,8 +19,10 @@ use serde_json::json;
 use super::exit::{self, OK, REFUSED};
 use super::screen::Screen;
 use super::{Cli, ForgeAction};
+use crate::app::forge::pr_templates::{self, PrFields};
 use crate::app::forge::{self, ForgeError};
 use crate::composition::Composition;
+use crate::domain::TicketId;
 use crate::ports::{
     BranchName, CheckLink, CheckName, MergeOutcome, MergeStrategy, NewPullRequest, Opened, PrBody,
     PrTitle,
@@ -40,12 +43,17 @@ pub fn run(cli: &Cli, action: &ForgeAction) -> u8 {
     let done: Result<(), ForgeError> = match action {
         ForgeAction::Open {
             link: with_link,
+            task,
             args,
         } => {
             let (head, base, title, body) = match args.as_slice() {
                 [head, title, body] => (head, None, title, body),
                 [head, base, title, body] => (head, Some(base), title, body),
                 _ => unreachable!("clap takes three or four arguments"),
+            };
+            let (title, body) = match pr_text(&path, &composition, *task, title, body) {
+                Ok(text) => text,
+                Err(code) => return code,
             };
             let head_name = BranchName::from(head.as_str());
             let title = PrTitle::from(title.as_str());
@@ -158,6 +166,46 @@ pub fn run(cli: &Cli, action: &ForgeAction) -> u8 {
             REFUSED
         }
     }
+}
+
+/// The pull request's title and body as `zaf forge open` sends them: with a task, rendered
+/// through `[forge] pr_title` and `pr_body` (0.6.1 D17), the epic read from the board by the task
+/// and the version from `ZAF_VERSION`; with none, as given (ruling #1645). A board that cannot be
+/// read is exit 2 and a task under no epic is refused, each already reported.
+fn pr_text(
+    path: &str,
+    composition: &Composition,
+    task: Option<TicketId>,
+    title: &str,
+    body: &str,
+) -> Result<(String, String), u8> {
+    let manifest = composition.manifest();
+    let (Some(task), Some(forge)) = (task, manifest.forge.as_ref()) else {
+        return Ok((title.to_owned(), body.to_owned()));
+    };
+    let board = composition
+        .board()
+        .map_err(|error| exit::fail_composition(path, &error))?;
+    let ticket = board.task(task).map_err(|error| exit::fail(path, &error))?;
+    let Some(epic) = ticket.epic else {
+        crate::eprintln_zaf!(
+            "zaf {path}: task {task} is under no epic, so its pull request's text cannot be \
+             rendered; open it with no --task to send the text as given"
+        );
+        return Err(REFUSED);
+    };
+    let fields = PrFields {
+        title: title.to_owned(),
+        body: body.to_owned(),
+        task,
+        epic,
+        version: std::env::var("ZAF_VERSION").unwrap_or_default(),
+    };
+    Ok(pr_templates::render_pr(
+        forge,
+        manifest.isolated.is_some(),
+        &fields,
+    ))
 }
 
 #[cfg(test)]

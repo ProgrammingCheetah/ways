@@ -12,6 +12,10 @@
 //! [`super::watch_view`]: the lines it says and warns, and each tick's block, go to
 //! `.zaf/logs/scheduler.log`, and the view draws. Anywhere else it streams as it always did.
 //!
+//! Once it holds the lock it serves the broker on `.zaf/broker.sock`
+//! ([`crate::app::spawn::scheduler::serve_broker`]) until it returns, on any path, and says `broker
+//! on <socket>`; a broker that cannot serve is said on stderr, the lock let go and exit `2`.
+//!
 //! A scheduler that takes the lock fresh first runs the build start ([`crate::app::build::start`]):
 //! `made <branch>` or `<branch> is open`, then `committed <id>` when a commit was made. A refusal
 //! is its sentence on stderr, the lock let go and exit `1`; a backend error the same with exit `2`.
@@ -30,14 +34,20 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+
+use clap::CommandFactory;
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::mcp::Catalog;
 use super::spawn::{Scheduled, one_tick};
 use super::watch_view::{self, End, WatchView};
 use crate::adapters::{clock, process};
 use crate::app::actions::MINUTE;
+use crate::app::broker::{Broker, BrokerError};
+use crate::app::build::Released;
 use crate::app::build::{self, BuildError, Started};
 use crate::app::release::next_version;
 use crate::app::schedule::binary::{self, Binary, Identity, Look, VersionError};
@@ -46,7 +56,6 @@ use crate::app::schedule::request::{self, Request, Requests};
 use crate::app::schedule::scheduler::{self, Asked, Ended, Found, Host, Memory, Opened};
 use crate::app::spawn::{self, built};
 use crate::composition::Composition;
-use crate::ports::PrNumber;
 use semver::Version;
 
 /// How long the loop waits between two looks when nothing asked.
@@ -120,6 +129,18 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
              until stopped"
         ),
     };
+    // The broker serves from here to the end of this function: every return drops it, and with it
+    // the socket, before the lock is let go, so a successor never finds this broker answering. A
+    // stop signal ends the loop, so it returns here too.
+    let broker = match scheduler_broker(&composition) {
+        Ok(broker) => broker,
+        Err(error) => {
+            host.warn(&format!("the broker does not serve: {error}"));
+            lock.release();
+            return BACKEND;
+        }
+    };
+    host.say(&format!("broker on {}", broker.socket().display()));
     // A scheduler fresh on the lock opens the version's build before its first tick; a restart is
     // the same scheduler going on, and a take-over leaves the build as its predecessor had it.
     if matches!(taken, Taken::Fresh) {
@@ -131,6 +152,7 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
             }
             Err(error) => {
                 host.warn(&error.sentence(version));
+                drop(broker);
                 lock.release();
                 return match error {
                     BuildError::Backend(_) => BACKEND,
@@ -154,6 +176,7 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
         Ended::Stopped { signal, unserved } => (signal, unserved),
         Ended::Failed(why) => {
             host.warn(&why);
+            drop(broker);
             lock.release();
             return BACKEND;
         }
@@ -171,6 +194,7 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
             host.warn(&why);
         }
     }
+    drop(broker);
     lock.release();
     // The end screen is the last thing the terminal shows.
     if !host.ended {
@@ -185,6 +209,18 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
         }
     }
     OK
+}
+
+/// The scheduler's broker, checking each call's line against this binary's own verbs: why it does
+/// not serve, else the broker.
+///
+/// Its threads start with SIGINT and SIGTERM held back for good, so a stop always reaches this
+/// thread, which holds them across a restart: one taken by a broker's thread would be recorded in
+/// the image the `exec` throws away.
+fn scheduler_broker(composition: &Composition) -> Result<Broker, String> {
+    let checker = Arc::new(Catalog::new(Cli::command()));
+    process::with_stop_held(|| spawn::scheduler::serve_broker(composition, checker))?
+        .map_err(|error: BrokerError| error.to_string())
 }
 
 /// The lines that say what the build start did: the branch made or already open, then the commit.
@@ -409,10 +445,10 @@ impl Host for CliHost<'_> {
         built::open_release(&composition, self.version, None)
     }
 
-    fn built(&mut self, version: &Version, number: PrNumber, link: Option<&str>) {
+    fn built(&mut self, version: &Version, released: &Released) {
         // In a terminal the scheduler's own line goes to the log, and the view ends with its end
         // screen; anywhere else the line stands and the watch goes on.
-        self.say(&scheduler::built_line(version, number, link));
+        self.say(&scheduler::built_line(version, released));
         let Some(view) = self.view.take() else {
             return;
         };
@@ -429,7 +465,7 @@ impl Host for CliHost<'_> {
         };
         view.finish(End {
             version: version.clone(),
-            number,
+            released: released.clone(),
             next,
         });
         self.ended = true;

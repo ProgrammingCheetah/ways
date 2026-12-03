@@ -8,14 +8,17 @@ mod answer;
 mod ask;
 mod binary_path;
 mod budget;
+mod caller;
 mod changed_files;
 mod ci;
+mod container;
 mod document_signature;
 mod epic;
 mod finding;
 mod ids;
 mod instance;
 mod labels;
+mod login;
 mod mcp;
 mod memory;
 pub mod plan;
@@ -38,8 +41,12 @@ pub use ask::{
 };
 pub use binary_path::without_deleted;
 pub use budget::{Budget, DEFAULT_RESERVE, Fit, SizeTable};
+pub use caller::Caller;
 pub use changed_files::ChangedFiles;
 pub use ci::{PullRequestFilter, WorkflowFilter, checks_expected};
+pub use container::{
+    ContainerId, ContainerName, ContainerSpec, ImageRef, Mount, RuntimeKind, VolumeName,
+};
 pub use document_signature::{DocumentSignature, SignatureState};
 pub use epic::{
     BodyHash, CHALLENGER_ROLE, Epic, EpicRecord, EpicStage, EpicTask, GroupName, PLANNING_ROLE,
@@ -47,9 +54,10 @@ pub use epic::{
     report_graph, with_release,
 };
 pub use finding::{Finding, FindingSource, Location, Severity};
-pub use ids::{CommitId, IdError, PageId, RepoPath, TicketId, TreeId};
-pub use instance::{Instance, InstanceNumber, RoleName};
+pub use ids::{CommitId, IdError, PageId, Pid, RepoPath, TicketId, TreeId};
+pub use instance::{Instance, InstanceName, InstanceNumber, RoleName};
 pub use labels::{PageStatus, TicketState};
+pub use login::Login;
 pub use mcp::{
     Cancel, CommandPath, ForbiddenSection, META_EXIT_KEY, McpCaller, Policy, Tick, ToolCall,
     ToolResult, ToolSpec, Verdict as McpVerdict,

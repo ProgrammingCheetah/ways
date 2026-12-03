@@ -1,8 +1,8 @@
 //! The shell adapter for [`Gate`]: the manifest's gate command lines, run by `sh -c`.
 //!
-//! Each run writes stdout and stderr, interleaved as printed, to a fresh file under
-//! `.zaf/runs/` in the directory the gate runs in. That directory carries a
-//! `.gitignore` of `*`, so a gate run never shows up as uncommitted work.
+//! Each run writes stdout and stderr, interleaved as printed, to a fresh file in the runs
+//! folder it is given, the project's `<state>/runs` (0.6.1 D8), wherever the gate runs. That
+//! folder carries a `.gitignore` of `*`, so a gate run never shows up as uncommitted work.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -13,9 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::slot::Slot;
 use crate::manifest::{CommandLine, GateSection};
 use crate::ports::{Gate, GateLevel, GateRun, GateVerdict, PortError};
-
-/// Where gate output goes, relative to the directory the gate runs in.
-pub const RUNS_DIR: &str = ".zaf/runs";
 
 /// A finished gate run as the shell saw it: the exit code and the captured output's file.
 ///
@@ -33,21 +30,25 @@ pub struct GateLog {
 #[derive(Debug, Clone)]
 pub struct ShellGate {
     dir: PathBuf,
+    /// Where each run's output file goes.
+    runs: PathBuf,
     gate: GateSection,
-    env: BTreeMap<String, String>,
+    /// The whole environment each run gets; `None` inherits zaf's own.
+    environment: Option<BTreeMap<String, String>>,
     slot: Option<Slot>,
 }
 
 impl ShellGate {
-    /// The gate `[gate]` declares, run in `dir`.
+    /// The gate `[gate]` declares, run in `dir`, its output kept in `runs`.
     ///
-    /// An inherent constructor: it joins a directory and a manifest section,
+    /// An inherent constructor: it joins two directories and a manifest section,
     /// which no std conversion takes.
-    pub fn new(dir: &Path, gate: &GateSection) -> Self {
+    pub fn new(dir: &Path, runs: &Path, gate: &GateSection) -> Self {
         Self {
             dir: dir.to_owned(),
+            runs: runs.to_owned(),
             gate: gate.clone(),
-            env: BTreeMap::new(),
+            environment: None,
             slot: None,
         }
     }
@@ -59,11 +60,13 @@ impl ShellGate {
         self
     }
 
-    /// The same gate with `env` set on every run, on top of the inherited environment: a
-    /// name in `env` replaces an inherited one of the same name.
+    /// The same gate with `environment` as the whole environment of every run: nothing of
+    /// zaf's own is inherited beside it. The caller decides what it holds (release 0.6.1, D12:
+    /// `environment_for` with the gate as consumer, so no `token_env` name reaches a run); the
+    /// adapter reads no token itself.
     #[must_use]
-    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
-        self.env = env;
+    pub fn with_environment(mut self, environment: BTreeMap<String, String>) -> Self {
+        self.environment = Some(environment);
         self
     }
 
@@ -86,11 +89,12 @@ impl ShellGate {
             ),
             None => (None, command_line.as_ref().to_owned()),
         };
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .current_dir(&self.dir)
-            .envs(&self.env)
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(script).current_dir(&self.dir);
+        if let Some(environment) = &self.environment {
+            command.env_clear().envs(environment);
+        }
+        let status = command
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
@@ -113,8 +117,8 @@ impl ShellGate {
 
     /// Creates an empty, never-before-used log file for one run.
     fn new_log(&self, level: GateLevel) -> Result<PathBuf, PortError> {
-        let runs = self.dir.join(RUNS_DIR);
-        std::fs::create_dir_all(&runs).map_err(|error| file_error(&runs, &error))?;
+        let runs = &self.runs;
+        std::fs::create_dir_all(runs).map_err(|error| file_error(runs, &error))?;
         let ignore = runs.join(".gitignore");
         if !ignore.exists() {
             std::fs::write(&ignore, "*\n").map_err(|error| file_error(&ignore, &error))?;

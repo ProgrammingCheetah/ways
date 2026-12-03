@@ -68,6 +68,7 @@ fn at_review(task: u64) -> (TicketFacts, Vec<ListedPhase>) {
         reviews: Vec::new(),
         mergeable: None,
         checks_expected: true,
+        no_workflow: false,
     };
     let facts = support::facts(
         task,

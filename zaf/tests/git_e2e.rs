@@ -240,7 +240,7 @@ fn plain_git_ticket_ready_to_merged() {
     // The project: a first commit on main, pushed to origin.
     fs::write(scene.root.join("feature.txt"), "first\n").expect("file");
     fs::write(scene.root.join(".gitignore"), ".zaf/*\n!.zaf/actions/\n").expect("ignore");
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n\n")));
     assert_eq!(code, 0, "setup:\n{stdout}{stderr}");
     let manifest = fs::read_to_string(scene.root.join(".zaf.toml")).expect("manifest");
     assert!(manifest.contains("[vcs]\nkind = \"git\""), "{manifest}");
@@ -276,6 +276,9 @@ fn plain_git_ticket_ready_to_merged() {
     assert_eq!(code, 0, "claim:\n{stdout}{stderr}");
     let note = format!("claimed by {INSTANCE} at 2026-11-21T22:00:00Z");
     scene.forgejo(&[(1, "task"), (4, "state/claimed")], &[&note], &opened);
+    // `implement` starts its programmer with `zaf launch` (0.6.1 D9), which needs a broker that
+    // answers, as the scheduler's does; it serves until the test ends.
+    let _broker = common::broker_up(&scene.root);
     let (code, stdout, stderr) = scene.work(&scene.root, &["spawn", "phase", "511", "implement"]);
     assert_eq!(code, 0, "spawn phase implement:\n{stdout}{stderr}");
     scene.await_phase("implement");
@@ -547,8 +550,22 @@ impl Scene {
     /// merged. Call it with the rules of the open pull request in place.
     fn forge_merges(&mut self, head: &str, note: &str) {
         self.on_pull(head, note, "success", true);
-        let rules = self.curl.dir.join("rules");
-        fs::rename(&rules, self.curl.dir.join("rules.merged")).expect("merged rules");
+        // The open scene that follows writes its answers to the same response files, so the
+        // merged scene keeps copies of its own under names the open one does not use.
+        let dir = self.curl.dir.clone();
+        let rules = fs::read_to_string(dir.join("rules")).expect("rules");
+        let mut merged = String::new();
+        for line in rules.lines() {
+            let mut fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
+            if let Some(response) = fields.get_mut(2) {
+                let copy = format!("merged-{response}");
+                fs::copy(dir.join(&*response), dir.join(&copy)).expect("merged response");
+                *response = copy;
+            }
+            merged.push_str(&fields.join("\t"));
+            merged.push('\n');
+        }
+        fs::write(dir.join("rules.merged"), merged).expect("merged rules");
         self.on_pull(head, note, "success", false);
         let hook = format!(
             r#"#!/bin/sh

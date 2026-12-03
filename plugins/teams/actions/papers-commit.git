@@ -4,7 +4,15 @@
 # zaf 2: a backend failed (git is missing or refused, the fetch failed, or the push failed)
 # zaf mode: 750
 # zaf group: release
+# changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: the git version of `papers-commit`: a git project takes this file for that name; it builds the commit with `commit-tree` on a temporary index and pushes it forward, so the checkout, its branch and its index never move
+
+# The git the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; git on PATH
+# when unset. Every git call below goes through it.
+git() {
+    command "${ZAF_VCS_PROGRAM:-git}" "$@"
+}
+
 branch=$ZAF_BASE
 dir=$ZAF_RELEASE_DIR
 remote=origin

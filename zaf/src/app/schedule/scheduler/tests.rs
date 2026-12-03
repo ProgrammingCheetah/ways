@@ -196,8 +196,8 @@ impl Host for Fake {
         }
     }
 
-    fn built(&mut self, version: &Version, number: PrNumber, link: Option<&str>) {
-        self.log.push(built_line(version, number, link));
+    fn built(&mut self, version: &Version, released: &Released) {
+        self.log.push(built_line(version, released));
     }
 
     fn next_tick(&mut self, interval: Duration) {
@@ -613,8 +613,10 @@ fn a_stop_before_the_last_look_stops_rather_than_restarts() {
 fn pull_request() -> Opened {
     Opened {
         version: Version::new(0, 5, 2),
-        number: PrNumber::from(12),
-        link: Some("https://forge.example/zuri/ways/pulls/12".to_owned()),
+        released: Released::PullRequest(crate::app::build::ReleasePullRequest {
+            number: crate::ports::PrNumber::from(12),
+            link: Some("https://forge.example/zuri/ways/pulls/12".to_owned()),
+        }),
     }
 }
 

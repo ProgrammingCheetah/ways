@@ -135,11 +135,19 @@ fn the_lowest_open_question_is_asked_first_and_a_settled_one_never() {
     assert!(next_question(&state, &settled).is_none());
 }
 
+/// Release pull request `number`, with no link.
+fn pull_request(number: u64) -> Released {
+    Released::PullRequest(crate::app::build::ReleasePullRequest {
+        number: crate::ports::PrNumber::from(number),
+        link: None,
+    })
+}
+
 #[test]
 fn the_end_screen_names_the_pull_request_and_the_next_release() {
     let end = End {
         version: Version::new(0, 1, 0),
-        number: PrNumber::from(30),
+        released: pull_request(30),
         next: Version::new(0, 2, 0),
     };
     let text: Vec<String> = end_lines(&end, 9, 23)
@@ -319,7 +327,7 @@ type Leave = fn(WatchView, End);
 fn every_way_out_restores_through_put_back() {
     let end = End {
         version: Version::new(0, 5, 2),
-        number: PrNumber::from(1),
+        released: pull_request(1),
         next: Version::new(0, 5, 3),
     };
     let ways: [(&str, Leave); 3] = [

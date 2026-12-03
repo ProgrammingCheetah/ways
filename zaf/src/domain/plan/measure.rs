@@ -149,6 +149,7 @@ pub fn baseline(plan: &PlanInput) -> Result<Measures, Refusal> {
         nodes: working.plan.nodes,
         orders: working.orders,
         kept: BTreeSet::new(),
+        moved: Vec::new(),
     };
     Ok(measure(&optimised, lanes))
 }

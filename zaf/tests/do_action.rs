@@ -26,9 +26,12 @@ repo = "example/tracker"
 
 /// The variables a run reads from its caller: a test suite run inside an action must not
 /// hand them to the runs it makes.
-const CALLER_VARS: [&str; 9] = [
+const CALLER_VARS: [&str; 12] = [
     "ZAF_HEAD",
     "ZAF_VCS",
+    "ZAF_VCS_PROGRAM",
+    "ZAF_VCS_RETRIES",
+    "ZAF_VCS_RETRY_WAIT",
     "ZAF_ROOT",
     "ZAF_ACTION",
     "ZAF_DEPTH",
@@ -877,6 +880,7 @@ fn request<'a>(
         args: &[],
         cwd: &project.root,
         project_root: Some(&project.root),
+        places: None,
         home: &project.home,
         timeout_minutes: minutes,
         minute,
@@ -885,6 +889,7 @@ fn request<'a>(
         only: None,
         slice: None,
         env: BTreeMap::new(),
+        manifest: None,
         terminal: Terminal::Absent,
         run: None,
         phase: None,
@@ -2900,7 +2905,12 @@ fn do_board_failure_is_not_run() {
 /// A project whose manifest holds `[vcs] kind = "<kind>"`, in a repository of that kind: doctor
 /// refuses a folder that is not one, and setup is ready only when doctor passes.
 fn project_with_vcs(kind: &str) -> Project {
-    let project = Project::new(&format!("{MANIFEST}\n[vcs]\nkind = \"{kind}\"\n"));
+    project_with_vcs_keys(kind, "")
+}
+
+/// [`project_with_vcs`], its `[vcs]` holding the lines `keys` too.
+fn project_with_vcs_keys(kind: &str, keys: &str) -> Project {
+    let project = Project::new(&format!("{MANIFEST}\n[vcs]\nkind = \"{kind}\"\n{keys}"));
     let init: &[&str] = match kind {
         "git" => &["git", "init", "--quiet", "."],
         _ => &["jj", "git", "init", "--colocate", "."],
@@ -3101,6 +3111,62 @@ fn zaf_vcs_is_jj_in_a_jj_project() {
 fn zaf_vcs_unset_without_vcs_section() {
     assert_eq!(vcs_seen(&project(), &[]), "unset");
     assert_eq!(vcs_seen(&project(), &[("ZAF_VCS", "jj")]), "unset");
+}
+
+/// What `$ZAF_VCS_PROGRAM`, `$ZAF_VCS_RETRIES` and `$ZAF_VCS_RETRY_WAIT` are in a body run by
+/// `zaf do` with `env` from the caller, space-separated: `unset` for each one that is not set.
+fn vcs_tools_seen(project: &Project, env: &[(&str, &str)]) -> String {
+    action(
+        project,
+        "vcs-tools",
+        "",
+        "printf '%s %s %s' \"${ZAF_VCS_PROGRAM-unset}\" \"${ZAF_VCS_RETRIES-unset}\" \"${ZAF_VCS_RETRY_WAIT-unset}\" > \"$ZAF_ROOT/seen\"",
+    );
+    let run = zaf_in(project, &project.root, &["do", "vcs-tools"], env);
+    assert_eq!(outcome(&run).0, 0, "{}", said(&run));
+    read(&project.root.join("seen"))
+}
+
+#[test]
+fn vcs_action_variables_reach_the_action() {
+    // No keys: the kind's own program, three tries, thirty seconds apart.
+    assert_eq!(vcs_tools_seen(&project_with_vcs("git"), &[]), "git 3 30");
+    assert_eq!(vcs_tools_seen(&project_with_vcs("jj"), &[]), "jj 3 30");
+    // Each key the manifest sets is the action's, whatever the caller held.
+    let retries = project_with_vcs_keys("git", "retries = 5\n");
+    assert_eq!(vcs_tools_seen(&retries, &[]), "git 5 30");
+    let all = project_with_vcs_keys(
+        "git",
+        "program = \"/opt/git/bin/git\"\nretries = 0\nretry_wait_seconds = 7\n",
+    );
+    let caller = [
+        ("ZAF_VCS_PROGRAM", "jj"),
+        ("ZAF_VCS_RETRIES", "9"),
+        ("ZAF_VCS_RETRY_WAIT", "99"),
+    ];
+    assert_eq!(vcs_tools_seen(&all, &caller), "/opt/git/bin/git 0 7");
+    // No `[vcs]`: none of them, and the caller's are removed.
+    assert_eq!(vcs_tools_seen(&project(), &caller), "unset unset unset");
+}
+
+#[test]
+fn vcs_keys_zaf_cannot_honour_are_refused_at_load() {
+    for (keys, named) in [
+        ("retries = -1\n", "retries"),
+        ("retry_wait_seconds = \"soon\"\n", "retry_wait_seconds"),
+        ("program = \"\"\n", "program"),
+    ] {
+        let project = Project::new(&format!("{MANIFEST}\n[vcs]\nkind = \"git\"\n{keys}"));
+        let run = zaf(&project, &["do"]);
+        let (code, _, _) = outcome(&run);
+        let words = said(&run);
+        assert_ne!(code, 0, "{keys}: {words}");
+        assert!(words.contains(named), "{keys}: {words}");
+    }
+    let no_kind = Project::new(&format!("{MANIFEST}\n[vcs]\nretries = 5\n"));
+    let run = zaf(&no_kind, &["do"]);
+    assert_ne!(outcome(&run).0, 0, "{}", said(&run));
+    assert!(said(&run).contains("kind"), "{}", said(&run));
 }
 
 #[test]

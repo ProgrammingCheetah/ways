@@ -18,8 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use super::metadata::{ActionMode, marks_jj};
-use crate::composition::STATE_DIR;
-use crate::manifest::VcsKind;
+use crate::manifest::{VcsKind, project_dir};
 
 /// The suffix of an action's git version: on a git project `push.git` stands for `push`.
 pub const GIT_SUFFIX: &str = ".git";
@@ -116,11 +115,11 @@ fn is_hook_name(name: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(['/', '\\']))
 }
 
-/// The actions folder of a tier: the project root's `.zaf/actions` or the
-/// machine home's `actions`.
+/// The actions folder of a tier: the project's own committed `.zaf/actions`, which `[state] root`
+/// does not move, or the machine home's `actions`.
 fn tier_dir(tier: Tier, project_root: &Path, machine_home: &Path) -> PathBuf {
     match tier {
-        Tier::Project => project_root.join(STATE_DIR).join(ACTIONS_DIR),
+        Tier::Project => project_dir(project_root).join(ACTIONS_DIR),
         Tier::Machine => machine_home.join(ACTIONS_DIR),
     }
 }

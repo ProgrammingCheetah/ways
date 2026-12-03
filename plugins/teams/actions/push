@@ -5,11 +5,33 @@
 # zaf mode: 750
 # zaf group: team, release, implement, fix, merge
 # zaf vcs: jj
+# changed: finds the workspace in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
+# changed: runs the jj `[vcs] program` names (ZAF_VCS_PROGRAM), else jj on PATH
 # changed: marked `vcs: jj`: a git project takes a `push.git` and never this file
+# changed: a failed push prints `push: <command> to <remote>: <tool message>` on stderr
+
+# The jj the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; jj on PATH
+# when unset. Every jj call below goes through it.
+jj() {
+    command "${ZAF_VCS_PROGRAM:-jj}" "$@"
+}
+
+# A failed call to the remote, in one line of this action's own on stderr: the command, the
+# remote it reached and the tool's message, which is its first `error:` or `fatal:` line, else
+# its last line.
+failed() {
+    message=$(printf '%s\n' "$3" | awk '
+        NF && first == "" && tolower($0) ~ /^(error|fatal): / { first = $0 }
+        NF { last = $0 }
+        END { if (first != "") print first; else print last }
+    ')
+    echo "push: $1 to $2: $message" >&2
+}
+
 slice=$1
 
-if [ -z "$ZAF_ROOT" ] || [ "$#" -ne 1 ]; then
-    echo "usage: push <slice>, with ZAF_ROOT set" >&2
+if [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ] || [ "$#" -ne 1 ]; then
+    echo "usage: push <slice>, with ZAF_ROOT and ZAF_WORKSPACES set" >&2
     exit 1
 fi
 
@@ -28,7 +50,7 @@ case $slice in
         ;;
 esac
 
-dir=$ZAF_ROOT/.zaf/workspaces/$slice
+dir=$ZAF_WORKSPACES/$slice
 if [ ! -d "$dir/.jj" ]; then
     echo "no workspace for slice $slice" >&2
     exit 1
@@ -87,6 +109,7 @@ fi
 # A plain push, never forced: a remote whose bookmark moved past what jj last saw refuses it.
 if ! pushed=$(jj_run git push --remote "$remote" --bookmark "exact:$slice" 2>&1); then
     printf '%s\n' "$pushed" >&2
+    failed "jj git push" "$remote" "$pushed"
     case $pushed in
         *"unexpectedly moved on the remote"*)
             echo "the remote has work $slice lacks" >&2

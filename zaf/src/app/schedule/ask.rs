@@ -454,7 +454,7 @@ impl Cause {
             Self::FailedWait(failed) => failed_wait_marker(failed),
             Self::OverdueCheck { overdue, .. } => match overdue.awaited {
                 Awaited::Base(_) => base_deadline_marker(&overdue.head),
-                Awaited::NoCheck => no_check_marker(&overdue.head),
+                Awaited::NoCheck | Awaited::NoWorkflow => no_check_marker(&overdue.head),
                 Awaited::Pending(_) | Awaited::Outside { .. } => {
                     format!("Check deadline: {}.", overdue.head)
                 }
@@ -514,6 +514,13 @@ impl Cause {
                                 code_span(file.as_ref())
                             )
                         )
+                    ),
+                    Awaited::NoWorkflow => format!(
+                        "No workflow was found for this pull request, and no check has \
+                         registered at {at} (since {since}): the project's CI folders hold none, \
+                         so none will come. It waits on its checks until one ends there. Once \
+                         this is ruled, it goes on at that commit with no check; to pass every \
+                         pull request with no workflow, set `[forge] no_check = \"pass\"`."
                     ),
                     Awaited::Pending(checks) => format!(
                         "The checks {} at {at} are still pending after {hours} h (since \
@@ -655,6 +662,9 @@ impl Cause {
                         "no check has registered at {at} for {} min",
                         minutes(*waited)
                     ),
+                    Awaited::NoWorkflow => {
+                        format!("no workflow was found for its pull request at {at}")
+                    }
                     Awaited::Pending(_) => {
                         format!("the checks at {at} are still pending after {hours} h")
                     }

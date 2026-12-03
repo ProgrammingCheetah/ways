@@ -18,7 +18,7 @@ use super::exit::{BACKEND, OK, REFUSED, code_for, fail_composition};
 use super::{Cli, SliceAction};
 use crate::app::actions::{self, NO_SUCH_ACTION, RunOutcome, RunResult, Tier, hand_back};
 use crate::app::slice::{self, SliceError, SliceQuery, SliceTarget};
-use crate::composition::{Composition, zaf_home};
+use crate::composition::Composition;
 use crate::domain::TicketId;
 
 /// The environment variable that names the release a slice's branches build toward,
@@ -104,7 +104,12 @@ fn not_open(task: TicketId) -> String {
 /// Refuses a task with no slice record: names the missing `slice-open` action when no tier
 /// provides it (exit 2), else says the slice is not open (exit 1). Prints and returns the code.
 pub(super) fn refuse_not_open(path: &str, composition: &Composition, task: TicketId) -> u8 {
-    refuse(path, composition.root(), zaf_home().as_deref(), task)
+    refuse(
+        path,
+        composition.root(),
+        Some(&composition.home_dir()),
+        task,
+    )
 }
 
 /// [`refuse_not_open`] for a project root and a zaf home.

@@ -172,6 +172,10 @@ pub struct Block {
     pub places: Vec<String>,
     /// What the tick passed over.
     pub skipped: Vec<String>,
+    /// What the tick warns of and leaves as it is: each folder under the workspaces folder that
+    /// no slice record names (D15, [`crate::app::workspaces::unknown`]). They are no act, so they
+    /// never stand in for `nothing to do`.
+    pub warnings: Vec<String>,
     waiting: Vec<String>,
     unreadable: Vec<String>,
 }
@@ -189,6 +193,7 @@ impl Block {
             slots: None,
             places: Vec::new(),
             skipped: Vec::new(),
+            warnings: Vec::new(),
             waiting: Vec::new(),
             unreadable: Vec::new(),
         }
@@ -251,8 +256,9 @@ impl Block {
         join(lines)
     }
 
-    /// The rest: the launches that ended, what runs now, what was skipped, what waits, and
-    /// `nothing to do` when none of those, and nothing the tick did, has a line.
+    /// The rest: the launches that ended, what runs now, what was skipped, what waits, the
+    /// warnings, and `nothing to do` when none of those but the warnings, and nothing the tick
+    /// did, has a line.
     pub fn tail(&self) -> String {
         let mut lines = Vec::new();
         lines.extend(self.launched.iter().cloned());
@@ -260,6 +266,7 @@ impl Block {
         lines.extend(self.skipped.iter().cloned());
         lines.extend(self.waiting.iter().cloned());
         lines.extend(self.unreadable.iter().cloned());
+        lines.extend(self.warnings.iter().cloned());
         let nothing = self.did.is_empty()
             && self.launched.is_empty()
             && self.running.is_empty()

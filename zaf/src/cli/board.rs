@@ -20,7 +20,6 @@ use super::exit::{BACKEND, OK, REFUSED, code_for, fail_composition};
 use super::screen::Screen;
 use super::slice::print;
 use super::{BoardAction, Cli};
-use crate::app::actions::SliceRecords;
 use crate::app::board::{
     self, BoardError, ClaimCommand, DoneOutcome, FileOutcome, ReportCommand, RulingCommand,
 };
@@ -131,7 +130,7 @@ pub fn run(cli: &Cli, action: &BoardAction) -> u8 {
                 Ok(forge) => forge,
                 Err(error) => return fail_composition(&path, &error),
             };
-            let records = SliceRecords::new(composition.root());
+            let records = composition.slice_records();
             board::handoff(forge.as_ref(), &records, *task, text).map(|pr| {
                 let json = json!({ "task": task.get(), "pr": pr.get() });
                 print(cli, &json, format!("{task} handed off on {pr}"))
@@ -165,7 +164,7 @@ pub fn run(cli: &Cli, action: &BoardAction) -> u8 {
                 Ok(vcs) => vcs,
                 Err(error) => return fail_composition(&path, &error),
             };
-            let records = SliceRecords::new(composition.root());
+            let records = composition.slice_records();
             board::done(board, forge.as_ref(), vcs.as_ref(), &records, *task).map(|outcome| {
                 let (word, terse) = match outcome {
                     DoneOutcome::Marked => ("marked", "done"),

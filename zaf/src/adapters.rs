@@ -7,6 +7,7 @@
 
 pub mod ci_filter;
 pub mod clock;
+pub mod container;
 pub mod design;
 pub mod forgejo;
 pub mod gate;
@@ -14,9 +15,12 @@ pub mod git;
 pub mod github;
 mod issues;
 pub mod jj;
+pub mod local_board;
+pub mod local_forge;
 pub mod mcp_rmcp;
 mod notes;
 pub mod process;
+pub mod processes;
 pub mod runner;
 pub mod shell;
 pub mod slot;

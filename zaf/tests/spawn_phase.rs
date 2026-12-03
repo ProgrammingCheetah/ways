@@ -4,7 +4,9 @@
 //! is unsigned or not challenged yet, and a task of no epic are refused with exit 1; and the core
 //! places a task whose phase was started as running, from its run folder. Two starts of a model
 //! phase never go one over `[spawn] slots`, and a phase that ends asks for a tick: the running
-//! scheduler through its request file, else a tick of its own.
+//! scheduler through its request file, else a tick of its own. While the build is marked stopped,
+//! `spawn phase` and `spawn --once` refuse with exit 1 and a phase that ends asks for no tick, each
+//! saying why in one line.
 
 mod common;
 
@@ -17,9 +19,10 @@ use common::{Project, outcome, scheduler_up};
 use zaf::adapters::process;
 use zaf::app::actions::{ActionKind, ListedPhase, PHASES_DIR, PhaseEnd};
 use zaf::app::schedule::gather::phases_of;
-use zaf::app::schedule::record::read_runs;
+use zaf::app::schedule::record::{groups, read_runs};
+use zaf::app::spawn::stop::mark::{Stopped, clear_stopped, mark_stopped, stopped};
 use zaf::domain::schedule::{Place, TicketFacts, place};
-use zaf::domain::{BodyHash, TaskSize, TicketBody, TicketId};
+use zaf::domain::{BodyHash, Pid, TaskSize, TicketBody, TicketId};
 use zaf::manifest::ActionName;
 
 const MANIFEST: &str = "[project]\nname = \"example\"\n\n\
@@ -1070,4 +1073,183 @@ fn other_phases_get_no_zaf_head() {
         "unset"
     );
     assert!(!run.join("land-head").exists());
+}
+
+/// Writes the build's stop mark under `project`'s state folder, as the build stop does.
+fn mark_the_build_stopped(project: &Project) {
+    let at = Stopped {
+        version: "0.6.1".to_owned(),
+        at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+    };
+    mark_stopped(&project.root.join(".zaf"), &at).expect("marked");
+}
+
+/// The line a path that starts nothing prints, once: it names the mark and the way on.
+fn says_why(text: &str) {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("build.stopped"))
+        .collect();
+    let [line] = lines.as_slice() else {
+        panic!("one line names the mark: {text}");
+    };
+    assert!(line.contains("zaf spawn start"), "{text}");
+}
+
+#[test]
+fn stopped_build_starts_no_tick_by_spawn_phase() {
+    let project = project();
+    mark_the_build_stopped(&project);
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "phase", "4", "implement"]));
+
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    says_why(&stderr);
+    assert!(run_folders(&project).is_empty(), "nothing was written");
+    assert!(!project.root.join("started").exists());
+
+    // Once the mark is cleared, the same start goes through.
+    let state = project.root.join(".zaf");
+    clear_stopped(&state).expect("cleared");
+    assert_eq!(stopped(&state), None);
+    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "phase", "4", "implement"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    release(&project);
+}
+
+#[test]
+fn stopped_build_starts_no_tick_by_spawn_once() {
+    let project = project();
+    pre_tick(&project, "touch ticked");
+    // A scheduler runs: a tick that went on would ask it, through its request file.
+    let _scheduler = scheduler_up(&project);
+    mark_the_build_stopped(&project);
+
+    for args in [
+        &["spawn", "--once", "--version", "0.3.0"][..],
+        &["spawn", "--once", "--no-wait", "--version", "0.3.0"][..],
+    ] {
+        let (code, stdout, stderr) = outcome(&project.zaf(args));
+        assert_eq!(code, 1, "{args:?}: {stdout}{stderr}");
+        says_why(&stderr);
+    }
+    assert!(!project.root.join("ticked").exists(), "a tick ran");
+    assert!(
+        !project.root.join(".zaf/tick.request").exists(),
+        "the scheduler was asked"
+    );
+    assert!(run_folders(&project).is_empty(), "a phase started");
+}
+
+#[test]
+fn stopped_build_starts_no_tick_at_a_phase_end() {
+    let mut project = project();
+    project.env("ZAF_VERSION", "0.3.0");
+    pre_tick(&project, "touch ticked");
+    let run = start(&project);
+    await_file(&project.root.join("started"));
+
+    // The build is stopped while the phase runs; the phase then ends.
+    mark_the_build_stopped(&project);
+    release(&project);
+
+    assert_eq!(exit_of(&run), "0\n");
+    let log = run.join("post-phase.log");
+    await_file(&log);
+    says_why(&fs::read_to_string(&log).expect("log"));
+    await_not_running(&project);
+    // Give a launcher that wrongly asked for a tick the time to leave its mark.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!project.root.join("ticked").exists(), "a tick ran");
+}
+
+/// Whether any process that has not exited is left in `group`. A zombie has exited: where no one
+/// reaps orphans, as in a CI container whose first process is not an init, an ended group's
+/// processes stay zombies, and `killpg(group, 0)` would still find them.
+fn group_lives(group: u32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-A", "-o", "pgid=,stat="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next().and_then(|id| id.parse::<u32>().ok()) == Some(group)
+            && fields.next().is_some_and(|stat| !stat.starts_with('Z'))
+    })
+}
+
+/// The command line of process `pid`, as `ps` reads it.
+fn command_of(pid: u32) -> String {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[test]
+fn phase_run_records_the_action_body_group() {
+    // The body runs in a group zaf makes for it, apart from the launcher's, and says which; it
+    // would wait for `release` for ever, which this test never writes.
+    let project = project_running(|project| {
+        format!(
+            "cd '{root}'\n\
+             ps -o pgid= -p $$ | tr -d ' ' > body-group.new\n\
+             mv body-group.new body-group\n\
+             sleep 600 &\n\
+             touch started\n\
+             while [ ! -f release ]; do sleep 0.05; done\n\
+             touch ended\n",
+            root = project.root.display()
+        )
+    });
+
+    let run = start(&project);
+    await_file(&project.root.join("started"));
+    let body: u32 = fs::read_to_string(project.root.join("body-group"))
+        .expect("body-group")
+        .trim()
+        .parse()
+        .expect("a group id");
+
+    // The launcher records its group before the action starts, and the runner the body's once
+    // the body has started.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let groups = loop {
+        let groups: Vec<u32> = groups(&run).into_iter().map(Pid::get).collect();
+        if groups.len() >= 2 {
+            break groups;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "groups never named two: {groups:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    assert_eq!(groups[1], body, "the body's group, second");
+    let launcher = groups[0];
+    assert_ne!(launcher, body);
+    assert!(
+        command_of(launcher).contains("spawn phase-run"),
+        "the first is the launcher's group, which it leads: {}",
+        command_of(launcher)
+    );
+    assert!(group_lives(launcher) && group_lives(body));
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "stop", "4"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+
+    // Both groups end: the launcher's, and the body's with the `sleep` it started.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while group_lives(launcher) || group_lives(body) {
+        assert!(
+            Instant::now() < deadline,
+            "a group outlived the stop: launcher {}, body {}",
+            group_lives(launcher),
+            group_lives(body)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!project.root.join("ended").exists(), "the body was ended");
 }

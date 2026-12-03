@@ -18,7 +18,6 @@ use std::time::{Duration, SystemTime};
 use super::exit::{self, BACKEND, OK, REFUSED};
 use super::{Cli, HubAction, Verb};
 use crate::adapters::process;
-use crate::app::actions::SliceRecords;
 use crate::app::check::Target;
 use crate::app::guard;
 use crate::app::hub::guard::Guard;
@@ -435,7 +434,7 @@ fn show(cli: &Cli, port: Option<u16>, read_only: bool) -> u8 {
         Err(error) => return exit::fail_composition(&path, &error),
     };
     let state_dir = composition.state_dir();
-    let records = SliceRecords::new(composition.root());
+    let records = composition.slice_records();
     let models: BTreeMap<String, String> = composition
         .manifest()
         .roles

@@ -1,6 +1,6 @@
 {
  "name": "01-chain-becomes-wide",
- "why": "A chain of three: each order edge becomes an interface, so the three bodies run side by side.",
+ "why": "A chain of three: each order edge becomes an interface, so no body waits on another body. The signature of b.api keeps B's need of a.api, so I:b.api waits on I:a.api, and the chain is 3, not 2 (D18 of 0.6.1).",
  "options": {
   "lift": "all",
   "interfaces": "each"
@@ -85,20 +85,23 @@
   "after": {
    "nodes": 5,
    "interfaces": 2,
-   "chain": 2,
+   "chain": 3,
    "width": [
+    1,
     2,
-    3
+    2
    ],
    "narrow_layers": [
     0,
-    1
+    1,
+    2
    ],
    "work": 5,
-   "critical": 2,
+   "critical": 3,
    "critical_path": [
     "I:a.api",
-    "A"
+    "I:b.api",
+    "B"
    ]
   },
   "plan": {
@@ -185,7 +188,9 @@
        "provides": [
         "b.api"
        ],
-       "needs": []
+       "needs": [
+        "a.api"
+       ]
       }
      ]
     }
@@ -198,7 +203,7 @@
     },
     {
      "from": "I:a.api",
-     "to": "B",
+     "to": "I:b.api",
      "needs": "a.api"
     },
     {

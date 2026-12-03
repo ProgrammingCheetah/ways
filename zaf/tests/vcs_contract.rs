@@ -777,7 +777,7 @@ impl JjArrange {
         let plain = temp.path().join("plain");
         std::fs::create_dir_all(&plain).expect("mkdir");
         Some(Self {
-            vcs: JjVcs,
+            vcs: JjVcs::new(),
             origin,
             root,
             workspace,

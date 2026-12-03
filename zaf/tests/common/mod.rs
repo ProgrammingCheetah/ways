@@ -10,6 +10,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use zaf::app::spawn::stop::mark::{clear_stopped, stopped};
+
 /// The repository the manifest names for the board and the forge.
 pub const REPO: &str = "example/tracker";
 
@@ -19,6 +21,9 @@ pub const OWN_LOGIN: &str = "zaf-bot";
 
 /// A temp dir holding a project root and a scene for the fake `gh` in `tests/fixtures/`.
 pub struct Project {
+    /// The broker [`Project::serve_broker`] serves, if any; first, so it stops before the temp
+    /// dir goes.
+    broker: Option<zaf::app::broker::Broker>,
     pub temp: tempfile::TempDir,
     pub root: PathBuf,
     /// The zaf home every run gets (`ZAF_HOME`), empty, so the machine's own
@@ -50,6 +55,7 @@ impl Project {
         fs::write(scene.join("rules"), "api user\t0\tresponse-own-login\n").expect("rules");
         fs::write(root.join(".zaf.toml"), manifest).expect("manifest");
         Self {
+            broker: None,
             temp,
             root,
             home,
@@ -57,6 +63,58 @@ impl Project {
             responses: 0,
             env: Vec::new(),
         }
+    }
+
+    /// Serves the project's broker for as long as the project lives, as its scheduler would
+    /// (0.6.1 D10): an action's `zaf launch` then finds one answering, and a launched instance's
+    /// calls through it run the built `zaf` with the environment every run of this project gets,
+    /// as a scheduler started by [`Project::command_in`] would hand its verbs. Call it after the
+    /// last [`Project::env`].
+    pub fn serve_broker(&mut self) -> &mut Self {
+        use std::os::unix::fs::PermissionsExt;
+        let command = self.command_in(&self.root, &[]);
+        let mut script = String::from("#!/bin/sh\n");
+        for (key, value) in command.get_envs() {
+            let key = key.to_str().expect("utf-8");
+            // The broker sets the instance and the phase run; the caller's own are never the
+            // verb's.
+            if key == "ZAF_INSTANCE" || key == "ZAF_RUN" {
+                continue;
+            }
+            match value {
+                Some(value) => script.push_str(&format!(
+                    "export {key}='{}'\n",
+                    value.to_str().expect("utf-8").replace('\'', r"'\''")
+                )),
+                None => script.push_str(&format!("unset {key}\n")),
+            }
+        }
+        script.push_str(&format!("exec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_zaf")));
+        let wrapper = self.temp.path().join("broker-zaf");
+        fs::write(&wrapper, script).expect("the broker's zaf");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("mode");
+        let composition = zaf::composition::Composition::load_with_home(&self.root, None)
+            .expect("the project loads");
+        let state = composition.state_dir();
+        fs::create_dir_all(&state).expect("the state folder");
+        let keys = zaf::app::broker::Keys::load(&state).expect("the keys");
+        let checker =
+            zaf::cli::mcp::Catalog::new(<zaf::cli::Cli as clap::CommandFactory>::command());
+        let process = zaf::adapters::verb_process::VerbProcess::standing_in(
+            wrapper,
+            zaf::adapters::verb_process::TICK_INTERVAL,
+        );
+        self.broker = Some(
+            zaf::app::broker::serve_running(
+                &composition,
+                &zaf::app::spawn::scheduler::broker_socket(&composition),
+                keys,
+                Arc::new(checker),
+                process,
+            )
+            .expect("the broker serves"),
+        );
+        self
     }
 
     /// Answers `gh` calls whose joined argv matches the glob `pattern` with `stdout`.
@@ -323,6 +381,18 @@ pub fn scheduler_up(project: &Project) -> fs::File {
     file
 }
 
+/// Serves the broker of the project at `root` from this test's process, as its scheduler would
+/// (0.6.1 D10), until the returned broker is dropped: an action's `zaf launch` then finds one
+/// answering. It is the real broker, with the binary's own line checker; no scheduler lock is
+/// taken, so nothing reads a scheduler as running.
+pub fn broker_up(root: &Path) -> zaf::app::broker::Broker {
+    let composition =
+        zaf::composition::Composition::load_with_home(root, None).expect("the project loads");
+    let checker = zaf::cli::mcp::Catalog::new(<zaf::cli::Cli as clap::CommandFactory>::command());
+    zaf::app::spawn::scheduler::serve_broker(&composition, Arc::new(checker))
+        .expect("the broker serves")
+}
+
 /// The exit code, stdout and stderr of a run, for asserting on.
 pub fn outcome(output: &Output) -> (i32, String, String) {
     (
@@ -477,11 +547,15 @@ impl Curl {
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// A long-lived `zaf` (the scheduler) started by a test: its stdout and stderr gathered as they
-/// come, and killed when dropped, so no test leaves it running whatever path it takes.
+/// come, and ended when dropped with everything its project's state folder records, so no test
+/// leaves it, or what it started, running whatever path it takes.
 pub struct Running {
     child: Child,
     out: Arc<Mutex<String>>,
     err: Arc<Mutex<String>>,
+    /// The state folder of the project it runs in, `<its folder>/.zaf`; none when the command
+    /// names no folder.
+    state: Option<PathBuf>,
 }
 
 impl Running {
@@ -489,6 +563,7 @@ impl Running {
     /// by a child another test thread is forking (`ETXTBSY`) for an instant: the start is tried
     /// again then.
     pub fn start(mut command: Command) -> Self {
+        let state = command.get_current_dir().map(|dir| dir.join(".zaf"));
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -507,7 +582,12 @@ impl Running {
         };
         let out = gather(child.stdout.take().expect("stdout"));
         let err = gather(child.stderr.take().expect("stderr"));
-        Self { child, out, err }
+        Self {
+            child,
+            out,
+            err,
+            state,
+        }
     }
 
     /// Its process id.
@@ -588,12 +668,72 @@ impl Running {
 }
 
 impl Drop for Running {
+    /// What it started may outlive it: a detached `spawn --once --no-wait`, a phase's launcher,
+    /// the groups its runs record. So the build of its state folder is stopped first, as `zaf
+    /// spawn stop` stops it: the mark, which a detached tick reads and starts nothing past, then
+    /// every run the folder records, then its scheduler. Then the child itself is killed, and a
+    /// mark the stop wrote is taken away again, so a test that goes on in the project finds it as
+    /// it was.
+    ///
+    /// The stop waits for `spawn.lock`, which only a tick holds for long: the child in a tick, or
+    /// the test itself, holding it on purpose. So while it is held the child is killed first, and
+    /// the stop runs only once the lock is free; one the test still holds is left alone, and so
+    /// is what the stop would have ended.
     fn drop(&mut self) {
+        let state = self.state.clone().filter(|state| state.is_dir());
+        let marked = state.as_deref().and_then(stopped).is_some();
+        if let Some(state) = &state {
+            let held = || zaf::app::spawn::lock_is_held(state).unwrap_or(true);
+            if held() {
+                self.kill();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while held() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if !held() {
+                stop_build(state);
+            }
+        }
+        self.kill();
+        if let Some(state) = state.filter(|_| !marked) {
+            let _ = clear_stopped(&state);
+        }
+    }
+}
+
+impl Running {
+    /// Kills the child and reaps it, unless it has ended.
+    fn kill(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
     }
+}
+
+/// Stops the build of the state folder `state` with the build stop of `zaf spawn stop`, over this
+/// machine's processes, with short graces and a board that holds no claim, so the test's own
+/// board sees no call. Best effort: what could not be done is left.
+fn stop_build(state: &Path) {
+    use zaf::app::spawn::stop::build::{Graces, stop_build};
+    let at = zaf::app::spawn::stop::mark::Stopped {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        at: std::time::SystemTime::now(),
+    };
+    let graces = Graces {
+        run: Duration::from_secs(2),
+        scheduler: Duration::from_secs(5),
+    };
+    let board = zaf::fakes::FakeBoard::default();
+    let _ = stop_build(
+        state,
+        &at,
+        &board,
+        &zaf::cli::spawn_stop::Machine,
+        graces,
+        None,
+    );
 }
 
 /// Gathers what `stream` prints, line by line, as it comes.

@@ -76,22 +76,25 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use inline::{run_inline, run_zaf_actions};
-pub use outcome::{Ran, Started, TickOutcome};
+pub use outcome::{PassedOver, Ran, Started, TickOutcome};
 use runs::Run;
 pub use start::{EPIC_SIZE, InUse, PlannedModel, STARVE_AFTER, start_outcome, start_planned};
 pub use state::{SpawnState, derive, load, save};
 pub use tick::{
     EpicCandidate, EpicSkip, HalfFinished, NOT_BUILT, PLANNING_ROLE, PastLaunch, Plan,
-    PlannedLaunch, Settings, SlotCount, Snapshot, finish_half_filed,
+    PlannedLaunch, Settings, SlotCount, Snapshot, Swept, finish_half_filed, sweep,
 };
 pub use waits::{launch_outcome, launch_waits};
 
 use super::actions::{PHASES_DIR, SliceRecords, ended_instances, running_tasks};
 use super::guard::{GUARD_FILE, Level};
 use super::schedule::gather::questions_by_issue;
+use super::schedule::{tick as schedule_tick, ticks};
 use crate::domain::plan::read::PlanGraph;
 use crate::domain::plan::record::GraphHash;
-use crate::domain::{CHALLENGER_ROLE, Instance, Profile, RoleName, TaskSize, TicketId};
+use crate::domain::{
+    CHALLENGER_ROLE, Epic, EpicStage, Instance, Profile, RoleName, TaskSize, TicketId,
+};
 use crate::manifest::{Manifest, ManifestError};
 use crate::ports::{
     Board, ClaimRecord, Holder, NewQuestion, PortError, RUN_VAR, RunRequest, Runner, SIZE_VAR,
@@ -263,6 +266,22 @@ pub struct Prepared {
     /// The open questions the plan read, by the issue each was raised on: what the label sync
     /// reads for a project with no `[phases]`, whose tick gathers nothing.
     pub questions: Questions,
+    /// The task whose ready `implement` phase was passed over three ticks in a row: the plan held
+    /// a slot back from the launches for it, and the phase steps place it first (D21).
+    pub owed: Option<TicketId>,
+    /// The open epics the snapshot read as done, whose tasks' workspaces the epic sweep cleans
+    /// (D15, [`tick::sweep`]).
+    pub done: Vec<Epic>,
+}
+
+/// The epics of `snapshot` whose stage is done.
+fn done_epics(snapshot: &Snapshot) -> Vec<Epic> {
+    snapshot
+        .epics
+        .iter()
+        .filter(|epic| epic.stage() == EpicStage::Done)
+        .cloned()
+        .collect()
 }
 
 /// A task released from an instance that no longer runs.
@@ -406,7 +425,14 @@ pub fn prepare(
     let released = release_orphaned(board, state_dir, &found, alive, None)?;
     let (snapshot, questions) = read_snapshot(board, &found)?;
     let level = read_guard(state_dir)?;
-    let mut plan = tick::plan(&snapshot, &state, level, Settings::from(manifest));
+    let owed = owed(state_dir);
+    let mut plan = tick::plan_owing(
+        &snapshot,
+        &state,
+        level,
+        Settings::from(manifest),
+        owed.is_some(),
+    );
     plan.phases_running = phases_running(state_dir, alive)?;
     let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
     // A tick that fails here launches nothing, so what it reserved must not go on holding a slot
@@ -432,11 +458,19 @@ pub fn prepare(
         return Err(error);
     }
     Ok(Prepared {
+        done: done_epics(&snapshot),
         plan,
         lost,
         released,
         questions,
+        owed,
     })
+}
+
+/// The task whose ready `implement` phase is owed a slot this tick, derived from the last lines of
+/// the trace under `state_dir` ([`schedule_tick::owed`], D21); none when the trace has too few.
+fn owed(state_dir: &Path) -> Option<TicketId> {
+    schedule_tick::owed(&ticks::last(state_dir, schedule_tick::PASSED_OVER_LIMIT))
 }
 
 /// The hash of the graph of the epic a challenger's launch is for, read as the tick sees the
@@ -641,6 +675,8 @@ pub fn launch(
             (LaunchExit::Code(output.exit_code), written)
         }
         Err(error @ PortError::TimedOut { .. }) => {
+            // The bound ended `zaf launch`; the instance it started runs in a group of its own.
+            crate::app::launch::end_recorded(&run_dir);
             (LaunchExit::TimedOut(error.to_string()), Ok(()))
         }
         Err(error) => (LaunchExit::Error(error.to_string()), Ok(())),
@@ -813,13 +849,22 @@ pub fn plan_only(
         .collect();
     let (snapshot, questions) = read_snapshot(board, &found)?;
     let level = read_guard(state_dir)?;
-    let mut plan = tick::plan(&snapshot, &state, level, Settings::from(manifest));
+    let owed = owed(state_dir);
+    let mut plan = tick::plan_owing(
+        &snapshot,
+        &state,
+        level,
+        Settings::from(manifest),
+        owed.is_some(),
+    );
     plan.phases_running = phases_running(state_dir, alive)?;
     Ok(Prepared {
+        done: done_epics(&snapshot),
         plan,
         lost,
         released: Vec::new(),
         questions,
+        owed,
     })
 }
 
@@ -1005,6 +1050,9 @@ fn epic_reason(skip: EpicSkip) -> &'static str {
         EpicSkip::Done => "every task is finished",
         EpicSkip::BuiltByPhases => "challenged: its tasks are built by their phases",
         EpicSkip::NoFreeSlot => "no free slot",
+        EpicSkip::PhaseOwed => {
+            "the free slot is held for an implement phase passed over three ticks"
+        }
         EpicSkip::GuardRed => "guard red",
     }
 }

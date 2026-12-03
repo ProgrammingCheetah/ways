@@ -2438,6 +2438,44 @@ fn ci_filter_reads_github_workflows() {
 }
 
 #[test]
+fn ci_filter_reads_the_folders_it_is_given_in_place_of_its_own() {
+    use crate::domain::{PullRequestFilter, RepoPath, WorkflowFilter};
+    use crate::ports::CiFilter;
+
+    let fake = FakeGh::new();
+    fake.on(
+        &format!("api repos/{REPO}/contents/ci/flows --method GET -f ref=main"),
+        &serde_json::json!([github_entry("build.yml", "file")]).to_string(),
+    );
+    fake.on(
+        &format!("api repos/{REPO}/contents/ci/flows/build.yml * -f ref=main"),
+        "on: pull_request\njobs: {}\n",
+    );
+    fake.fail_on(
+        &format!("api repos/{REPO}/contents/ci/gone * ref=main"),
+        "gh: Not Found (HTTP 404)",
+    );
+    fake.on(&format!("api repos/{REPO}/branches/main"), "{}");
+    let found = GithubCiFilter::from(fake.gh())
+        .with_folders(Some(vec![
+            RepoPath::from("ci/gone"),
+            RepoPath::from("ci/flows"),
+        ]))
+        .workflows(&BranchName::from("main"))
+        .expect("the workflows read");
+    assert_eq!(
+        found,
+        [WorkflowFilter {
+            path: RepoPath::from("ci/flows/build.yml"),
+            filter: PullRequestFilter::AnyChange,
+        }]
+    );
+    for call in fake.calls() {
+        assert!(!call.join(" ").contains(WORKFLOWS), "{call:?}");
+    }
+}
+
+#[test]
 fn ci_filter_has_no_workflows_in_a_github_base_with_no_folder_but_fails_on_a_missing_base() {
     use crate::ports::CiFilter;
 
@@ -2647,6 +2685,43 @@ fn fake_gh_concurrent_calls_get_distinct_numbers() {
         seen.dedup();
         assert_eq!(seen.len(), calls.len(), "a call's record was overwritten");
     }
+}
+
+/// Starts the fake `gh` of `tests/fixtures/gh` on a scene whose `calls.lock` a call that
+/// died holding it left behind, takes the scene away while the call waits on that lock, and gives
+/// how the call ended; a call still waiting after five seconds is killed and fails the test.
+fn fake_gh_on_a_scene_that_goes(scene: &Path) -> std::process::ExitStatus {
+    fs::create_dir(scene.join("calls.lock")).expect("a lock left behind");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gh");
+    let mut waiting = std::process::Command::new(&fixture)
+        .args(["issue", "view", "1"])
+        .env("FAKE_GH_DIR", scene)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fake gh");
+    std::thread::sleep(Duration::from_millis(200));
+    fs::remove_dir_all(scene).expect("the scene goes");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = waiting.try_wait().expect("wait") {
+            return status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = waiting.kill();
+            let _ = waiting.wait();
+            panic!("the fake gh waits for ever on a scene that is gone");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn fake_gh_gives_up_once_its_scene_is_gone() {
+    let fake = FakeGh::new();
+    let status = fake_gh_on_a_scene_that_goes(fake.scene.path());
+    assert_eq!(status.code(), Some(97), "{status:?}");
 }
 
 /// Whether a check is expected on a pull request from `branch` that changes a doc, for the one

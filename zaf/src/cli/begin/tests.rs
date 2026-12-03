@@ -261,10 +261,10 @@ fn begin_built_stage_names_pr_and_next() {
         "0.5.2",
         "0.6.0",
         || {
-            Ok(ReleasePullRequest {
+            Ok(Released::PullRequest(ReleasePullRequest {
                 number: crate::ports::PrNumber::from(77),
                 link: Some("https://forge.example/pulls/77".to_owned()),
-            })
+            }))
         },
         &mut out,
         &mut err,

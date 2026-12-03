@@ -1611,3 +1611,79 @@ fn planning_launch_records_no_graph() {
     let text = std::fs::read_to_string(launch.join(runs::LAUNCH_FILE)).expect("reads");
     assert!(!text.contains("graph"), "{text}");
 }
+
+#[test]
+fn tick_launches_planning_and_challenger_through_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::composition::Composition;
+    use crate::ports::INSTANCE_VAR;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(&root).expect("the root");
+    let role = "model = \"opus\"\neffort = \"high\"\nprofile = \"build\"\nturns = 5\n";
+    std::fs::write(
+        root.join(".zaf.toml"),
+        format!(
+            "[project]\nname = \"bookshelf\"\n[board]\nkind = \"github-issues\"\n\
+             repo = \"example/b\"\n[runners.claude]\ncommand = \"claude -p {{prompt}}\"\n\
+             timeout_minutes = 1\n[roles.planning]\n{role}[roles.challenger]\n{role}"
+        ),
+    )
+    .expect("the manifest");
+    // A stand-in for zaf: says what it was started with, where and as whom.
+    let zaf = dir.path().join("zaf");
+    std::fs::write(
+        &zaf,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\"\nprintf 'cwd=%s\\n' \"$PWD\"\n\
+         printf 'instance=%s\\n' \"$ZAF_INSTANCE\"\n",
+    )
+    .expect("the stand-in");
+    std::fs::set_permissions(&zaf, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    let state_dir = composition.state_dir();
+    let board = FakeBoard::default();
+    board.add_signed_epic(TicketId::from(2), "Issue 2");
+
+    for (number, role) in [(1, PLANNING_ROLE), (2, CHALLENGER_ROLE)] {
+        let planned = PlannedLaunch {
+            instance: Instance {
+                role: RoleName::from(role),
+                epic: TicketId::from(2),
+                number: InstanceNumber::from(number),
+            },
+        };
+        let mut context = context(&state_dir);
+        context
+            .env
+            .insert(INSTANCE_VAR.to_owned(), planned.instance.to_string());
+        let runner = composition
+            .launcher_for_role(&planned.instance.role, &zaf)
+            .expect("the launcher's runner");
+
+        let done = launch(&board, runner.as_ref(), &context, &planned).expect("launches");
+
+        assert_eq!(done.exit, LaunchExit::Code(0), "{role}");
+        let run_dir = state_dir.join(RUNS_DIR).join(slug(&planned.instance));
+        assert_eq!(done.run_dir, run_dir);
+        let brief = run_dir.join(BRIEF_FILE);
+        let prompt = prompt(&planned, "bookshelf", &brief);
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join(REPORT_FILE)).expect("the transcript"),
+            format!(
+                "launch\n{role}\n--dir\n{}\n--prompt\n{prompt}\ncwd={}\ninstance={}\n",
+                run_dir.display(),
+                root.display(),
+                planned.instance
+            ),
+            "{role} starts through `zaf launch`, from the project root, as its instance"
+        );
+        assert!(
+            board
+                .comments(TicketId::from(2))
+                .contains(&exit_marker(&planned.instance.to_string(), "0")),
+            "{role}'s end is recorded as before"
+        );
+    }
+}

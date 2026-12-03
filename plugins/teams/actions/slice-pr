@@ -1,19 +1,30 @@
 #!/bin/sh
-# zaf description: publish a task's slice: `commit` what is left (skipped when nothing is), refuse a slice with no change against its base, `push`, then `pr-open` titled `<title> (#<task>)`, handing back the pull request number
+# zaf description: publish a task's slice: `commit` what is left (skipped when nothing is), refuse a slice with no change against its base, `push`, then `pr-open` with the task's title and number, whose text zaf renders through `[forge] pr_title` and `pr_body`, handing back the pull request number
 # zaf 1: refused: the arguments are not <task>, nothing to publish (the slice has no change against its base, or still holds a conflict a `sync-base` merge left, so nothing is pushed and no pull request opened), or a step refused (the slice is not open, the remote has work the slice lacks, or the forge refused)
 # zaf 2: a backend failed (jj or gh is missing or refused)
+# zaf 3: the pull request is open and a later check failed; its number is the last line
 # zaf mode: 750
 # zaf group: team, release, implement, fix
 # zaf target: task
 # zaf phases: build, check, publish, review
 # zaf vcs: jj
+# changed: hands `pr-open` the task's title as it stands, an empty body and the task, and zaf renders the pull request's text through `[forge] pr_title` and `pr_body`; it no longer writes `(#<task>)` or `Refs #<task>.` itself
+# changed: finds the workspace in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
+# changed: declares 3: the pull request is open and a check after it failed, its number the last line, which `implement` turns into its own 3
+# changed: runs the jj `[vcs] program` names (ZAF_VCS_PROGRAM), else jj on PATH
 # changed: marked `vcs: jj`: a git project takes a `slice-pr.git` and never this file
+
+# The jj the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; jj on PATH
+# when unset. Every jj call below goes through it.
+jj() {
+    command "${ZAF_VCS_PROGRAM:-jj}" "$@"
+}
 
 # The task as a bare number; zaf has already read it as one.
 task=${1#\#}
 # zaf sets ZAF_SLICE, ZAF_BASE and ZAF_TASK_TITLE on a `target: task` run; a hand-written call has none.
-if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_BASE" ] || [ -z "$ZAF_TASK_TITLE" ]; then
-    echo "usage: slice-pr <task>, run by zaf with ZAF_SLICE, ZAF_BASE and ZAF_TASK_TITLE set" >&2
+if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_BASE" ] || [ -z "$ZAF_TASK_TITLE" ]; then
+    echo "usage: slice-pr <task>, run by zaf with ZAF_WORKSPACES, ZAF_SLICE, ZAF_BASE and ZAF_TASK_TITLE set" >&2
     exit 1
 fi
 case $task in
@@ -24,7 +35,7 @@ case $task in
 esac
 
 title="$ZAF_TASK_TITLE (#$task)"
-dir=$ZAF_ROOT/.zaf/workspaces/$ZAF_SLICE
+dir=$ZAF_WORKSPACES/$ZAF_SLICE
 
 # A merge `sync-base` left with conflicts is published only once they are resolved: the forge
 # would get conflict markers, and jj refuses to push them anyway. The paths say where.
@@ -59,12 +70,16 @@ zaf do push "$ZAF_SLICE" || exit $?
 
 # A successful `zaf do` prints nothing, so `--more` brings the step's whole log back; its last
 # non-empty line is the pull request number.
-log=$(zaf do --more pr-open "$ZAF_SLICE" "$ZAF_BASE" "$title" "Refs #$task.") || exit $?
+# The pull request gets the task's title as it stands and the task: zaf renders its text through
+# `[forge] pr_title` and `pr_body`, so the reference to the task is the template's, not this file's.
+log=$(zaf do --more pr-open "$ZAF_SLICE" "$ZAF_BASE" "$ZAF_TASK_TITLE" "" "$task") || exit $?
 number=$(printf '%s\n' "$log" | awk 'NF { line = $0 } END { print line }')
 if [ -z "$number" ]; then
     echo "pr-open handed back no pull request number" >&2
     exit 2
 fi
 
-# The hand-back: zaf keeps this line as the task's pull request record.
+# The hand-back: zaf keeps this line as the task's pull request record. A check that runs once the
+# pull request is open and fails prints this line too, last, and ends 3, never 1 or 2: `implement`
+# reads the number from it.
 echo "$number"

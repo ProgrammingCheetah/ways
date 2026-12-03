@@ -150,7 +150,7 @@ pub fn prepare(
     let vocabulary = earlier.onto(release_vocabulary(root, manifest, vcs, &found)?);
     let parsed = parse_plan_bytes(plan)?;
     if finishing.is_none() {
-        check_drops(root, &found, &parsed.drop)?;
+        check_drops(&manifest.state.root_in(root), &found, &parsed.drop)?;
     }
     let ids: Vec<_> = parsed.input.nodes.iter().map(|n| n.id.clone()).collect();
     let own = |node: &NodeId| finishing.is_some_and(|k| of_record(node, &ids, epic, k));

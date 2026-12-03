@@ -4,12 +4,21 @@
 # zaf 2: a backend failed (git is missing or refused, or the fetch failed)
 # zaf mode: 750
 # zaf group: team, release, implement, fix
+# changed: opens the workspace in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
+# changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: the git version of `workspace-open`: a git project takes this file for that name
+
+# The git the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; git on PATH
+# when unset. Every git call below goes through it.
+git() {
+    command "${ZAF_VCS_PROGRAM:-git}" "$@"
+}
+
 slice=$1
 base=$ZAF_BASE
 
-if [ -z "$ZAF_ROOT" ] || { [ "$#" -ne 1 ] && [ "$#" -ne 2 ]; }; then
-    echo "usage: workspace-open <slice> [<base>], with ZAF_ROOT and ZAF_BASE set" >&2
+if [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ] || { [ "$#" -ne 1 ] && [ "$#" -ne 2 ]; }; then
+    echo "usage: workspace-open <slice> [<base>], with ZAF_ROOT, ZAF_WORKSPACES and ZAF_BASE set" >&2
     exit 1
 fi
 
@@ -56,7 +65,7 @@ if ! git check-ref-format --branch "$base" >/dev/null 2>&1; then
     exit 1
 fi
 
-dir=$ZAF_ROOT/.zaf/workspaces/$slice
+dir=$ZAF_WORKSPACES/$slice
 
 root_git() {
     git -C "$ZAF_ROOT" "$@"

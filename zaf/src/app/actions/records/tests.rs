@@ -56,6 +56,7 @@ impl Place {
             args: &args,
             cwd: &self.root,
             project_root,
+            places: None,
             home: &self.home,
             timeout_minutes: 1,
             minute: MINUTE,
@@ -64,6 +65,7 @@ impl Place {
             only: None,
             slice: None,
             env: Default::default(),
+            manifest: None,
             terminal: Terminal::Absent,
             run: None,
             phase: None,
@@ -443,9 +445,6 @@ fn the_pr_record_knows_when_it_was_written() {
     assert_eq!(records.pr_recorded_at(task()), Some(written));
 }
 
-const SLICE_MERGE: &str = "slice-merge";
-const SLICE_DROP: &str = "slice-drop";
-
 impl Place {
     fn runs(&self) -> PathBuf {
         self.root.join(".zaf/runs")
@@ -473,9 +472,11 @@ impl Place {
         }
     }
 
-    /// The names in the slices and runs folders, sorted.
+    /// The names of the open records and of the runs folder, sorted: the ended folder is not
+    /// among them.
     fn left(&self) -> Vec<String> {
         let mut names = self.written();
+        names.retain(|name| name != "ended");
         if let Ok(entries) = fs::read_dir(self.runs()) {
             names.extend(
                 entries.map(|entry| entry.expect("entry").file_name().to_string_lossy().into()),
@@ -484,43 +485,139 @@ impl Place {
         names.sort();
         names
     }
+
+    /// The names in the ended folder, sorted; none when it does not exist.
+    fn ended(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(self.slices().join("ended")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// A time in whole seconds, as the `dropped` record keeps it.
+fn at(seconds: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
 }
 
 #[test]
-fn forget_removes_the_check_records() {
+fn end_moves_the_records_aside_and_removes_the_check_records() {
     let place = Place::new();
     place.leave_records(140, 271);
     place.leave_records(141, 272);
 
-    place.records().forget(task()).expect("forget");
+    place
+        .records()
+        .end(task(), Ending::Dropped(at(1_700_000_000)))
+        .expect("end");
 
     assert_eq!(
         place.left(),
         ["141", "141.pr", "check-pr-272.json", "check-task-141.json"]
     );
+    assert_eq!(place.ended(), ["140", "140.dropped", "140.pr"]);
     assert_eq!(place.records().workspace(task()), None);
     assert_eq!(place.records().pr(task()), Ok(None));
-    // Forgetting what is not there is done.
-    place.records().forget(task()).expect("forget again");
+    assert_eq!(place.records().dropped(task()), Some(at(1_700_000_000)));
+    assert_eq!(
+        place.records().ended_workspace(task()),
+        Some(place.workspace.clone())
+    );
+    assert_eq!(
+        fs::read_to_string(place.slices().join("ended/140.pr")).expect("read"),
+        "271"
+    );
+    // Ending what is not there again keeps no stale record and moves the time on.
+    place
+        .records()
+        .end(task(), Ending::Dropped(at(1_700_000_060)))
+        .expect("end again");
+    assert_eq!(place.ended(), ["140.dropped"]);
+    assert_eq!(place.records().dropped(task()), Some(at(1_700_000_060)));
     SliceRecords::new(&place.root.join("nowhere"))
-        .forget(task())
+        .end(task(), Ending::Dropped(at(0)))
         .expect("no folders at all");
 }
 
 #[test]
-fn forget_without_a_pr_record_removes_the_task_check_record() {
+fn a_merge_ends_the_records_with_no_dropped_time() {
+    let place = Place::new();
+    place.leave_records(140, 271);
+    // A drop of an earlier slice of the task left its time.
+    place
+        .records()
+        .end(task(), Ending::Dropped(at(1)))
+        .expect("drop");
+    place.leave_records(140, 271);
+
+    place.records().end(task(), Ending::Merged).expect("merge");
+
+    assert_eq!(place.left(), Vec::<String>::new());
+    assert_eq!(place.ended(), ["140", "140.pr"]);
+    assert_eq!(place.records().dropped(task()), None);
+    assert_eq!(
+        place.records().ended_workspace(task()),
+        Some(place.workspace.clone())
+    );
+}
+
+#[test]
+fn an_open_slice_has_no_dropped_time() {
+    let place = Place::new();
+    place.leave_records(140, 271);
+    assert_eq!(place.records().dropped(task()), None);
+    assert_eq!(place.records().ended_workspace(task()), None);
+    // A time that does not read is no time.
+    fs::create_dir_all(place.slices().join("ended")).expect("mkdir");
+    fs::write(place.slices().join("ended/140.dropped"), "yesterday").expect("write");
+    assert_eq!(place.records().dropped(task()), None);
+}
+
+#[test]
+fn a_slice_reopened_and_ended_again_replaces_its_ended_records() {
+    let place = Place::new();
+    place.leave_records(140, 271);
+    place
+        .records()
+        .end(task(), Ending::Dropped(at(1)))
+        .expect("end");
+    // The task comes back: a new slice with a workspace and no pull request yet.
+    let workspace = place.root.join("a second workspace");
+    fs::create_dir_all(&workspace).expect("mkdir");
+    fs::write(place.slices().join("140"), workspace.display().to_string()).expect("write");
+
+    place
+        .records()
+        .end(task(), Ending::Dropped(at(2)))
+        .expect("end again");
+
+    assert_eq!(place.ended(), ["140", "140.dropped"]);
+    assert_eq!(place.records().ended_workspace(task()), Some(workspace));
+    assert_eq!(place.records().dropped(task()), Some(at(2)));
+}
+
+#[test]
+fn end_without_a_pr_record_removes_the_task_check_record() {
     let place = Place::new();
     place.leave_records(140, 271);
     fs::remove_file(place.slices().join("140.pr")).expect("remove");
 
-    place.records().forget(task()).expect("forget");
+    place
+        .records()
+        .end(task(), Ending::Dropped(at(1)))
+        .expect("end");
 
     // The pull request is unknown, so only its record can be named by the task.
     assert_eq!(place.left(), ["check-pr-271.json"]);
+    assert_eq!(place.ended(), ["140", "140.dropped"]);
 }
 
 #[test]
-fn forget_replaces_a_link_rather_than_following_it() {
+fn end_replaces_a_link_rather_than_following_it() {
     let place = Place::new();
     place.leave_records(140, 271);
     let elsewhere = place.root.join("elsewhere");
@@ -528,39 +625,145 @@ fn forget_replaces_a_link_rather_than_following_it() {
     let check = place.runs().join("check-task-140.json");
     fs::remove_file(&check).expect("remove");
     symlink(&elsewhere, &check).expect("link");
+    fs::create_dir_all(place.slices().join("ended")).expect("mkdir");
+    let dropped = place.slices().join("ended/140.dropped");
+    symlink(&elsewhere, &dropped).expect("link");
 
-    place.records().forget(task()).expect("forget");
+    place
+        .records()
+        .end(task(), Ending::Dropped(at(1)))
+        .expect("end");
 
     assert_eq!(fs::read_to_string(&elsewhere).expect("read"), "untouched");
     assert!(fs::symlink_metadata(&check).is_err());
+    assert!(!fs::symlink_metadata(&dropped).expect("there").is_symlink());
+}
+
+/// A body that exits 0 only when task 140's slice has ended as a drop: its records under the
+/// ended folder with a `dropped` time, and none left open.
+const SEES_THE_DROP: &str = "test -f .zaf/slices/ended/140 && test -f .zaf/slices/ended/140.pr \
+     && test -s .zaf/slices/ended/140.dropped && ! test -e .zaf/slices/140 \
+     && ! test -e .zaf/slices/140.pr || exit 3";
+
+/// Runs `name` on task 140 beside task 141 with a body that exits 0, and hands back the place.
+fn end_by(name: &str) -> Place {
+    let place = Place::new();
+    place.leave_records(140, 271);
+    place.leave_records(141, 272);
+    let body = if name == SLICE_DROP {
+        SEES_THE_DROP
+    } else {
+        "echo done"
+    };
+    place.action(name, body);
+    let before = SystemTime::now() - std::time::Duration::from_secs(1);
+
+    let outcome = place.run(name, &["140"]);
+
+    assert_eq!(outcome.result, RunResult::Ok, "{name}: {outcome:?}");
+    assert_eq!(
+        place.left(),
+        ["141", "141.pr", "check-pr-272.json", "check-task-141.json"],
+        "{name}"
+    );
+    if name == SLICE_DROP {
+        assert_eq!(place.ended(), ["140", "140.dropped", "140.pr"], "{name}");
+        let dropped = place.records().dropped(task()).expect("a dropped time");
+        assert!(dropped >= before && dropped <= SystemTime::now(), "{name}");
+    } else {
+        assert_eq!(place.ended(), ["140", "140.pr"], "{name}");
+        assert_eq!(place.records().dropped(task()), None, "{name}");
+    }
+    assert_eq!(
+        place.records().ended_workspace(task()),
+        Some(place.workspace.clone()),
+        "{name}"
+    );
+    place
 }
 
 #[test]
-fn merge_and_drop_forget_the_records() {
+fn slice_merge_ends_the_record_with_no_dropped_time() {
+    end_by(SLICE_MERGE);
+}
+
+#[test]
+fn slice_drop_records_the_drop_before_its_body_runs() {
+    end_by(SLICE_DROP);
+}
+
+#[test]
+fn slice_drop_whose_body_fails_stays_dropped() {
+    let place = Place::new();
+    place.leave_records(140, 271);
+    place.leave_records(141, 272);
+    place.action(SLICE_DROP, "exit 1");
+
+    let outcome = place.run(SLICE_DROP, &["140"]);
+
+    assert_eq!(outcome.result, RunResult::Fail, "{outcome:?}");
+    assert_eq!(outcome.exit, 1, "{outcome:?}");
+    assert_eq!(
+        place.left(),
+        ["141", "141.pr", "check-pr-272.json", "check-task-141.json"]
+    );
+    assert_eq!(place.ended(), ["140", "140.dropped", "140.pr"]);
+    assert!(place.records().dropped(task()).is_some());
+    assert_eq!(
+        place.records().ended_workspace(task()),
+        Some(place.workspace.clone())
+    );
+}
+
+#[test]
+fn slice_drop_whose_records_cannot_end_never_starts() {
+    let place = Place::new();
+    place.leave_records(140, 271);
+    let all = place.left();
+    // A body that would leave a mark, were it to run.
+    let mark = place.root.join("ran");
+    place.action(SLICE_DROP, &format!("touch '{}'", mark.display()));
+
+    for args in [&[][..], &["../../escaped"][..], &["140/.."][..]] {
+        let outcome = place.run(SLICE_DROP, args);
+        assert_eq!(outcome.result, RunResult::NotRun, "{args:?}: {outcome:?}");
+        assert!(outcome.log.is_none(), "{args:?}: {outcome:?}");
+        assert_eq!(place.left(), all, "{args:?}");
+    }
+    let outcome = place.run_at(None, SLICE_DROP, &["140"]);
+    assert_eq!(outcome.result, RunResult::NotRun, "{outcome:?}");
+    assert!(!mark.exists(), "the body ran");
+    assert_eq!(place.ended(), Vec::<String>::new());
+}
+
+#[test]
+fn open_slice_readers_do_not_see_an_ended_record() {
     for name in [SLICE_MERGE, SLICE_DROP] {
-        let place = Place::new();
-        place.leave_records(140, 271);
-        place.leave_records(141, 272);
-        place.action(name, "echo done");
-
-        let outcome = place.run(name, &["140"]);
-
-        assert_eq!(outcome.result, RunResult::Ok, "{name}: {outcome:?}");
+        let place = end_by(name);
+        let records = place.records();
+        // The workspace is still there, and so are both ended records: no reader of an open
+        // slice sees them.
+        assert!(place.workspace.is_dir());
+        assert_eq!(records.workspace(task()), None, "{name}");
+        assert_eq!(records.pr(task()), Ok(None), "{name}");
+        assert_eq!(records.pr_recorded_at(task()), None, "{name}");
         assert_eq!(
-            place.left(),
-            ["141", "141.pr", "check-pr-272.json", "check-task-141.json"],
+            records.tasks_with_pr().into_iter().collect::<Vec<_>>(),
+            [TicketId::from(141)],
             "{name}"
         );
+        assert_eq!(records.task_check(task()), None, "{name}");
     }
 }
 
 #[test]
-fn a_task_written_with_its_hash_is_forgotten_too() {
+fn a_task_written_with_its_hash_is_ended_too() {
     let place = Place::new();
     place.leave_records(140, 271);
     place.action(SLICE_DROP, "true");
     assert_eq!(place.run(SLICE_DROP, &["#140"]).exit, 0);
     assert_eq!(place.left(), Vec::<String>::new());
+    assert_eq!(place.ended(), ["140", "140.dropped", "140.pr"]);
 }
 
 #[test]
@@ -570,35 +773,38 @@ fn failed_run_keeps_the_records() {
     let all = place.left();
     assert_eq!(all.len(), 4);
 
-    for name in [SLICE_MERGE, SLICE_DROP] {
-        // The body fails.
-        place.action(name, "exit 1");
-        let outcome = place.run(name, &["140"]);
-        assert_eq!(outcome.exit, 1, "{name}: {outcome:?}");
-        assert_eq!(place.left(), all, "{name}");
+    // A failed merge body keeps everything.
+    place.action(SLICE_MERGE, "exit 1");
+    let outcome = place.run(SLICE_MERGE, &["140"]);
+    assert_eq!(outcome.exit, 1, "{outcome:?}");
+    assert_eq!(place.left(), all);
 
-        // The body is refused before it starts.
+    // A body refused before it starts keeps everything, a drop's too.
+    for name in [SLICE_MERGE, SLICE_DROP] {
+        place.action(name, "true");
         let file = place.root.join(".zaf/actions").join(name);
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("chmod");
         let outcome = place.run(name, &["140"]);
         assert_eq!(outcome.result, RunResult::NotRun, "{name}: {outcome:?}");
         assert_eq!(place.left(), all, "{name}");
-
-        // The body exits 0 but names no task: it is a failure and keeps everything.
-        place.action(name, "true");
-        for args in [&[][..], &["../../escaped"][..], &["140/.."][..]] {
-            assert_refused(&place.run(name, args));
-            assert_eq!(place.left(), all, "{name} {args:?}");
-        }
     }
+
+    // A merge body exits 0 but names no task: it is a failure and keeps everything.
+    place.action(SLICE_MERGE, "true");
+    for args in [&[][..], &["../../escaped"][..], &["140/.."][..]] {
+        assert_refused(&place.run(SLICE_MERGE, args));
+        assert_eq!(place.left(), all, "{args:?}");
+    }
+    assert_eq!(place.ended(), Vec::<String>::new());
 }
 
 #[test]
-fn another_name_forgets_nothing() {
+fn another_name_ends_nothing() {
     let place = Place::new();
     place.leave_records(140, 271);
     let all = place.left();
     place.action("slice-merger", "true");
     assert_eq!(place.run("slice-merger", &["140"]).exit, 0);
     assert_eq!(place.left(), all);
+    assert_eq!(place.ended(), Vec::<String>::new());
 }

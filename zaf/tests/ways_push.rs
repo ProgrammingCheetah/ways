@@ -268,6 +268,12 @@ fn push_refuses_a_moved_remote() {
 
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("the remote has work"), "{text}");
+    // The refusal names the command, the remote and jj's own message, in a line of push's own.
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("push: jj git push to origin: ") && line.len() > 30),
+        "{text}"
+    );
     assert_eq!(remote_target(&project, SLICE), Some(remote_work));
 }
 

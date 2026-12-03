@@ -1,5 +1,11 @@
 //! `zaf ask`: asks the keeper, prints the verified answer, and logs every question.
+//!
+//! The keeper starts through the one launcher, [`launch_captured`], as `keeper`: the instance
+//! environment with every `token_env` name removed, and no key and no broker (#1510), so `zaf ask`
+//! works in the Engineer's own session with no build running. In 0.6.1's plan this is
+//! `keeper.launched`, which the `zaf mcp` refusal waits for.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use super::Cli;
@@ -7,11 +13,13 @@ use super::brief::instance;
 use super::exit::{BACKEND, OK, REFUSED, fail, fail_composition, note_design_paths};
 
 use crate::app::actions::Caller;
-use crate::app::ask::{AskFailure, AskOutcome, AskPorts, AskQuery, LadderRung, ask};
-use crate::composition::{Composition, CompositionError};
-use crate::domain::TicketId;
+use crate::app::ask::{AskFailure, AskOutcome, AskPorts, AskQuery, KEEPER_ROLE, LadderRung, ask};
+use crate::app::environment::Env;
+use crate::app::launch::{LaunchRequest, launch_captured};
+use crate::composition::Composition;
+use crate::domain::{Instance, InstanceNumber, RoleName, TicketId};
 use crate::manifest::{ModelName, Rung, RunnerName};
-use crate::ports::Runner;
+use crate::ports::{PortError, RunOutput, RunRequest, Runner};
 
 /// The runner a model rung runs on, with `{model}` set to the rung.
 const MODEL_RUNNER: &str = "claude";
@@ -38,9 +46,12 @@ pub fn run(cli: &Cli, task: TicketId, questions: &[String]) -> u8 {
     };
     let manifest = composition.manifest();
     let ladder = &manifest.ask.ladder;
+    let from = instance();
+    let keeper = keeper_instance(&from, task);
+    let inherited = Env::from(std::env::vars().collect::<BTreeMap<_, _>>());
     let runners: Vec<Result<Box<dyn Runner>, String>> = ladder
         .iter()
-        .map(|rung| runner_for(&composition, rung))
+        .map(|rung| runner_for(&composition, rung, &keeper, task, &inherited))
         .collect();
     let ports = AskPorts {
         board: board.as_ref(),
@@ -54,7 +65,6 @@ pub fn run(cli: &Cli, task: TicketId, questions: &[String]) -> u8 {
             })
             .collect(),
     };
-    let from = instance();
     let state_dir = composition.state_dir();
     let query = AskQuery {
         task,
@@ -121,22 +131,83 @@ fn cache_window(composition: &Composition) -> Duration {
 }
 
 /// A rung naming a declared runner runs on it (`local`); any other rung is a model
-/// on `[runners.claude]`, with `{model}` substituted (`haiku`, `sonnet`).
-fn runner_for(composition: &Composition, rung: &Rung) -> Result<Box<dyn Runner>, String> {
+/// on `[runners.claude]`, with `{model}` substituted (`haiku`, `sonnet`). Either way the keeper
+/// starts through the one launcher ([`launch_captured`]) as `keeper`, in the environment
+/// `inherited` gives it.
+fn runner_for<'a>(
+    composition: &'a Composition,
+    rung: &Rung,
+    keeper: &Instance,
+    task: TicketId,
+    inherited: &Env,
+) -> Result<Box<dyn Runner + 'a>, String> {
     let runners = &composition.manifest().runners;
     let own = RunnerName::from(rung.as_ref());
-    if runners.contains_key(&own) {
-        return composition.runner(&own).map_err(|error| error.to_string());
+    let (runner, model) = if runners.contains_key(&own) {
+        (own, None)
+    } else {
+        let model_runner = RunnerName::from(MODEL_RUNNER);
+        if !runners.contains_key(&model_runner) {
+            return Err(format!(
+                "no [runners.{rung}] and no [runners.{MODEL_RUNNER}]"
+            ));
+        }
+        (model_runner, Some(ModelName::from(rung.as_ref())))
+    };
+    Ok(Box::new(KeeperLaunch {
+        composition,
+        runner,
+        model,
+        keeper: keeper.clone(),
+        task,
+        inherited: inherited.clone(),
+    }))
+}
+
+/// The keeper `from`'s ask starts: `from`'s epic and number, as the keeper; an asker that is no
+/// instance (`local`, the Engineer's own session) gets keeper 1 on the task asked about.
+fn keeper_instance(from: &str, task: TicketId) -> Instance {
+    let asker = from.parse::<Instance>().ok();
+    Instance {
+        role: RoleName::from(KEEPER_ROLE),
+        epic: asker.as_ref().map_or(task, |asker| asker.epic),
+        number: asker.map_or(InstanceNumber::from(1), |asker| asker.number),
     }
-    let model_runner = RunnerName::from(MODEL_RUNNER);
-    composition
-        .runner_with_model(&model_runner, &ModelName::from(rung.as_ref()))
-        .map_err(|error| match error {
-            CompositionError::NoRunner(_) => {
-                format!("no [runners.{rung}] and no [runners.{MODEL_RUNNER}]")
-            }
-            other => other.to_string(),
+}
+
+/// A rung's runner on the one launcher: its line, started by [`launch_captured`] as the keeper,
+/// whose stdout is the transcript the ask parses.
+struct KeeperLaunch<'a> {
+    composition: &'a Composition,
+    runner: RunnerName,
+    model: Option<ModelName>,
+    keeper: Instance,
+    task: TicketId,
+    inherited: Env,
+}
+
+impl Runner for KeeperLaunch<'_> {
+    fn run(&self, request: &RunRequest) -> Result<RunOutput, PortError> {
+        let backend = |error: &dyn std::fmt::Display| PortError::Backend(error.to_string());
+        let line = self
+            .composition
+            .runner_line(&self.runner, self.model.as_ref(), request)
+            .map_err(|error| backend(&error))?;
+        let launch = LaunchRequest {
+            role: RoleName::from(KEEPER_ROLE),
+            instance: self.keeper.clone(),
+            task: self.task,
+            dir: request.dir.clone(),
+            prompt: request.prompt.clone(),
+        };
+        let (launched, transcript) =
+            launch_captured(self.composition, &launch, &line, &self.inherited)
+                .map_err(|error| backend(&error))?;
+        Ok(RunOutput {
+            exit_code: launched.exit,
+            transcript,
         })
+    }
 }
 
 #[cfg(test)]
@@ -145,8 +216,12 @@ mod tests {
 
     use super::*;
     use crate::app::ask::{CheckResult, LogLine, Read};
-    use crate::domain::{Answer, Profile, RoleName};
-    use crate::ports::RunRequest;
+    use crate::app::broker::LAUNCH_RECORD;
+    use crate::app::launch::{BROKER_VAR, KEY_VAR};
+    use crate::app::profile::CONFIG_DIR_VAR;
+    use crate::app::schedule::record::groups;
+    use crate::domain::{Answer, Pid, Profile};
+    use crate::ports::{INSTANCE_VAR, RUN_VAR};
 
     const MANIFEST: &str = "\
 [project]
@@ -160,15 +235,68 @@ repo = \"owner/example\"
 command = \"echo local-model\"
 ";
 
+    /// A board, a forge and an action that each name a token.
+    const TOKENS: &str = "\
+[project]
+name = \"example\"
+
+[board]
+kind = \"forgejo-issues\"
+repo = \"example/b\"
+url = \"https://forgejo.test\"
+token_env = \"BOARD_TOKEN\"
+
+[forge]
+kind = \"forgejo\"
+repo = \"example/f\"
+url = \"https://forgejo.test\"
+token_env = \"FORGE_TOKEN\"
+
+[actions.bug-report]
+repo = \"example/bugs\"
+token_env = \"BUG_TOKEN\"
+";
+
     fn composition(extra: &str) -> (tempfile::TempDir, Composition) {
+        composed(MANIFEST, extra)
+    }
+
+    fn composed(manifest: &str, extra: &str) -> (tempfile::TempDir, Composition) {
         let root = tempfile::tempdir().expect("temp dir");
-        let manifest = format!("{MANIFEST}{extra}");
+        let manifest = format!("{manifest}{extra}");
         std::fs::write(root.path().join("ZAF.toml"), manifest).expect("manifest");
         let composition = Composition::load_with_home(root.path(), None).expect("composition");
         (root, composition)
     }
 
-    fn transcript(runner: &dyn Runner, dir: &Path) -> String {
+    fn keeper() -> Instance {
+        keeper_instance("programmer instance 7 on #1415", TicketId::from(1670))
+    }
+
+    /// The rung's runner as `zaf ask` builds it, for the asker `programmer instance 7 on #1415`.
+    fn rung<'a>(composition: &'a Composition, name: &str, inherited: &Env) -> Box<dyn Runner + 'a> {
+        runner_for(
+            composition,
+            &Rung::from(name),
+            &keeper(),
+            TicketId::from(1670),
+            inherited,
+        )
+        .expect("a runner")
+    }
+
+    fn inherited(pairs: &[(&str, &str)]) -> Env {
+        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+        let mut vars = BTreeMap::from([("PATH".to_owned(), path)]);
+        vars.extend(
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+        );
+        Env::from(vars)
+    }
+
+    fn output(runner: &dyn Runner, dir: &Path) -> RunOutput {
         let request = RunRequest {
             role: RoleName::from("keeper"),
             profile: Profile::Lean,
@@ -177,7 +305,132 @@ command = \"echo local-model\"
             env: std::collections::BTreeMap::new(),
             holder_file: None,
         };
-        runner.run(&request).expect("run").transcript
+        runner.run(&request).expect("run")
+    }
+
+    fn transcript(runner: &dyn Runner, dir: &Path) -> String {
+        output(runner, dir).transcript
+    }
+
+    /// The `NAME=value` lines a runner line printed with `env`.
+    fn printed_env(transcript: &str) -> BTreeMap<String, String> {
+        transcript
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn ask_keeper_starts_through_launch() {
+        let (root, composition) = composition(
+            "\n[runners.leader]\ncommand = \"echo $$ > leader; echo answer {model}\"\n",
+        );
+        let phase = root.path().join(".zaf/phases/1670-implement");
+        std::fs::create_dir_all(&phase).expect("phase folder");
+        let phase_var = phase.display().to_string();
+        let env = inherited(&[(RUN_VAR, phase_var.as_str())]);
+        let dir = root.path().join("ask-run");
+        std::fs::create_dir_all(&dir).expect("run dir");
+
+        let answered = output(rung(&composition, "leader", &env).as_ref(), &dir);
+
+        assert_eq!(answered.exit_code, 0);
+        assert_eq!(
+            answered.transcript, "answer {model}\n",
+            "the stdout of the rung's own line, captured for the ask to parse"
+        );
+        let leader: u32 = std::fs::read_to_string(dir.join("leader"))
+            .expect("the line wrote its pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        // The launcher's run folder for the keeper, and the phase's, record the group it leads.
+        let run = composition
+            .state_dir()
+            .join("runs/keeper-instance-7-on-1415");
+        assert_eq!(groups(&run), [Pid::from(leader)], "the launch's folder");
+        assert_eq!(groups(&phase), [Pid::from(leader)], "the phase's folder");
+        assert!(
+            !run.join(LAUNCH_RECORD).exists(),
+            "the keeper gets no key, so no record (#1510)"
+        );
+
+        // A model rung is `[runners.claude]` with `{model}` set, on the same launcher.
+        let (root, composition) = composed(
+            MANIFEST,
+            "\n[runners.claude]\ncommand = \"echo model={model}\"\n",
+        );
+        let haiku = output(rung(&composition, "haiku", &env).as_ref(), root.path());
+        assert_eq!(haiku.transcript, "model=haiku\n");
+        assert_eq!(
+            groups(
+                &composition
+                    .state_dir()
+                    .join("runs/keeper-instance-7-on-1415")
+            )
+            .len(),
+            1
+        );
+
+        // A line that fails hands its exit code to the ask.
+        let (root, composition) = composed(MANIFEST, "\n[runners.fails]\ncommand = \"exit 3\"\n");
+        let failed = output(rung(&composition, "fails", &env).as_ref(), root.path());
+        assert_eq!(failed.exit_code, 3);
+    }
+
+    #[test]
+    fn ask_keeper_env_holds_no_token() {
+        let printer = "\n[runners.local]\ncommand = \"env\"\n";
+        let roles = "\n[roles.keeper]\nmodel = \"haiku\"\neffort = \"low\"\nprofile = \"build\"\nturns = 5\n";
+        let tables = "\n[environment.instances]\nset = { FORGE_TOKEN = \"again\" }\n";
+        let env = inherited(&[
+            ("HOME", "/home/u"),
+            ("BOARD_TOKEN", "b"),
+            ("FORGE_TOKEN", "f"),
+            ("BUG_TOKEN", "x"),
+            ("ZAF_KEY", "an asker's key"),
+            ("ZAF_BROKER", "/an/asker/broker.sock"),
+            (INSTANCE_VAR, "programmer instance 7 on #1415"),
+        ]);
+        for extra in ["", roles, tables] {
+            let (root, composition) = composed(TOKENS, &format!("{printer}{extra}"));
+            let seen = printed_env(&transcript(
+                rung(&composition, "local", &env).as_ref(),
+                root.path(),
+            ));
+            for token in ["BOARD_TOKEN", "FORGE_TOKEN", "BUG_TOKEN"] {
+                assert!(
+                    !seen.contains_key(token),
+                    "the keeper sees {token} with {extra:?}"
+                );
+            }
+            assert!(
+                !seen.contains_key(KEY_VAR) && !seen.contains_key(BROKER_VAR),
+                "no key and no broker, not even the asker's (#1510), with {extra:?}"
+            );
+            assert_eq!(seen[INSTANCE_VAR], "keeper instance 7 on #1415");
+            assert_eq!(seen["HOME"], "/home/u", "the instance environment passes");
+            let profile = if extra == roles {
+                Profile::Build
+            } else {
+                Profile::Lean
+            };
+            assert_eq!(
+                seen[CONFIG_DIR_VAR],
+                composition.profile_dir(profile).display().to_string(),
+                "`[roles.keeper]`'s profile, or lean when it declares none, with {extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_keeper_takes_the_askers_place_or_the_task() {
+        assert_eq!(keeper().to_string(), "keeper instance 7 on #1415");
+        assert_eq!(
+            keeper_instance("local", TicketId::from(1670)).to_string(),
+            "keeper instance 1 on #1670"
+        );
     }
 
     fn line(verdict: &str, answer: &str, check: CheckResult) -> LogLine {
@@ -270,17 +523,20 @@ command = \"echo local-model\"
     fn a_rung_naming_a_runner_runs_on_it_and_a_model_rung_fills_model() {
         let (root, composition) =
             composition("\n[runners.claude]\ncommand = \"echo model={model}\"\n");
-        let local = runner_for(&composition, &Rung::from("local")).expect("local");
+        let env = inherited(&[]);
+        let local = rung(&composition, "local", &env);
         assert_eq!(transcript(local.as_ref(), root.path()), "local-model\n");
-        let haiku = runner_for(&composition, &Rung::from("haiku")).expect("haiku");
+        let haiku = rung(&composition, "haiku", &env);
         assert_eq!(transcript(haiku.as_ref(), root.path()), "model=haiku\n");
     }
 
     #[test]
     fn a_model_rung_without_the_model_runner_fails_only_itself() {
         let (_root, composition) = composition("");
-        assert!(runner_for(&composition, &Rung::from("local")).is_ok());
-        let error = runner_for(&composition, &Rung::from("sonnet"))
+        let env = inherited(&[]);
+        let task = TicketId::from(1670);
+        assert!(runner_for(&composition, &Rung::from("local"), &keeper(), task, &env).is_ok());
+        let error = runner_for(&composition, &Rung::from("sonnet"), &keeper(), task, &env)
             .err()
             .expect("no runner");
         assert_eq!(error, "no [runners.sonnet] and no [runners.claude]");

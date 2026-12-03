@@ -8,10 +8,10 @@ use super::Cli;
 use super::exit::{self, BACKEND, OK};
 use super::screen::Screen;
 use crate::adapters::process;
-use crate::app::profile;
 use crate::app::release::{self, DueRelease};
 use crate::app::schedule::gather::{gather_for, read_lists};
 use crate::app::status::{self, Status, StatusError};
+use crate::app::{profile, workspaces};
 use crate::composition::Composition;
 use crate::domain::Epic;
 use crate::ports::Board;
@@ -87,8 +87,17 @@ fn print_status(cli: &Cli, composition: &Composition, board: &dyn Board) -> u8 {
     let state_dir = composition.state_dir();
     match screen(composition, board) {
         Ok(screen) => {
-            let screen =
-                screen.with_stale(profile::stale_homes(&state_dir, composition.manifest()));
+            let workspaces = composition
+                .root()
+                .join(&composition.manifest().workspaces.path);
+            let unknown = workspaces::unknown(&workspaces, &composition.slice_records());
+            let screen = screen
+                .with_stale(profile::stale_homes(
+                    composition.root(),
+                    &state_dir,
+                    composition.manifest(),
+                ))
+                .with_unknown_workspaces(unknown);
             if cli.json {
                 println!("{}", screen.to_json());
             } else {

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::app::schedule::lock::Holding;
 use crate::app::spawn::scheduler::Launch;
+use crate::composition::STATE_DIR;
 use crate::ports::Holder;
 
 /// A machine that records what it was asked to start, with `running` holding the lock.
@@ -48,6 +49,7 @@ fn holding() -> Holding {
         since: "2026-11-19T03:00:00Z".to_owned(),
         zaf: "0.5.5".to_owned(),
         version: "0.5.5".to_owned(),
+        hub: false,
     }
 }
 
@@ -125,4 +127,39 @@ fn spawn_start_verb_fails_when_the_process_does_not_stay() {
 
     assert_eq!(said.code, BACKEND);
     assert!(said.err.expect("a reason").contains("exited 1"));
+}
+
+/// A project under a new folder whose build is marked stopped; the folder and its state folder.
+fn stopped_project() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().expect("root");
+    let state_dir = root.path().join(STATE_DIR);
+    std::fs::create_dir_all(&state_dir).expect("state");
+    let at = mark::Stopped {
+        version: "0.6.1".to_owned(),
+        at: std::time::SystemTime::now(),
+    };
+    mark::mark_stopped(&state_dir, &at).expect("marked");
+    (root, state_dir)
+}
+
+#[test]
+fn spawn_start_verb_lifts_the_stop_mark_and_starts() {
+    let (root, state_dir) = stopped_project();
+    let fake = Fake::default();
+
+    let said = start_said(root.path(), "0.6.1", &fake, false);
+
+    assert_eq!(said.code, OK, "{said:?}");
+    assert!(mark::stopped(&state_dir).is_none(), "the mark is gone");
+    assert_eq!(fake.launched.lock().expect("not poisoned").len(), 1);
+}
+
+#[test]
+fn spawn_start_verb_with_a_bad_version_keeps_the_stop_mark() {
+    let (root, state_dir) = stopped_project();
+
+    let said = start_said(root.path(), "-x", &Fake::default(), false);
+
+    assert_eq!(said.code, REFUSED);
+    assert!(mark::stopped(&state_dir).is_some(), "nothing was lifted");
 }

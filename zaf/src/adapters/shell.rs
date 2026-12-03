@@ -23,6 +23,8 @@ pub struct SystemShell {
     dir: PathBuf,
     timeout: Duration,
     env: BTreeMap<String, String>,
+    /// Whether `env` is set on top of zaf's own environment (`true`) or is the whole of it.
+    inherit: bool,
     slot: Option<(Slot, String)>,
 }
 
@@ -35,6 +37,7 @@ impl SystemShell {
             dir: dir.to_owned(),
             timeout,
             env: BTreeMap::new(),
+            inherit: true,
             slot: None,
         }
     }
@@ -52,6 +55,17 @@ impl SystemShell {
     #[must_use]
     pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
         self.env = env;
+        self.inherit = true;
+        self
+    }
+
+    /// The same shell with `environment` as the whole environment of every line: nothing of
+    /// zaf's own is inherited beside it. The caller decides what it holds (a gate's named
+    /// tests get `environment_for`'s gate environment, release 0.6.1, D12).
+    #[must_use]
+    pub fn with_environment(mut self, environment: BTreeMap<String, String>) -> Self {
+        self.env = environment;
+        self.inherit = false;
         self
     }
 }
@@ -66,10 +80,11 @@ impl Shell for SystemShell {
         };
         let script = format!("exec 2>&1\n{line_to_run}");
         let mut command = Command::new("sh");
+        command.arg("-c").arg(&script).current_dir(&self.dir);
+        if !self.inherit {
+            command.env_clear();
+        }
         command
-            .arg("-c")
-            .arg(&script)
-            .current_dir(&self.dir)
             .envs(&self.env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

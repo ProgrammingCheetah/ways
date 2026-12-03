@@ -33,19 +33,23 @@ use super::actions::{ACTIONS_DIR, check_name};
 use super::doctor::{Commands, Report, design_dir, doctor_with};
 use super::init::questions;
 use super::profile::{self, ProfileError};
-use crate::composition::STATE_DIR;
+use crate::composition::state_dir_of;
 use crate::domain::screen::{Fix, PlanRow, Text};
 use crate::manifest::{
-    BoardKind, CommandLine, DesignKind, ForgeKind, HOME_FILE, LEGACY_FILE, Manifest, ProjectFiles,
-    ROOT_FILE,
+    BoardKind, CommandLine, DesignKind, ForgeKind, HOME_FILE, LEGACY_FILE, Manifest, PROJECT_DIR,
+    ProjectFiles, ROOT_FILE, project_dir,
 };
 use crate::ports::{GateVerdict, Shell};
 
 pub mod fixes;
 pub use fixes::{Backend, Check, fixes};
 
-/// The folders under the project's `.zaf/` that `setup` makes.
-pub const PROJECT_DIRS: [&str; 3] = ["actions", "roles", "logs"];
+/// The folders under the project's own `.zaf/` that `setup` makes: committed, so `[state] root`
+/// does not move them.
+pub const PROJECT_DIRS: [&str; 2] = ["actions", "roles"];
+/// The folders under the project's state folder that `setup` makes: `<root>/.zaf` unless
+/// `[state] root` names another (0.6.1 D8).
+pub const STATE_FOLDERS: [&str; 1] = ["logs"];
 /// The folders under the zaf home that `setup` makes.
 pub const HOME_DIRS: [&str; 1] = ["actions"];
 /// The file in `.zaf/` that keeps the machine's state out of version control.
@@ -129,25 +133,34 @@ impl Homes {
     }
 }
 
-/// Creates what is missing of the project's `.zaf/` (under `root`, when in a project) and of the
-/// zaf `home` (when there is one): the folders, the commented `config.toml` and the
-/// allow-list `.gitignore`. Anything already there is left exactly as it is, an old
-/// `.gitignore` included; no doctor, no clone, no fixes.
+/// Creates what is missing of the project's `.zaf/` and its state folder (under `root`, when in a
+/// project; the state folder is [`state_dir_of`] the root) and of the zaf `home` (when there is
+/// one): the folders, the commented `config.toml` and the allow-list `.gitignore`. Anything
+/// already there is left exactly as it is, an old `.gitignore` included; no doctor, no clone, no
+/// fixes.
 pub fn ensure_homes(root: Option<&Path>, home: Option<&Path>) -> io::Result<Homes> {
     let mut homes = Homes::default();
     if let Some(root) = root {
-        let state = root.join(STATE_DIR);
+        let folder = project_dir(root);
         let before = homes.made.len();
         for dir in PROJECT_DIRS {
-            make_dir(&state.join(dir), &mut homes.made)?;
+            make_dir(&folder.join(dir), &mut homes.made)?;
         }
-        let ignore = state.join(IGNORE_FILE);
+        let ignore = folder.join(IGNORE_FILE);
         homes.ignore = Some(if make_file(&ignore, &ignore_text(), &mut homes.made)? {
             IgnoreState::Written
         } else {
             classify_ignore(&ignore)?
         });
         if homes.made.len() > before {
+            homes.touched.push(folder.clone());
+        }
+        let state = state_dir_of(root);
+        let before = homes.made.len();
+        for dir in STATE_FOLDERS {
+            make_dir(&state.join(dir), &mut homes.made)?;
+        }
+        if homes.made.len() > before && state != folder {
             homes.touched.push(state);
         }
     }
@@ -286,8 +299,14 @@ const WRITING_VERBS: [&str; 7] = ["Ask", "Write", "Move", "Make", "Clone", "Refr
 /// the design repository the manifest names when it is not cloned yet, "Refresh" the profiles that
 /// would differ from what is on disk, and "Add" the pack's actions new to the machine, named with
 /// their count; then always "Install the standard actions" and "Check your tools and access".
-/// Each of Make, Clone, Refresh and Add writes, so the Engineer is asked first.
-pub fn plan(root: &Path, home: Option<&Path>, as_instance: bool) -> Vec<PlanRow> {
+/// Each of Make, Clone, Refresh and Add writes, so the Engineer is asked first. "Add" reads the
+/// `actions_home`, the project's zaf home (`Composition::home_dir`) the pack's actions go into.
+pub fn plan(
+    root: &Path,
+    home: Option<&Path>,
+    actions_home: Option<&Path>,
+    as_instance: bool,
+) -> Vec<PlanRow> {
     let row = |verb: &str, noun: &str, why: &str| PlanRow {
         verb: verb.into(),
         noun: noun.into(),
@@ -329,7 +348,7 @@ pub fn plan(root: &Path, home: Option<&Path>, as_instance: bool) -> Vec<PlanRow>
         rows.push(row("Make", noun, "where zaf keeps its state"));
     }
     if let Ok(manifest) = Manifest::load_layers(root, home) {
-        rows.extend(manifest_rows(root, home, &manifest, &row));
+        rows.extend(manifest_rows(root, actions_home, &manifest, &row));
     }
     rows.push(row(
         "Install",
@@ -345,10 +364,10 @@ pub fn plan(root: &Path, home: Option<&Path>, as_instance: bool) -> Vec<PlanRow>
 }
 
 /// The rows for the changes the run makes from the manifest: the design clone, the profiles that
-/// would differ and the pack's actions the machine lacks. Reads the disk and writes nothing.
+/// would differ and the pack's actions the `actions_home` lacks. Reads the disk and writes nothing.
 fn manifest_rows(
     root: &Path,
-    home: Option<&Path>,
+    actions_home: Option<&Path>,
     manifest: &Manifest,
     row: &dyn Fn(&str, &str, &str) -> PlanRow,
 ) -> Vec<PlanRow> {
@@ -366,8 +385,8 @@ fn manifest_rows(
             "the design repository the manifest names",
         ));
     }
-    let state_dir = root.join(STATE_DIR);
-    let stale = profile::stale_homes(&state_dir, manifest);
+    let state_dir = manifest.state.root_in(root);
+    let stale = profile::stale_homes(root, &state_dir, manifest);
     if !stale.is_empty() {
         let names: Vec<String> = stale
             .iter()
@@ -379,7 +398,9 @@ fn manifest_rows(
             "they would differ from the manifest",
         ));
     }
-    if let (Some(home), Some(actions)) = (home, pack_actions_dir(root, &state_dir, manifest)) {
+    if let (Some(home), Some(actions)) =
+        (actions_home, pack_actions_dir(root, &state_dir, manifest))
+    {
         let new = new_actions(home, &actions);
         if !new.is_empty() {
             let count = match new.len() {
@@ -416,12 +437,14 @@ pub fn writes(rows: &[PlanRow]) -> bool {
         .any(|row| WRITING_VERBS.contains(&row.verb.as_str()))
 }
 
-/// Whether the project's `.zaf/` lacks a folder or the `.gitignore` allow-list, or holds the
-/// old `.gitignore` of `*` that `setup` replaces.
+/// Whether the project's `.zaf/` or its state folder lacks a folder, or `.zaf/` lacks the
+/// `.gitignore` allow-list or holds the old `.gitignore` of `*` that `setup` replaces.
 fn project_needs_making(root: &Path) -> bool {
-    let state = root.join(STATE_DIR);
-    let ignore = state.join(IGNORE_FILE);
-    PROJECT_DIRS.iter().any(|dir| !state.join(dir).is_dir())
+    let folder = project_dir(root);
+    let state = state_dir_of(root);
+    let ignore = folder.join(IGNORE_FILE);
+    PROJECT_DIRS.iter().any(|dir| !folder.join(dir).is_dir())
+        || STATE_FOLDERS.iter().any(|dir| !state.join(dir).is_dir())
         || !ignore.is_file()
         || classify_ignore(&ignore).is_ok_and(|kind| kind == IgnoreState::Star)
 }
@@ -456,6 +479,9 @@ pub enum SetupError {
     /// The pack's actions could not be installed; `replaced` holds what was replaced before.
     #[error("{}", .0.error)]
     Actions(ActionsFailed),
+    /// zaf's own place could not be made from the checkout (`setup --isolated`, 0.6.1 D2).
+    #[error("isolate: {0}")]
+    Isolate(String),
 }
 
 /// What `setup` did and what remains.
@@ -475,8 +501,8 @@ pub struct SetupReport {
     pub mcp: EngineerMcp,
     /// Doctor, run after the folders and the clone.
     pub doctor: Report,
-    /// How the board signs in.
-    pub board: Backend,
+    /// How the board signs in; `None` for a local board, which signs in to nothing.
+    pub board: Option<Backend>,
     /// How the forge signs in; `None` with no `[forge]`.
     pub forge: Option<Backend>,
     /// The checks setup itself made that doctor does not: the pack's refusal, the design clone,
@@ -507,10 +533,12 @@ impl SetupReport {
         );
         checks.push(Check::Folder(self.doctor.workspaces.clone()));
         checks.push(Check::Folder(self.doctor.actions_dir.clone()));
-        checks.extend(self.doctor.board.iter().map(|check| Check::Backend {
-            backend: self.board.clone(),
-            check: check.clone(),
-        }));
+        if let Some(backend) = &self.board {
+            checks.extend(self.doctor.board.iter().map(|check| Check::Backend {
+                backend: backend.clone(),
+                check: check.clone(),
+            }));
+        }
         if let Some(backend) = &self.forge {
             checks.extend(self.doctor.forge.iter().map(|check| Check::Backend {
                 backend: backend.clone(),
@@ -761,7 +789,7 @@ impl ActionsFailed {
 }
 
 /// Copies the files of the `actions/` folder of the pack installed in a generated profile that
-/// carries it into the zaf `home`'s `actions/`, each name the machine tier lacks, keeping its mode
+/// carries it into the zaf `home`'s `actions/`, each name the home lacks, keeping its mode
 /// bits. A name already there (a file, a link or anything else) is left byte for byte and listed
 /// in [`PackActions::kept`], with one exception: an installed regular file whose bytes or mode bits
 /// differ from the pack's is offered to `asker` with the difference `git` shows, and on yes the old
@@ -770,7 +798,8 @@ impl ActionsFailed {
 /// listed in [`PackActions::differs`]. A link or a folder is never offered. Nothing is deleted.
 /// Only regular files of the pack are used: a link, a folder (`hooks/` included) and a name an
 /// action may not have are skipped. Installs nothing without a home, a pack, an installed pack or
-/// a pack with no `actions/`.
+/// a pack with no `actions/`. The `home` is the project's (`Composition::home_dir`): its own when
+/// `[state] home` names one, and the old copies follow it (0.6.1 D8).
 fn install_pack_actions(
     root: &Path,
     state_dir: &Path,
@@ -831,6 +860,14 @@ fn pack_root(root: &Path, state_dir: &Path, manifest: &Manifest) -> Option<PathB
         .find(|profile| profile::carries_pack(*profile))?;
     let profile_home = profile::home(state_dir, profile);
     profile::installed_path(&profile_home, &pack.to_string())
+}
+
+/// The actions of the pack installed in the project's profiles that the zaf `home`'s `actions/`
+/// holds nothing under, sorted: what doctor names as missing (0.6.1 D8). None when no profile
+/// carries an installed pack. Changes nothing.
+pub fn missing_pack_actions(root: &Path, manifest: &Manifest, home: &Path) -> Option<Vec<String>> {
+    pack_actions_dir(root, &state_dir_of(root), manifest)
+        .map(|pack_actions| new_actions(home, &pack_actions))
 }
 
 /// The names in `pack_actions` that the zaf `home`'s `actions/` holds nothing under (not even a
@@ -1169,34 +1206,38 @@ fn pending(
     if homes.ignore == Some(IgnoreState::Foreign) {
         checks.push(Check::IgnoreForeign {
             lines: IGNORE_LINES.iter().map(|line| (*line).to_owned()).collect(),
-            file: format!("{STATE_DIR}/{IGNORE_FILE}"),
+            file: format!("{PROJECT_DIR}/{IGNORE_FILE}"),
         });
     }
     if root_ignores_state_dir(root) {
         checks.push(Check::RootIgnoresState {
-            folder: STATE_DIR.to_owned(),
+            folder: PROJECT_DIR.to_owned(),
         });
     }
     checks
 }
 
-/// How the board signs in, from the manifest.
-fn board_backend(manifest: &Manifest) -> Backend {
+/// How the board signs in, from the manifest; `None` for a local board, which signs in to
+/// nothing.
+fn board_backend(manifest: &Manifest) -> Option<Backend> {
     match manifest.board.kind {
-        BoardKind::GithubIssues | BoardKind::GithubProjects => Backend::Github,
-        BoardKind::ForgejoIssues => Backend::Forgejo {
+        BoardKind::GithubIssues | BoardKind::GithubProjects => Some(Backend::Github),
+        BoardKind::ForgejoIssues => Some(Backend::Forgejo {
             token_env: manifest.board.token_env().to_string(),
-        },
+        }),
+        BoardKind::Local => None,
     }
 }
 
-/// How the forge signs in, from the manifest; `None` with no `[forge]`.
+/// How the forge signs in, from the manifest; `None` with no `[forge]`, or a local one, which
+/// signs in to nothing.
 fn forge_backend(manifest: &Manifest) -> Option<Backend> {
-    manifest.forge.as_ref().map(|forge| match forge.kind {
-        ForgeKind::Github => Backend::Github,
-        ForgeKind::Forgejo => Backend::Forgejo {
+    manifest.forge.as_ref().and_then(|forge| match forge.kind {
+        ForgeKind::Github => Some(Backend::Github),
+        ForgeKind::Forgejo => Some(Backend::Forgejo {
             token_env: forge.token_env().to_string(),
-        },
+        }),
+        ForgeKind::Local => None,
     })
 }
 
@@ -1208,9 +1249,13 @@ fn forge_backend(manifest: &Manifest) -> Option<Backend> {
 /// A refusal of the generation is a fix; any other failure of it is an error. An
 /// installed action that differs from the pack's is replaced only when `asker` says yes; with
 /// none, no one can be asked and it is kept.
+///
+/// `home` is the machine's zaf home, which it makes; `actions_home` is the project's
+/// (`Composition::home_dir`), which the pack's actions go into (0.6.1 D8).
 pub fn setup(
     root: &Path,
     home: Option<&Path>,
+    actions_home: Option<&Path>,
     manifest: &Manifest,
     commands: &dyn Commands,
     shell: &dyn Shell,
@@ -1220,6 +1265,7 @@ pub fn setup(
     setup_with(
         root,
         home,
+        actions_home,
         manifest,
         commands,
         shell,
@@ -1229,9 +1275,11 @@ pub fn setup(
 }
 
 /// [`setup`] against a given Claude home; `None`, when there is none, links nothing.
+#[allow(clippy::too_many_arguments)]
 fn setup_with(
     root: &Path,
     home: Option<&Path>,
+    actions_home: Option<&Path>,
     manifest: &Manifest,
     commands: &dyn Commands,
     shell: &dyn Shell,
@@ -1240,11 +1288,11 @@ fn setup_with(
 ) -> Result<SetupReport, SetupError> {
     let mut homes = ensure_homes(Some(root), home)?;
     if homes.ignore == Some(IgnoreState::Star) {
-        fs::write(root.join(STATE_DIR).join(IGNORE_FILE), ignore_text())?;
+        fs::write(project_dir(root).join(IGNORE_FILE), ignore_text())?;
         homes.ignore = Some(IgnoreState::Replaced);
     }
     let clone = clone_design(root, manifest, commands);
-    let state_dir = root.join(STATE_DIR);
+    let state_dir = manifest.state.root_in(root);
     let (profiles, refusal) =
         match profile::init_with(root, &state_dir, manifest, shell, claude_home) {
             Ok(profiles) => (Some(profiles), None),
@@ -1255,7 +1303,7 @@ fn setup_with(
         install_pack_actions(
             root,
             &state_dir,
-            home,
+            actions_home,
             manifest,
             commands,
             asker

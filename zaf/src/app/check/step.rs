@@ -12,6 +12,7 @@ mod command;
 mod log;
 mod runner;
 
+pub(crate) use log::LOGS_DIR;
 pub use runner::{BRIEF_FILE, CRITIQUE_BRIEF, SECURITY_BRIEF};
 
 use std::fmt;
@@ -173,6 +174,8 @@ pub struct StepContext {
     pub pr: PrNumber,
     /// The project root.
     pub root: PathBuf,
+    /// Where the step keeps its log: the project's `<state>/logs`.
+    pub logs: PathBuf,
     /// A directory of the step's own, for a runner's brief and report.
     pub dir: PathBuf,
     /// When the step must give up.

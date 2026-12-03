@@ -15,7 +15,6 @@ use serde_json::Value;
 use super::paint::{bold, piece, plain};
 use super::{CONFIG_DIR_VAR, Commands};
 use crate::app::profile::{self, McpRegistration, ZAF_ALLOW, ZAF_DENY, ZAF_MCP_NAME};
-use crate::composition::STATE_DIR;
 use crate::domain::screen::{Line, Meaning};
 use crate::manifest::Manifest;
 use crate::ports::GateVerdict;
@@ -59,7 +58,7 @@ impl ProfileMcpCheck {
 
 /// One row per generated profile whose home exists; reads only.
 pub fn check(root: &Path, manifest: &Manifest, commands: &dyn Commands) -> Vec<ProfileMcpCheck> {
-    let state_dir = root.join(STATE_DIR);
+    let state_dir = manifest.state.root_in(root);
     let project_servers = profile::project_mcp_servers(root);
     profile::generated(manifest)
         .into_iter()

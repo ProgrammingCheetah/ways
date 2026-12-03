@@ -229,6 +229,7 @@ pub(super) fn context(pr: PrNumber, wait: Duration) -> StepContext {
     StepContext {
         pr,
         root: PathBuf::from("."),
+        logs: PathBuf::from(".zaf/logs"),
         dir: PathBuf::from("."),
         deadline: Instant::now() + wait,
         poll: Duration::from_millis(5),
@@ -367,6 +368,7 @@ fn record_critique(ports: &LoggingPorts, exit_code: i32, transcript: &str) {
 fn context_in(root: &Path, pr: PrNumber) -> StepContext {
     StepContext {
         root: root.to_owned(),
+        logs: root.join(".zaf/logs"),
         dir: root.join(".zaf/runs/step"),
         ..context(pr, Duration::from_secs(5))
     }

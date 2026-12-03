@@ -26,7 +26,6 @@ use std::path::Path;
 
 use crate::app::actions::SliceRecords;
 use crate::app::schedule::record::{PHASES_DIR, read_runs};
-use crate::composition::STATE_DIR;
 use crate::domain::plan::{
     Area, Behaviour, EpicKey, Filed, Name, Node, NodeId, NodeKind, PlannedTicket, Size, Weight,
 };
@@ -178,15 +177,14 @@ impl fmt::Display for DropBar {
 pub struct DropBarred(pub Vec<(TicketId, DropBar)>);
 
 /// Checks each ticket of `dropped` that is a task of `epic`: it must be open, have no phase run
-/// folder under `.zaf/phases/` and no pull request record. A ticket that is no task of the epic is
-/// left to `plan file`, which refuses it as no task of the epic.
+/// folder under the state folder `state`'s `phases/` and no pull request record. A ticket that is
+/// no task of the epic is left to `plan file`, which refuses it as no task of the epic.
 ///
 /// # Errors
 ///
 /// [`DropBarred`] naming every ticket that cannot be dropped.
-pub fn check_drops(root: &Path, epic: &Epic, dropped: &[TicketId]) -> Result<(), DropBarred> {
-    let state = root.join(STATE_DIR);
-    let records = SliceRecords::new(root);
+pub fn check_drops(state: &Path, epic: &Epic, dropped: &[TicketId]) -> Result<(), DropBarred> {
+    let records = SliceRecords::in_state_dir(state);
     let with_pr = records.tasks_with_pr();
     let mut barred = Vec::new();
     for ticket in dropped {

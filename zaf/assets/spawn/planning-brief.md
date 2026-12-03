@@ -24,7 +24,13 @@ zaf's refusals are that check.
      pages, Architecture, Acceptance, Tests, Security trigger, Model, Size. Write
      no order between tasks: `Needs` carries it.
    - `Writes`: the areas the task changes. An area is a part of the system in
-     words, never a file.
+     words, never a path.
+   - A file that two areas both edit, such as a test file both areas' tests live
+     in, is an area of its own: put that area in the `Writes` of every task that
+     edits the file, beside the task's own areas. Take it from the vocabulary's
+     areas for shared files; when the vocabulary lacks one, add it in
+     `New names:` as `area <name>`. zaf then orders the tasks that write it, as it
+     orders any two writers of one area.
    - `Provides`: the names the task makes exist.
    - `Needs`: the names the task uses that another task provides.
    - `Group` and `Type`, each optional. `Type` names the issue type and defaults

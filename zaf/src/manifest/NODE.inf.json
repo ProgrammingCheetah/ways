@@ -26,7 +26,7 @@
     },
     {
       "name": "document/",
-      "role": "tests.rs",
+      "role": "tests.rs; tests/isolated.rs, the `[isolated]` section's defaults and refusals",
       "node": false
     },
     {
@@ -56,7 +56,7 @@
     },
     {
       "name": "sections.rs",
-      "role": "every section, its kinds and defaults",
+      "role": "every section, its kinds and defaults; `[isolated]` (IsolatedSection: source, base, branch, carry)",
       "node": false
     }
   ],
@@ -64,7 +64,7 @@
     "Only [project] and [board] are required; vcs, forge, gate, style and pack are optional and design defaults to kind none",
     "Sections: project, requires, board, vcs, forge, design, style, workspaces, branches, gate, runners, roles, check, ask, spawn, isolation, pack, forbidden, phases",
     "[phases] maps a task type's name to its ordered list of action names; the load refuses an empty list and a name listed twice, and a higher layer replaces a type's whole list",
-    "isolation kind container parses and validates, but no adapter acts on it",
+    "isolation: nothing acts on it; kind container is refused at load, naming [container], and kind process loads with a doctor warning to remove it (0.6.1 D1)",
     "Board kind forgejo-issues needs url and repo; token_env names the variable holding the token (FORGEJO_TOKEN by default), never the token. Forge kind forgejo takes the same keys",
     "Machine-private .zaf/local.toml is the top layer (layers.rs local_layer): only [spawn] slots and [gate] slot reach the manifest, any other setting is ManifestError::LocalSetting; its [budget], [report.prices] and [auth] tables are dropped here and read by their own readers"
   ]

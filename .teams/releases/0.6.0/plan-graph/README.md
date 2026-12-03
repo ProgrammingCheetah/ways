@@ -6,14 +6,14 @@
 
 | Path | What it is |
 |---|---|
-| `fixtures/*.json` | 29 small plans (18 drafted, 11 added by the design), each with its options and its expected result (the rewritten plan and its measures, or the refusal). **These are the tests the Rust implementation must pass**: it loads the same files. |
+| `fixtures/*.json` | 30 small plans (18 drafted, 11 added by the 0.6.0 design, 1 by 0.6.1's), each with its options and its expected result (the rewritten plan and its measures, or the refusal). **These are the tests the Rust implementation must pass**: it loads the same files. |
 | `reference/optimize.py` | The algorithm in about 300 lines of plain Python, no dependency. It is the oracle that wrote the fixtures' expected results; each was read by hand before it was kept. |
 | `reference/test_reference.py` | Runs the fixtures, then checks the invariants on 400 random plans of seven kinds in four option sets. |
 | `reference/simulate.py` | A clock-driven model of a build: lanes, run minutes, a wait for CI and merge. |
 | `reference/replay.py` | Runs a real plan through the optimiser and the simulator. |
 | `real/zaf-0.5.5.json` | 0.5.5's 59 tasks as its planners wrote them, read from the board. |
 
-Run the tests: `cd reference && python3 -m unittest test_reference`. Run the replay: `python3 replay.py ../real/zaf-0.5.5.json`.
+Run the tests: `cd reference && python3 -m unittest test_reference`. The crate's test `plan_graph_reference_fixtures_all_hold` (`zaf/tests/plan_graph_reference.rs`) runs the fixture tests of the reference, so `tools/run-test` can run them by name. Run the replay: `python3 replay.py ../real/zaf-0.5.5.json`.
 
 ## The input
 
@@ -25,7 +25,7 @@ This differs from the first pseudocode, where a planner wrote order edges that c
 
 1. **Refuse** a plan with a duplicate id, a node with no behaviour, a behaviour larger than the limit, a name with two providers, a need nobody provides, a behaviour that needs what it provides, or a cycle. Nothing is repaired.
 2. **Split** a node into one node per behaviour.
-3. **Lift** each needed name that has a signature into an interface node. The provider now needs the name too (it implements the signature). With `interfaces: one` every interface of an epic is one node.
+3. **Lift** each needed name that has a signature into an interface node. The provider now needs the name too (it implements the signature). With `interfaces: one` every interface of an epic is one node. The interface keeps the needs of the behaviour it was lifted from (0.6.1, D18), so it waits on what its signature uses.
 4. **Settle** each pair of nodes that write the same thing and have no order between them: merge them if they are both bodies and fit the limit; otherwise put them in order, the one more nodes wait on first, the lower id on a tie.
 5. **Thin**: drop a wait another path implies.
 6. **Measure**: layers by longest path, the chain, the width of each layer, the work, the critical path.
@@ -39,7 +39,8 @@ This differs from the first pseudocode, where a planner wrote order edges that c
 - No two nodes that write the same thing are left unordered.
 - No wait is left that another path implies.
 - After lifting, a body waits on a body only where the name has no signature or the two took turns on something they both write.
-- With no conflicts and every name liftable, the chain is 2.
+- With no conflicts and every name liftable, the chain is 2 with one interface node, and at most the chain as written plus one with an interface node per name (changed by 0.6.1's D18; it was 2 for both).
+- An interface waits only on what the behaviour it was lifted from needed (added by 0.6.1's D18).
 - A rerun changes nothing, ids included: the optimiser run on its own output gives the same plan (added by the design, D9).
 - The critical path is a path of waits whose sizes add up to its length (added by the design, D15).
 - A kept wait on a name with a signature comes from an interface (added by the design, D13).
@@ -62,6 +63,15 @@ After the design's QA (same day):
 - **Re-plans.** A plan may carry the epic's filed tickets: `"filed": "open"` ones stay fixed (never split, merged or lifted; their `turns` stay waits), `"filed": "done"` ones leave the plan and what they provide counts as existing. A new task and a filed one that write the same area take turns, the filed one first. A new task may not wait on an open filed task for a name with a signature no interface holds (`fixed-provider`). The interface node of the plan's `record` is `I@<epic>.<record>`, so a re-plan's signatures never land in a ticket already filed (fixtures 27, 28).
 - **The tests** make random plans of seven kinds (plain, vocabulary, other epics' names, one epic, shared names, `Blocked by`, re-plans) and check two more things on them: a kept wait on a name with a signature comes from an interface, and a filed ticket is never changed. 20 tests.
 - **The replay** gains two rows, each epic optimised alone as zaf does it. With kept waits on the providing epic's interface (the design): 67 nodes, chain 6, 6.99 hours at 4 lanes, the same as the whole-release row. Had the 17 names needed across epics never been lifted, the chain would be 9 and the build 7.61 hours at 4 lanes.
+
+## Amended by the 0.6.1 design: a lifted interface keeps its waits (D18, #1432)
+
+`lift()` gave an interface node no needs, so a signature could be written before the type it names. Now each interface behaviour takes every need of the behaviour its name was lifted from, except names the interface node itself provides. A need inside the plan becomes a wait on its provider; a need on another epic's name becomes a kept wait from that epic's interface (D13 of 0.6.0).
+
+- **New fixture**: 30 (two epics: the second's interface needs a type the first builds, and the wait is kept from `I@1004.1` to `I@1005.1`).
+- **Fixtures whose expected output changed**: 01 (`I:b.api` needs `a.api` and waits on `I:a.api`: chain 2 to 3, critical 2 to 3); 27 (`I@1004.2`'s signature of t needs `d` and `s` and waits on `I@1004.1`: chain 3 to 4, critical 4 to 5); 12, 17 and 25 (`I:mcp.catalog` needs `cli`, which the code provides: no new wait, measures unchanged). Every other fixture gives what it gave.
+- **One interface node and a cycle** (not in the design; ruled on #1432 by the Engineer, 2026-11-26). With one interface node per epic, a behaviour's need can be a name with no signature whose task itself uses one of that node's signatures; the wait would close a cycle, and 47 of the 400 random plans with `interfaces: one` were refused for it. Such a need is dropped from the interface, which then has no wait on that task; the body keeps the need. The optimiser never turns a valid plan into a refused one. `plan file` and `plan show` list the dropped wait with its reason, which is the Rust side's work. The test `test_one_interface_node_drops_a_need_that_would_close_a_cycle` pins the case.
+- **How much chains lengthen** (the design's risk on D18), on the tests' 400 random plans with `lift: all`, each run with the old lift and the new: with an interface node per name 142 chains grow (98 by 1, 33 by 2, 7 by 3, 3 by 4, 1 by 5), 0.51 layers more on average; with one interface node 67 grow (61 by 1, 5 by 2, 1 by 3) and 2 shrink by 1 (the new waits change what settle orders), 0.18 more on average.
 
 ## The first simulation: 0.5.5 as it was planned
 

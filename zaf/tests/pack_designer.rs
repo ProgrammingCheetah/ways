@@ -1,7 +1,7 @@
 //! The pack's two Designer actions, run as files with stand-ins for `zaf` and `claude` first on
 //! PATH (docs/zaf-actions.md §7): `design` opens the Engineer's session in their own profile, and
-//! `review-epic` checks the epic is open, then runs the Designer once, headless, in the build
-//! profile. Outside the ways repository, where the pack is not beside the crate, nothing runs.
+//! `review-epic` checks the epic is open, then starts the Designer once, headless, with
+//! `zaf launch designer`. Outside the ways repository, where the pack is not beside the crate, nothing runs.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -20,9 +20,17 @@ pwd > "$FAKE_DIR/claude.cwd"
 exit "${FAKE_CLAUDE_EXIT:-0}"
 "#;
 
-/// A stand-in `zaf`: records each call's arguments, prints one line and exits `FAKE_ZAF_EXIT`.
+/// A stand-in `zaf`: records each call's arguments. A `launch` records its arguments one per line,
+/// its instance and its directory, as the `claude` stand-in does, and exits `FAKE_LAUNCH_EXIT`;
+/// any other call prints one line and exits `FAKE_ZAF_EXIT`.
 const FAKE_ZAF: &str = r##"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_DIR/zaf.calls"
+if [ "$1" = launch ]; then
+    shift
+    printf '%s\n' "$@" > "$FAKE_DIR/launch.args"
+    printf '%s' "${ZAF_INSTANCE-unset}" > "$FAKE_DIR/launch.instance"
+    exit "${FAKE_LAUNCH_EXIT:-0}"
+fi
 echo "#12 signed 0 of 0  an epic"
 exit "${FAKE_ZAF_EXIT:-0}"
 "##;
@@ -53,8 +61,9 @@ impl Scene {
         }
     }
 
-    /// Runs the pack's action `name` with `args`, `ZAF_ROOT` set (unless `root` is false) and the
-    /// stand-ins first on PATH, from the temp folder, never the root. `env` is set on top.
+    /// Runs the pack's action `name` with `args`, `ZAF_ROOT` and `ZAF_STATE` set as zaf sets them
+    /// (unless `root` is false) and the stand-ins first on PATH, from the temp folder, never the
+    /// root. `env` is set on top.
     fn run(&self, name: &str, args: &[&str], root: bool, env: &[(&str, &str)]) -> (i32, String) {
         let inherited = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::join_paths(
@@ -68,14 +77,19 @@ impl Scene {
             .env("PATH", path)
             .env("FAKE_DIR", &self.fakes)
             .env_remove("ZAF_ROOT")
+            .env_remove("ZAF_STATE")
+            .env_remove("ZAF_WORKSPACES")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("ZAF_PHASE")
             .env_remove("ZAF_VERSION")
             .env_remove("ZAF_RELEASE_DIR")
             .env_remove("ZAF_PHASE_INPUT")
+            .env_remove("ZAF_INSTANCE")
             .envs(env.iter().copied());
         if root {
-            command.env("ZAF_ROOT", &self.root);
+            command
+                .env("ZAF_ROOT", &self.root)
+                .env("ZAF_STATE", self.root.join(".zaf"));
         }
         let (code, stdout, stderr) = outcome(&command.output().expect("run the action"));
         (code, format!("{stdout}{stderr}"))
@@ -296,37 +310,68 @@ fn designer_actions_declare_their_terminal_and_mode() {
     }
 }
 
+/// The pack's and the project's `review-epic`, which are one file (the project's shadows the pack's).
+fn review_epics() -> [PathBuf; 2] {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    [
+        root.join("plugins/teams/actions/review-epic"),
+        root.join(".zaf/actions/review-epic"),
+    ]
+}
+
 #[test]
-fn review_epic_runs_the_designer_once_in_the_build_profile() {
+fn review_epic_is_the_same_in_the_pack_and_the_project() {
+    if !pack().is_dir() {
+        return;
+    }
+    let [pack, project] = review_epics()
+        .map(|file| fs::read_to_string(&file).unwrap_or_else(|error| panic!("{file:?}: {error}")));
+    assert_eq!(pack, project);
+}
+
+/// `review-epic` starts the Designer through zaf's one launcher (0.6.1 D9, ruling #1789): as the
+/// `designer` role, whose settings carry the build profile, opus and xhigh, in the project root,
+/// on a prompt that opens on the designer brief, since no `--agent` reaches the runner. It never
+/// runs `claude` itself.
+#[test]
+fn review_epic_launches_the_designer_once_in_the_project_root() {
     if !pack().is_dir() {
         return;
     }
     let scene = Scene::new();
     let (code, said) = scene.run("review-epic", &["#12"], true, &[]);
     assert_eq!(code, 0, "{said}");
-    assert_eq!(scene.record("zaf.calls").as_deref(), Some("epic show 12\n"));
     let root = scene.root.display().to_string();
+    let calls = scene.record("zaf.calls").expect("zaf ran");
+    let calls: Vec<&str> = calls.lines().collect();
+    assert_eq!(calls[0], "epic show 12", "{calls:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(scene.record("claude.args"), None, "claude never ran itself");
     assert_eq!(
-        scene.record("claude.profile"),
-        Some(format!("{root}/.zaf/profiles/build"))
+        scene.record("launch.instance").as_deref(),
+        Some("designer instance 1 on #12"),
+        "with no instance set, the launch alone runs as the epic's first designer"
     );
-    let args = scene.claude_args();
-    assert_eq!(args[0], "-p", "{args:?}");
+    let args: Vec<String> = scene
+        .record("launch.args")
+        .expect("the Designer was launched")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    // No `--model`, `--effort` or `--agent`: the role carries the settings.
+    assert_eq!(args.len(), 5, "{args:?}");
     assert_eq!(
-        args[2..],
-        [
-            "--agent",
-            "teams:designer",
-            "--model",
-            "opus",
-            "--effort",
-            "xhigh",
-            "--add-dir",
-            &root
-        ],
+        args[..4],
+        ["designer", "--dir", &root, "--prompt"],
         "{args:?}"
     );
+    let prompt = &args[4];
+    assert!(
+        prompt.starts_with("Read and follow the teams pack's designer brief"),
+        "{prompt}"
+    );
     for words in [
+        "teams:designer",
         "challenger of a document the Engineer signs",
         "epic #12",
         "`epic` tool, `args` [\"show\", \"12\"] and `more` true",
@@ -335,8 +380,18 @@ fn review_epic_runs_the_designer_once_in_the_build_profile() {
         "Never edit the epic, never sign it",
         "one-screen summary",
     ] {
-        assert!(args[1].contains(words), "{words}: {}", args[1]);
+        assert!(prompt.contains(words), "{words}: {prompt}");
     }
+
+    // An instance already set (the scheduler's, or the Engineer's own) is kept.
+    let scene = Scene::new();
+    let set = [("ZAF_INSTANCE", "team instance 3 on #9")];
+    let (code, said) = scene.run("review-epic", &["12"], true, &set);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(
+        scene.record("launch.instance").as_deref(),
+        Some("team instance 3 on #9")
+    );
 }
 
 #[test]
@@ -349,7 +404,7 @@ fn review_epic_refuses_what_is_not_one_epic() {
         let (code, said) = scene.run("review-epic", args, true, &[]);
         assert_eq!(code, 1, "{args:?}: {said}");
         assert_eq!(scene.record("zaf.calls"), None, "{args:?}: nothing asked");
-        assert_eq!(scene.record("claude.args"), None, "{args:?}: no Designer");
+        assert_eq!(scene.record("launch.args"), None, "{args:?}: no Designer");
     }
     let scene = Scene::new();
     let (code, said) = scene.run("review-epic", &["12"], false, &[]);
@@ -362,25 +417,28 @@ fn review_epic_passes_on_the_epics_refusal_and_a_backend_failure() {
     if !pack().is_dir() {
         return;
     }
-    for (zaf_exit, claude_exit, expected, designer) in [
+    // A refused launch (the build is stopped, or no broker answers) is a refusal; a Designer that
+    // failed, or a launch that could not start it, is a backend.
+    for (zaf_exit, launch_exit, expected, designer) in [
         ("1", "0", 1, false),
         ("2", "0", 2, false),
         ("125", "0", 2, false),
+        ("0", "1", 1, true),
+        ("0", "2", 2, true),
         ("0", "3", 2, true),
-        ("0", "1", 2, true),
     ] {
         let scene = Scene::new();
         let env = [
             ("FAKE_ZAF_EXIT", zaf_exit),
-            ("FAKE_CLAUDE_EXIT", claude_exit),
+            ("FAKE_LAUNCH_EXIT", launch_exit),
         ];
         let (code, said) = scene.run("review-epic", &["12"], true, &env);
         assert_eq!(
             code, expected,
-            "zaf {zaf_exit}, claude {claude_exit}: {said}"
+            "zaf {zaf_exit}, launch {launch_exit}: {said}"
         );
         assert_eq!(
-            scene.record("claude.args").is_some(),
+            scene.record("launch.args").is_some(),
             designer,
             "zaf {zaf_exit}: the Designer runs only on an open epic"
         );

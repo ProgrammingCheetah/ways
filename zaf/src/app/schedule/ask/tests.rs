@@ -183,6 +183,7 @@ fn pull(checks: Vec<CheckFact>) -> PullFacts {
         reviews: Vec::new(),
         mergeable: None,
         checks_expected: true,
+        no_workflow: false,
     }
 }
 
@@ -540,6 +541,7 @@ fn awaiting_checks(head: &str, checks: Vec<CheckFact>, runs: Vec<RunRecord>) -> 
         reviews: Vec::new(),
         mergeable: None,
         checks_expected: true,
+        no_workflow: false,
     };
     support::facts(7, &pr_list(), TaskSize::S, time(T0), Some(pull), runs)
 }
@@ -739,6 +741,21 @@ fn no_check_question_has_its_own_marker() {
         "the full head, as the last sentence: {text}"
     );
     assert!(!text.contains("Check deadline"), "{text}");
+}
+
+#[test]
+fn no_workflow_asks_the_no_check_question_at_once() {
+    let mut gathered = no_check_at(Some("docs/x.md"));
+    if let Some(pull) = gathered.tickets[0].pull.as_mut() {
+        pull.no_workflow = true;
+    }
+    let board = board_with(&[7]);
+    let raised = asks_at(&board, &gathered, T0);
+    assert_eq!(raised.len(), 1, "at once, not ten minutes on: {raised:?}");
+    let text = only_question(&board);
+    assert!(text.contains("No workflow was found"), "{text}");
+    assert!(text.contains("`[forge] no_check = \"pass\"`"), "{text}");
+    assert!(text.ends_with(&format!(" No check: {HEAD_A}.")), "{text}");
 }
 
 #[test]
@@ -1549,6 +1566,7 @@ fn held_at_its_merge() -> (FakeBoard, Gathered) {
         reviews: Vec::new(),
         mergeable: None,
         checks_expected: true,
+        no_workflow: false,
     };
     let base = base_at(HEAD_B, vec![check("ci / test", CheckResult::Pending)]);
     let mut facts = support::facts(7, &list, TaskSize::S, time(T0), Some(pull), Vec::new());

@@ -272,7 +272,7 @@ fn setup_empty_folder_doctor_passes() {
     let scene = Scene::new();
     assert!(!scene.root.join(".zaf.toml").exists());
 
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
     assert_eq!(code, 0, "setup:\n{stdout}{stderr}");
     assert!(scene.root.join(".zaf.toml").is_file(), "{stdout}");
     let installed: Vec<String> = fs::read_dir(scene.home.join("actions"))
@@ -298,7 +298,7 @@ fn setup_empty_folder_doctor_passes() {
 fn setup_writes_a_forgejo_manifest_from_origin() {
     let mut scene = Scene::forgejo();
     scene.env.push(("FORGEJO_TOKEN".to_owned(), String::new()));
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n\n")));
     assert!(
         stdout.contains("  › [http://yagdrassyl.local:3000] "),
         "{stdout}{stderr}"
@@ -332,7 +332,7 @@ fn setup_forgejo_project_doctor_passes_without_gh() {
         .push(("FORGEJO_TOKEN".to_owned(), "secret".to_owned()));
     let bin = scene.temp.path().join("bin");
     assert!(!bin.join("gh").exists());
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n\n")));
     assert_eq!(code, 0, "setup:\n{stdout}{stderr}");
     let (code, stdout, stderr) = outcome(&scene.zaf(&["doctor"], None));
     assert_eq!(code, 0, "doctor:\n{stdout}{stderr}");
@@ -344,7 +344,7 @@ fn setup_forgejo_project_doctor_passes_without_gh() {
 #[test]
 fn setup_rerun_changes_nothing() {
     let scene = Scene::new();
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
     assert_eq!(code, 0, "first setup:\n{stdout}{stderr}");
     let action = scene.home.join("actions/commit");
     let mut edited = fs::read(&action).expect("an installed action");
@@ -367,7 +367,7 @@ fn setup_rerun_changes_nothing() {
 #[test]
 fn setup_without_a_terminal_keeps_differing_actions() {
     let scene = Scene::new();
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
     assert_eq!(code, 0, "first setup:\n{stdout}{stderr}");
     let mut edited = Vec::new();
     for name in ["commit", "push"] {
@@ -414,7 +414,7 @@ fn stripped(text: &str) -> String {
 #[test]
 fn a_green_setup_names_the_next_begin() {
     let scene = Scene::new();
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
     assert_eq!(code, 0, "{stdout}{stderr}");
     let lines: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
     assert!(
@@ -462,7 +462,7 @@ fn a_failed_setup_shows_only_its_fixes() {
     // A Forgejo project with its token unset: the one failing check this scene can make.
     let mut scene = Scene::forgejo();
     scene.env.push(("FORGEJO_TOKEN".to_owned(), String::new()));
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n\n")));
     assert_eq!(code, 1, "{stdout}{stderr}");
     let lines: Vec<&str> = stdout.lines().collect();
     let heading = lines
@@ -504,7 +504,7 @@ fn a_failed_setup_shows_only_its_fixes() {
 fn no_color_gives_the_same_words_with_no_codes() {
     let mut scene = Scene::new();
     scene.env.push(("NO_COLOR".to_owned(), "1".to_owned()));
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(
         !stdout.contains('\x1b') && !stdout.contains('\r'),
@@ -518,7 +518,7 @@ fn no_color_gives_the_same_words_with_no_codes() {
 #[test]
 fn a_piped_setup_neither_colours_nor_redraws() {
     let scene = Scene::new();
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["setup"], Some("\n\n\n\n\n")));
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(
         !stdout.contains('\x1b') && !stdout.contains('\r'),
@@ -531,7 +531,7 @@ fn a_piped_setup_neither_colours_nor_redraws() {
 #[test]
 fn setup_json_is_unchanged() {
     let scene = Scene::new();
-    let (code, stdout, stderr) = outcome(&scene.zaf(&["--json", "setup"], Some("\n\n\n\n")));
+    let (code, stdout, stderr) = outcome(&scene.zaf(&["--json", "setup"], Some("\n\n\n\n\n")));
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(
         // The last prompt's line is open when the answers are piped, so the line ends with it.
@@ -565,6 +565,11 @@ fn ways_doctor_passes_with_own_actions() {
     for folder in ["docs", ".claude-plugin", "plugins/teams"] {
         copy_dir(&ways.join(folder), &scene.root.join(folder));
     }
+    // The pack's actions in the zaf home, as setup leaves them there; doctor checks they are (D8).
+    copy_dir(
+        &ways.join("plugins/teams/actions"),
+        &scene.home.join("actions"),
+    );
     let (code, stdout, stderr) = outcome(&scene.zaf(&["profile", "init"], None));
     assert_eq!(code, 0, "profile init:\n{stdout}{stderr}");
 

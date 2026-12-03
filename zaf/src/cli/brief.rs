@@ -9,14 +9,16 @@ use super::exit::{BACKEND, OK, REFUSED, fail, fail_composition, note_design_path
 use super::slice::{VERSION_VAR, fail_slice};
 
 use crate::adapters::process;
-use crate::app::actions::{ActionName, Caller, SliceRecords, parse, resolve_for};
+use crate::app::actions::{ActionName, Caller, parse, resolve_for};
 use crate::app::brief::{
     ActionsView, BriefActionsError, BriefError, BriefPorts, BriefQuery, NodesChain, PhaseView,
     WhyThisRun, brief_for_run, why_this_run,
 };
+use crate::app::release::{design_text, design_vocabulary};
 use crate::app::slice::{self, SliceQuery};
 use crate::app::spawn::phase::Ports;
-use crate::composition::{Composition, STATE_DIR, zaf_home};
+use crate::composition::Composition;
+use crate::domain::plan::Vocabulary;
 use crate::domain::{Ticket, TicketId, TicketType};
 use crate::ports::{BaseName, Board, Forge, PrNumber, Vcs};
 
@@ -97,11 +99,8 @@ fn check_phase(
 /// when that wait fails is a phase of the task though the list does not name it. A listed action
 /// that cannot be found or read names no on-fail.
 fn is_on_fail_of(composition: &Composition, list: &[ActionName], phase: &str) -> bool {
-    let home = match zaf_home().map(std::path::absolute) {
-        Some(Ok(home)) => home,
-        // With no home there is no machine tier, so the project's actions alone are looked at.
-        _ => composition.state_dir(),
-    };
+    let home = composition.home_dir();
+    let home = std::path::absolute(&home).unwrap_or(home);
     list.iter().any(|name| {
         let vcs = composition.manifest().vcs_kind();
         let Ok(Some(found)) = resolve_for(vcs, composition.root(), &home, name.as_str()) else {
@@ -127,7 +126,7 @@ fn resume(
     board: &dyn Board,
     task: TicketId,
 ) -> Result<Option<Resumed>, u8> {
-    let records = SliceRecords::new(composition.root());
+    let records = composition.slice_records();
     let pr = match records.pr(task) {
         Ok(Some(pr)) => pr,
         Ok(None) => return Ok(None),
@@ -169,11 +168,8 @@ fn why_section(composition: &Composition, board: &dyn Board, task: TicketId) -> 
     };
     let root = composition.root();
     let state_dir = composition.state_dir();
-    // With no home there is no machine tier, so the project's actions alone are looked for.
-    let home = match zaf_home().map(std::path::absolute) {
-        Some(Ok(home)) => home,
-        _ => root.join(STATE_DIR),
-    };
+    let home = composition.home_dir();
+    let home = std::path::absolute(&home).unwrap_or(home);
     let version = std::env::var(VERSION_VAR).ok();
     let vcs = composition.vcs().ok();
     // A filter that cannot be built leaves every check expected, as a failed read does.
@@ -249,21 +245,23 @@ pub fn run(cli: &Cli, task: TicketId, phase: Option<&str>) -> u8 {
         .as_deref()
         .map(|binary| move |owned: &str| nodes_chain(binary, &root, owned));
     let style = style_file(&composition);
+    let vocabulary = release_vocabulary(&composition);
     let query = BriefQuery {
         task,
         instance: &instance,
         state_dir: &state_dir,
         style: style.as_deref(),
+        vocabulary: vocabulary.as_ref(),
     };
     let ports = BriefPorts {
         board: board.as_ref(),
         design: design.as_deref(),
         nodes: chain.as_ref().map(|chain| chain as NodesChain<'_>),
     };
-    let home = zaf_home();
+    let home = composition.home_dir();
     let view = ActionsView {
         project_root: composition.root(),
-        home: home.as_deref(),
+        home: Some(&home),
         caller: &caller,
         vcs: composition.manifest().vcs_kind(),
     };
@@ -311,6 +309,16 @@ fn fail_brief(path: &str, error: BriefError, composition: &Composition) -> u8 {
 fn style_file(composition: &Composition) -> Option<PathBuf> {
     let style = composition.manifest().style.as_ref()?;
     Some(composition.root().join(&style.path))
+}
+
+/// The vocabulary of the release `ZAF_VERSION` names, read from its design as the file stands
+/// in the project (ruling #1465); `None` with no version or no design to read.
+fn release_vocabulary(composition: &Composition) -> Option<Vocabulary> {
+    let version = std::env::var(VERSION_VAR)
+        .ok()
+        .filter(|version| !version.is_empty())?;
+    let design = design_text(composition.root(), composition.manifest(), &version)?;
+    Some(design_vocabulary(&design))
 }
 
 /// The instance this run is for, from `ZAF_INSTANCE`, or `local`.

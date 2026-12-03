@@ -114,6 +114,7 @@ impl Scene {
             instance: "programmer-3",
             state_dir: state.path(),
             style: None,
+            vocabulary: None,
         };
         let ports = BriefPorts {
             board: &self.board,

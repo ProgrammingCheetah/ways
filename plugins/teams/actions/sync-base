@@ -6,12 +6,13 @@
 # zaf group: team, release, implement, fix
 # zaf target: task
 # zaf phases: build, check, publish, review, land
+# changed: names the workspace in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
 
 # The task as a bare number; zaf has already read it as one.
 task=${1#\#}
 # zaf sets ZAF_SLICE and ZAF_BASE on a `target: task` run; a hand-written call has neither.
-if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_BASE" ]; then
-    echo "usage: sync-base <task>, run by zaf with ZAF_ROOT, ZAF_SLICE and ZAF_BASE set" >&2
+if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_BASE" ]; then
+    echo "usage: sync-base <task>, run by zaf with ZAF_ROOT, ZAF_WORKSPACES, ZAF_SLICE and ZAF_BASE set" >&2
     exit 2
 fi
 case $task in
@@ -35,7 +36,7 @@ case $status in
         exit 0
         ;;
     1)
-        echo "next: edit the conflicted paths in $ZAF_ROOT/.zaf/workspaces/$ZAF_SLICE until no conflict marker is left, run zaf check $task, then commit the merge" >&2
+        echo "next: edit the conflicted paths in $ZAF_WORKSPACES/$ZAF_SLICE until no conflict marker is left, run zaf check $task, then commit the merge" >&2
         exit 1
         ;;
     *)

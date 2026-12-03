@@ -6,11 +6,14 @@
 //! open is closed, and the mark is posted. The design is hashed first: one that differs from the
 //! record's refuses the finish, raises a question on the epic naming both hashes, and files
 //! nothing. An epic whose last record has its mark has nothing to finish.
+//!
+//! A finish holds the epic's plan lock from its first read of the epic (D20), so one that waited
+//! for a `plan file` or another finish reads the mark that one posted and does nothing.
 
 use std::path::Path;
 
 use super::check::{optimised, prepare};
-use super::file::{FileError, FiledPlan, complete};
+use super::file::{FileError, FiledPlan, complete, locked};
 use super::tickets::tickets;
 use crate::app::release::design_text;
 use crate::domain::{BodyHash, Standing, TicketBody, TicketId};
@@ -51,6 +54,7 @@ pub fn finish(
     vcs: &dyn Vcs,
     epic: TicketId,
 ) -> Result<Finished, FileError> {
+    let _lock = locked(&manifest.state.root_in(root), epic)?;
     let epic_now = board.epic(epic).map_err(|error| match error {
         crate::ports::PortError::NotFound(_) => {
             FileError::Check(super::check::CheckError::NotAnEpic(epic))
@@ -113,15 +117,7 @@ pub fn finish(
             open.push(*ticket);
         }
     }
-    let done = complete(
-        board,
-        epic,
-        &prepared.epic,
-        &made,
-        &plan_made,
-        &open,
-        record.k,
-    )?;
+    let done = complete(board, epic, &made, &plan_made, &open, record.k)?;
     Ok(Finished::Filed(Box::new(FiledPlan::of(
         record.k,
         done,

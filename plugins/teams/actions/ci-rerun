@@ -5,14 +5,16 @@
 # zaf mode: 750
 # zaf group: fix
 # zaf target: task
+# changed: finds the workspace in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
+# changed: reads the workspace with the git or jj `[vcs] program` names (ZAF_VCS_PROGRAM), else the one on PATH
 # changed: new; builds the re-run from `zaf forge`, `commit --empty` and `push`, and needs no git version
 # changed: refuses, committing nothing, when the forge's head is not the workspace's latest commit or is an empty commit; it reads the workspace's latest commit with jj or git, whichever the workspace is
 
 # The task as a bare number; zaf has already read it as one.
 task=${1#\#}
 # zaf sets ZAF_SLICE and ZAF_PR on a `target: task` run, ZAF_PR from the task's record.
-if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_PR" ]; then
-    echo "usage: ci-rerun <task>, run by zaf with ZAF_ROOT, ZAF_SLICE and ZAF_PR set" >&2
+if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_PR" ]; then
+    echo "usage: ci-rerun <task>, run by zaf with ZAF_ROOT, ZAF_WORKSPACES, ZAF_SLICE and ZAF_PR set" >&2
     exit 1
 fi
 
@@ -42,10 +44,17 @@ fi
 
 short=$(printf '%s' "$head" | cut -c1-12)
 
+# The program `[vcs] program` names (ZAF_VCS_PROGRAM) stands for the project's own kind only
+# (ZAF_VCS); the other kind, and either one when unset, is the one on PATH.
+case $ZAF_VCS in
+    jj) jj() { command "${ZAF_VCS_PROGRAM:-jj}" "$@"; } ;;
+    git) git() { command "${ZAF_VCS_PROGRAM:-git}" "$@"; } ;;
+esac
+
 # The re-run goes on the workspace's latest commit, so that must be the commit the forge holds as
 # the head; otherwise `commit` would stack a second commit beside the head and the bookmark could
 # not move.
-dir=$ZAF_ROOT/.zaf/workspaces/$ZAF_SLICE
+dir=$ZAF_WORKSPACES/$ZAF_SLICE
 if [ -d "$dir/.jj" ]; then
     latest=$(cd "$dir" && jj --no-pager --color=never log --no-graph -r @- -T 'commit_id ++ "\n"') || exit 2
     empty=$(cd "$dir" && jj --no-pager --color=never log --no-graph -r @- -T empty) || exit 2

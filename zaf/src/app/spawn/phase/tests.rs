@@ -247,3 +247,67 @@ fn phase_run_uses_planned_ticket_model() {
     let body = crate::domain::TaskBody::parse(crate::fakes::PLANNED_M_BODY).expect("parses");
     assert_eq!(body.model(), crate::domain::TaskModel::Sonnet);
 }
+
+/// The mark the build stop writes, as of now.
+fn stop_mark() -> mark::Stopped {
+    mark::Stopped {
+        version: "0.6.1".to_owned(),
+        at: SystemTime::now(),
+    }
+}
+
+/// The phase run folders under the scene's state folder.
+fn phase_folders(scene: &Inline) -> usize {
+    std::fs::read_dir(scene.state_dir.join(PHASES_DIR)).map_or(0, Iterator::count)
+}
+
+#[test]
+fn an_inline_run_is_not_opened_once_the_build_is_stopped() {
+    let scene = Inline::new();
+    let tick = tick_process(10);
+    mark::mark_stopped(&scene.state_dir, &stop_mark()).expect("marked");
+
+    let refused = scene.open(&tick, &|holder| *holder == tick);
+
+    assert!(
+        matches!(&refused, Err(PhaseError::Refused(reason)) if reason.contains("spawn start")),
+        "{refused:?}"
+    );
+    assert_eq!(phase_folders(&scene), 0, "no run folder");
+}
+
+#[test]
+fn a_start_waiting_for_the_lock_is_refused_by_a_stop_that_landed_meanwhile() {
+    let scene = Inline::new();
+    // The build stop holds the spawner's lock while it writes the mark.
+    let held = lock(&scene.state_dir).expect("the lock");
+    let started = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let ports = Ports {
+                board: &scene.board,
+                forge: &scene.forge,
+                ci_filter: None,
+                manifest: &scene.manifest,
+                root: &scene.root,
+                home: &scene.home,
+                state_dir: &scene.state_dir,
+                alive: &|_: &Holder| false,
+                version: None,
+                now: SystemTime::now(),
+                vcs: None,
+            };
+            start(&ports, TicketId::from(7), "merge", &|_| Ok(tick_process(1)))
+        });
+        // Long enough for the start to read no mark and wait on the lock.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        mark::mark_stopped(&scene.state_dir, &stop_mark()).expect("marked");
+        drop(held);
+        waiting.join().expect("the start ends")
+    });
+
+    assert!(
+        matches!(&started, Err(PhaseError::Refused(reason)) if reason.contains("spawn start")),
+        "{started:?}"
+    );
+    assert_eq!(phase_folders(&scene), 0, "no run folder");
+}

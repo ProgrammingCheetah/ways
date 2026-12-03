@@ -1,18 +1,21 @@
-//! The Forgejo forge against a real instance: one pull request from open to merged, through the
-//! [`Forge`] port.
+//! The forge contract (`forge_contract/shared.rs`) on each forge this crate can reach: the fake
+//! forge on every run, and Forgejo against a real instance when its variables are set.
 //!
-//! It runs when `ZAF_CONTRACT_FORGEJO_URL` names an instance, `ZAF_CONTRACT_FORGEJO_REPO` a
+//! Forgejo runs when `ZAF_CONTRACT_FORGEJO_URL` names an instance, `ZAF_CONTRACT_FORGEJO_REPO` a
 //! scratch repository on it and `ZAF_CONTRACT_FORGEJO_TOKEN_ENV` the variable holding a token
 //! that can write there (the token itself is never in a test's variables); without all three it
-//! passes without running. It makes a branch with one new file on the repository's default
-//! branch, opens a pull request for it, posts a pending and then a passing commit status, reads
-//! the checks, the head and the pull request, sets and reads the hand-off, merges, and reads the
-//! merge back. It deletes the branch when it ends, and closes the pull request when the merge
-//! never happened; a merged pull request stays.
+//! passes without running. Each check makes a branch with one new file off the repository's
+//! default branch and opens a pull request for it; a check is a commit status at the branch's
+//! head. The branches are deleted when the test ends, and the pull requests still open are
+//! closed; the merged one stays.
 
-use std::cell::Cell;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "forge_contract/shared.rs"]
+mod shared;
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use zaf::adapters::forgejo::{ForgejoApi, ForgejoCiFilter, ForgejoForge, Method};
@@ -20,9 +23,12 @@ use zaf::domain::{PullRequestFilter, RepoPath};
 use zaf::fakes::{FakeCiFilter, FakeForge};
 use zaf::manifest::{EnvVarName, ForgeUrl, RepoName};
 use zaf::ports::{
-    BranchName, ChangedFiles, CheckBucket, CheckLink, CheckLog, CheckState, CiFilter, CommitId,
-    Forge, MergeOutcome, MergeStrategy, NewPullRequest, Opened, PortError, PrBody, PrTitle,
+    AccessCheck, BranchChecks, BranchName, ChangedFiles, Check, CheckLink, CheckLog, CheckName,
+    CheckRun, CheckState, CiFilter, CommitId, Forge, MergeOutcome, MergeStrategy, NewPullRequest,
+    Opened, PortError, PrBody, PrNumber, PrTitle, PullRequest, ReviewComment, ScanningAlert,
 };
+
+use shared::{ForgeFixture, forge_contract};
 
 /// The environment variable naming the Forgejo instance.
 const URL_VAR: &str = "ZAF_CONTRACT_FORGEJO_URL";
@@ -38,10 +44,6 @@ const FOLDER: &str = "zaf-forge-contract";
 
 /// The commit status the contract posts.
 const CONTEXT: &str = "zaf-contract / check";
-
-/// How many times a merge Forgejo cannot make yet is tried, and the wait between two tries.
-const MERGE_TRIES: u32 = 10;
-const MERGE_WAIT: Duration = Duration::from_secs(2);
 
 /// The door to the scratch repository; none unless all three variables are set.
 fn api_from_env() -> Option<ForgejoApi> {
@@ -61,32 +63,290 @@ fn api_from_env() -> Option<ForgejoApi> {
     Some(api)
 }
 
-/// What the contract made, removed when it ends, pass or fail: the branch, and the pull request
-/// when it is still open.
+/// The fake forge, shared with its fixture's arrangers. The fake keeps a pull request's head and
+/// files apart from its branch, so a pull request opened for a branch the fixture made is given
+/// that branch's commit and file, as a real forge reads them from the branch; every other call
+/// is the fake's own.
+struct SharedFake {
+    fake: Rc<FakeForge>,
+    /// Each branch the fixture made: its commit and the one file it adds.
+    branches: Rc<RefCell<BTreeMap<String, (String, String)>>>,
+}
+
+impl Forge for SharedFake {
+    fn checks(&self, pr: PrNumber) -> Result<Vec<Check>, PortError> {
+        self.fake.checks(pr)
+    }
+
+    fn branch_checks(&self, branch: &BranchName) -> Result<BranchChecks, PortError> {
+        self.fake.branch_checks(branch)
+    }
+
+    fn review_comments(&self, pr: PrNumber) -> Result<Vec<ReviewComment>, PortError> {
+        self.fake.review_comments(pr)
+    }
+
+    fn checks_at(&self, pr: PrNumber, head: Option<&str>) -> Result<Vec<Check>, PortError> {
+        self.fake.checks_at(pr, head)
+    }
+
+    fn pull_request(&self, pr: PrNumber) -> Result<PullRequest, PortError> {
+        self.fake.pull_request(pr)
+    }
+
+    fn head(&self, pr: PrNumber) -> Result<Option<String>, PortError> {
+        self.fake.head(pr)
+    }
+
+    fn merged(&self, pr: PrNumber) -> Result<bool, PortError> {
+        self.fake.merged(pr)
+    }
+
+    fn changed_files(&self, pr: PrNumber) -> Result<ChangedFiles, PortError> {
+        self.fake.changed_files(pr)
+    }
+
+    fn scanning_alerts(&self, pr: PrNumber) -> Result<Vec<ScanningAlert>, PortError> {
+        self.fake.scanning_alerts(pr)
+    }
+
+    fn handoff(&self, pr: PrNumber) -> Result<Option<String>, PortError> {
+        self.fake.handoff(pr)
+    }
+
+    fn set_handoff(&self, pr: PrNumber, text: &str) -> Result<(), PortError> {
+        self.fake.set_handoff(pr, text)
+    }
+
+    /// The fake's open; a new pull request of a branch the fixture made is put at the branch's
+    /// commit, changing its file.
+    fn open_pull_request(&self, request: &NewPullRequest) -> Result<Opened, PortError> {
+        let opened = self.fake.open_pull_request(request)?;
+        if let Opened::New(pr) = &opened
+            && let Some((commit, file)) = self.branches.borrow().get(request.head.as_str())
+        {
+            self.fake.set_head(pr.number, Some(commit))?;
+            self.fake.set_changed_files(pr.number, &[file])?;
+        }
+        Ok(opened)
+    }
+
+    fn default_branch(&self) -> Result<BranchName, PortError> {
+        self.fake.default_branch()
+    }
+
+    fn merge_pull_request(
+        &self,
+        pr: PrNumber,
+        strategy: MergeStrategy,
+        head: Option<&CommitId>,
+    ) -> Result<MergeOutcome, PortError> {
+        self.fake.merge_pull_request(pr, strategy, head)
+    }
+
+    fn check_runs(&self, pr: PrNumber) -> Result<Vec<CheckRun>, PortError> {
+        self.fake.check_runs(pr)
+    }
+
+    fn check_log(&self, link: &CheckLink) -> Result<CheckLog, PortError> {
+        self.fake.check_log(link)
+    }
+
+    fn access(&self) -> Vec<AccessCheck> {
+        self.fake.access()
+    }
+}
+
+/// The fake forge under the contract: branches off `main`, each at its own made-up commit, and
+/// a check recorded as the one check of the branch's pull request.
+fn fake_fixture() -> ForgeFixture<SharedFake> {
+    let fake = Rc::new(FakeForge::default());
+    let branches = Rc::new(RefCell::new(BTreeMap::new()));
+    let new_head = {
+        let fake = Rc::clone(&fake);
+        let branches = Rc::clone(&branches);
+        let made = Cell::new(0_u32);
+        Box::new(move |word: &str| {
+            made.set(made.get() + 1);
+            let name = format!("zaf-forge-contract-{word}-{}", made.get());
+            let commit = format!("{:040x}", made.get());
+            fake.set_branch(&name, &commit, Vec::new());
+            let file = format!("{FOLDER}/{word}.txt");
+            branches.borrow_mut().insert(name.clone(), (commit, file));
+            BranchName::from(name.as_str())
+        })
+    };
+    let record_check = {
+        let fake = Rc::clone(&fake);
+        Box::new(move |branch: &BranchName, state: CheckState| {
+            let pr = (1_u64..)
+                .map(PrNumber::from)
+                .map_while(|pr| fake.request(pr).map(|request| (pr, request)))
+                .find(|(_, request)| request.slice.as_str() == branch.as_str())
+                .map(|(pr, _)| pr)
+                .unwrap_or_else(|| panic!("no pull request for `{}`", branch.as_str()));
+            let check = Check {
+                name: CheckName::from(CONTEXT),
+                state,
+                finished_at: (state != CheckState::Pending).then(SystemTime::now),
+            };
+            fake.set_checks(pr, vec![check])
+                .expect("the check is recorded");
+        })
+    };
+    ForgeFixture {
+        forge: SharedFake { fake, branches },
+        base: BranchName::from("main"),
+        new_head,
+        record_check,
+    }
+}
+
+#[test]
+fn forge_contract_runs_on_the_fake_forge() {
+    forge_contract(&fake_fixture());
+}
+
+/// What the Forgejo fixture made, removed when the test ends, pass or fail: its branches, and
+/// the pull requests on them still open.
 struct Cleanup {
     api: ForgejoApi,
-    branch: String,
-    pr: Cell<Option<u64>>,
+    branches: Rc<RefCell<Vec<String>>>,
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if let Some(number) = self.pr.get() {
-            let open = self
-                .api
-                .get::<Value>(&format!("pulls/{number}"))
-                .is_ok_and(|pull| pull["state"] == "open");
-            if open {
-                let _ = self.api.probe(
-                    Method::Patch,
-                    &format!("pulls/{number}"),
-                    Some(&json!({ "state": "closed" })),
-                );
-            }
+        let branches = self.branches.borrow();
+        let open: Vec<Value> = self.api.list("pulls?state=open").unwrap_or_default();
+        let ours = |pull: &&Value| {
+            pull["head"]["ref"]
+                .as_str()
+                .is_some_and(|name| branches.iter().any(|branch| branch == name))
+        };
+        for number in open
+            .iter()
+            .filter(ours)
+            .filter_map(|pull| pull["number"].as_u64())
+        {
+            let _ = self.api.probe(
+                Method::Patch,
+                &format!("pulls/{number}"),
+                Some(&json!({ "state": "closed" })),
+            );
         }
-        let _ = self
-            .api
-            .probe(Method::Delete, &format!("branches/{}", self.branch), None);
+        for branch in branches.iter() {
+            let _ = self
+                .api
+                .probe(Method::Delete, &format!("branches/{branch}"), None);
+        }
+    }
+}
+
+/// The commit status Forgejo takes for a check's state.
+fn status_of(state: CheckState) -> &'static str {
+    match state {
+        CheckState::Pending => "pending",
+        CheckState::Passed => "success",
+        CheckState::Failed => "failure",
+    }
+}
+
+/// The Forgejo forge on the scratch repository under the contract, its token proved first:
+/// branches off the default branch, each adding one file, and a check posted as a commit status
+/// at the branch's head; with what removes them.
+fn forgejo_fixture(api: &ForgejoApi) -> (ForgeFixture<ForgejoForge>, Cleanup) {
+    let forge = ForgejoForge::from(api.clone());
+    // The token may read the repository and write its pull requests and issues.
+    for check in forge.access() {
+        assert!(check.ok, "{} failed: {}", check.what, check.detail);
+    }
+    let base = api
+        .get::<Value>("")
+        .expect("the repository reads")
+        .get("default_branch")
+        .and_then(Value::as_str)
+        .expect("a default branch")
+        .to_owned();
+    assert_eq!(forge.default_branch(), Ok(BranchName::from(base.as_str())));
+    let made = Rc::new(RefCell::new(Vec::new()));
+    let new_head = {
+        let api = api.clone();
+        let base = base.clone();
+        let made = Rc::clone(&made);
+        Box::new(move |word: &str| {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("after the epoch")
+                .as_nanos();
+            let id = format!("{word}-{}-{stamp}", std::process::id());
+            let branch = format!("zaf-forge-contract-{id}");
+            let created = api
+                .probe(
+                    Method::Post,
+                    &format!("contents/{FOLDER}/{id}.txt"),
+                    Some(&json!({
+                        "content": base64(format!("zaf forge contract {id}\n").as_bytes()),
+                        "message": "zaf forge contract: one new file",
+                        "branch": base,
+                        "new_branch": branch,
+                    })),
+                )
+                .expect("the file posts");
+            assert_eq!(
+                created.status,
+                201,
+                "creating the branch: {}",
+                created.message()
+            );
+            made.borrow_mut().push(branch.clone());
+            BranchName::from(branch.as_str())
+        })
+    };
+    let record_check = {
+        let api = api.clone();
+        let link = format!("{}/{}", api.url(), api.repo());
+        Box::new(move |branch: &BranchName, state: CheckState| {
+            let read: Value = api
+                .get(&format!("branches/{}", branch.as_str()))
+                .expect("the branch reads");
+            let sha = read["commit"]["id"].as_str().expect("the branch's commit");
+            post_status(&api, sha, status_of(state), &link);
+        })
+    };
+    let fixture = ForgeFixture {
+        forge,
+        base: BranchName::from(base.as_str()),
+        new_head,
+        record_check,
+    };
+    let cleanup = Cleanup {
+        api: api.clone(),
+        branches: made,
+    };
+    (fixture, cleanup)
+}
+
+#[test]
+fn forge_contract_runs_on_forgejo() {
+    let Some(api) = api_from_env() else {
+        return;
+    };
+    let (fixture, cleanup) = forgejo_fixture(&api);
+    forge_contract(&fixture);
+
+    // Forgejo has no API for a job's log: a check's log is its link.
+    let link = format!("{}/{}", api.url(), api.repo());
+    assert_eq!(
+        fixture.forge.check_log(&CheckLink::from(link.as_str())),
+        Ok(CheckLog::AtLink)
+    );
+
+    // The branches go when `cleanup` drops; the merged pull request stays.
+    let made = cleanup.branches.borrow().clone();
+    drop(cleanup);
+    for branch in made {
+        let gone = api.get::<Value>(&format!("branches/{branch}"));
+        assert!(matches!(gone, Err(PortError::NotFound(_))), "{gone:?}");
     }
 }
 
@@ -125,180 +385,6 @@ fn post_status(api: &ForgejoApi, sha: &str, state: &str, link: &str) {
         )
         .expect("the status posts");
     assert!(reply.success(), "posting a status: {}", reply.message());
-}
-
-#[test]
-fn a_forgejo_pull_request_opens_reports_its_checks_takes_a_handoff_and_merges() {
-    let Some(api) = api_from_env() else {
-        return;
-    };
-    let forge = ForgejoForge::from(api.clone());
-
-    // The token may read the repository and write its pull requests and issues.
-    for check in forge.access() {
-        assert!(check.ok, "{} failed: {}", check.what, check.detail);
-    }
-
-    let base = api
-        .get::<Value>("")
-        .expect("the repository reads")
-        .get("default_branch")
-        .and_then(Value::as_str)
-        .expect("a default branch")
-        .to_owned();
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("after the epoch")
-        .as_nanos();
-    let branch = format!("zaf-forge-contract-{}-{stamp}", std::process::id());
-    let path = format!("{FOLDER}/{}-{stamp}.txt", std::process::id());
-    let cleanup = Cleanup {
-        api: api.clone(),
-        branch: branch.clone(),
-        pr: Cell::new(None),
-    };
-
-    // 1. A branch with one new file.
-    let created = api
-        .probe(
-            Method::Post,
-            &format!("contents/{path}"),
-            Some(&json!({
-                "content": base64(format!("zaf forge contract {stamp}\n").as_bytes()),
-                "message": "zaf forge contract: one new file",
-                "branch": base,
-                "new_branch": branch,
-            })),
-        )
-        .expect("the file posts");
-    assert_eq!(
-        created.status,
-        201,
-        "creating the branch: {}",
-        created.message()
-    );
-    let file: Value = serde_json::from_str(&created.body).expect("the file's commit");
-    let sha = file["commit"]["sha"]
-        .as_str()
-        .expect("the commit's id")
-        .to_owned();
-
-    // 2. A pull request, opened once: a second open hands the same one back.
-    let request = NewPullRequest {
-        head: BranchName::from(branch.as_str()),
-        base: BranchName::from(base.as_str()),
-        title: PrTitle::from("zaf forge contract"),
-        body: PrBody::from("Opened and merged by the zaf forge contract test."),
-    };
-    let opened = forge
-        .open_pull_request(&request)
-        .expect("the pull request opens");
-    let Opened::New(opened_pr) = opened else {
-        panic!("a fresh branch had a pull request open already: {opened:?}");
-    };
-    let pr = opened_pr.number;
-    assert!(
-        opened_pr.link.as_str().starts_with("http"),
-        "its link: {opened_pr:?}"
-    );
-    cleanup.pr.set(Some(pr.get()));
-    assert_eq!(
-        forge.open_pull_request(&request),
-        Ok(Opened::AlreadyOpen(opened_pr))
-    );
-    assert_eq!(forge.default_branch(), Ok(BranchName::from(base.as_str())));
-
-    // 3 and 4. The head, then a pending and a passing status, each read back as the check.
-    assert_eq!(forge.head(pr), Ok(Some(sha.clone())));
-    assert_eq!(forge.check_runs(pr), Ok(Vec::new()), "no status yet");
-    let link = format!("{}/{}", api.url(), api.repo());
-    post_status(&api, &sha, "pending", &link);
-    let runs = forge.check_runs(pr).expect("the checks read");
-    assert_eq!(runs.len(), 1, "{runs:?}");
-    assert_eq!(runs[0].bucket, CheckBucket::Pending);
-    assert_eq!(runs[0].name.as_str(), CONTEXT);
-    assert_eq!(runs[0].link, Some(CheckLink::from(link.as_str())));
-    let checks = forge.checks(pr).expect("the checks read");
-    assert_eq!(checks[0].state, CheckState::Pending);
-    assert_eq!(checks[0].finished_at, None);
-
-    post_status(&api, &sha, "success", &link);
-    let runs = forge.check_runs(pr).expect("the checks read");
-    assert_eq!(runs.len(), 1, "the latest status stands: {runs:?}");
-    assert_eq!(runs[0].bucket, CheckBucket::Pass);
-    let checks = forge.checks(pr).expect("the checks read");
-    assert_eq!(checks[0].state, CheckState::Passed);
-    assert!(checks[0].finished_at.is_some());
-    assert_eq!(
-        forge.check_log(&CheckLink::from(link.as_str())),
-        Ok(CheckLog::AtLink)
-    );
-
-    let open = forge.pull_request(pr).expect("the pull request reads");
-    assert_eq!(open.merged_at, None);
-    assert_eq!(open.head, Some(sha.clone()), "the one read gives the head");
-    assert!(!open.merged);
-    assert_eq!(forge.checks_at(pr, open.head.as_deref()), forge.checks(pr));
-    assert_eq!(forge.merged(pr), Ok(false));
-    assert_eq!(
-        forge.changed_files(pr),
-        Ok(ChangedFiles::complete(vec![RepoPath::from(path.as_str())]))
-    );
-    assert_eq!(forge.review_comments(pr), Ok(Vec::new()));
-    assert_eq!(forge.scanning_alerts(pr), Ok(Vec::new()));
-
-    // 5. The hand-off: set, read, replaced in place.
-    assert_eq!(forge.handoff(pr), Ok(None));
-    forge
-        .set_handoff(pr, "first hand-off")
-        .expect("the hand-off posts");
-    assert_eq!(forge.handoff(pr), Ok(Some("first hand-off".to_owned())));
-    forge
-        .set_handoff(pr, "second hand-off")
-        .expect("the hand-off is edited");
-    assert_eq!(forge.handoff(pr), Ok(Some("second hand-off".to_owned())));
-    let comments: Vec<Value> = api
-        .get(&format!("issues/{}/comments", pr.get()))
-        .expect("the comments read");
-    assert_eq!(
-        comments.len(),
-        1,
-        "one hand-off comment, edited: {comments:?}"
-    );
-
-    // 6. A merge at another head is refused before anything is sent; at the head it merges.
-    let elsewhere = CommitId::from("0000000000000000000000000000000000000000");
-    assert!(matches!(
-        forge.merge_pull_request(pr, MergeStrategy::Merge, Some(&elsewhere)),
-        Err(PortError::Rejected(_))
-    ));
-    let head = CommitId::from(sha.as_str());
-    let mut tries = 0;
-    let outcome = loop {
-        tries += 1;
-        match forge.merge_pull_request(pr, MergeStrategy::Merge, Some(&head)) {
-            Err(PortError::Conflict(why)) if tries < MERGE_TRIES => {
-                eprintln!("try {tries}: {why}");
-                thread::sleep(MERGE_WAIT);
-            }
-            outcome => break outcome,
-        }
-    };
-    assert_eq!(outcome, Ok(MergeOutcome::Merged));
-    assert_eq!(
-        forge.merge_pull_request(pr, MergeStrategy::Merge, None),
-        Ok(MergeOutcome::AlreadyMerged)
-    );
-    assert_eq!(forge.merged(pr), Ok(true));
-    let merged = forge.pull_request(pr).expect("the pull request reads");
-    assert!(merged.merged);
-    assert!(merged.merged_at.is_some());
-    assert!(merged.merged_at >= Some(merged.opened_at));
-
-    // 7. The branch goes when `cleanup` drops; the merged pull request stays.
-    drop(cleanup);
-    let gone = api.get::<Value>(&format!("branches/{branch}"));
-    assert!(matches!(gone, Err(PortError::NotFound(_))), "{gone:?}");
 }
 
 /// A pull request on the fake forge.

@@ -900,6 +900,61 @@ fn only_an_absent_instance_is_the_engineer() {
 }
 
 #[test]
+fn a_brokered_run_is_the_brokered_instance() {
+    use std::ffi::OsStr;
+
+    let instance = Some(OsStr::new("team instance 2 on #7"));
+    let one = Some(OsStr::new("1"));
+    let caller = Caller::from_values(instance, one).expect("a brokered caller");
+    assert_eq!(
+        caller,
+        Caller::Brokered("team instance 2 on #7".parse().expect("an instance"))
+    );
+    assert_eq!(caller.role().map(AsRef::as_ref), Some("team"));
+    assert_eq!(Caller::from_values(instance, None), Ok(role("team")));
+    assert_eq!(Caller::from_values(None, None), Ok(Caller::Engineer));
+    // Brokered with no instance, or with a value it does not know, fails closed.
+    assert!(Caller::from_values(None, one).is_err());
+    assert!(Caller::from_values(Some(OsStr::new("local")), one).is_err());
+    assert!(Caller::from_values(instance, Some(OsStr::new("yes"))).is_err());
+}
+
+/// #1727's ruling: `ZAF_BROKERED` only names the author of a call. A process that sets it by
+/// hand gets no more than the same call without it: every mode and group answers the same, and
+/// with no instance it fails closed rather than running as the Engineer.
+#[test]
+fn a_hand_set_brokered_mark_gets_no_more() {
+    use std::ffi::OsStr;
+
+    let one = Some(OsStr::new(BROKERED));
+    for instance in ["team instance 2 on #7", "engineer instance 1 on #7"] {
+        let instance = Some(OsStr::new(instance));
+        let plain = Caller::from_values(instance, None).expect("a caller");
+        let marked = Caller::from_values(instance, one).expect("a caller");
+        assert_eq!(marked.role(), plain.role());
+        assert_eq!(marked.to_string(), plain.to_string());
+        for text in ["700", "750", "755", "770", "705", "777", "000", "640"] {
+            let mode = ActionMode::parse(text).expect("a mode");
+            for group in [vec![], vec!["team".to_owned()], vec!["engineer".to_owned()]] {
+                assert_eq!(
+                    marked.permits(mode, &group),
+                    plain.permits(mode, &group),
+                    "{text}"
+                );
+                assert_eq!(
+                    marked.permits_read(mode, &group),
+                    plain.permits_read(mode, &group),
+                    "{text}"
+                );
+            }
+        }
+    }
+    // The mark never stands in for the Engineer's own digit.
+    assert_eq!(Caller::from_values(None, None), Ok(Caller::Engineer));
+    assert!(Caller::from_values(None, one).is_err());
+}
+
+#[test]
 fn a_caller_prints_on_one_line() {
     assert_eq!(Caller::Engineer.to_string(), "the Engineer");
     assert_eq!(role("programmer").to_string(), "programmer");
@@ -924,6 +979,7 @@ fn request<'a>(
         args: &[],
         cwd: &place.root,
         project_root: Some(&place.root),
+        places: None,
         home: &place.home,
         timeout_minutes: 1,
         minute,
@@ -932,6 +988,7 @@ fn request<'a>(
         only: None,
         slice: None,
         env: std::collections::BTreeMap::new(),
+        manifest: None,
         terminal,
         run: None,
         phase: None,
@@ -1313,4 +1370,61 @@ fn plain_run_has_no_phase_env() {
     let place = Tiers::new();
     let seen = phase_env_seen(&place, None);
     assert_eq!(&seen[1..], ["unset", "unset", "unset", "unset"], "{seen:?}");
+}
+
+/// Runs the project action `probe` under a manifest whose `[env]` sets `FROM_ENV` and whose
+/// `[environment.actions]` is `table`, and returns what the body saw of `HOME` (inherited),
+/// `FROM_ENV`, `SET_HERE` and `ZAF_ACTION`, `unset` for one it did not have, one per line.
+fn actions_env_seen(table: &str) -> Vec<String> {
+    let place = Tiers::new();
+    let manifest: crate::manifest::Manifest = format!(
+        "[project]\nname = \"p\"\n\
+         [board]\nkind = \"forgejo-issues\"\nrepo = \"example/b\"\nurl = \"https://forgejo.test\"\n\
+         [forge]\nkind = \"forgejo\"\nrepo = \"example/f\"\nurl = \"https://forgejo.test\"\n\
+         [env]\nFROM_ENV = \"e\"\n[environment.actions]\n{table}"
+    )
+    .parse()
+    .expect("the manifest loads");
+    let file = place.root.join(".zaf/actions/probe");
+    script(
+        &file,
+        "",
+        "printf '%s\\n' \"${HOME-unset}\" \"${FROM_ENV-unset}\" \"${SET_HERE-unset}\" \"${ZAF_ACTION-unset}\" > \"$ZAF_ROOT/seen\"",
+    );
+    let mut request = request(&place, "probe", Terminal::Absent, MINUTE);
+    request.env = manifest
+        .env
+        .resolve(&place.root, None)
+        .expect("[env] resolves");
+    request.manifest = Some(&manifest);
+    let outcome = run_action(&request);
+    assert_eq!(outcome.result, RunResult::Ok, "{outcome:?}");
+    std::fs::read_to_string(place.root.join("seen"))
+        .expect("seen")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn environment_actions_unset_takes_effect() {
+    let home = std::env::var("HOME").expect("the test runs with a HOME");
+    // No table: the body's environment as it was.
+    assert_eq!(actions_env_seen(""), [home.as_str(), "e", "unset", "probe"]);
+    // `unset` removes an inherited name and an `[env]` one; `set` adds; zaf's own still come.
+    let seen = actions_env_seen("unset = [\"HOME\", \"FROM_ENV\"]\nset = { SET_HERE = \"s\" }\n");
+    assert_eq!(seen, ["unset", "unset", "s", "probe"]);
+}
+
+#[test]
+fn environment_actions_clean_keeps_only_keep_env_and_zaf() {
+    let home = std::env::var("HOME").expect("the test runs with a HOME");
+    assert_eq!(
+        actions_env_seen("clean = true\n"),
+        ["unset", "e", "unset", "probe"]
+    );
+    assert_eq!(
+        actions_env_seen("clean = true\nkeep = [\"HOME\"]\n"),
+        [home.as_str(), "e", "unset", "probe"]
+    );
 }

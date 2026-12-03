@@ -292,3 +292,38 @@ fn an_unknown_type_is_refused_before_filing() {
     );
     assert_eq!(created(&project), None, "no issue is opened");
 }
+
+/// A brokered call's writes to the board on disk name its instance (0.6.1 D4, I2): the board the
+/// composition opens writes for the caller the process runs as.
+#[test]
+fn a_brokered_write_to_the_board_on_disk_names_the_instance() {
+    let mut project = Project::new(
+        "[project]\nname = \"example\"\n\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n",
+    );
+    let ticket = project.root.join(".zaf/board/tickets/1");
+    std::fs::create_dir_all(&ticket).expect("the ticket's folder");
+    std::fs::write(
+        ticket.join("0001-open.md"),
+        "+++\nauthor = \"zuri\"\nat = 2026-11-26T10:00:00Z\ntype = \"Task\"\ntitle = \"Export the list\"\nlabels = [\"task\", \"ready\"]\n+++\n",
+    )
+    .expect("the open");
+
+    // An instance that names itself is not trusted with a name: the login alone.
+    project.env("ZAF_INSTANCE", INSTANCE);
+    let (code, _, stderr) = outcome(&project.zaf(&["board", "report", "1", "working"]));
+    assert_eq!(code, 0, "{stderr}");
+    let named = std::fs::read_to_string(ticket.join("0002-report.md")).expect("the report");
+    assert!(named.contains("author = \"zuri\""), "{named}");
+    assert!(!named.contains("instance ="), "{named}");
+
+    // Through the broker: the instance is named beside the login.
+    project.env("ZAF_BROKERED", "1");
+    let (code, _, stderr) = outcome(&project.zaf(&["board", "report", "1", "still working"]));
+    assert_eq!(code, 0, "{stderr}");
+    let brokered = std::fs::read_to_string(ticket.join("0003-report.md")).expect("the report");
+    assert!(brokered.contains("author = \"zuri\""), "{brokered}");
+    assert!(
+        brokered.contains(&format!("instance = \"{INSTANCE}\"")),
+        "{brokered}"
+    );
+}

@@ -40,6 +40,7 @@ fn plan(nodes: Vec<Node>, orders: &[(&str, &str)]) -> Optimised {
         nodes,
         orders: orders.iter().map(|(a, b)| order(a, b)).collect(),
         kept: BTreeSet::new(),
+        moved: Vec::new(),
     }
 }
 

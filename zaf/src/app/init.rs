@@ -1,27 +1,36 @@
 //! The questions `zaf setup` asks where a folder has no manifest: write a minimal manifest by asking.
 //!
-//! Four questions: project name, board, forge and the check command. Each is a [`Question`], a
-//! label, one line on what it means and the default a blank answer takes (the folder's name, the
-//! `owner/name` of the git remote `origin`, and no check command); [`questions`] lists them and
-//! the caller's drawer shows each as it likes. The
+//! Five questions: project name, board kind, board, forge and the check command. Each is a
+//! [`Question`], a label, one line on what it means and the default a blank answer takes (the
+//! folder's name, the board kind the origin suggests, the `owner/name` of the git remote `origin`,
+//! and no check command); [`questions`] lists them and the caller's drawer shows each as it likes.
+//!
+//! The board kind is asked on every origin and offers all four (0.6.1 D4): `github-issues`,
+//! `github-projects`, `forgejo-issues` and `local`. Its answer decides what follows it: `local`
+//! asks no repository and no token; `github-projects` asks the Project's number too; and
+//! `forgejo-issues` asks the board's address, unless the origin is a Forgejo instance, whose
+//! address the forge question finds. The
 //! written manifest also carries the standard values a tick needs: the claude runner, the
 //! roles the phase actions run as, the review steps, the phase lists, the pack's tag, the
 //! tools the actions need (`[requires]`) and the merge commands no instance may run
 //! (`[forbidden]`, so a merge goes through `slice-merge` alone).
 //!
-//! A GitHub `origin`, or none, writes GitHub's kinds. Any other `origin` is taken for a Forgejo
-//! instance: one more question, the forge's address, follows the forge, offering as its default the
-//! first of a short list of candidates built from the remote's host that answers
-//! `GET /api/v1/version` (the probe is handed in, so this module reaches no network itself); the
-//! manifest then names the kinds `forgejo-issues` and `forgejo` with that `url`, the `repo` and
-//! `token_env = "FORGEJO_TOKEN"`, and leaves out what only makes sense on GitHub (`gh`).
+//! A GitHub `origin`, or none, writes GitHub's forge and offers `github-issues`. Any other
+//! `origin` is taken for a Forgejo instance: one more question, the forge's address, follows the
+//! forge, offering as its default the first of a short list of candidates built from the remote's
+//! host that answers `GET /api/v1/version` (the probe is handed in, so this module reaches no
+//! network itself); the manifest then names the forge kind `forgejo` with that `url`, the `repo`
+//! and `token_env = "FORGEJO_TOKEN"`, offers `forgejo-issues` for the board, and leaves out what
+//! only makes sense on GitHub (`gh`, unless the board chosen is GitHub's).
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::app::profile::ProfileError;
-use crate::manifest::{ForgeUrl, Manifest, ManifestError, ProjectFiles, ROOT_FILE, RepoName};
+use crate::manifest::{
+    BoardKind, ForgeUrl, Manifest, ManifestError, ProjectFiles, ROOT_FILE, RepoName,
+};
 
 /// The file `init` writes.
 pub const MANIFEST_FILE: &str = ROOT_FILE;
@@ -38,6 +47,16 @@ pub enum InitError {
     /// The input ended before every question was answered.
     #[error("input ended before `{0}` was answered")]
     Closed(&'static str),
+    /// An answer is not one the question takes; nothing was written.
+    #[error("{label}: `{answer}` is not {wanted}")]
+    Answer {
+        /// The question answered.
+        label: &'static str,
+        /// What was typed.
+        answer: String,
+        /// What the question takes.
+        wanted: String,
+    },
     /// The answers make a manifest that does not load; nothing was written.
     #[error(transparent)]
     Invalid(#[from] ManifestError),
@@ -131,56 +150,189 @@ impl Facts {
         }
     }
 
-    fn list(&self) -> Vec<Question> {
-        let remote = self.remote();
-        let kind = match self.origin {
-            Origin::Other(_) => "Forgejo",
-            _ => "GitHub",
+    /// Whether the origin is taken for a Forgejo instance.
+    fn forgejo(&self) -> bool {
+        matches!(self.origin, Origin::Other(_))
+    }
+
+    /// The board kind a blank answer takes: the origin's own issues.
+    fn default_kind(&self) -> BoardKind {
+        if self.forgejo() {
+            BoardKind::ForgejoIssues
+        } else {
+            BoardKind::GithubIssues
+        }
+    }
+
+    fn name(&self) -> Question {
+        Question {
+            label: "Project name",
+            meaning: "what zaf calls this project".to_owned(),
+            default: self.folder.clone(),
+            required: true,
+        }
+    }
+
+    fn kind(&self) -> Question {
+        let kinds: Vec<String> = BOARD_KINDS.iter().map(ToString::to_string).collect();
+        Question {
+            label: "Board kind",
+            meaning: format!("how your tickets are kept: {}", kinds.join(", ")),
+            default: Some(self.default_kind().to_string()),
+            required: true,
+        }
+    }
+
+    /// The board's repository, for every kind but `local`, which has none.
+    fn board(&self, kind: BoardKind) -> Option<Question> {
+        let issues = match kind {
+            BoardKind::GithubIssues => "GitHub issues",
+            BoardKind::GithubProjects => "GitHub issues, on a Project,",
+            BoardKind::ForgejoIssues => "Forgejo issues",
+            BoardKind::Local => return None,
         };
-        let mut list = vec![
-            Question {
-                label: "Project name",
-                meaning: "what zaf calls this project".to_owned(),
-                default: self.folder.clone(),
+        Some(Question {
+            label: "Board",
+            meaning: format!("where your tickets live: {issues} of owner/name"),
+            default: self.remote(),
+            required: true,
+        })
+    }
+
+    /// The questions that follow the board's repository for `kind`: a Project's number, or a
+    /// Forgejo board's address when the forge question will not find it.
+    fn board_details(&self, kind: BoardKind) -> Vec<Question> {
+        match kind {
+            BoardKind::GithubProjects => vec![Question {
+                label: "Board project",
+                meaning: "the GitHub Project's number among its owner's projects".to_owned(),
+                default: None,
                 required: true,
-            },
-            Question {
-                label: "Board",
-                meaning: format!("where your tickets live: {kind} issues of owner/name"),
-                default: remote.clone(),
-                required: true,
-            },
-            Question {
-                label: "Forge",
-                meaning: "where pull requests open: owner/name".to_owned(),
-                default: remote,
-                required: true,
-            },
-        ];
-        if matches!(self.origin, Origin::Other(_)) {
-            list.push(Question {
-                label: "Forge address",
-                meaning: "where the forge answers: its base address, e.g. https://forge.example"
+            }],
+            BoardKind::ForgejoIssues if !self.forgejo() => vec![Question {
+                label: "Board address",
+                meaning: "where the board's Forgejo answers: its base address, \
+                          e.g. https://forge.example"
                     .to_owned(),
                 default: None,
                 required: true,
-            });
+            }],
+            _ => Vec::new(),
         }
-        list.push(Question {
+    }
+
+    fn forge(&self) -> Question {
+        Question {
+            label: "Forge",
+            meaning: "where pull requests open: owner/name".to_owned(),
+            default: self.remote(),
+            required: true,
+        }
+    }
+
+    fn forge_address(&self) -> Option<Question> {
+        self.forgejo().then(|| Question {
+            label: "Forge address",
+            meaning: "where the forge answers: its base address, e.g. https://forge.example"
+                .to_owned(),
+            default: None,
+            required: true,
+        })
+    }
+
+    fn check(&self) -> Question {
+        Question {
             label: "Check command",
             meaning: "the command that proves the code is good, e.g. cargo test (empty: none)"
                 .to_owned(),
             default: None,
             required: false,
-        });
+        }
+    }
+
+    /// The questions asked when the board kind takes its default.
+    fn list(&self) -> Vec<Question> {
+        let kind = self.default_kind();
+        let mut list = vec![self.name(), self.kind()];
+        list.extend(self.board(kind));
+        list.extend(self.board_details(kind));
+        list.push(self.forge());
+        list.extend(self.forge_address());
+        list.push(self.check());
         list
     }
 }
 
-/// The questions `init` asks in `dir`, in order, with the defaults known before any answer: a
-/// GitHub origin, or none, gives four; any other origin gives five, the forge's address among
-/// them with no default (finding one asks the network, which only [`init_with_home`] does). With
-/// no `origin` the forge question has none either: it takes the board's answer.
+/// The board kinds setup offers, in the order it lists them: all four (0.6.1 D4).
+const BOARD_KINDS: [BoardKind; 4] = [
+    BoardKind::GithubIssues,
+    BoardKind::GithubProjects,
+    BoardKind::ForgejoIssues,
+    BoardKind::Local,
+];
+
+/// The board kind `answer` names, its case ignored; refused naming the four otherwise.
+fn board_kind(label: &'static str, answer: String) -> Result<BoardKind, InitError> {
+    BOARD_KINDS
+        .into_iter()
+        .find(|kind| kind.to_string().eq_ignore_ascii_case(&answer))
+        .ok_or_else(|| InitError::Answer {
+            label,
+            answer,
+            wanted: format!(
+                "one of {}",
+                BOARD_KINDS.map(|kind| kind.to_string()).join(", ")
+            ),
+        })
+}
+
+/// The board as answered, ready to be written as `[board]`.
+enum Board {
+    /// `github-issues` of a repository.
+    Issues { repo: String },
+    /// `github-projects`: a repository's issues on the Project numbered `project`.
+    Projects { repo: String, project: u64 },
+    /// `forgejo-issues` of a repository on the instance at `url`.
+    Forgejo { repo: String, url: String },
+    /// `local`: files under the state folder, with no repository and no token.
+    Local,
+}
+
+impl Board {
+    /// The `[board]` section, its trailing blank line included.
+    fn section(&self) -> String {
+        match self {
+            Self::Issues { repo } => {
+                format!(
+                    "[board]\nkind = \"github-issues\"\nrepo = {}\n",
+                    quoted(repo)
+                )
+            }
+            Self::Projects { repo, project } => format!(
+                "[board]\nkind = \"github-projects\"\nrepo = {}\nproject = {project}\n",
+                quoted(repo)
+            ),
+            Self::Forgejo { repo, url } => format!(
+                "[board]\nkind = \"forgejo-issues\"\nurl = {}\nrepo = {}\n\
+                 token_env = \"{TOKEN_ENV}\"\n",
+                quoted(url),
+                quoted(repo)
+            ),
+            Self::Local => "[board]\nkind = \"local\"\n".to_owned(),
+        }
+    }
+
+    /// Whether the board is reached through `gh`.
+    fn github(&self) -> bool {
+        matches!(self, Self::Issues { .. } | Self::Projects { .. })
+    }
+}
+
+/// The questions `init` asks in `dir` when the board kind takes its default, in order, with the
+/// defaults known before any answer: a GitHub origin, or none, gives five; any other origin gives
+/// six, the forge's address among them with no default (finding one asks the network, which only
+/// [`init_with_home`] does). With no `origin` the forge question has none either: it takes the
+/// board's answer.
 pub fn questions(dir: &Path) -> Vec<Question> {
     Facts::of(dir).list()
 }
@@ -206,6 +358,48 @@ fn put(
         (true, None) if question.required => Err(InitError::Blank(question.label)),
         (true, None) => Ok(String::new()),
     }
+}
+
+/// The board the answers name: `repo` is the board question's answer (none for `local`),
+/// `details` the answers to [`Facts::board_details`] and `forge_url` the forge's address, which a
+/// Forgejo board on a Forgejo origin shares. A Project number that is not one is refused.
+fn answered_board(
+    kind: BoardKind,
+    repo: Option<String>,
+    details: Vec<(&'static str, String)>,
+    forge_url: Option<&str>,
+) -> Result<Board, InitError> {
+    let repo = || {
+        repo.clone()
+            .expect("every kind but local asks its repository")
+    };
+    let detail = details.into_iter().next();
+    Ok(match kind {
+        BoardKind::GithubIssues => Board::Issues { repo: repo() },
+        BoardKind::GithubProjects => {
+            let (label, answer) = detail.expect("a Project board asks its number");
+            let project = answer.parse::<u64>().map_err(|_| InitError::Answer {
+                label,
+                answer: answer.clone(),
+                wanted: "a Project's number".to_owned(),
+            })?;
+            Board::Projects {
+                repo: repo(),
+                project,
+            }
+        }
+        BoardKind::ForgejoIssues => {
+            let url = match &detail {
+                Some((_, answer)) => answer.trim_end_matches('/'),
+                None => forge_url.expect("a Forgejo origin asks the forge's address"),
+            };
+            Board::Forgejo {
+                repo: repo(),
+                url: url.to_owned(),
+            }
+        }
+        BoardKind::Local => Board::Local,
+    })
 }
 
 /// How a Forgejo instance is reached from a remote's address.
@@ -386,8 +580,8 @@ fn quoted(text: &str) -> String {
 pub type LearnTag<'a> = &'a mut dyn FnMut() -> Result<String, ProfileError>;
 
 /// The standard values every new project's manifest carries after its own sections: ways'
-/// runner command and timeout, the roles the phase actions run as, the review steps and the
-/// phase lists. `[pack] tag` follows them.
+/// runner command and timeout, the roles the phase actions and `review-epic` run as, the review
+/// steps and the phase lists. `[pack] tag` follows them.
 const STANDARD: &str = r#"
 [runners.claude]
 command = "claude -p {prompt} --model {model} --add-dir {root}"
@@ -418,6 +612,12 @@ profile = "lean"
 turns = 1
 
 [roles.release]
+model = "opus"
+effort = "xhigh"
+profile = "build"
+turns = 200
+
+[roles.designer]
 model = "opus"
 effort = "xhigh"
 profile = "build"
@@ -516,54 +716,58 @@ pub fn init_with_home(
     let repository =
         Repository::of(dir).ok_or_else(|| InitError::NoRepository(dir.to_path_buf()))?;
     let facts = Facts::of(dir);
-    let mut list = facts.list().into_iter();
-    let mut next = || list.next().expect("the list holds every question asked");
-    let name = put(input, output, draw, &next())?;
-    let board = put(input, output, draw, &next())?;
-    let mut forge_question = next();
-    forge_question.default.get_or_insert_with(|| board.clone());
-    let forge = put(input, output, draw, &forge_question)?;
-    let url = match &facts.origin {
-        Origin::Other(other) => {
+    let mut ask = |question: &Question| put(input, output, draw, question);
+    let name = ask(&facts.name())?;
+    let kind_question = facts.kind();
+    let kind = board_kind(kind_question.label, ask(&kind_question)?)?;
+    let repo = facts
+        .board(kind)
+        .map(|question| ask(&question))
+        .transpose()?;
+    let mut details = Vec::new();
+    for question in facts.board_details(kind) {
+        details.push((question.label, ask(&question)?));
+    }
+    let mut forge_question = facts.forge();
+    if forge_question.default.is_none() {
+        forge_question.default = repo.clone();
+    }
+    let forge = ask(&forge_question)?;
+    let url = match (&facts.origin, facts.forge_address()) {
+        (Origin::Other(other), Some(mut address)) => {
             writeln!(output, "looking for a Forgejo instance on {}", other.host())?;
             let found = other
                 .candidates()
                 .into_iter()
                 .find(|candidate| probe(candidate));
-            let mut address = next();
             address.default = found.as_ref().map(|found| found.as_str().to_owned());
             let url = put(input, output, draw, &address)?;
             Some(url.trim_end_matches('/').to_owned())
         }
         _ => None,
     };
-    let gate = put(input, output, draw, &next())?;
+    let gate = put(input, output, draw, &facts.check())?;
+    let board = answered_board(kind, repo, details, url.as_deref())?;
 
     let vcs = repository.kind();
-    let mut text = match &url {
+    let forge_section = match &url {
         Some(url) => format!(
-            "[project]\nname = {}\n\n[board]\nkind = \"forgejo-issues\"\nurl = {}\nrepo = {}\n\
-             token_env = \"{TOKEN_ENV}\"\n\n[vcs]\nkind = \"{vcs}\"\n\n[forge]\nkind = \"forgejo\"\n\
-             url = {}\nrepo = {}\ntoken_env = \"{TOKEN_ENV}\"\n",
-            quoted(&name),
-            quoted(url),
-            quoted(&board),
+            "[forge]\nkind = \"forgejo\"\nurl = {}\nrepo = {}\ntoken_env = \"{TOKEN_ENV}\"\n",
             quoted(url),
             quoted(&forge),
         ),
-        None => format!(
-            "[project]\nname = {}\n\n[board]\nkind = \"github-issues\"\nrepo = {}\n\n\
-             [vcs]\nkind = \"{vcs}\"\n\n[forge]\nkind = \"github\"\nrepo = {}\n",
-            quoted(&name),
-            quoted(&board),
-            quoted(&forge),
-        ),
+        None => format!("[forge]\nkind = \"github\"\nrepo = {}\n", quoted(&forge)),
     };
+    let mut text = format!(
+        "[project]\nname = {}\n\n{}\n[vcs]\nkind = \"{vcs}\"\n\n{forge_section}",
+        quoted(&name),
+        board.section(),
+    );
     if !gate.is_empty() {
         text.push_str(&format!("\n[gate]\nfull = {}\n", quoted(&gate)));
     }
     text.push_str(STANDARD);
-    text.push_str(&requires(repository, url.is_none()));
+    text.push_str(&requires(repository, url.is_none() || board.github()));
     text.push_str(if url.is_some() {
         FORGEJO_TOOLS
     } else {

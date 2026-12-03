@@ -23,9 +23,8 @@ use std::path::Path;
 use super::paint::{bold, piece, with_commands};
 use crate::app::actions::{ResolveError, Tier, list, parse, resolve_in};
 use crate::app::check::step::FLAGGED_SUFFIX;
-use crate::composition::STATE_DIR;
 use crate::domain::screen::{Line, Meaning};
-use crate::manifest::{CommandLine, Manifest};
+use crate::manifest::{CommandLine, Manifest, project_dir};
 
 /// The slice family: action language, written by the project (§1 principle 9).
 const SLICE_NAMES: [&str; 4] = ["slice-open", "slice-pr", "slice-merge", "slice-drop"];
@@ -224,9 +223,9 @@ fn manifest_names(manifest: &Manifest, wanted: &mut Wanted) {
 /// The names the bodies of the resolved actions call.
 fn body_names(root: &Path, zaf_home: Option<&Path>, wanted: &mut Wanted) {
     // With no home there is no machine tier; `list` always takes one, so it is given the project's
-    // own state folder, whose `actions` the project tier already covers.
-    let state_dir = root.join(STATE_DIR);
-    let Ok(found) = list(root, zaf_home.unwrap_or(&state_dir)) else {
+    // own folder, whose `actions` the project tier already covers.
+    let project_folder = project_dir(root);
+    let Ok(found) = list(root, zaf_home.unwrap_or(&project_folder)) else {
         return;
     };
     for action in found {
@@ -252,12 +251,12 @@ fn body_names(root: &Path, zaf_home: Option<&Path>, wanted: &mut Wanted) {
 
 /// Looks one name up in the tiers.
 fn check_name(root: &Path, zaf_home: Option<&Path>, name: String, demand: Demand) -> NeededCheck {
-    let state_dir = root.join(STATE_DIR);
+    let project_folder = project_dir(root);
     let in_tier = |tier: Tier| -> Result<bool, ResolveError> {
         let home = match (tier, zaf_home) {
             (Tier::Machine, None) => return Ok(false),
             (_, Some(home)) => home,
-            (Tier::Project, None) => state_dir.as_path(),
+            (Tier::Project, None) => project_folder.as_path(),
         };
         Ok(resolve_in(tier, root, home, &name)?.is_some())
     };

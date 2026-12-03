@@ -234,6 +234,7 @@ fn run_due(root: &Path, folder: &ReleaseFolder, phase: Phase) -> PhaseRun {
                 args: &[],
                 cwd: root,
                 project_root: Some(root),
+                places: None,
                 home: &home,
                 timeout_minutes: 1,
                 minute: crate::app::actions::MINUTE,
@@ -242,6 +243,7 @@ fn run_due(root: &Path, folder: &ReleaseFolder, phase: Phase) -> PhaseRun {
                 only: None,
                 slice: None,
                 env: std::collections::BTreeMap::new(),
+                manifest: None,
                 terminal: Terminal::Absent,
                 run: None,
                 phase: None,
@@ -807,11 +809,16 @@ fn begin_phase_design_runs_with_signed_objectives() {
 #[test]
 fn the_ready_file_is_named_by_version_and_phase_under_zaf() {
     assert_eq!(
-        ready_file(Path::new("/srv/ways"), "0.5.3", Phase::Objectives, "00ff"),
+        ready_file(
+            Path::new("/srv/ways/.zaf"),
+            "0.5.3",
+            Phase::Objectives,
+            "00ff"
+        ),
         Path::new("/srv/ways/.zaf/begin/0.5.3/objectives.00ff.ready")
     );
     assert_eq!(
-        ready_file(Path::new("/srv/ways"), "0.5.3", Phase::Design, "00ff"),
+        ready_file(Path::new("/srv/ways/.zaf"), "0.5.3", Phase::Design, "00ff"),
         Path::new("/srv/ways/.zaf/begin/0.5.3/design.00ff.ready")
     );
     let (one, two) = (session_token(), session_token());

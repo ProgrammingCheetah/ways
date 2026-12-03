@@ -1,20 +1,32 @@
 #!/bin/sh
-# zaf description: publish a task's slice: `commit` what is left (skipped when nothing is), refuse a slice with no change against its base or a merge with unmerged paths, `push`, then `pr-open` titled `<title> (#<task>)`, handing back the pull request number
+# zaf description: publish a task's slice: `commit` what is left (skipped when nothing is), refuse a slice with no change against its base or a merge with unmerged paths, `push`, then `pr-open` with the task's title and number, whose text zaf renders through `[forge] pr_title` and `pr_body`, handing back the pull request number
 # zaf 1: refused: the arguments are not <task>, ZAF_VCS is not git, nothing to publish (the slice has no change against its base, or a merge left open still holds unmerged paths, or the head merge commit holds conflict markers, named, so nothing is pushed and no pull request opened), or a step refused (the slice is not open, origin has work the slice lacks, or the forge refused)
 # zaf 2: a backend failed (git or gh is missing or refused)
+# zaf 3: the pull request is open and a later check failed; its number is the last line
 # zaf mode: 750
 # zaf group: team, release, implement, fix
 # zaf target: task
 # zaf phases: build, check, publish, review
+# changed: hands `pr-open` the task's title as it stands, an empty body and the task, and zaf renders the pull request's text through `[forge] pr_title` and `pr_body`; it no longer writes `(#<task>)` or `Refs #<task>.` itself
+# changed: finds the workspace in ZAF_WORKSPACES and leaves out the state folder ZAF_STATE names, the folders zaf passes, and refuses without them
+# changed: with the task's pull request open, the pushed head is checked with `zaf forge head <pr>`, handed to `push --at`, and no `ls-remote` runs; before it, `push`'s one `ls-remote` with its retries remains
+# changed: declares 3: the pull request is open and a check after it failed, its number the last line, which `implement` turns into its own 3
+# changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: a head that is a merge commit holding conflict markers in a file the merge touched is refused, named, before anything is pushed
 # changed: the git version of `slice-pr`: a git project takes this file for that name
 # changed: a merge left open is read from its unmerged paths, not from jj's conflict state
 
+# The git the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; git on PATH
+# when unset. Every git call below goes through it.
+git() {
+    command "${ZAF_VCS_PROGRAM:-git}" "$@"
+}
+
 # The task as a bare number; zaf has already read it as one.
 task=${1#\#}
 # zaf sets ZAF_SLICE, ZAF_BASE and ZAF_TASK_TITLE on a `target: task` run; a hand-written call has none.
-if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_BASE" ] || [ -z "$ZAF_TASK_TITLE" ]; then
-    echo "usage: slice-pr <task>, run by zaf with ZAF_SLICE, ZAF_BASE and ZAF_TASK_TITLE set" >&2
+if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_STATE" ] || [ -z "$ZAF_WORKSPACES" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_BASE" ] || [ -z "$ZAF_TASK_TITLE" ]; then
+    echo "usage: slice-pr <task>, run by zaf with ZAF_STATE, ZAF_WORKSPACES, ZAF_SLICE, ZAF_BASE and ZAF_TASK_TITLE set" >&2
     exit 1
 fi
 if [ "$ZAF_VCS" != "git" ]; then
@@ -29,7 +41,7 @@ case $task in
 esac
 
 title="$ZAF_TASK_TITLE (#$task)"
-dir=$ZAF_ROOT/.zaf/workspaces/$ZAF_SLICE
+dir=$ZAF_WORKSPACES/$ZAF_SLICE
 
 if [ ! -e "$dir/.git" ]; then
     echo "slice $ZAF_SLICE is not open" >&2
@@ -48,9 +60,15 @@ if [ -n "$unmerged" ]; then
     exit 1
 fi
 
-# What is left is everything in the workspace but .zaf/. `commit` refuses nothing to commit, so a
-# clean workspace is skipped here rather than told from a real refusal.
-if ! left=$(git -C "$dir" status --porcelain -- . ':(exclude).zaf'); then
+# What is left is everything in the workspace but zaf's state folder, which, inside the project, has
+# the same place in the workspace; one outside the project has none, and `.` leaves nothing out.
+# `commit` refuses nothing to commit, so a clean workspace is skipped here rather than told from a
+# real refusal.
+case $ZAF_STATE in
+    "$ZAF_ROOT"/?*) exclude=":(exclude,literal)${ZAF_STATE#"$ZAF_ROOT"/}" ;;
+    *) exclude=. ;;
+esac
+if ! left=$(git -C "$dir" status --porcelain -- . "$exclude"); then
     exit 2
 fi
 if [ -n "$left" ]; then
@@ -94,16 +112,38 @@ if git -C "$dir" rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null; then
     fi
 fi
 
-zaf do push "$ZAF_SLICE" || exit $?
+# Once the task's pull request is open (zaf sets ZAF_PR from the record this action left), the
+# forge says what origin's branch holds, and `push` takes it with `--at` and runs no `ls-remote`.
+# Before that, `push` asks with its one `ls-remote`, retried as `[vcs]` says. A forge that names no
+# head leaves the asking to `push`.
+held=
+if [ -n "$ZAF_PR" ]; then
+    case $ZAF_PR in
+        *[!0-9]*)
+            echo "ZAF_PR $ZAF_PR is not a pull request number" >&2
+            exit 1
+            ;;
+    esac
+    held=$(zaf forge head "$ZAF_PR") || exit 2
+fi
+if [ -n "$held" ]; then
+    zaf do push "$ZAF_SLICE" --at "$held" || exit $?
+else
+    zaf do push "$ZAF_SLICE" || exit $?
+fi
 
 # A successful `zaf do` prints nothing, so `--more` brings the step's whole log back; its last
 # non-empty line is the pull request number.
-log=$(zaf do --more pr-open "$ZAF_SLICE" "$ZAF_BASE" "$title" "Refs #$task.") || exit $?
+# The pull request gets the task's title as it stands and the task: zaf renders its text through
+# `[forge] pr_title` and `pr_body`, so the reference to the task is the template's, not this file's.
+log=$(zaf do --more pr-open "$ZAF_SLICE" "$ZAF_BASE" "$ZAF_TASK_TITLE" "" "$task") || exit $?
 number=$(printf '%s\n' "$log" | awk 'NF { line = $0 } END { print line }')
 if [ -z "$number" ]; then
     echo "pr-open handed back no pull request number" >&2
     exit 2
 fi
 
-# The hand-back: zaf keeps this line as the task's pull request record.
+# The hand-back: zaf keeps this line as the task's pull request record. A check that runs once the
+# pull request is open and fails prints this line too, last, and ends 3, never 1 or 2: `implement`
+# reads the number from it.
 echo "$number"

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::ports::{CommitId, PortError};
+use crate::ports::{CommitId, GIT_CONFIG_COUNT, PortError, host_git_config_env};
 
 /// Runs `jj` in one slice's workspace: plain, uncoloured, unpaged, with stderr kept for the error.
 #[derive(Debug, Clone)]
@@ -11,6 +11,8 @@ pub(super) struct JjCommand {
     workspace: PathBuf,
     /// Whether every run leaves the working copy as it is, snapshotting nothing.
     ignore_working_copy: bool,
+    /// Whether any git jj starts has hooks and the file system monitor off: `[container]` is set.
+    hooks_off: bool,
 }
 
 impl JjCommand {
@@ -19,6 +21,7 @@ impl JjCommand {
         Self {
             workspace: workspace.to_owned(),
             ignore_working_copy: false,
+            hooks_off: false,
         }
     }
 
@@ -28,7 +31,14 @@ impl JjCommand {
         Self {
             workspace: root.to_owned(),
             ignore_working_copy: true,
+            hooks_off: false,
         }
+    }
+
+    /// The same runner, whose every git jj starts gets the host's git settings through
+    /// `GIT_CONFIG_COUNT`, appended to any the environment already holds, when `hooks_off`.
+    pub(super) fn hooks_off(self, hooks_off: bool) -> Self {
+        Self { hooks_off, ..self }
     }
 
     /// Runs `jj` with `args`, snapshotting the working copy first as jj does unless the runner is
@@ -41,6 +51,10 @@ impl JjCommand {
         }
         command.current_dir(&self.workspace);
         command.args(args);
+        if self.hooks_off {
+            let count = std::env::var(GIT_CONFIG_COUNT).ok();
+            command.envs(host_git_config_env(count.as_deref()));
+        }
         // A process group of its own, so a Ctrl-C meant for zaf does not cut a read short.
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let output = command

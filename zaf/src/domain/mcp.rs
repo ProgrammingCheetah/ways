@@ -12,6 +12,10 @@ use super::epic::{CHALLENGER_ROLE, PLANNING_ROLE};
 /// The role of the release instance, which files fix tasks as a re-plan (D20).
 const RELEASE_ROLE: &str = "release";
 
+/// The roles that may run `zaf test` (D11): the programmer, and the `implement` and `fix`
+/// phases, whose programmer runs under the phase's role.
+const TESTING_ROLES: &[&str] = &["programmer", "implement", "fix"];
+
 /// Who calls the MCP server, as the server read it once at start (D7).
 ///
 /// A caller it cannot tell is no `McpCaller`: the probe refuses instead, so a call is never
@@ -296,7 +300,7 @@ struct Row {
 /// D9's table, in the order a call is judged: the rows refused to every caller first, so a
 /// command both of them name gets the way on that holds for the Engineer too. `do release` and
 /// `do ship` have no row (Q5); they stay under the action modes and `[forbidden]`.
-const ROWS: [Row; 10] = [
+const ROWS: [Row; 13] = [
     Row {
         names: &[Names::Path(&["epic", "sign"])],
         refused: Refused::Everyone,
@@ -354,6 +358,16 @@ const ROWS: [Row; 10] = [
         way_on: "zaf moves tickets; nobody moves themselves.",
     },
     Row {
+        names: &[Names::Path(&["clean"])],
+        refused: Refused::Instance,
+        way_on: "zaf cleans a finished task's workspace through `slice-merge` and `slice-drop`.",
+    },
+    Row {
+        names: &[Names::Path(&["launch"])],
+        refused: Refused::Instance,
+        way_on: "zaf starts every instance through its own actions; nobody starts one.",
+    },
+    Row {
         names: &[
             Names::Path(&["plan", "file"]),
             Names::Path(&["board", "file"]),
@@ -374,6 +388,11 @@ const ROWS: [Row; 10] = [
         ],
         refused: Refused::Roles(&[PLANNING_ROLE]),
         way_on: "A plan is filed as a graph: use `plan file`.",
+    },
+    Row {
+        names: &[Names::Path(&["test"])],
+        refused: Refused::AllInstancesBut(TESTING_ROLES),
+        way_on: "Only a programmer runs a named test in its workspace; read the check with `check <task> --status`.",
     },
 ];
 
@@ -484,6 +503,9 @@ mod tests {
     const RULING: &str = "Rulings are the Engineer's: raise a question.";
     const MACHINE: &str = "It changes the machine; the Engineer runs it.";
     const LANE: &str = "zaf moves tickets; nobody moves themselves.";
+    const LAUNCH: &str = "zaf starts every instance through its own actions; nobody starts one.";
+    const CLEAN: &str =
+        "zaf cleans a finished task's workspace through `slice-merge` and `slice-drop`.";
 
     fn instance() -> McpCaller {
         McpCaller::Instance(RoleName::from("programmer"))
@@ -608,6 +630,8 @@ mod tests {
                 LANE,
                 false,
             ),
+            (CommandPath::new(["clean"]), "zaf clean", CLEAN, false),
+            (CommandPath::new(["launch"]), "zaf launch", LAUNCH, false),
         ];
         for (path, what, way_on, outside_too) in rows {
             assert_eq!(judge(&instance(), &path), refuse(what, way_on), "{what}");
@@ -752,6 +776,29 @@ mod tests {
                 judge(&McpCaller::Outside, &CommandPath::new(words)),
                 Verdict::Run
             );
+        }
+    }
+
+    #[test]
+    fn policy_test_runs_for_the_programming_roles_only() {
+        let path = CommandPath::new(["test"]);
+        for name in ["programmer", "implement", "fix"] {
+            assert_eq!(judge(&role(name), &path), Verdict::Run, "{name}");
+        }
+        assert_eq!(judge(&McpCaller::Outside, &path), Verdict::Run);
+        let want = refuse(
+            "zaf test",
+            "Only a programmer runs a named test in its workspace; read the check with `check <task> --status`.",
+        );
+        for name in [
+            "team",
+            "release",
+            "planning",
+            "challenger",
+            "keeper",
+            "merge",
+        ] {
+            assert_eq!(judge(&role(name), &path), want, "{name}");
         }
     }
 

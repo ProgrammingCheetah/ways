@@ -5,11 +5,20 @@
 # zaf mode: 750
 # zaf group: team, release, merge
 # zaf vcs: jj
+# changed: finds the workspaces in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
+# changed: runs the jj `[vcs] program` names (ZAF_VCS_PROGRAM), else jj on PATH
 # changed: marked `vcs: jj`: a git project takes a `workspace-drop.git` and never this file
+
+# The jj the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; jj on PATH
+# when unset. Every jj call below goes through it.
+jj() {
+    command "${ZAF_VCS_PROGRAM:-jj}" "$@"
+}
+
 slice=$1
 
-if [ -z "$ZAF_ROOT" ] || [ "$#" -ne 1 ]; then
-    echo "usage: workspace-drop <slice>, with ZAF_ROOT set" >&2
+if [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ] || [ "$#" -ne 1 ]; then
+    echo "usage: workspace-drop <slice>, with ZAF_ROOT and ZAF_WORKSPACES set" >&2
     exit 1
 fi
 
@@ -27,7 +36,7 @@ case $slice in
         ;;
 esac
 
-workspaces=$ZAF_ROOT/.zaf/workspaces
+workspaces=$ZAF_WORKSPACES
 dir=$workspaces/$slice
 
 # `rm -rf` follows a symbolic link in the middle of a path, so no part of the slice's path below

@@ -325,9 +325,42 @@ fn write_action(project: &Project, name: &str, body: &str) {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
+/// The instance every instance's server in these tests is.
+const INSTANCE: &str = "programmer instance 1 on #9";
+
+/// The command of a server run as an instance `zaf launch` started (0.6.1 D10): the project's
+/// broker serves, a launch record holds the instance's key, and the server has `ZAF_INSTANCE`,
+/// `ZAF_KEY` and `ZAF_BROKER`, so it forwards each call to the broker.
+fn launched_server(project: &mut Project) -> Command {
+    project.serve_broker();
+    let composition = zaf::composition::Composition::load_with_home(&project.root, None)
+        .expect("the project loads");
+    let instance: zaf::domain::Instance = INSTANCE.parse().expect("an instance");
+    let record = zaf::app::broker::LaunchRecord {
+        key: zaf::app::broker::LaunchKey::generate().expect("a key"),
+        role: instance.role.clone(),
+        instance,
+        task: zaf::domain::TicketId::from(9),
+        workspace: project.root.clone(),
+        phase_run: None,
+    };
+    let run = composition.state_dir().join("runs").join("programmer-1");
+    std::fs::create_dir_all(&run).expect("the launch's run folder");
+    record.write(&run).expect("the launch record");
+    let mut command = project.command_in(&project.root, &["mcp"]);
+    command
+        .env("ZAF_INSTANCE", INSTANCE)
+        .env("ZAF_KEY", record.key.to_string())
+        .env(
+            "ZAF_BROKER",
+            zaf::app::spawn::scheduler::broker_socket(&composition),
+        );
+    command
+}
+
 /// A server run as an instance that an action's body started, so the nesting markers are set on
-/// it. The manifest's `[forbidden]` stands before the child: it refuses a call there.
-fn nested_server(project: &Project) -> Client {
+/// it. The manifest's `[forbidden]` stands before the child: the broker refuses a call there.
+fn nested_server(project: &mut Project) -> Client {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_zaf"))
         .parent()
         .expect("the binary's folder");
@@ -336,13 +369,34 @@ fn nested_server(project: &Project) -> Client {
         std::iter::once(bin.to_owned()).chain(std::env::split_paths(&inherited)),
     )
     .expect("search path");
-    let mut command = project.command_in(&project.root, &["mcp"]);
+    project.env("PATH", search_path.to_str().expect("utf-8"));
+    let mut command = launched_server(project);
     command
-        .env("PATH", search_path)
-        .env("ZAF_INSTANCE", "programmer instance 1 on #9")
         .env("ZAF_DEPTH", "1")
         .env("ZAF_ACTION_CHAIN", "outer");
     Client::start_command(command)
+}
+
+/// An instance's server with no launch key is refused every call, before anything runs
+/// (D10, QA C4): it was not started by `zaf launch`.
+#[test]
+fn mcp_keyless_instance_server_refuses_every_call() {
+    let project = set_up_project(FORBIDDING);
+    write_action(&project, "outer", "touch \"$ZAF_ROOT/outer.ran\"");
+    let mut command = project.command_in(&project.root, &["mcp"]);
+    command.env("ZAF_INSTANCE", INSTANCE);
+    let mut client = Client::start_command(command);
+    let called = call_do(&mut client, &["outer"]);
+    assert_eq!(called["result"]["_meta"]["zaf/exit"], 1, "{called}");
+    let text = called["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text");
+    assert!(
+        text.starts_with("zaf's MCP refuses every call: ZAF_INSTANCE is set with no launch key"),
+        "{called}"
+    );
+    assert!(!project.root.join("outer.ran").exists(), "it ran");
+    client.finish();
 }
 
 fn call_do(client: &mut Client, args: &[&str]) -> Value {
@@ -356,9 +410,9 @@ fn call_do(client: &mut Client, args: &[&str]) -> Value {
 
 #[test]
 fn mcp_do_forbidden_not_run_from_zaf() {
-    let project = set_up_project(FORBIDDING);
+    let mut project = set_up_project(FORBIDDING);
     write_action(&project, "pr-merge", "touch \"$ZAF_ROOT/pr-merge.ran\"");
-    let mut client = nested_server(&project);
+    let mut client = nested_server(&mut project);
     let called = call_do(&mut client, &["pr-merge", "5"]);
     assert_eq!(called["result"]["isError"], true, "{called}");
     assert_eq!(called["result"]["_meta"]["zaf/exit"], 1, "{called}");
@@ -380,7 +434,7 @@ fn mcp_do_forbidden_not_run_from_zaf() {
 
 #[test]
 fn mcp_action_body_still_nests() {
-    let project = set_up_project(FORBIDDING);
+    let mut project = set_up_project(FORBIDDING);
     write_action(
         &project,
         "pr-merge",
@@ -392,7 +446,7 @@ fn mcp_action_body_still_nests() {
         "outer",
         "echo \"$ZAF_DEPTH\" > \"$ZAF_ROOT/outer.depth\"\nzaf do pr-merge",
     );
-    let mut client = nested_server(&project);
+    let mut client = nested_server(&mut project);
     let called = call_do(&mut client, &["outer"]);
     assert_eq!(called["result"]["isError"], false, "{called}");
     assert_eq!(called["result"]["_meta"]["zaf/exit"], 0, "{called}");
@@ -406,6 +460,50 @@ fn mcp_action_body_still_nests() {
     assert_eq!(depth("outer.depth"), "0");
     assert_eq!(depth("pr-merge.depth"), "1");
     client.finish();
+}
+
+/// The `spawn` tool's `stop` with no task: the build stop (0.6.1, D14, I7).
+fn call_build_stop(client: &mut Client) -> Value {
+    let called = client.request(
+        "tools/call",
+        json!({ "name": "spawn", "arguments": { "args": ["stop"] } }),
+    );
+    assert!(called.get("error").is_none(), "{called}");
+    called
+}
+
+#[test]
+fn mcp_spawn_stop_build_refused_to_instances() {
+    let mut project = Project::new(BOARD_MANIFEST);
+    project.on("*", "[]");
+    let state = project.root.join(".zaf");
+    let mark = || zaf::app::spawn::stop::mark::stopped(&state);
+
+    // An instance is refused before a child starts: one line, its way on, `exit 1`.
+    let mut instance = Client::start_command(launched_server(&mut project));
+    let called = call_build_stop(&mut instance);
+    let result = &called["result"];
+    assert_eq!(result["isError"], true, "{called}");
+    assert_eq!(result["_meta"]["zaf/exit"], 1, "{called}");
+    assert_eq!(
+        result["content"][0]["text"],
+        "zaf spawn stop is refused: zaf moves tickets; nobody moves themselves.\nexit 1",
+        "{called}"
+    );
+    assert!(mark().is_none(), "the refused stop marked the build");
+    instance.finish();
+
+    // The Engineer's session runs it: the build is marked stopped.
+    let mut engineer = Client::start(&project);
+    let called = call_build_stop(&mut engineer);
+    let result = &called["result"];
+    assert_eq!(result["isError"], false, "{called}");
+    assert_eq!(result["_meta"]["zaf/exit"], 0, "{called}");
+    assert!(
+        mark().is_some(),
+        "the build is not marked stopped: {called}"
+    );
+    engineer.finish();
 }
 
 #[test]

@@ -165,13 +165,18 @@
       "node": false
     },
     {
+      "name": "spawn_ci_run.rs",
+      "role": "the hidden `spawn ci-run <run-folder>`: one local CI run the tick starts detached, holding its CI checkout's lock as its stdin; it runs the gate and writes the commit's check record",
+      "node": false
+    },
+    {
       "name": "spawn_phase.rs",
       "role": "`spawn phase` (starts a detached launcher, returns at once) and the hidden `spawn phase-run` launcher that runs the action, waits, then records the head it left (`head-end`) and its exit, then asks for a tick: a request to the running scheduler, else `spawn --once --no-wait`",
       "node": false
     },
     {
       "name": "spawn_start.rs",
-      "role": "`spawn start --version <v>`: starts the project's scheduler detached through the app-layer start and prints its pid and log; a scheduler already holding the lock is handed back with its pid and nothing is started (both exit 0); an invalid version exits 1, a start that failed exits 2; --json gives pid, started, log",
+      "role": "`spawn start --version <v>`: lifts the build's stop mark (clear_stopped), then starts the project's scheduler detached through the app-layer start and prints its pid and log; a scheduler already holding the lock is handed back with its pid and nothing is started (both exit 0); an invalid version exits 1, a start that failed exits 2; --json gives pid, started, log",
       "node": false
     },
     {

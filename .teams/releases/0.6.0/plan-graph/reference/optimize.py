@@ -268,6 +268,19 @@ def reach(plan, orders):
     return memo
 
 
+def downstream(orders, start):
+    """Every node that waits on `start`, directly or through others."""
+    succ = successors(orders)
+    found = set()
+    todo = [start]
+    while todo:
+        for nxt in succ.get(todo.pop(), ()):
+            if nxt not in found:
+                found.add(nxt)
+                todo.append(nxt)
+    return found
+
+
 def layers(plan, orders):
     """Longest-path layer of each node; refuses a cycle."""
     preds = {n["id"]: set() for n in plan["nodes"]}
@@ -296,10 +309,17 @@ def interface_id(owner, record):
 def lift(plan, orders, interfaces):
     """An order edge becomes an interface: users wait on the shape, the provider implements it.
     A name other epics need (`shared`, D13) is lifted too, though nothing in this plan needs it,
-    so their waits go through this epic's interface. A filed ticket is never lifted (D29)."""
+    so their waits go through this epic's interface. A filed ticket is never lifted (D29).
+
+    D18 of 0.6.1: the interface keeps the waits of the behaviour the name was lifted from. Its
+    behaviour takes every need that behaviour had as written, except names the interface node
+    itself provides: a need in this plan becomes a wait on that name's provider, and a need on
+    another epic's name a kept wait (D13), so a signature is never written before what it uses."""
     by_id = {n["id"]: n for n in plan["nodes"]}
     provider = providers(plan)
     skip = set(plan["no_signature"])
+    written = {id(b): list(b["needs"]) for n in plan["nodes"] for b in n["behaviours"]}
+    grown = {}
 
     def liftable(name):
         owner = by_id.get(provider.get(name))
@@ -319,18 +339,32 @@ def lift(plan, orders, interfaces):
                 iface["epic"] = owner["epic"]
             by_id[iface_id] = iface
             plan["nodes"].append(iface)
+        grown[iface_id] = iface
+        source = next(b for b in owner["behaviours"] if name in b["provides"])
         iface["behaviours"].append(
             {"text": "the signature of " + name, "size": 1, "writes": ["sig:" + name],
-             "provides": [name], "needs": []}
+             "provides": [name], "needs": sorted(written[id(source)])}
         )
-        for b in owner["behaviours"]:
-            if name in b["provides"]:
-                b["provides"].remove(name)
-                b["needs"] = sorted(set(b["needs"]) | {name})
+        source["provides"].remove(name)
+        source["needs"] = sorted(set(source["needs"]) | {name})
         for edge in [e for e in orders if e[2] == name]:
             orders.discard(edge)
             orders.add((iface_id, edge[1], name))
         orders.add((iface_id, owner["id"], name))
+    # The interface's own waits, once every name is where lifting put it (D18). With one interface
+    # node per epic, a need's provider may itself wait on that node (a task with no signature that
+    # uses one of its signatures): that wait would close a cycle, so the need is dropped, and the
+    # body keeps it (ruled on #1432).
+    provider = providers(plan)
+    for iface_id in sorted(grown, key=nat):
+        iface = grown[iface_id]
+        own = names(iface, "provides")
+        after = downstream(orders, iface_id)
+        for b in iface["behaviours"]:
+            b["needs"] = [name for name in b["needs"] if name not in own and provider.get(name) not in after]
+            for name in b["needs"]:
+                if name in provider:
+                    orders.add((provider[name], iface_id, name))
     plan["nodes"].sort(key=lambda n: nat(n["id"]))
 
 

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use super::facts::{CheckName, CheckResult, EpicState, TicketFacts};
+use super::facts::{CheckName, CheckResult, EpicState, PullFacts, TicketFacts};
 use super::phase::{ActionName, PhaseEnd, current_phase};
 use super::place::{Place, WaitingOn, place, ready_since};
 use crate::domain::plan::Name;
@@ -52,6 +52,9 @@ pub enum Awaited {
     /// No check has registered at the head: the runner may be down, or a path filter skipped the
     /// change.
     NoCheck,
+    /// No check has registered at the head, and the CI lookup found no workflow for the pull
+    /// request ([`PullFacts::no_workflow`]): none will come, so it is asked at once.
+    NoWorkflow,
     /// These checks at the head are still pending, in the forge's order.
     Pending(Vec<CheckName>),
     /// Every check at the head has ended, and the current phase, its run having exited 0, awaits
@@ -107,9 +110,11 @@ pub fn base_clock(facts: &TicketFacts) -> Option<SystemTime> {
 /// The ticket's check wait, when it waits on the checks at its head at `now` and has for
 /// [`CHECK_DEADLINE`] or more by [`check_clock`] (a pending check, a phase awaiting the outside),
 /// or [`NO_CHECK_DEADLINE`] when no check has registered at the head ([`Awaited::NoCheck`]): a
-/// runner that is down, a path filter that skipped the change. A ticket held at its merge by the integration branch's checks
-/// ([`WaitingOn::Base`]) is overdue the same way, by [`base_clock`], at the branch's head and
-/// with the checks pending there ([`Awaited::Base`]). None otherwise: a ticket that waits on
+/// runner that is down, a path filter that skipped the change; at once when no workflow was found
+/// for the pull request either ([`Awaited::NoWorkflow`], [`PullFacts::no_check_deadline`]). A
+/// ticket held at its merge by the integration branch's checks ([`WaitingOn::Base`]) is overdue
+/// the same way, by [`base_clock`], at the branch's head and with the checks pending there
+/// ([`Awaited::Base`]). None otherwise: a ticket that waits on
 /// neither, one that waits only on another ticket's merge, and one that also waits on a question
 /// or on its epic, whose wait has no clock (the Engineer already has it; the epic's own deadline
 /// is [`unchallenged`]).
@@ -143,7 +148,10 @@ pub fn overdue(facts: &TicketFacts, now: SystemTime) -> Option<OverdueCheck> {
     };
     let waited = now.duration_since(since).unwrap_or_default();
     let deadline = match awaited {
-        Awaited::NoCheck => NO_CHECK_DEADLINE,
+        Awaited::NoCheck | Awaited::NoWorkflow => facts
+            .pull
+            .as_ref()
+            .map_or(NO_CHECK_DEADLINE, PullFacts::no_check_deadline),
         _ => CHECK_DEADLINE,
     };
     (waited >= deadline).then(|| OverdueCheck {
@@ -167,10 +175,13 @@ fn awaited(facts: &TicketFacts) -> Awaited {
             .filter(|check| check.result == CheckResult::Pending)
             .map(|check| check.name.clone())
             .collect();
-        return if pending.is_empty() {
-            Awaited::NoCheck
-        } else {
+        let no_workflow = facts.pull.as_ref().is_some_and(|pull| pull.no_workflow);
+        return if !pending.is_empty() {
             Awaited::Pending(pending)
+        } else if no_workflow && checks.is_empty() {
+            Awaited::NoWorkflow
+        } else {
+            Awaited::NoCheck
         };
     }
     match current_phase(facts) {

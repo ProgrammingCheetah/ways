@@ -295,6 +295,7 @@ fn busy_did() -> Did {
         }],
         questions: vec![id(5)],
         asked: Vec::new(),
+        passed_over: Vec::new(),
     };
     Did::of(
         &outcome,

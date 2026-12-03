@@ -377,8 +377,18 @@ fn jj_profile_unchanged_by_git_rules() {
             "Bash(git blame *)",
         ]
     );
+    // The version-control and zaf denies alone: the secret and boundary denies every profile
+    // carries (0.6.1 D11) are not what this test is about.
+    let deny: Vec<String> = rules(&permissions, "deny")
+        .into_iter()
+        .filter(|rule| {
+            ["Bash(git", "Bash(jj", "Bash(zaf"]
+                .iter()
+                .any(|word| rule.starts_with(word))
+        })
+        .collect();
     assert_eq!(
-        rules(&permissions, "deny"),
+        deny,
         [
             "Bash(git * --output*)",
             "Bash(git --config-env*)",

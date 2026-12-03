@@ -637,6 +637,17 @@ pub fn vocabulary_shapes(design: &str) -> BTreeMap<Name, String> {
         .collect()
 }
 
+/// The vocabulary of a design's text as the file reads, for the brief (D19, ruling #1465): its one
+/// block read by [`vocabulary::parse`], with no signature or path check. A design with no block,
+/// several, or one that does not read gives an empty vocabulary: the brief then lists each area
+/// bare.
+pub fn design_vocabulary(design: &str) -> Vocabulary {
+    match vocabulary_blocks(design).as_slice() {
+        [block] => vocabulary::parse(block).unwrap_or_default(),
+        _ => Vocabulary::default(),
+    }
+}
+
 /// The text inside each ```` ```toml vocabulary ```` fence of `text`, in order. A fence never
 /// closed runs to the end.
 fn vocabulary_blocks(text: &str) -> Vec<String> {

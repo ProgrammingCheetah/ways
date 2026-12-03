@@ -51,6 +51,7 @@ fn pull(head: &str) -> PullFacts {
         reviews: Vec::new(),
         mergeable: None,
         checks_expected: true,
+        no_workflow: false,
     }
 }
 

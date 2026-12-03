@@ -55,18 +55,18 @@ use crate::app::actions::{
 use crate::app::spawn::blockers::waits::{Wait, Waits};
 use crate::app::spawn::blockers::{blockers, finished_epic_standing};
 use crate::app::spawn::phase::{Ports, listed};
-use crate::composition::{Composition, STATE_DIR, zaf_home};
+use crate::composition::Composition;
 use crate::domain::plan::Name;
 use crate::domain::schedule::{
     ActionName, BaseFacts, CheckFact, CheckResult, Dependency, EpicFacts, EpicState, GroupBase,
-    HeadEnd, MergeFacts, NO_CHECK_DEADLINE, NOWHERE_LIMIT, Phase, PullFacts, ReviewFact,
-    RuledMarker, RunRecord, TicketFacts, Trees, at_merge, order_merges,
+    HeadEnd, MergeFacts, NOWHERE_LIMIT, Phase, PullFacts, ReviewFact, RuledMarker, RunRecord,
+    TicketFacts, Trees, at_merge, order_merges,
 };
 use crate::domain::{
     ChangedFiles, CommitId, DEFAULT_TASK_TYPE, Epic, EpicTask, OpenTicket, Standing, StandingAt,
     TaskBody, Ticket, TicketId, WorkflowFilter, checks_expected,
 };
-use crate::manifest::BranchesSection;
+use crate::manifest::{BranchesSection, ForgeSection};
 use crate::ports::{Board, BranchName, Check, CheckState, Forge, PortError, PrNumber};
 
 /// The placeholder for the release version in a branch pattern.
@@ -380,8 +380,9 @@ fn ruled_through(board: &dyn Board, facts: &TicketFacts) -> Result<Option<Commit
 /// The head the Engineer ruled `task` through with no check: the pull request's, when it has no
 /// check at all and a ruled question on the ticket ends with the marker of that head
 /// ([`no_check_marker`]). The board is read only for a pull request that is open at a head with no
-/// check and that opened [`NO_CHECK_DEADLINE`] before `now` or earlier, so most gathers read
-/// nothing: a no-check question is asked only once the wait at the head is that old, and the
+/// check and that opened its [`PullFacts::no_check_deadline`] before `now` or earlier
+/// ([`NO_CHECK_DEADLINE`](crate::domain::schedule::NO_CHECK_DEADLINE), or none when no workflow
+/// was found), so most gathers read nothing: a no-check question is asked only once the wait at the head is that old, and the
 /// wait's clock is never earlier than the pull request's opening, so a younger pull request has no
 /// such question yet. A ruling on an older head matches nothing at this one.
 fn ruled_no_check(
@@ -394,7 +395,7 @@ fn ruled_no_check(
         .filter(|pull| pull.merged_at.is_none() && pull.checks.is_empty())
         .filter(|pull| {
             pull.opened_at
-                .checked_add(NO_CHECK_DEADLINE)
+                .checked_add(pull.no_check_deadline())
                 .is_some_and(|due| due <= now)
         })
         .and_then(|pull| pull.head.as_ref())
@@ -457,8 +458,8 @@ pub fn read_base(forge: &dyn Forge, branch: &BranchName) -> Result<BaseFacts, St
 }
 
 /// [`gather`] for the project `composition` loads, over `board`, as the tick gathers it: its
-/// manifest, its forge, its root, its state folder, the zaf home's actions and this machine's
-/// process table. None with no `[phases]`, where nothing is placed. A forge that cannot be built,
+/// manifest, its forge, its root, its state folder, its home's actions (`[state] home`, else the
+/// machine's zaf home) and this machine's process table. None with no `[phases]`, where nothing is placed. A forge that cannot be built,
 /// or a read every ticket needs that fails, is the error, in words. `version` names the
 /// integration branch; with none, it is the one this process was started under (`ZAF_VERSION`),
 /// or else the one the project's running scheduler ticks for, so `zaf status` and the hub place a
@@ -479,11 +480,9 @@ pub fn gather_for(
     let vcs = composition.vcs().ok();
     let root = composition.root();
     let state_dir = composition.state_dir();
-    // With no home there is no machine tier, so the project's actions alone are looked for.
-    let home = match zaf_home().map(std::path::absolute) {
-        Some(Ok(home)) => home,
-        _ => root.join(STATE_DIR),
-    };
+    // The project's home: `[state] home` when it names one, else the machine's (0.6.1 D8).
+    let home = composition.home_dir();
+    let home = std::path::absolute(&home).unwrap_or(home);
     let version = version
         .map(str::to_owned)
         .or_else(|| std::env::var(VERSION_VAR).ok())
@@ -713,38 +712,71 @@ fn shared(epics: &[Epic], questions: &[Ticket]) -> Shared {
     }
 }
 
-/// Whether a check is expected on a pull request that changes `changed` (D17): the rule of
+/// What the CI lookup says of a pull request with no check at its head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    /// A workflow runs on it, or there is doubt: a check is expected.
+    Expected,
+    /// The base has workflows, and none runs on it (D17).
+    NoneRuns,
+    /// The base has no workflow at all, and it adds none (D22).
+    NoWorkflow,
+}
+
+/// What the CI lookup says of a pull request that changes `changed` (D17, D22): the rule of
 /// [`checks_expected`] over the workflows at the integration branch, which every pull request of
-/// the gather merges into. The workflows are read once per branch and kept in `shared`. Every
-/// doubt expects a check: no filter port, no one integration branch to name, or a read that
-/// fails (kept as failed, so it is not asked again).
-fn expects_a_check(
-    ports: &Ports<'_>,
-    shared: &Shared,
-    changed: &ChangedFiles,
-    ticket: &Ticket,
-) -> bool {
+/// the gather merges into, or none found there. The workflows are read once per branch and kept
+/// in `shared`. Every doubt expects a check: no filter port, no one integration branch to name,
+/// or a read that fails (kept as failed, so it is not asked again). A pull request that changes a
+/// workflow file, or whose file list the forge cut short, expects a check whatever the base has.
+fn look_up(ports: &Ports<'_>, shared: &Shared, changed: &ChangedFiles, ticket: &Ticket) -> Lookup {
     // The slice's branch, for a workflow that runs on a push to it; a name that cannot be filled
     // is no name, which a branch filter reads as a check expected.
     let slice = crate::app::slice::fill(&ports.manifest.branches.task, ticket, ports.version).ok();
     let Some(filter) = ports.ci_filter else {
-        return true;
+        return Lookup::Expected;
     };
     let Some(base) = integration_branch(&ports.manifest.branches, ports.version) else {
-        return true;
+        return Lookup::Expected;
     };
     let mut read = shared.workflows.borrow_mut();
     let workflows = read
         .entry(base)
         .or_insert_with_key(|base| filter.workflows(base).ok());
-    workflows.as_deref().is_none_or(|workflows| {
-        checks_expected(
-            workflows,
-            &changed.paths,
-            changed.cut_short,
-            slice.as_deref(),
-        )
-    })
+    let Some(workflows) = workflows.as_deref() else {
+        return Lookup::Expected;
+    };
+    if checks_expected(
+        workflows,
+        &changed.paths,
+        changed.cut_short,
+        slice.as_deref(),
+    ) {
+        Lookup::Expected
+    } else if workflows.is_empty() {
+        Lookup::NoWorkflow
+    } else {
+        Lookup::NoneRuns
+    }
+}
+
+/// Settles whether `pull`, open with no check at its head, waits on a check, from what the CI
+/// lookup says ([`look_up`]) and the project's word: with no workflow found, it waits and the
+/// `No check:` question is raised at once ([`PullFacts::no_check_deadline`]), unless `[forge]
+/// no_check = "pass"` says no CI is expected, and then it passes. The lookup reports; this
+/// decides.
+fn settle_checks(pull: &mut PullFacts, lookup: Lookup, ports: &Ports<'_>) {
+    let passes = ports
+        .manifest
+        .forge
+        .as_ref()
+        .is_some_and(ForgeSection::no_workflow_passes);
+    pull.no_workflow = lookup == Lookup::NoWorkflow;
+    pull.checks_expected = match lookup {
+        Lookup::Expected => true,
+        Lookup::NoneRuns => false,
+        Lookup::NoWorkflow => !passes,
+    };
 }
 
 /// What the core reads of an open epic.
@@ -845,7 +877,7 @@ fn read_ticket(
     }
     // A record that cannot be read is never "no pull request": implement would start again over
     // an open one.
-    let recorded = SliceRecords::new(ports.root)
+    let recorded = SliceRecords::in_state_dir(ports.state_dir)
         .pr(ticket.id)
         .map_err(|error| Skip::Unread(format!("its pull request record {error}")))?;
     let mut pull = match recorded {
@@ -861,7 +893,8 @@ fn read_ticket(
         .as_mut()
         .filter(|pull| pull.merged_at.is_none() && pull.checks.is_empty())
     {
-        open.checks_expected = expects_a_check(ports, shared, &open.changed_files, ticket);
+        let lookup = look_up(ports, shared, &open.changed_files, ticket);
+        settle_checks(open, lookup, ports);
     }
     let runs = record::read_runs(
         &ports.state_dir.join(record::PHASES_DIR),
@@ -1029,6 +1062,7 @@ pub fn read_pull(forge: &dyn Forge, pr: PrNumber) -> Result<PullFacts, String> {
         mergeable: request.mergeable,
         // Settled by the caller, which reads the workflows only for a pull request with no check.
         checks_expected: true,
+        no_workflow: false,
     })
 }
 

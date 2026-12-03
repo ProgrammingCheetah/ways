@@ -161,8 +161,10 @@ impl Host for Board {
         self.releases += 1;
         Ok(Opened {
             version: Version::new(0, 5, 2),
-            number: PrNumber::from(12),
-            link: None,
+            released: build::Released::PullRequest(build::ReleasePullRequest {
+                number: PrNumber::from(12),
+                link: None,
+            }),
         })
     }
     fn next_tick(&mut self, _interval: Duration) {}

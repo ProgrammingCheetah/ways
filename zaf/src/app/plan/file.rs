@@ -14,16 +14,22 @@
 //! On an epic that has a record the plan is a re-plan (D29): the epic's filed tickets are fixed
 //! nodes of the input ([`super::replan`]), so only the plan's new nodes are filed and no filed body
 //! is touched.
+//!
+//! A filing and a finish of the same epic each hold the epic's plan lock from their first read of
+//! the board to their mark (D20, M18), so a by-hand `plan file` and the tick's finish never file
+//! one node twice or post the mark twice: the one that waited reads what the other filed.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use super::check::{CheckError, Checked, optimised, prepare};
 use super::tickets::{TicketError, TicketToFile, tickets};
 use crate::app::release::design_text;
 use crate::domain::plan::read::PlanGraph;
 use crate::domain::plan::record::{FilingMark, PlanRecord};
-use crate::domain::plan::{NodeId, Optimised};
+use crate::domain::plan::{MovedWait, NodeId, Optimised};
 use crate::domain::{
     BodyHash, Epic, GroupName, NewTask, TaskBody, TicketBody, TicketId, TicketState, TicketTitle,
     TicketType,
@@ -97,6 +103,14 @@ pub enum FileError {
     /// stays, unmarked.
     #[error(transparent)]
     Board(PortError),
+    /// The epic's plan lock could not be opened or taken; nothing was read or posted.
+    #[error("the plan lock {} cannot be taken: {source}", .path.display())]
+    Lock {
+        /// The lock file.
+        path: PathBuf,
+        /// Why.
+        source: io::Error,
+    },
 }
 
 fn list(tickets: &[TicketId]) -> String {
@@ -123,6 +137,8 @@ pub struct FiledPlan {
     pub merges: usize,
     /// The plan's measures before and after the optimiser.
     pub measures: Checked,
+    /// Each wait the optimiser moved or dropped, with why (D18), sorted.
+    pub moved: Vec<MovedWait>,
 }
 
 impl FiledPlan {
@@ -172,6 +188,7 @@ pub fn file(
     epic: TicketId,
     plan: &[u8],
 ) -> Result<FiledPlan, FileError> {
+    let _lock = locked(&manifest.state.root_in(root), epic)?;
     // A half-filed epic is finished first, whatever the new plan says: its check would read the
     // tickets and the drops of the record in flight as the board's settled state. A ticket that is
     // no epic is the check's to refuse.
@@ -226,15 +243,7 @@ pub fn file(
     board
         .comment(epic, &record.to_string())
         .map_err(FileError::Board)?;
-    let done = complete(
-        board,
-        epic,
-        epic_now,
-        &made,
-        &plan_made,
-        &record.dropped,
-        record.k,
-    )?;
+    let done = complete(board, epic, &made, &plan_made, &record.dropped, record.k)?;
 
     Ok(FiledPlan::of(
         record.k,
@@ -249,18 +258,38 @@ pub fn file(
 /// What [`complete`] did: the tickets filed, by node, and how many nodes were already filed.
 pub(super) type Done = (Vec<(NodeId, TicketId)>, usize);
 
+/// The folder under the state folder that holds each epic's plan lock.
+const PLAN_LOCK_DIR: &str = "plan";
+
+/// Takes `<state>/plan/<epic>.lock`, waiting for a filing or a finish of the epic that holds it;
+/// the OS lets it go when the file handed back drops. Taken before the first read of the epic.
+pub(super) fn locked(state_dir: &Path, epic: TicketId) -> Result<File, FileError> {
+    let dir = state_dir.join(PLAN_LOCK_DIR);
+    let path = dir.join(format!("{}.lock", epic.get()));
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+        })
+        .and_then(|file| file.lock().map(|()| file))
+        .map_err(|source| FileError::Lock { path, source })
+}
+
 /// Steps 4 to 6 of D17, which a finish repeats: files each node of `made` the epic does not hold,
-/// closes `dropped`, reads the epic back and posts the mark of record `k`.
+/// closes `dropped`, reads the epic back and posts the mark of record `k`. The caller holds the
+/// epic's plan lock ([`locked`]), and the nodes already filed are read here, under it.
 pub(super) fn complete(
     board: &dyn Board,
     epic: TicketId,
-    epic_now: &Epic,
     made: &[TicketToFile],
     plan_made: &Optimised,
     dropped: &[TicketId],
     k: u64,
 ) -> Result<Done, FileError> {
-    let already = filed_nodes(epic_now);
+    let already = filed_nodes(&board.epic(epic).map_err(FileError::Board)?);
     let mut filed = Vec::new();
     let mut skipped = 0;
     for ticket in made {
@@ -313,6 +342,7 @@ impl FiledPlan {
                 .filter(|node| node.id.as_str().contains('+'))
                 .count(),
             measures,
+            moved: plan_made.moved.clone(),
         }
     }
 }

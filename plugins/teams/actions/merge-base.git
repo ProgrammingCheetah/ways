@@ -4,8 +4,17 @@
 # zaf 2: a backend failed or the call was refused (the arguments are not <slice> <base> [--keep | --probe], ZAF_VCS is not git, the slice is not open on that base, a merge is already in progress, it has uncommitted work (without `--keep`), git would overwrite a change of the workspace, git is older than 2.38, or the fetch failed); the workspace is unchanged
 # zaf mode: 750
 # zaf group: team, release, implement, fix, merge
+# changed: finds the workspace in ZAF_WORKSPACES and leaves out the state folder ZAF_STATE names, the folders zaf passes, and refuses without them
+# changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: the git version of `merge-base`: a git project takes this file for that name
 # changed: a conflicted merge stays in progress in the workspace, for git cannot commit one, where jj keeps a conflict as data
+
+# The git the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; git on PATH
+# when unset. Every git call below goes through it.
+git() {
+    command "${ZAF_VCS_PROGRAM:-git}" "$@"
+}
+
 slice=$1
 base=$2
 
@@ -17,11 +26,11 @@ if [ "$#" -eq 3 ] && [ "$3" = "--keep" ]; then
 elif [ "$#" -eq 3 ] && [ "$3" = "--probe" ]; then
     probe=yes
 elif [ "$#" -ne 2 ]; then
-    echo "usage: merge-base <slice> <base> [--keep | --probe], with ZAF_ROOT set" >&2
+    echo "usage: merge-base <slice> <base> [--keep | --probe], with ZAF_ROOT, ZAF_STATE and ZAF_WORKSPACES set" >&2
     exit 2
 fi
-if [ -z "$ZAF_ROOT" ]; then
-    echo "usage: merge-base <slice> <base> [--keep | --probe], with ZAF_ROOT set" >&2
+if [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_STATE" ] || [ -z "$ZAF_WORKSPACES" ]; then
+    echo "usage: merge-base <slice> <base> [--keep | --probe], with ZAF_ROOT, ZAF_STATE and ZAF_WORKSPACES set" >&2
     exit 2
 fi
 
@@ -59,7 +68,7 @@ if [ -n "$ZAF_BASE" ] && [ "$ZAF_BASE" != "$base" ]; then
     exit 2
 fi
 
-dir=$ZAF_ROOT/.zaf/workspaces/$slice
+dir=$ZAF_WORKSPACES/$slice
 
 # Only a worktree of this repository, on the slice's branch, is an open slice.
 open=false
@@ -94,8 +103,18 @@ if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 38 ]; }; then
     exit 2
 fi
 
-# Nothing under .zaf/ is the slice's work.
-exclude=':(exclude).zaf'
+# Nothing in zaf's state folder is the slice's work: a state folder inside the project has the
+# same place in the workspace, left out below; one outside the project has none, and `.` leaves
+# nothing out.
+case $ZAF_STATE in
+    "$ZAF_ROOT"/?*) state=${ZAF_STATE#"$ZAF_ROOT"/} ;;
+    *) state= ;;
+esac
+if [ -n "$state" ]; then
+    exclude=":(exclude,literal)$state"
+else
+    exclude=.
+fi
 
 # A merge left in progress is resolved and committed before another one starts.
 if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then

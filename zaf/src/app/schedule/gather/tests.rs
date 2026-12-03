@@ -7,7 +7,9 @@ use super::gather_listing as gather;
 use super::*;
 use crate::app::schedule::ask::{base_deadline_marker, no_check_marker};
 use crate::domain::PullRequestFilter;
-use crate::domain::schedule::{HeadEnd, PhaseEnd, Place, WaitingOn, place};
+use crate::domain::schedule::{
+    Awaited, HeadEnd, NO_CHECK_DEADLINE, PhaseEnd, Place, WaitingOn, place,
+};
 use crate::domain::{CheckName, CommitId, Instance, InstanceNumber, TaskSize, TicketState};
 use crate::fakes::{FakeBoard, FakeCiFilter, FakeForge, PrRequest};
 use crate::manifest::Manifest;
@@ -1498,6 +1500,92 @@ fn workflows_are_read_for_no_pull_request_with_a_check_and_once_per_base() {
     // The pending one is not asked; the two with no check are not expected one.
     assert_eq!(expected, vec![false, false, true]);
     assert_eq!(scene.ci_filter.as_ref().map(FakeCiFilter::reads), Some(1));
+}
+
+#[test]
+fn no_workflow_raises_no_check_question() {
+    // A forge whose CI lookup reads and finds no workflow at the integration branch.
+    let unset = Scene {
+        ci_filter: Some(FakeCiFilter::default()),
+        ..Scene::new()
+    };
+    unset.task(7, EPIC, TicketState::Claimed, "—");
+    unset.unchecked_pr_changing(7, &["docs/x.md"]);
+    let opened = time(20);
+    let at_opening = |scene: &Scene| {
+        scene.with_ports_at(Some("1.0"), opened, |ports| {
+            gather(ports).expect("it reads").tickets.remove(0)
+        })
+    };
+    let facts = at_opening(&unset);
+    let pull = facts.pull.as_ref().expect("pull");
+    assert!(pull.no_workflow && pull.checks_expected, "{pull:?}");
+    // It waits on the check that never comes, and the No check question is due at once: the
+    // moment the pull request opens, not ten minutes on.
+    assert!(!goes_on_to_merge(&facts), "{:?}", place(&facts, time(100)));
+    let overdue = crate::domain::schedule::overdue(&facts, opened).expect("the question is raised");
+    assert_eq!(overdue.awaited, Awaited::NoWorkflow);
+    assert_eq!(overdue.head, CommitId::from("h1"));
+    // The question's ruling is read at once too, so the ticket goes on at that head.
+    unset.no_check_question(50, 7, "h1", Some("Go on without it."));
+    let facts = at_opening(&unset);
+    assert_eq!(facts.no_check_ruled, Some(CommitId::from("h1")));
+    assert!(goes_on_to_merge(&facts), "{:?}", place(&facts, time(100)));
+
+    // `no_check = "pass"`: no CI is expected, so no workflow passes and nothing is asked.
+    let pass = Scene {
+        ci_filter: Some(FakeCiFilter::default()),
+        manifest: format!(
+            "{MANIFEST}\n[forge]\nkind = \"github\"\nrepo = \"example/b\"\nno_check = \"pass\"\n"
+        )
+        .parse()
+        .expect("no_check = \"pass\" loads"),
+        ..Scene::new()
+    };
+    pass.task(7, EPIC, TicketState::Claimed, "—");
+    pass.unchecked_pr_changing(7, &["docs/x.md"]);
+    let facts = pass.facts_for_version(7);
+    assert_eq!(
+        facts.pull.as_ref().map(|pull| pull.checks_expected),
+        Some(false)
+    );
+    assert!(asks_nothing(&facts), "{:?}", place(&facts, time(100)));
+
+    // The setting passes no workflow only: a base with a workflow that skips the change is as
+    // before, and one that runs on it still waits.
+    let mut filtered = Scene::new().filtered();
+    filtered.manifest = pass.manifest.clone();
+    filtered.task(7, EPIC, TicketState::Claimed, "—");
+    filtered.unchecked_pr_changing(7, &["zaf/src/lib.rs"]);
+    let facts = filtered.facts_for_version(7);
+    let pull = facts.pull.as_ref().expect("pull");
+    assert!(!pull.no_workflow && pull.checks_expected, "{pull:?}");
+
+    // Any other value is refused when the manifest loads.
+    let refused = format!(
+        "{MANIFEST}\n[forge]\nkind = \"github\"\nrepo = \"example/b\"\nno_check = \"fail\"\n"
+    )
+    .parse::<Manifest>()
+    .expect_err("no_check = \"fail\" is refused");
+    assert!(refused.to_string().contains("no_check"), "{refused}");
+}
+
+#[test]
+fn a_pull_request_that_adds_the_first_workflow_waits_as_before() {
+    let scene = Scene {
+        ci_filter: Some(FakeCiFilter::default()),
+        ..Scene::new()
+    };
+    scene.task(7, EPIC, TicketState::Claimed, "—");
+    scene.unchecked_pr_changing(7, &[".forgejo/workflows/zaf.yml"]);
+    let facts = scene.facts_for_version(7);
+    let pull = facts.pull.as_ref().expect("pull");
+    assert!(!pull.no_workflow && pull.checks_expected, "{pull:?}");
+    let overdue = crate::domain::schedule::overdue(&facts, time(20) + NO_CHECK_DEADLINE);
+    assert_eq!(
+        overdue.map(|overdue| overdue.awaited),
+        Some(Awaited::NoCheck)
+    );
 }
 
 fn goes_on_to_merge(facts: &TicketFacts) -> bool {

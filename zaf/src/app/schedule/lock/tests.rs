@@ -68,6 +68,7 @@ fn a_line_left_by_a_scheduler_that_died_is_taken_over() {
         since: "1970-01-01T00:00:10Z".to_owned(),
         zaf: "0.3.0".to_owned(),
         version: "0.3.0".to_owned(),
+        hub: false,
     };
     std::fs::write(dir.path().join(LOCK_FILE), dead.line()).expect("a stale line");
 
@@ -139,6 +140,7 @@ fn a_live_line_whose_lock_nobody_holds_is_no_scheduler() {
         since: "1970-01-01T00:16:40Z".to_owned(),
         zaf: "0.3.1".to_owned(),
         version: "0.4.0".to_owned(),
+        hub: false,
     };
     std::fs::write(dir.path().join(LOCK_FILE), line.line()).expect("a live line");
 

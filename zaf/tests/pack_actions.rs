@@ -60,6 +60,10 @@ const GIT_NAMES: [&str; 9] = [
 /// `~/.zaf/actions/`, so the ways repository's `.zaf/actions/` holds no copy to compare with.
 const MACHINE_NAMES: [&str; 2] = ["bug-report", "bug-report-query"];
 
+/// The actions of isolated mode alone (0.6.1 design D3, D7, I12), with their git versions: the ways
+/// repository is not isolated, so its `.zaf/actions/` holds no copy to compare with.
+const ISOLATED_NAMES: [&str; 4] = ["deliver", "deliver.git", "store-sync", "store-sync.git"];
+
 #[test]
 fn pack_actions_parse() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -76,12 +80,13 @@ fn pack_actions_parse() {
         .iter()
         .chain(GIT_NAMES.iter())
         .chain(MACHINE_NAMES.iter())
+        .chain(ISOLATED_NAMES.iter())
         .copied()
         .collect();
     expected.sort_unstable();
     assert_eq!(
         found, expected,
-        "the pack holds exactly the 25 actions, their git versions and the machine-tier ones"
+        "the pack holds exactly the 25 actions, their git versions, the machine-tier ones and the isolated ones"
     );
 
     for name in expected {
@@ -94,6 +99,13 @@ fn pack_actions_parse() {
             assert_eq!(
                 parsed.metadata.mode,
                 ActionMode::parse("755").expect("a mode")
+            );
+            continue;
+        }
+        if ISOLATED_NAMES.contains(&name) {
+            assert_eq!(
+                parsed.metadata.mode,
+                ActionMode::parse("750").expect("a mode")
             );
             continue;
         }
@@ -174,6 +186,214 @@ fn git_with_other_codes(pack: &Path) -> Vec<String> {
             (!same).then_some(name)
         })
         .collect()
+}
+
+/// The state and workspaces folders zaf passes an action of a project at `root` with neither key
+/// set (`ZAF_STATE`, `ZAF_WORKSPACES`): for a test that runs an action itself, as zaf would.
+fn places(root: &Path) -> [(&'static str, PathBuf); 2] {
+    [
+        ("ZAF_STATE", root.join(".zaf")),
+        ("ZAF_WORKSPACES", root.join(".zaf/workspaces")),
+    ]
+}
+
+/// Each line of `text` naming a `.zaf` folder of the project, as `<line number>: <line>`: a `.zaf/`
+/// path, or the bare `$ZAF_ROOT/.zaf`. The machine's zaf home, `~/.zaf/`, is not the project's.
+fn dot_zaf_paths(text: &str) -> Vec<String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.contains("$ZAF_ROOT/.zaf")
+                || line
+                    .match_indices(".zaf/")
+                    .any(|(at, _)| !line[..at].ends_with("~/"))
+        })
+        .map(|(index, line)| format!("{}: {line}", index + 1))
+        .collect()
+}
+
+#[test]
+fn dot_zaf_paths_name_the_projects_and_pass_the_machine_home() {
+    assert_eq!(
+        dot_zaf_paths("dir=$ZAF_ROOT/.zaf/workspaces/$slice\n"),
+        ["1: dir=$ZAF_ROOT/.zaf/workspaces/$slice"]
+    );
+    assert_eq!(dot_zaf_paths("# nothing under .zaf/ is\n").len(), 1);
+    assert_eq!(dot_zaf_paths("cd \"$ZAF_ROOT/.zaf\"\n").len(), 1);
+    assert!(dot_zaf_paths("Add this table to ~/.zaf/config.toml\n").is_empty());
+    assert!(dot_zaf_paths("dir=$ZAF_WORKSPACES/$slice\n").is_empty());
+}
+
+/// The pack's actions find zaf's folders through `ZAF_STATE` and `ZAF_WORKSPACES` (0.6.1 D8, QA
+/// C7): none names a `.zaf` folder of the project, in either twin, a comment included.
+#[test]
+fn pack_actions_name_no_dot_zaf_path() {
+    let Some(pack) = pack_dir() else {
+        return;
+    };
+    let named: Vec<String> = pack_texts(&pack)
+        .into_iter()
+        .flat_map(|(name, text)| {
+            dot_zaf_paths(&text)
+                .into_iter()
+                .map(move |line| format!("{name}:{line}"))
+        })
+        .collect();
+    assert!(
+        named.is_empty(),
+        "read ZAF_STATE or ZAF_WORKSPACES instead:\n{}",
+        named.join("\n")
+    );
+}
+
+/// The actions that start the Engineer's own session, and so run `claude` themselves (0.6.1 D9).
+const ENGINEER_SESSIONS: [&str; 2] = ["objectives", "design"];
+
+/// Each line of `text` that runs `claude` itself, as `<line number>: <line>`: a word `claude` (or a
+/// path ending `/claude`) outside a comment; the shell's quotes and punctuation part words.
+fn claude_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim_start().starts_with('#'))
+        .filter(|(_, line)| {
+            line.split(|c: char| !(c.is_ascii_alphanumeric() || "_.-/".contains(c)))
+                .any(|word| word == "claude" || word.ends_with("/claude"))
+        })
+        .map(|(index, line)| format!("{}: {line}", index + 1))
+        .collect()
+}
+
+#[test]
+fn claude_lines_find_a_run_and_pass_comments_and_launches() {
+    assert_eq!(
+        claude_lines("CLAUDE_CONFIG_DIR=\"$p\" claude -p \"$prompt\" \\\n"),
+        ["1: CLAUDE_CONFIG_DIR=\"$p\" claude -p \"$prompt\" \\"]
+    );
+    assert_eq!(
+        claude_lines("exec claude --agent teams:designer\n").len(),
+        1
+    );
+    assert_eq!(claude_lines("out=$(claude -p hi)\n").len(), 1);
+    assert_eq!(claude_lines("  /usr/bin/claude -p hi\n").len(), 1);
+    assert!(claude_lines("# claude's own exit 1\n").is_empty());
+    assert!(claude_lines("zaf launch implement --dir \"$w\" --prompt \"$p\"\n").is_empty());
+    assert!(claude_lines("prompt=\"read its CLAUDE.md\"\n").is_empty());
+}
+
+/// Every instance starts through `zaf launch` (0.6.1 D9, QA C16): no action of the pack, nor of
+/// this project's own `.zaf/actions/`, which shadows the pack's, runs `claude` itself, but the two
+/// that start the Engineer's own session. In 0.6.1's plan this is `actions.launched`, the actions
+/// on the one launcher (#1666), which the `zaf mcp` refusal waits for.
+#[test]
+fn pack_actions_start_no_bare_claude() {
+    let Some(pack) = pack_dir() else {
+        return;
+    };
+    let project = repository().join(".zaf/actions");
+    let mut read = 0;
+    let mut runs = Vec::new();
+    for folder in [&pack, &project] {
+        for (name, text) in pack_texts(folder) {
+            read += 1;
+            let base = name.strip_suffix(".git").unwrap_or(&name);
+            if ENGINEER_SESSIONS.contains(&base) {
+                continue;
+            }
+            runs.extend(
+                claude_lines(&text)
+                    .into_iter()
+                    .map(|line| format!("{}:{line}", folder.join(&name).display())),
+            );
+        }
+    }
+    assert!(
+        read > NAMES.len() * 2,
+        "both the pack's actions and .zaf/actions/ are read"
+    );
+    assert!(
+        runs.is_empty(),
+        "start the instance with `zaf launch <role> --dir <workspace> --prompt <text>`:\n{}",
+        runs.join("\n")
+    );
+}
+
+/// Every action zaf runs in a project gets its state folder (`[state] root`) as `ZAF_STATE` and its
+/// workspaces folder (`[workspaces] path`) as `ZAF_WORKSPACES`, each under the project root,
+/// whatever the caller held; outside a project neither is set.
+#[test]
+fn actions_receive_zaf_state_and_workspaces() {
+    let seen = |project: &Project, caller: &[(&str, &str)]| {
+        let mut command = project.command_in(&project.root, &["do", "places"]);
+        command.envs(caller.iter().copied());
+        let ran = command.output().expect("run zaf");
+        let (code, stdout, stderr) = outcome(&ran);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        fs::read_to_string(project.root.join("seen")).expect("seen")
+    };
+    let action = "#!/bin/sh\n# zaf description: say the places\n# zaf 1: it failed\n\
+                  printf '%s\\n%s\\n' \"${ZAF_STATE-unset}\" \"${ZAF_WORKSPACES-unset}\" > \"$ZAF_ROOT/seen\"\n";
+    let with_action = |manifest: String| {
+        let project = Project::new(&manifest);
+        write(&project.root.join(".zaf/actions"), "places", action);
+        fs::set_permissions(
+            project.root.join(".zaf/actions/places"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("mode");
+        project
+    };
+    let manifest = "[project]\nname = \"example\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n";
+
+    // Neither key: the state folder is `.zaf`, the workspaces `.zaf/workspaces`.
+    let plain = with_action(manifest.to_owned());
+    let caller = [
+        ("ZAF_STATE", "/elsewhere"),
+        ("ZAF_WORKSPACES", "/elsewhere"),
+    ];
+    assert_eq!(
+        seen(&plain, &caller),
+        format!(
+            "{}\n{}\n",
+            plain.root.join(".zaf").display(),
+            plain.root.join(".zaf/workspaces").display()
+        )
+    );
+
+    // Both keys: the folders they name, under the project root.
+    let moved = with_action(format!(
+        "{manifest}\n[state]\nroot = \"var/zaf\"\n\n[workspaces]\npath = \"build/ws\"\n"
+    ));
+    assert_eq!(
+        seen(&moved, &caller),
+        format!(
+            "{}\n{}\n",
+            moved.root.join("var/zaf").display(),
+            moved.root.join("build/ws").display()
+        )
+    );
+
+    // Outside a project: a machine action gets neither, the caller's removed.
+    let outside = tempfile::tempdir().expect("temp dir");
+    write(
+        &plain.home.join("actions"),
+        "places",
+        &action.replace("$ZAF_ROOT/seen", "$SEEN"),
+    );
+    fs::set_permissions(
+        plain.home.join("actions/places"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("mode");
+    let seen_file = outside.path().join("seen");
+    let mut command = plain.command_in(outside.path(), &["do", "places"]);
+    command.envs(caller).env("SEEN", &seen_file);
+    let ran = command.output().expect("run zaf");
+    let (code, stdout, stderr) = outcome(&ran);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(
+        fs::read_to_string(&seen_file).expect("seen"),
+        "unset\nunset\n"
+    );
 }
 
 fn pack_dir() -> Option<PathBuf> {
@@ -417,6 +637,7 @@ mod pack_actions {
             .arg(&file)
             .args(args)
             .env("ZAF_ROOT", temp.path())
+            .envs(places(temp.path()))
             .output()
             .expect("spawn sh");
         (
@@ -512,6 +733,7 @@ mod pack_actions {
             .arg(&file)
             .args(args)
             .env("ZAF_ROOT", root)
+            .envs(places(root))
             .env("ZAF_BASE", base)
             .env("ZAF_VCS", vcs)
             .env("GIT_AUTHOR_NAME", "Test Author")
@@ -918,6 +1140,7 @@ mod pack_actions {
             .arg("2")
             .env("PATH", path)
             .env("ZAF_ROOT", &root)
+            .envs(places(&root))
             .env("ZAF_SLICE", GIT_SLICE)
             .env("ZAF_BASE", "main")
             .env("ZAF_VCS", "git")
@@ -1190,6 +1413,7 @@ mod pack_actions {
         let output = project
             .command_of(Path::new("/bin/sh"), &project.root, &arguments)
             .env("ZAF_ROOT", &project.root)
+            .envs(places(&project.root))
             .env("ZAF_SLICE", COMMIT_SLICE)
             .env("ZAF_PR", "7")
             .output()
@@ -1340,9 +1564,9 @@ mod pack_actions {
     }
 
     // `fix` runs `ci-rerun` before its programmer (design-addendum D20, F22). The scene is the
-    // re-run's, with `fix` beside it, a stand-in `claude` that is the programmer, and a `zaf`
-    // that answers `brief` and `do slice-pr`, runs the shipped `ci-rerun` for `do ci-rerun`, and
-    // leaves the rest to the built one. Every call of either lands in one log.
+    // re-run's, with `fix` beside it and a stand-in `zaf` that answers `brief`, `do slice-pr` and
+    // `launch` (the programmer), runs the shipped `ci-rerun` for `do ci-rerun`, and leaves the
+    // rest to the built one. Every call lands in one log.
 
     /// The fix scene and the log of the programmer's and the verbs' calls.
     fn fix_scene(copy: &str, checks: &str) -> (Project, PathBuf, PathBuf, PathBuf) {
@@ -1353,16 +1577,11 @@ mod pack_actions {
         let log = project.temp.path().join("fix.log");
         let real = env!("CARGO_BIN_EXE_zaf");
         let zaf = format!(
-            "#!/bin/sh\necho \"zaf $*\" >> '{log}'\ncase \"$*\" in\n    \"brief \"*) printf '%s\\n%s\\n' /nonexistent/pack 1; exit 0 ;;\n    \"do slice-pr \"*) exit 0 ;;\n    \"do ci-rerun \"*) shift 2; exec /bin/sh \"$ZAF_ROOT/.zaf/actions/ci-rerun\" \"$@\" ;;\nesac\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\necho \"zaf $*\" >> '{log}'\ncase \"$*\" in\n    \"brief \"*) printf '%s\\n%s\\n' /nonexistent/pack 1; exit 0 ;;\n    \"do slice-pr \"*) exit 0 ;;\n    \"launch \"*) exit 0 ;;\n    \"do ci-rerun \"*) shift 2; exec /bin/sh \"$ZAF_ROOT/.zaf/actions/ci-rerun\" \"$@\" ;;\nesac\nexec '{real}' \"$@\"\n",
             log = log.display()
         );
-        let claude = format!("#!/bin/sh\necho \"claude $*\" >> '{}'\n", log.display());
         write(&shim_dir, "zaf", &zaf);
-        write(&shim_dir, "claude", &claude);
-        for name in ["zaf", "claude"] {
-            fs::set_permissions(shim_dir.join(name), fs::Permissions::from_mode(0o755))
-                .expect("mode");
-        }
+        fs::set_permissions(shim_dir.join("zaf"), fs::Permissions::from_mode(0o755)).expect("mode");
         project.env("PATH", &path_with_zaf(&[&shim_dir, &fixtures()]));
         (project, dir, remote, log)
     }
@@ -1376,8 +1595,11 @@ mod pack_actions {
             .collect()
     }
 
+    /// How `fix` starts its programmer: through zaf's one launcher, as the `fix` role (0.6.1 D9).
+    const LAUNCH_FIX: &str = "zaf launch fix --dir ";
+
     fn programmer_ran(calls: &[String]) -> bool {
-        calls.iter().any(|call| call.starts_with("claude -p"))
+        calls.iter().any(|call| call.starts_with(LAUNCH_FIX))
     }
 
     #[test]
@@ -1443,7 +1665,7 @@ mod pack_actions {
             assert!(programmer_ran(&calls), "{copy}: {calls:?}");
             // The programmer's round is published with `slice-pr`, and no `ci-rerun` follows it.
             let at = |prefix: &str| calls.iter().position(|call| call.starts_with(prefix));
-            assert!(at("claude -p") < at("zaf do slice-pr"), "{copy}: {calls:?}");
+            assert!(at(LAUNCH_FIX) < at("zaf do slice-pr"), "{copy}: {calls:?}");
             assert_eq!(
                 calls
                     .iter()
@@ -1932,11 +2154,14 @@ kind = "git"
         let (code, text) = pr_action(&project, &["slice-pr", "2"]);
         assert_eq!(code, 0, "{text}");
         let first = git(&dir, &["rev-parse", "HEAD"]);
-        // From now on the forge has the pull request open for the branch.
-        project.on_first(
-            &format!("pr list --head {PR_SLICE} *"),
-            &format!("7\thttps://github.com/{REPO}/pull/7\n"),
-        );
+        // From now on the forge has the pull request open for the branch, its head the first
+        // commit, which the second run's push takes from it.
+        project
+            .on_first(
+                &format!("pr list --head {PR_SLICE} *"),
+                &format!("7\thttps://github.com/{REPO}/pull/7\n"),
+            )
+            .on_first("pr view 7 *", &format!("{first}\n"));
         write(&dir, "reader.csv", "c,d\n");
 
         let (code, text) = pr_action(&project, &["slice-pr", "2"]);
@@ -2030,6 +2255,266 @@ kind = "git"
         let (code, text) = run_git_action(&root, "push", "main", "git", &[GIT_SLICE]);
         assert_eq!(code, 1, "{text}");
         assert!(text.contains("uncommitted work"), "{text}");
+    }
+
+    /// A script at `dir/name` that appends its arguments, one call a line, to `log`, then runs
+    /// `real` with them.
+    fn recorder(dir: &Path, name: &str, log: &Path, real: &Path) -> PathBuf {
+        write(
+            dir,
+            name,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                real.display()
+            ),
+        );
+        let file = dir.join(name);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("mode");
+        file
+    }
+
+    /// The calls a recorder logged, none when it never ran.
+    fn recorded(log: &Path) -> Vec<String> {
+        fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `[vcs] program` names the git the pack's actions run: `push` goes through the stand-in it
+    /// names, and the `git` first on `PATH` is never called for it.
+    #[test]
+    fn vcs_program_setting_takes_effect() {
+        let mut project = pr_project();
+        let dir = pr_open_slice(&project);
+        write(&dir, "writer.csv", "a,b\n");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "Export"]);
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|folder| folder.join("git"))
+            .find(|file| file.is_file())
+            .expect("git on PATH");
+        let temp = project.temp.path().to_owned();
+        let stand_in = recorder(
+            &temp.join("vcs"),
+            "recorded-git",
+            &temp.join("program.log"),
+            &real,
+        );
+        let shadow = temp.join("shadow");
+        recorder(&shadow, "git", &temp.join("path.log"), &real);
+        write(
+            &project.root,
+            ".zaf.toml",
+            &format!("{GIT_MANIFEST}program = \"{}\"\n", stand_in.display()),
+        );
+        project.env("PATH", &path_with_zaf(&[&shadow, &fixtures()]));
+
+        let (code, text) = pr_action(&project, &["push", PR_SLICE]);
+
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(last_line(&text), head, "{text}");
+        assert_eq!(git_remote_ref(&project, PR_SLICE), Some(head));
+        let program = recorded(&temp.join("program.log"));
+        for call in ["ls-remote origin", "push --quiet origin"] {
+            assert!(
+                program.iter().any(|line| line.starts_with(call)),
+                "the stand-in ran no `{call}`: {program:?}"
+            );
+        }
+        let path = recorded(&temp.join("path.log"));
+        assert!(
+            !path
+                .iter()
+                .any(|line| line.starts_with("ls-remote") || line.starts_with("push")),
+            "the git on PATH ran push's calls: {path:?}"
+        );
+    }
+
+    /// A push the remote refuses ends with one line of `push`'s own: the command it ran, the
+    /// remote it reached and the tool's message, here a stand-in git's.
+    #[test]
+    fn push_failure_names_command_remote_and_message() {
+        let mut project = pr_project();
+        let dir = pr_open_slice(&project);
+        write(&dir, "writer.csv", "a,b\n");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "Export"]);
+
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|folder| folder.join("git"))
+            .find(|file| file.is_file())
+            .expect("git on PATH");
+        let folder = project.temp.path().join("vcs");
+        write(
+            &folder,
+            "refusing-git",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = push ]; then\n    echo ' ! [remote rejected] the stand-in says no' >&2\n    echo 'error: the stand-in refuses every push' >&2\n    echo 'hint: nothing to do' >&2\n    exit 1\nfi\nexec '{}' \"$@\"\n",
+                real.display()
+            ),
+        );
+        let stand_in = folder.join("refusing-git");
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).expect("mode");
+        write(
+            &project.root,
+            ".zaf.toml",
+            &format!("{GIT_MANIFEST}program = \"{}\"\n", stand_in.display()),
+        );
+        project.env("PATH", &path_with_zaf(&[&fixtures()]));
+
+        let (code, stdout, stderr) = outcome(&project.zaf(&["do", "push", PR_SLICE]));
+
+        assert_eq!(code, 2, "{stdout}{stderr}");
+        let line = "push: git push to origin: error: the stand-in refuses every push";
+        assert!(
+            stderr.lines().any(|printed| printed == line),
+            "no `{line}` on stderr: {stderr}"
+        );
+        assert_eq!(git_remote_ref(&project, PR_SLICE), None);
+    }
+
+    /// The first git on `PATH`, the real one a stand-in hands its calls to.
+    fn real_git() -> PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|folder| folder.join("git"))
+            .find(|file| file.is_file())
+            .expect("git on PATH")
+    }
+
+    /// Names a stand-in git as the project's `[vcs] program`, with retries 3 and no wait between:
+    /// it logs every call to `git.log` and refuses the first `refusals` calls of `ls-remote`, then
+    /// hands each call to the real git. Returns the log.
+    fn refusing_ls_remote(project: &mut Project, refusals: usize) -> PathBuf {
+        let temp = project.temp.path().to_owned();
+        let folder = temp.join("vcs");
+        let log = temp.join("git.log");
+        let count = temp.join("refused");
+        write(
+            &folder,
+            "flaky-git",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nif [ \"$1\" = ls-remote ]; then\n    n=$(cat '{count}' 2>/dev/null || echo 0)\n    if [ \"$n\" -lt {refusals} ]; then\n        echo $((n + 1)) > '{count}'\n        echo 'fatal: the stand-in limits ls-remote' >&2\n        exit 128\n    fi\nfi\nexec '{real}' \"$@\"\n",
+                log = log.display(),
+                count = count.display(),
+                real = real_git().display(),
+            ),
+        );
+        let stand_in = folder.join("flaky-git");
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).expect("mode");
+        write(
+            &project.root,
+            ".zaf.toml",
+            &format!(
+                "{GIT_MANIFEST}program = \"{}\"\nretries = 3\nretry_wait_seconds = 0\n",
+                stand_in.display()
+            ),
+        );
+        project.env("PATH", &path_with_zaf(&[&fixtures()]));
+        log
+    }
+
+    /// The calls of `ls-remote` a stand-in logged.
+    fn ls_remotes(log: &Path) -> usize {
+        recorded(log)
+            .iter()
+            .filter(|call| call.starts_with("ls-remote"))
+            .count()
+    }
+
+    /// A refused `ls-remote` is run again up to `[vcs] retries` times: refused twice then answered,
+    /// `push` pushes; refused four times, one try and three retries, it fails and pushes nothing.
+    #[test]
+    fn push_retries_a_refused_ls_remote() {
+        for (refusals, code) in [(2, 0), (4, 2)] {
+            let mut project = pr_project();
+            let dir = pr_open_slice(&project);
+            write(&dir, "writer.csv", "a,b\n");
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-q", "-m", "Export"]);
+            let head = git(&dir, &["rev-parse", "HEAD"]);
+            let log = refusing_ls_remote(&mut project, refusals);
+
+            let (got, text) = pr_action(&project, &["push", PR_SLICE]);
+
+            assert_eq!(got, code, "refused {refusals} times: {text}");
+            if code == 0 {
+                assert_eq!(last_line(&text), head, "{text}");
+                assert_eq!(git_remote_ref(&project, PR_SLICE), Some(head));
+                assert_eq!(ls_remotes(&log), 3, "{:?}", recorded(&log));
+            } else {
+                let line = "push: git ls-remote to origin: fatal: the stand-in limits ls-remote";
+                assert!(text.lines().any(|printed| printed == line), "{text}");
+                assert_eq!(git_remote_ref(&project, PR_SLICE), None);
+                assert_eq!(ls_remotes(&log), 4, "{:?}", recorded(&log));
+            }
+        }
+    }
+
+    /// Before the task has a pull request, `slice-pr`'s push asks origin with `ls-remote`, and a
+    /// refused one is retried like `push`'s own.
+    #[test]
+    fn slice_pr_retries_a_refused_ls_remote_before_a_pull_request() {
+        let mut project = pr_project();
+        let dir = pr_open_slice(&project);
+        write(&dir, "writer.csv", "a,b\n");
+        let log = refusing_ls_remote(&mut project, 2);
+
+        let (code, text) = pr_action(&project, &["slice-pr", "2"]);
+
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(last_line(&text), "7", "{text}");
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        assert_eq!(git_remote_ref(&project, PR_SLICE), Some(head));
+        assert_eq!(ls_remotes(&log), 3, "{:?}", recorded(&log));
+        assert_eq!(pr_creates(&project), 1);
+    }
+
+    /// With the task's pull request open, `slice-pr` asks the forge for its head (`zaf forge head`)
+    /// and never runs `ls-remote`, which the stand-in would refuse every time.
+    #[test]
+    fn slice_pr_after_open_asks_the_forge_not_ls_remote() {
+        let mut project = pr_project();
+        let dir = pr_open_slice(&project);
+        write(&dir, "writer.csv", "a,b\n");
+        let (code, text) = pr_action(&project, &["slice-pr", "2"]);
+        assert_eq!(code, 0, "{text}");
+        let first = git(&dir, &["rev-parse", "HEAD"]);
+        // The pull request is open, its head the first commit.
+        project
+            .on_first(
+                &format!("pr list --head {PR_SLICE} *"),
+                &format!("7\thttps://github.com/{REPO}/pull/7\n"),
+            )
+            .on_first("pr view 7 *", &format!("{first}\n"));
+        let log = refusing_ls_remote(&mut project, 1000);
+        write(&dir, "reader.csv", "c,d\n");
+        let views = |project: &Project| {
+            project
+                .gh_calls()
+                .iter()
+                .filter(|call| call.starts_with("pr view 7"))
+                .count()
+        };
+        let before = views(&project);
+
+        let (code, text) = pr_action(&project, &["slice-pr", "2"]);
+
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(last_line(&text), "7", "{text}");
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        assert_ne!(head, first);
+        assert_eq!(git_remote_ref(&project, PR_SLICE), Some(head));
+        assert!(
+            views(&project) > before,
+            "the forge was not asked for the head"
+        );
+        assert_eq!(ls_remotes(&log), 0, "{:?}", recorded(&log));
+        assert_eq!(pr_creates(&project), 1);
     }
 
     #[test]
@@ -2133,26 +2618,34 @@ kind = "git"
     }
 
     // `implement` takes the workspace an earlier run opened, whatever the project's VCS (design
-    // addendum D28). It runs as a script with stand-ins for `zaf` and `claude` that log each call.
+    // addendum D28). It runs as a script with a stand-in `zaf` that logs each call, `launch` (the
+    // programmer) among them.
 
     const IMPLEMENT_SLICE: &str = "feature/1-2-42";
 
     /// Runs the pack's `implement 42` with `vcs` as `ZAF_VCS` when given, and gives the exit code,
     /// the calls the stand-ins saw and what it printed.
     fn run_implement(copy: &str, root: &Path, vcs: Option<&str>) -> (i32, Vec<String>, String) {
+        run_implement_with(copy, root, vcs, "")
+    }
+
+    /// [`run_implement`], with `slice_pr` as one more arm of the stand-in zaf's `case`, for its
+    /// `do --more slice-pr` call.
+    fn run_implement_with(
+        copy: &str,
+        root: &Path,
+        vcs: Option<&str>,
+        slice_pr: &str,
+    ) -> (i32, Vec<String>, String) {
         let shims = tempfile::tempdir().expect("temp dir");
         let log = shims.path().join("calls.log");
         let zaf = format!(
-            "#!/bin/sh\necho \"zaf $*\" >> '{log}'\ncase \"$*\" in\n    \"brief \"*) printf '%s\\n%s\\n' /nonexistent/pack 1 ;;\n    \"do --more slice-open\"*) echo opened-another ;;\nesac\nexit 0\n",
+            "#!/bin/sh\necho \"zaf $*\" >> '{log}'\ncase \"$*\" in\n    \"brief \"*) printf '%s\\n%s\\n' /nonexistent/pack 1 ;;\n    \"do --more slice-open\"*) echo opened-another ;;\n{slice_pr}\nesac\nexit 0\n",
             log = log.display()
         );
-        let claude = format!("#!/bin/sh\necho \"claude $*\" >> '{}'\n", log.display());
         write(shims.path(), "zaf", &zaf);
-        write(shims.path(), "claude", &claude);
-        for name in ["zaf", "claude"] {
-            fs::set_permissions(shims.path().join(name), fs::Permissions::from_mode(0o755))
-                .expect("mode");
-        }
+        fs::set_permissions(shims.path().join("zaf"), fs::Permissions::from_mode(0o755))
+            .expect("mode");
         let script = repository().join(copy).join("implement");
         let path = format!(
             "{}:{}",
@@ -2166,6 +2659,7 @@ kind = "git"
             .current_dir(root)
             .env("PATH", path)
             .env("ZAF_ROOT", root)
+            .envs(places(root))
             .env("ZAF_SLICE", IMPLEMENT_SLICE)
             .env_remove("ZAF_VCS");
         if let Some(vcs) = vcs {
@@ -2203,14 +2697,23 @@ kind = "git"
 
             assert_eq!(code, 0, "{copy}: {text}");
             assert!(!opened_a_slice(&calls), "{copy}: {calls:?}");
-            let claude = calls
+            // The programmer starts through zaf's one launcher, in the workspace (0.6.1 D9).
+            let launch = calls
                 .iter()
-                .find(|call| call.starts_with("claude -p"))
+                .find(|call| call.starts_with("zaf launch "))
                 .unwrap_or_else(|| panic!("{copy}: the programmer ran: {calls:?}"));
             assert!(
-                claude.contains(&format!("Workspace: {}.", dir.display())),
-                "{copy}: {claude}"
+                launch.starts_with(&format!(
+                    "zaf launch implement --dir {} --prompt ",
+                    dir.display()
+                )),
+                "{copy}: {launch}"
             );
+            assert!(
+                launch.contains(&format!("Workspace: {}.", dir.display())),
+                "{copy}: {launch}"
+            );
+            assert!(!launch.contains("--model"), "{copy}: {launch}");
         }
     }
 
@@ -2253,6 +2756,62 @@ kind = "git"
     }
 
     /// Neither action calls jj or carries the mark #490 gave a jj action.
+    /// `slice-pr` opened pull request 7 and a check after it failed, so it ended 3 (ruling #1729):
+    /// `implement` ends 3 too, not 2, naming the pull request and what is left to verify. The same
+    /// failure with no pull request open still ends 2. Both actions declare 3 with its meaning, the
+    /// one `zaf do` prints in its `FAIL` line.
+    #[test]
+    fn implement_with_open_pr_does_not_end_two() {
+        let open = "    \"do --more slice-pr\"*) echo 'the pushed head is not on the remote'; echo 7; \
+                    echo 'FAIL slice-pr 3' >&2; exit 3 ;;";
+        let unopened = "    \"do --more slice-pr\"*) echo 'gh refused'; \
+                        echo 'FAIL slice-pr 2' >&2; exit 2 ;;";
+        for copy in COPIES {
+            let (_temp, root) = git_slice_project();
+            open_git_slice_named(&root, IMPLEMENT_SLICE);
+
+            let (code, _, text) = run_implement_with(copy, &root, Some("git"), open);
+
+            assert_eq!(code, 3, "{copy}: {text}");
+            let said = "implement: pull request #7 is open; left to verify: ";
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with(said) && line.len() > said.len()),
+                "{copy}: no `{said}<what>` line: {text}"
+            );
+            assert!(
+                text.contains("the pushed head is not on the remote"),
+                "{copy}: slice-pr's log is passed on: {text}"
+            );
+
+            let (code, _, text) = run_implement_with(copy, &root, Some("git"), unopened);
+
+            assert_eq!(code, 2, "{copy}: {text}");
+            assert!(!text.contains("is open"), "{copy}: {text}");
+            assert!(text.contains("gh refused"), "{copy}: {text}");
+
+            for (name, meaning) in [
+                (
+                    "implement",
+                    "the pull request is open and a later check failed; what is left to verify is printed",
+                ),
+                (
+                    "slice-pr",
+                    "the pull request is open and a later check failed; its number is the last line",
+                ),
+            ] {
+                let file = repository().join(copy).join(name);
+                let text = fs::read_to_string(&file).expect("action");
+                let parsed = parse(&file, &text).unwrap_or_else(|error| panic!("{error}"));
+                assert_eq!(
+                    parsed.metadata.codes.get(&3).map(String::as_str),
+                    Some(meaning),
+                    "{copy}/{name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn implement_and_slice_merge_hold_no_jj_mark_and_run_no_jj() {
         for copy in COPIES {
@@ -2324,23 +2883,38 @@ kind = "git"
             fs::Permissions::from_mode(0o750),
         )
         .expect("mode");
-        // The stand-in answers `workspace-drop` too, so the real one runs: take that rule out.
+        // The stand-in answers `clean` too, so the real one runs: take that rule out. It finds the
+        // task's slice by its records and asks the forge, which says the pull request merged;
+        // `pr-merge` reads the state with `--jq` and finds it open.
         let shim = scene.project.temp.path().join("shim/zaf");
         let text = fs::read_to_string(&shim).expect("shim");
         write(
             &scene.project.temp.path().join("shim"),
             "zaf",
-            &text.replace(" | \"do workspace-drop\"*", ""),
+            &text.replace(" | \"clean\"*", ""),
         );
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("mode");
+        write(&root.join(".zaf/slices"), "42", &dir.to_string_lossy());
+        write(&root.join(".zaf/slices"), "42.pr", "7");
+        scene
+            .project
+            .on_first("pr view 7 --json state *", r#"{"state":"MERGED"}"#)
+            .on_first("pr view 7 --json state --jq *", "OPEN\n");
 
         let (code, stdout, stderr) = outcome(&scene.run(Some(LAND)));
 
         assert_eq!(code, 0, "{stdout}{stderr}");
-        assert_eq!(
-            scene.project.gh_calls().last(),
-            Some(&Scene::merge_call(LAND))
-        );
+        // The merge named ZAF_HEAD, and `clean` asked the forge whether it merged after it.
+        let calls = scene.project.gh_calls();
+        let merge = calls
+            .iter()
+            .position(|call| *call == Scene::merge_call(LAND))
+            .unwrap_or_else(|| panic!("{calls:?}"));
+        let asked = calls
+            .iter()
+            .rposition(|call| call.starts_with("pr view 7 --json state --repo"))
+            .unwrap_or_else(|| panic!("{calls:?}"));
+        assert!(merge < asked, "{calls:?}");
         assert!(
             scene
                 .calls()
@@ -2359,6 +2933,739 @@ kind = "git"
             &root,
             &["rev-parse", "--verify", "refs/heads/feature/1-2-42"],
         );
+    }
+
+    use std::collections::BTreeSet;
+
+    // `store-sync` and `deliver` (0.6.1 design D3, D7): zaf's own place of isolated mode, with the
+    // team's remote, the Engineer's checkout of it, the store (a bare clone of the checkout whose
+    // one remote, `source`, is the checkout) and zaf's clone of the store.
+
+    /// The places of one isolated project.
+    struct Isolated {
+        _temp: tempfile::TempDir,
+        team: PathBuf,
+        checkout: PathBuf,
+        store: PathBuf,
+        repo: PathBuf,
+    }
+
+    /// The pack's two copies of an isolated action: the jj one and its git twin.
+    const TWINS: [&str; 2] = ["", ".git"];
+
+    /// The team's `main` holds one commit, the checkout is its clone, the store a bare clone of the
+    /// checkout and zaf's clone a clone of the store: a jj colocated one for the jj copy (`twin` ""),
+    /// a plain git one for the `.git` copy.
+    fn isolated(twin: &str) -> Isolated {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let top = temp.path();
+        let team = top.join("team.git");
+        let checkout = top.join("checkout");
+        let store = top.join("store.git");
+        let repo = top.join("repo");
+        git(top, &["init", "-q", "--bare", "-b", "main", "team.git"]);
+        git(top, &["clone", "-q", &team.to_string_lossy(), "checkout"]);
+        fs::write(checkout.join("notes.txt"), "one\n").expect("notes");
+        git(&checkout, &["add", "-A"]);
+        git(&checkout, &["commit", "-q", "-m", "Start"]);
+        git(&checkout, &["push", "-q", "origin", "main"]);
+        git(
+            top,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--local",
+                &checkout.to_string_lossy(),
+                "store.git",
+            ],
+        );
+        git(&store, &["remote", "rename", "origin", "source"]);
+        git(top, &["clone", "-q", &store.to_string_lossy(), "repo"]);
+        if twin.is_empty() {
+            let output = Command::new("jj")
+                .args(["--no-pager", "--color=never", "git", "init", "--colocate"])
+                .current_dir(&repo)
+                .output()
+                .expect("spawn jj");
+            assert!(
+                output.status.success(),
+                "jj git init: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Isolated {
+            _temp: temp,
+            team,
+            checkout,
+            store,
+            repo,
+        }
+    }
+
+    impl Isolated {
+        /// Runs the pack's `name` (with `twin` appended) from zaf's clone, the integration branch
+        /// `ZAF_BASE` set when one is given, giving the exit code and what it printed.
+        fn run(&self, name: &str, twin: &str, base: Option<&str>, args: &[&str]) -> (i32, String) {
+            let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../plugins/teams/actions")
+                .join(format!("{name}{twin}"));
+            let mut command = Command::new("sh");
+            command
+                .arg(&file)
+                .args(args)
+                .env("ZAF_ROOT", &self.repo)
+                .env("ZAF_VCS", if twin.is_empty() { "jj" } else { "git" })
+                .env_remove("ZAF_BASE");
+            if let Some(base) = base {
+                command.env("ZAF_BASE", base);
+            }
+            let output = command.output().expect("spawn sh");
+            (
+                output.status.code().expect("an exit code"),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            )
+        }
+
+        /// Commits `text` to `notes.txt` on the team's `main` from a second clone, then fetches it
+        /// into the checkout: the checkout's `origin/main` moves, its `main` does not.
+        fn advance_team(&self, text: &str) {
+            let top = self.team.parent().expect("top");
+            let other = top.join("other");
+            if !other.exists() {
+                git(top, &["clone", "-q", &self.team.to_string_lossy(), "other"]);
+            }
+            git(&other, &["pull", "-q", "origin", "main"]);
+            fs::write(other.join("notes.txt"), text).expect("write");
+            git(&other, &["commit", "-q", "-am", "The team moves on"]);
+            git(&other, &["push", "-q", "origin", "main"]);
+            git(&self.checkout, &["fetch", "-q", "origin"]);
+        }
+
+        /// Every ref of a repository with its commit, one line each.
+        fn refs(dir: &Path) -> String {
+            git(dir, &["for-each-ref", "--format=%(objectname) %(refname)"])
+        }
+
+        /// A new commit on the store's integration branch `branch`, made in zaf's clone and pushed
+        /// to the store as the build's merges would leave it; its id.
+        fn integrate(&self, branch: &str, file: &str) -> String {
+            fs::write(self.repo.join(file), format!("{file}\n")).expect("write");
+            git(&self.repo, &["add", file]);
+            git(&self.repo, &["commit", "-q", "-m", file]);
+            git(
+                &self.repo,
+                &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+            );
+            git(&self.repo, &["rev-parse", "HEAD"])
+        }
+    }
+
+    #[test]
+    fn store_sync_takes_origin_main_when_present() {
+        for twin in TWINS {
+            let place = isolated(twin);
+            place.advance_team("one\nteam\n");
+            let team_refs = Isolated::refs(&place.team);
+            let wanted = git(&place.checkout, &["rev-parse", "refs/remotes/origin/main"]);
+            assert_ne!(
+                wanted,
+                git(&place.checkout, &["rev-parse", "refs/heads/main"])
+            );
+
+            // The checkout had a feature branch out when the store was made, so the store's
+            // HEAD named it; the sync names the base's branch the store's default.
+            git(
+                &place.store,
+                &["symbolic-ref", "HEAD", "refs/heads/feature/wip"],
+            );
+            let (code, text) = place.run("store-sync", twin, None, &[]);
+            assert_eq!((code, text.trim()), (0, "main"), "{twin}: {text}");
+            assert_eq!(git(&place.store, &["rev-parse", "refs/heads/main"]), wanted);
+            assert_eq!(
+                git(&place.store, &["symbolic-ref", "HEAD"]),
+                "refs/heads/main",
+                "{twin}: the local forge answers the base"
+            );
+            assert_eq!(
+                Isolated::refs(&place.team),
+                team_refs,
+                "nothing reaches the team"
+            );
+
+            // Again, with nothing new: the same branch, quietly.
+            let (code, text) = place.run("store-sync", twin, None, &[]);
+            assert_eq!((code, text.trim()), (0, "main"), "{twin}: {text}");
+
+            // A checkout with no `origin/main` gives its own `main`.
+            let place = isolated(twin);
+            git(
+                &place.checkout,
+                &["update-ref", "-d", "refs/remotes/origin/main"],
+            );
+            fs::write(place.checkout.join("notes.txt"), "one\nlocal\n").expect("write");
+            git(&place.checkout, &["commit", "-q", "-am", "Local work"]);
+            let (code, text) = place.run("store-sync", twin, None, &[]);
+            assert_eq!((code, text.trim()), (0, "main"), "{twin}: {text}");
+            assert_eq!(
+                git(&place.store, &["rev-parse", "refs/heads/main"]),
+                git(&place.checkout, &["rev-parse", "refs/heads/main"])
+            );
+        }
+    }
+
+    #[test]
+    fn store_sync_takes_the_named_base() {
+        for twin in TWINS {
+            let place = isolated(twin);
+            git(&place.checkout, &["switch", "-q", "-c", "develop"]);
+            fs::write(place.checkout.join("develop.txt"), "develop\n").expect("write");
+            git(&place.checkout, &["add", "develop.txt"]);
+            git(&place.checkout, &["commit", "-q", "-m", "Develop"]);
+            git(&place.checkout, &["switch", "-q", "main"]);
+            place.advance_team("one\nteam\n");
+            let store_main = git(&place.store, &["rev-parse", "refs/heads/main"]);
+
+            // A branch of the checkout lands under its own name, and main stays as it was.
+            let (code, text) = place.run("store-sync", twin, None, &["develop"]);
+            assert_eq!((code, text.trim()), (0, "develop"), "{twin}: {text}");
+            assert_eq!(
+                git(&place.store, &["rev-parse", "refs/heads/develop"]),
+                git(&place.checkout, &["rev-parse", "refs/heads/develop"])
+            );
+            assert_eq!(
+                git(&place.store, &["rev-parse", "refs/heads/main"]),
+                store_main
+            );
+            // The named base is the store's default branch, the one the local forge answers.
+            assert_eq!(
+                git(&place.store, &["symbolic-ref", "HEAD"]),
+                "refs/heads/develop",
+                "{twin}"
+            );
+
+            // A remote-tracking ref lands without its remote part.
+            let (code, text) = place.run("store-sync", twin, None, &["origin/main"]);
+            assert_eq!((code, text.trim()), (0, "main"), "{twin}: {text}");
+            assert_eq!(
+                git(&place.store, &["rev-parse", "refs/heads/main"]),
+                git(&place.checkout, &["rev-parse", "refs/remotes/origin/main"])
+            );
+            assert_eq!(
+                git(&place.store, &["symbolic-ref", "HEAD"]),
+                "refs/heads/main",
+                "{twin}"
+            );
+
+            // A base the checkout lacks, and one that is no ref name, are refused.
+            let before = Isolated::refs(&place.store);
+            let (code, text) = place.run("store-sync", twin, None, &["nowhere"]);
+            assert_eq!(code, 1, "{twin}: {text}");
+            let (code, text) = place.run("store-sync", twin, None, &["bad..name"]);
+            assert_eq!(code, 1, "{twin}: {text}");
+
+            // The store's branch never moves backward or sideways.
+            git(&place.checkout, &["switch", "-q", "develop"]);
+            git(&place.checkout, &["reset", "-q", "--hard", "main"]);
+            git(&place.checkout, &["switch", "-q", "main"]);
+            let (code, text) = place.run("store-sync", twin, None, &["develop"]);
+            assert_eq!(code, 1, "{twin}: {text}");
+            assert_eq!(
+                Isolated::refs(&place.store),
+                before,
+                "the store stays as it was"
+            );
+            assert_eq!(
+                git(&place.store, &["symbolic-ref", "HEAD"]),
+                "refs/heads/main",
+                "{twin}: a refused sync leaves the default branch as it was"
+            );
+        }
+    }
+
+    #[test]
+    fn deliver_action_pushes_one_branch_into_the_checkout() {
+        for twin in TWINS {
+            let place = isolated(twin);
+            let team_refs = Isolated::refs(&place.team);
+            let checkout_refs = Isolated::refs(&place.checkout);
+            let head = place.integrate("feature/0.9", "one.txt");
+
+            let (code, text) = place.run("deliver", twin, Some("feature/0.9"), &["team/0.9"]);
+            assert_eq!((code, text.trim()), (0, head.as_str()), "{twin}: {text}");
+            let lines = |text: &str| -> BTreeSet<String> { text.lines().map(Into::into).collect() };
+            assert_eq!(
+                lines(&Isolated::refs(&place.checkout)),
+                lines(&format!("{checkout_refs}\n{head} refs/heads/team/0.9")),
+                "{twin}: the checkout gains the one branch and nothing else"
+            );
+            assert_eq!(
+                Isolated::refs(&place.team),
+                team_refs,
+                "nothing reaches the team"
+            );
+
+            // Again at the same commit: quiet.
+            let (code, text) = place.run("deliver", twin, Some("feature/0.9"), &["team/0.9"]);
+            assert_eq!((code, text.trim()), (0, head.as_str()), "{twin}: {text}");
+
+            // A commit more is a forward move.
+            let next = place.integrate("feature/0.9", "two.txt");
+            let (code, text) = place.run("deliver", twin, Some("feature/0.9"), &["team/0.9"]);
+            assert_eq!((code, text.trim()), (0, next.as_str()), "{twin}: {text}");
+            assert_eq!(
+                git(&place.checkout, &["rev-parse", "refs/heads/team/0.9"]),
+                next
+            );
+
+            // No integration branch, or no usable name, delivers nothing.
+            let before = Isolated::refs(&place.checkout);
+            let (code, text) = place.run("deliver", twin, Some("feature/1.0"), &["team/1.0"]);
+            assert_eq!(code, 1, "{twin}: {text}");
+            let (code, text) = place.run("deliver", twin, Some("feature/0.9"), &["-x"]);
+            assert_eq!(code, 1, "{twin}: {text}");
+            let (code, text) = place.run("deliver", twin, None, &["team/0.9"]);
+            assert_eq!(code, 1, "{twin}: {text}");
+            assert_eq!(Isolated::refs(&place.checkout), before);
+        }
+    }
+
+    #[test]
+    fn deliver_action_refuses_a_non_fast_forward() {
+        for twin in TWINS {
+            let place = isolated(twin);
+            place.integrate("feature/0.9", "one.txt");
+            let (code, text) = place.run("deliver", twin, Some("feature/0.9"), &["team/0.9"]);
+            assert_eq!(code, 0, "{twin}: {text}");
+
+            // The Engineer commits on the delivered branch in the checkout.
+            git(&place.checkout, &["switch", "-q", "team/0.9"]);
+            fs::write(place.checkout.join("mine.txt"), "mine\n").expect("write");
+            git(&place.checkout, &["add", "mine.txt"]);
+            git(&place.checkout, &["commit", "-q", "-m", "The Engineer's"]);
+            git(&place.checkout, &["switch", "-q", "main"]);
+            place.integrate("feature/0.9", "two.txt");
+            let before = Isolated::refs(&place.checkout);
+
+            let (code, text) = place.run("deliver", twin, Some("feature/0.9"), &["team/0.9"]);
+            assert_eq!(code, 1, "{twin}: {text}");
+            assert!(text.contains("backward or sideways"), "{twin}: {text}");
+            assert_eq!(
+                Isolated::refs(&place.checkout),
+                before,
+                "the checkout stays as it was"
+            );
+
+            // A branch the checkout made on its own, unrelated to the integration branch, too.
+            git(&place.checkout, &["branch", "-q", "team/1.0", "main"]);
+            git(&place.checkout, &["switch", "-q", "team/1.0"]);
+            fs::write(place.checkout.join("other.txt"), "other\n").expect("write");
+            git(&place.checkout, &["add", "other.txt"]);
+            git(&place.checkout, &["commit", "-q", "-m", "Other"]);
+            git(&place.checkout, &["switch", "-q", "main"]);
+            let before = Isolated::refs(&place.checkout);
+            let (code, text) = place.run("deliver", twin, Some("feature/0.9"), &["team/1.0"]);
+            assert_eq!(code, 1, "{twin}: {text}");
+            assert_eq!(Isolated::refs(&place.checkout), before);
+        }
+    }
+
+    // Every branch zaf makes follows `[branches]` and `[isolated] branch` (0.6.1 D25): a build's
+    // branch-making actions run through `zaf do` on a fake project, isolated and not, with jj and
+    // with git, and every branch that appears anywhere is one of the three the settings name.
+    // The pull request's text in isolated mode (D17) is read off the same run.
+
+    /// The branch settings the scene runs under: none of them zaf's defaults, so an action that
+    /// wrote a branch name of its own is caught.
+    const BRANCHES: &str =
+        "[branches]\nintegration = \"int/{version}\"\ntask = \"work/{version}/{epic}-{task}\"\n";
+    /// The three names the settings give version `v1`, epic 1 and task 2.
+    const INTEGRATION: &str = "int/v1";
+    const TASK_BRANCH: &str = "work/v1/1-2";
+    const DELIVERED: &str = "team/v1";
+
+    /// The actions a build makes branches with, and those they call, both twins where the pack
+    /// has two; zaf takes the one of the project's VCS.
+    const BRANCH_ACTIONS: [&str; 16] = [
+        "base-open",
+        "base-open.git",
+        "workspace-open",
+        "workspace-open.git",
+        "commit",
+        "commit.git",
+        "push",
+        "push.git",
+        "pr-open",
+        "slice-open",
+        "slice-pr",
+        "slice-pr.git",
+        "store-sync",
+        "store-sync.git",
+        "deliver",
+        "deliver.git",
+    ];
+
+    /// One build's places: the project (zaf's clone in isolated mode) and the repositories that
+    /// hold branches, each with a name to report it by.
+    struct BranchScene {
+        project: Project,
+        vcs: &'static str,
+        isolated: bool,
+        /// Bare or plain git repositories beside the project: the remote, or the store, the
+        /// checkout and the team's remote.
+        others: Vec<(&'static str, PathBuf)>,
+    }
+
+    /// A project of `vcs` (`jj` or `git`), isolated or not, ready to build `v1`: its default
+    /// branch `main` on its remote (the store in isolated mode), the branch actions in place and
+    /// a fake `gh` that knows task 2 of epic 1, claimed.
+    fn branch_scene(vcs: &'static str, isolated: bool) -> BranchScene {
+        let mut project = Project::new("");
+        let top = project.temp.path().to_owned();
+        let root = project.root.clone();
+        let mut others = Vec::new();
+        if isolated {
+            // The team's remote, the Engineer's checkout of it, and the store, a bare clone of
+            // the checkout whose one remote, `source`, is the checkout (D2).
+            git(&top, &["init", "-q", "--bare", "-b", "main", "team.git"]);
+            git(&top, &["clone", "-q", "team.git", "checkout"]);
+            let checkout = top.join("checkout");
+            fs::write(checkout.join("notes.txt"), "one\n").expect("notes");
+            git(&checkout, &["add", "-A"]);
+            git(&checkout, &["commit", "-q", "-m", "Start"]);
+            git(&checkout, &["push", "-q", "origin", "main"]);
+            git(
+                &top,
+                &["clone", "-q", "--bare", "--local", "checkout", "store.git"],
+            );
+            git(
+                &top.join("store.git"),
+                &["remote", "rename", "origin", "source"],
+            );
+            others.push(("store", top.join("store.git")));
+            others.push(("checkout", checkout));
+            others.push(("team", top.join("team.git")));
+            // zaf's clone of the store, made in the project's folder.
+            git(&root, &["init", "-q", "-b", "main"]);
+            let store = top.join("store.git");
+            git(
+                &root,
+                &["remote", "add", "origin", &store.to_string_lossy()],
+            );
+            git(&root, &["fetch", "-q", "origin"]);
+            git(&root, &["reset", "-q", "--hard", "origin/main"]);
+            git(&root, &["branch", "-q", "--set-upstream-to", "origin/main"]);
+            fs::write(root.join(".git/info/exclude"), ".zaf.toml\n.zaf/\n").expect("exclude");
+        } else {
+            git(&top, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+            git(&root, &["init", "-q", "-b", "main"]);
+            let remote = top.join("remote.git");
+            git(
+                &root,
+                &["remote", "add", "origin", &remote.to_string_lossy()],
+            );
+            fs::write(root.join(".gitignore"), ".zaf/*\n.zaf.toml\n").expect("ignore");
+            fs::write(root.join("notes.txt"), "one\n").expect("notes");
+            git(&root, &["add", "-A"]);
+            git(&root, &["commit", "-q", "-m", "Start"]);
+            git(&root, &["push", "-q", "-u", "origin", "main"]);
+            others.push(("remote", remote));
+        }
+        if vcs == "jj" {
+            for args in [
+                &["git", "init", "--colocate"][..],
+                &["config", "set", "--repo", "user.name", "Test Author"],
+                &["config", "set", "--repo", "user.email", "a@example.com"],
+            ] {
+                let output = Command::new("jj")
+                    .args(["--no-pager", "--color=never"])
+                    .args(args)
+                    .current_dir(&root)
+                    .output()
+                    .expect("spawn jj");
+                assert!(
+                    output.status.success(),
+                    "jj {args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        // Isolated mode is the board on disk and the local forge (D2); the board on disk holds
+        // what the fake `gh` answers otherwise: task 2 of epic 1, claimed.
+        let (isolation, board, forge) = if isolated {
+            let source = top.join("checkout");
+            let tickets = root.join(".zaf/board/tickets");
+            let header = "+++\nauthor = \"zuri\"\nat = 2027-01-15T08:00:00Z\n";
+            for (file, text) in [
+                (
+                    "1/0001-open.md",
+                    format!(
+                        "{header}title = \"The epic\"\nlabels = [\"epic\"]\n+++\nRelease: v1\n"
+                    ),
+                ),
+                (
+                    "2/0001-open.md",
+                    format!(
+                        "{header}type = \"Task\"\ntitle = \"Export the list\"\nepic = 1\n\
+                         labels = [\"task\", \"ready\"]\n+++\n"
+                    ),
+                ),
+                (
+                    "2/0002-claim.md",
+                    format!("{header}holder = \"team instance 1 on #1\"\n+++\n"),
+                ),
+            ] {
+                let path = tickets.join(file);
+                fs::create_dir_all(path.parent().expect("a ticket")).expect("the ticket");
+                fs::write(path, text).expect("a change");
+            }
+            (
+                format!(
+                    "[isolated]\nsource = \"{}\"\nbranch = \"team/{{version}}\"\n",
+                    source.display()
+                ),
+                "[board]\nkind = \"local\"\nlogin = \"zuri\"\n".to_owned(),
+                "[forge]\nkind = \"local\"\n".to_owned(),
+            )
+        } else {
+            (
+                String::new(),
+                "[board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n".to_owned(),
+                "[forge]\nkind = \"github\"\nrepo = \"example/tracker\"\n".to_owned(),
+            )
+        };
+        fs::write(
+            root.join(".zaf.toml"),
+            format!(
+                "[project]\nname = \"example\"\n\n{board}\n{forge}\n[vcs]\nkind = \"{vcs}\"\n\n\
+                 {BRANCHES}\n{isolation}"
+            ),
+        )
+        .expect("manifest");
+
+        let slice_list = format!("pr list --head {TASK_BRANCH} *");
+        project
+            .on("issue list --label claimed *", "[{\"number\":2}]")
+            .on("issue view 2 *", CLAIMED)
+            .on("api repos/* --jq .default_branch", "main\n")
+            .on(&slice_list, "")
+            .on(
+                "pr create *",
+                &format!("https://github.com/{REPO}/pull/7\n"),
+            )
+            .on("pr view 7 *", "abc\n")
+            .env("ZAF_VERSION", "v1")
+            .env("GIT_AUTHOR_NAME", "Test Author")
+            .env("GIT_AUTHOR_EMAIL", "a@example.com")
+            .env("GIT_COMMITTER_NAME", "Test Author")
+            .env("GIT_COMMITTER_EMAIL", "a@example.com")
+            .env("PATH", &path_with_zaf(&[&fixtures()]));
+        // Any verb makes the missing homes and says so; do it now so the notice stays out of a run.
+        let (code, stdout, stderr) = outcome(&project.zaf(&["do"]));
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let pack = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/teams/actions");
+        let actions = root.join(".zaf/actions");
+        for name in BRANCH_ACTIONS {
+            let text = fs::read_to_string(pack.join(name))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            write(&actions, name, &text);
+            fs::set_permissions(actions.join(name), fs::Permissions::from_mode(0o750))
+                .expect("mode");
+        }
+        BranchScene {
+            project,
+            vcs,
+            isolated,
+            others,
+        }
+    }
+
+    impl BranchScene {
+        /// `zaf do --more <args>`: the exit code and the whole log.
+        fn run(&self, args: &[&str]) -> (i32, String) {
+            let mut command = vec!["do", "--more"];
+            command.extend_from_slice(args);
+            let (code, stdout, stderr) = outcome(&self.project.zaf(&command));
+            (code, format!("{stdout}{stderr}"))
+        }
+
+        /// Runs `args` and asserts it succeeded.
+        fn step(&self, args: &[&str]) -> String {
+            let (code, text) = self.run(args);
+            assert_eq!(code, 0, "{} {}: {args:?}: {text}", self.vcs, self.mode());
+            text
+        }
+
+        fn mode(&self) -> &'static str {
+            if self.isolated {
+                "isolated"
+            } else {
+                "not isolated"
+            }
+        }
+
+        /// Every branch of every place, as `<place>: <branch>`: jj's bookmarks and git's branches
+        /// in the project, and the branches of each repository beside it.
+        fn branches(&self) -> BTreeSet<String> {
+            let root = &self.project.root;
+            let mut found = BTreeSet::new();
+            let mut add = |place: &str, text: String| {
+                for name in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                    found.insert(format!("{place}: {name}"));
+                }
+            };
+            add(
+                "project",
+                git(
+                    root,
+                    &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+                ),
+            );
+            if self.vcs == "jj" {
+                let output = Command::new("jj")
+                    .args(["--no-pager", "--color=never", "--ignore-working-copy"])
+                    .args([
+                        "bookmark",
+                        "list",
+                        "-T",
+                        "if(remote, \"\", name ++ \"\\n\")",
+                    ])
+                    .current_dir(root)
+                    .output()
+                    .expect("spawn jj");
+                assert!(output.status.success(), "jj bookmark list");
+                add(
+                    "project",
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                );
+            }
+            for (place, dir) in &self.others {
+                add(
+                    place,
+                    git(
+                        dir,
+                        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+                    ),
+                );
+            }
+            found
+        }
+    }
+
+    #[test]
+    fn every_branch_zaf_makes_follows_branches() {
+        let allowed = [INTEGRATION, TASK_BRANCH, DELIVERED];
+        for vcs in ["jj", "git"] {
+            for isolated in [false, true] {
+                let scene = branch_scene(vcs, isolated);
+                let label = format!("{vcs}, {}", scene.mode());
+                let before = scene.branches();
+
+                // A build's start: the store takes the checkout's base, then the integration
+                // branch opens.
+                if isolated {
+                    scene.step(&["store-sync"]);
+                }
+                scene.step(&["base-open"]);
+                // A task: its slice opens, its work is published and a pull request opened.
+                let text = scene.step(&["slice-open", "2"]);
+                let workspace = PathBuf::from(
+                    text.lines()
+                        .rfind(|line| !line.trim().is_empty())
+                        .expect("a path")
+                        .trim(),
+                );
+                fs::write(workspace.join("writer.csv"), "a,b\n").expect("work");
+                scene.step(&["slice-pr", "2"]);
+                // In isolated mode the local forge merges it and the build is delivered under
+                // `[isolated] branch`.
+                if isolated {
+                    let (code, stdout, stderr) =
+                        outcome(&scene.project.zaf(&["forge", "merge", "1", "--squash"]));
+                    assert_eq!(code, 0, "{label}: {stdout}{stderr}");
+                    scene.step(&["deliver", DELIVERED]);
+                }
+
+                let made: Vec<String> = scene.branches().difference(&before).cloned().collect();
+                let strays: Vec<&String> = made
+                    .iter()
+                    .filter(|entry| {
+                        let name = entry
+                            .split_once(": ")
+                            .map_or(entry.as_str(), |(_, name)| name);
+                        !allowed.contains(&name)
+                    })
+                    .collect();
+                assert!(
+                    strays.is_empty(),
+                    "{label}: branches outside `[branches]` and `[isolated] branch`: {strays:?} (made: {made:?})"
+                );
+                // The run made each branch it should, so the check above was not vacuous.
+                let store = if isolated { "store" } else { "remote" };
+                for expected in [
+                    format!("{store}: {INTEGRATION}"),
+                    format!("{store}: {TASK_BRANCH}"),
+                ] {
+                    assert!(
+                        made.contains(&expected),
+                        "{label}: {expected} missing from {made:?}"
+                    );
+                }
+                if isolated {
+                    let delivered = format!("checkout: {DELIVERED}");
+                    assert!(
+                        made.contains(&delivered),
+                        "{label}: {delivered} missing from {made:?}"
+                    );
+                    assert!(
+                        !made.iter().any(|entry| entry.starts_with("team: ")),
+                        "{label}: nothing reaches the team: {made:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_pr_text_names_no_ticket() {
+        for vcs in ["git", "jj"] {
+            let scene = branch_scene(vcs, true);
+            scene.step(&["store-sync"]);
+            scene.step(&["base-open"]);
+            let text = scene.step(&["slice-open", "2"]);
+            let workspace = PathBuf::from(
+                text.lines()
+                    .rfind(|line| !line.trim().is_empty())
+                    .expect("a path")
+                    .trim(),
+            );
+            fs::write(workspace.join("writer.csv"), "a,b\n").expect("work");
+            scene.step(&["slice-pr", "2"]);
+
+            // The local forge's record holds the title and body as the isolated defaults render
+            // them: the task's title, and no number of zaf's board.
+            let record = fs::read_to_string(scene.project.root.join(".zaf/forge/prs/1.toml"))
+                .expect("the pull request's record");
+            let record: toml::Table = record.parse().expect("a record");
+            assert_eq!(record["title"].as_str(), Some("Export the list"), "{vcs}");
+            let body = record["body"].as_str().expect("a body");
+            assert!(
+                !body.contains('#') && !body.contains("Refs"),
+                "{vcs}: {body:?}"
+            );
+
+            // The squash merge's message is that text, so the delivered branch names no ticket.
+            let (code, stdout, stderr) =
+                outcome(&scene.project.zaf(&["forge", "merge", "1", "--squash"]));
+            assert_eq!(code, 0, "{vcs}: {stdout}{stderr}");
+            let store = scene.project.temp.path().join("store.git");
+            let message = git(&store, &["log", "-1", "--format=%B", INTEGRATION]);
+            assert_eq!(message.trim(), "Export the list", "{vcs}");
+        }
     }
 }
 
@@ -2406,7 +3713,7 @@ fn scene_in(mut project: Project) -> Scene {
     let log = project.temp.path().join("shim.log");
     let real = env!("CARGO_BIN_EXE_zaf");
     let shim = format!(
-        "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n    \"do --more merge-base\"* | \"board done\"* | \"do workspace-drop\"*) exit 0 ;;\nesac\nexec '{real}' \"$@\"\n",
+        "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n    \"do --more merge-base\"* | \"board done\"* | \"clean\"*) exit 0 ;;\nesac\nexec '{real}' \"$@\"\n",
         log.display()
     );
     write(&shim_dir, "zaf", &shim);
@@ -2490,12 +3797,7 @@ fn slice_merge_merges_at_zaf_head() {
         calls.iter().any(|call| call.starts_with("board done 42")),
         "{calls:?}"
     );
-    assert!(
-        calls
-            .iter()
-            .any(|call| call.starts_with("do workspace-drop")),
-        "{calls:?}"
-    );
+    assert!(calls.iter().any(|call| call == "clean 42"), "{calls:?}");
 }
 
 #[test]
@@ -2518,9 +3820,7 @@ fn slice_merge_refuses_a_head_pushed_after_land() {
         "{calls:?}"
     );
     assert!(
-        !calls
-            .iter()
-            .any(|call| call.starts_with("do workspace-drop")),
+        !calls.iter().any(|call| call.starts_with("clean")),
         "{calls:?}"
     );
 }

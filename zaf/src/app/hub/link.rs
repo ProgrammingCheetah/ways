@@ -26,7 +26,7 @@ use crate::adapters::process::{self, PeerCredentials};
 use crate::app::epic::instance_above;
 use crate::app::projects::Projects;
 use crate::app::spawn::runs;
-use crate::composition::STATE_DIR;
+use crate::composition::state_dir_of;
 
 /// The socket's file name in the zaf home.
 pub const SOCKET_FILE: &str = "hub.sock";
@@ -74,7 +74,7 @@ pub fn judge_over(home: PathBuf) -> Arc<Judge> {
             return Standing::Unknown;
         }
         for project in Projects::read(&home).iter().filter(|entry| !entry.missing) {
-            let Ok(all) = runs::read_all(&project.folder.join(STATE_DIR)) else {
+            let Ok(all) = runs::read_all(&state_dir_of(&project.folder)) else {
                 return Standing::Unknown;
             };
             if let Some(instance) = instance_above(&ancestors, &all, &process::alive) {

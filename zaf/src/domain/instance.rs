@@ -10,6 +10,12 @@ text_newtype! {
     RoleName
 }
 
+text_newtype! {
+    /// An instance's name as a board write records it (`programmer instance 3 on #12`): the
+    /// text, kept as written, never parsed back into an [`Instance`].
+    InstanceName
+}
+
 /// The number of an instance on its epic (`instance 3`).
 #[derive(
     Debug,

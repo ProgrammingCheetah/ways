@@ -8,6 +8,7 @@ pub mod caller;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use crate::app::broker::BrokerClient;
 use crate::domain::{
     Cancel, CommandPath, ForbiddenSection, McpCaller, McpVerdict, Policy, Tick, ToolCall,
     ToolResult, ToolSpec,
@@ -187,6 +188,44 @@ impl<'a> ToolService<'a> {
             outcome.exit,
             updated.as_deref(),
         )
+    }
+}
+
+/// The tools of a launched instance's `zaf mcp` (D10): each call goes to the broker with the
+/// launch's key, and the broker's answer is the result. Nothing runs here and nothing is judged
+/// here: the broker applies the policy to the role the key names.
+///
+/// In 0.6.1's plan this is `mcp.forwards`, the forwarding `zaf mcp`, which the tasks that move
+/// instances to `zaf launch` wait for.
+pub struct Forwarder {
+    specs: Vec<ToolSpec>,
+    client: Result<BrokerClient, String>,
+}
+
+impl Forwarder {
+    /// A forwarder of `specs` through `client`, or one that refuses every call with the reason
+    /// there is no client (a `ZAF_KEY` that is not a key): it fails closed, never runs locally.
+    pub fn new(specs: Vec<ToolSpec>, client: Result<BrokerClient, String>) -> Self {
+        Self { specs, client }
+    }
+
+    /// The tools, as handed in: the same list the server serves when it runs the verbs itself.
+    pub fn list(&self) -> Vec<ToolSpec> {
+        self.specs.clone()
+    }
+
+    /// Sends one call to the broker and shapes its answer as [`ToolService::call`] shapes a
+    /// verb's: `--json` and `--more` ride first among the arguments, since they are global.
+    pub fn call(&self, call: ToolCall, cancel: &Cancel) -> ToolResult {
+        let client = match &self.client {
+            Ok(client) => client,
+            Err(reason) => return refused(&format!("zaf's MCP refuses every call: {reason}")),
+        };
+        let flags = [call.json.then_some("--json"), call.more.then_some("--more")];
+        let mut args: Vec<String> = flags.into_iter().flatten().map(str::to_owned).collect();
+        args.extend(call.args);
+        let outcome = client.send(&call.tool, args, call.stdin, cancel);
+        shape(outcome.stdout, outcome.stderr, outcome.exit, None)
     }
 }
 

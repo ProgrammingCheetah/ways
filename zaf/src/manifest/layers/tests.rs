@@ -172,3 +172,52 @@ fn the_size_table_refuses_e() {
         "a cost is positive"
     );
 }
+
+#[test]
+fn state_home_replaces_the_machine_config_layer() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().join("repo");
+    let machine = temp.path().join("machine-home");
+    let own = temp.path().join("own-home");
+    for dir in [&root, &machine, &own] {
+        std::fs::create_dir_all(dir).expect("mkdir");
+    }
+    std::fs::write(machine.join(HOME_FILE), "[spawn]\nbudget = 38\n").expect("machine");
+    std::fs::write(own.join(HOME_FILE), "[spawn]\nbudget = 12\n").expect("own");
+    let budget = |machine: Option<&Path>| load(&root, machine).expect("loads").spawn.budget();
+
+    // No `[state] home`: the machine's layer, as before.
+    std::fs::write(root.join(ROOT_FILE), PROJECT).expect("project");
+    assert_eq!(budget(Some(&machine)).units, Some(38));
+    assert_eq!(
+        files_read(&root, Some(&machine)),
+        [root.join(ROOT_FILE), machine.join(HOME_FILE)]
+    );
+
+    // `[state] home`, taken from the manifest's folder: its layer stands in for the machine's,
+    // whose settings no longer reach the project.
+    let text = format!("{PROJECT}[state]\nhome = \"../own-home\"\n");
+    std::fs::write(root.join(ROOT_FILE), &text).expect("project");
+    assert_eq!(budget(Some(&machine)).units, Some(12));
+    assert_eq!(
+        files_read(&root, Some(&machine)),
+        [
+            root.join(ROOT_FILE),
+            root.join("../own-home").join(HOME_FILE)
+        ]
+    );
+    // The same on a machine with no zaf home.
+    assert_eq!(budget(None).units, Some(12));
+
+    // Named in `.zaf/config.toml` under a root file that names none, the key still counts.
+    std::fs::write(root.join(ROOT_FILE), PROJECT).expect("project");
+    std::fs::create_dir_all(root.join(".zaf")).expect("folder");
+    let folder = format!("[state]\nhome = {:?}\n", own.display().to_string());
+    std::fs::write(root.join(FOLDER_FILE), folder).expect("folder file");
+    assert_eq!(budget(Some(&machine)).units, Some(12));
+
+    // A home with no `config.toml` adds no layer, and the machine's is still not read.
+    std::fs::remove_file(own.join(HOME_FILE)).expect("remove");
+    assert_eq!(budget(Some(&machine)).units, None);
+    assert!(!files_read(&root, Some(&machine)).contains(&machine.join(HOME_FILE)));
+}

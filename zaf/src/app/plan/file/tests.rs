@@ -408,3 +408,205 @@ fn plan_file_on_a_half_filed_epic_says_finish_it_before_any_other_refusal() {
     assert_eq!(scratch.comments(EPIC.into()).len(), 1, "nothing was posted");
     assert_eq!(scratch.calls("file_task"), 0);
 }
+
+/// A board that lets a by-hand filing and the tick meet at fixed points. The filing's, at its first
+/// ticket (the record posted, no ticket filed), lets the tick go and waits until the tick has read
+/// the epic half-filed. The tick's says so at its read of the questions, its last read before the
+/// finish, so the tick's snapshot is always the half-filed epic.
+struct Overlapped<'a> {
+    board: &'a FakeBoard,
+    /// The filing's: the tick's go, and the word that it has read the board.
+    at_file: Hook<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    /// The tick's: the word that it has read the board.
+    at_questions: Hook<std::sync::mpsc::Sender<()>>,
+}
+
+/// A meeting point, used once.
+type Hook<T> = std::sync::Mutex<Option<T>>;
+
+fn once<T>(hook: &Hook<T>) -> Option<T> {
+    hook.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+impl<'a> Overlapped<'a> {
+    fn new(board: &'a FakeBoard) -> Self {
+        Self {
+            board,
+            at_file: Hook::default(),
+            at_questions: Hook::default(),
+        }
+    }
+}
+
+impl Board for Overlapped<'_> {
+    fn standing(&self, number: TicketId) -> Result<crate::domain::Standing, PortError> {
+        self.board.standing(number)
+    }
+    fn standing_at(&self, number: TicketId) -> Result<crate::domain::StandingAt, PortError> {
+        self.board.standing_at(number)
+    }
+    fn opened_at(&self, number: TicketId) -> Result<Option<std::time::SystemTime>, PortError> {
+        self.board.opened_at(number)
+    }
+    fn epics(&self) -> Result<Vec<Epic>, PortError> {
+        self.board.epics()
+    }
+    fn epic(&self, id: TicketId) -> Result<Epic, PortError> {
+        self.board.epic(id)
+    }
+    fn sign(&self, epic: TicketId, signature: &crate::domain::Signature) -> Result<(), PortError> {
+        self.board.sign(epic, signature)
+    }
+    fn issue_types(&self) -> Result<crate::ports::IssueTypes, PortError> {
+        self.board.issue_types()
+    }
+    fn file_task(&self, task: &NewTask) -> Result<TicketId, PortError> {
+        if let Some((go, read)) = once(&self.at_file) {
+            go.send(()).expect("the tick waits for its go");
+            read.recv().expect("the tick reads the board");
+        }
+        self.board.file_task(task)
+    }
+    fn file_epic(&self, epic: &crate::domain::NewEpic) -> Result<TicketId, PortError> {
+        self.board.file_epic(epic)
+    }
+    fn access(&self) -> Vec<crate::ports::AccessCheck> {
+        self.board.access()
+    }
+    fn ready(&self) -> Result<Vec<Ticket>, PortError> {
+        self.board.ready()
+    }
+    fn blocked(&self) -> Result<Vec<Ticket>, PortError> {
+        self.board.blocked()
+    }
+    fn open_tickets(&self) -> Result<Vec<crate::domain::OpenTicket>, PortError> {
+        self.board.open_tickets()
+    }
+    fn task(&self, number: TicketId) -> Result<Ticket, PortError> {
+        self.board.task(number)
+    }
+    fn claim(
+        &self,
+        task: TicketId,
+        instance: &crate::domain::Instance,
+    ) -> Result<crate::ports::ClaimOutcome, PortError> {
+        self.board.claim(task, instance)
+    }
+    fn heartbeat(
+        &self,
+        task: TicketId,
+        instance: &crate::domain::Instance,
+    ) -> Result<(), PortError> {
+        self.board.heartbeat(task, instance)
+    }
+    fn claims(&self) -> Result<Vec<crate::ports::ClaimRecord>, PortError> {
+        self.board.claims()
+    }
+    fn release(&self, task: TicketId, instance: &crate::domain::Instance) -> Result<(), PortError> {
+        self.board.release(task, instance)
+    }
+    fn set_state(&self, task: TicketId, label: TicketState) -> Result<(), PortError> {
+        self.board.set_state(task, label)
+    }
+    fn drop_task(&self, task: TicketId) -> Result<(), PortError> {
+        self.board.drop_task(task)
+    }
+    fn trusted_logins(&self) -> Result<Vec<crate::ports::Login>, PortError> {
+        self.board.trusted_logins()
+    }
+    fn comment(&self, issue: TicketId, body: &str) -> Result<(), PortError> {
+        self.board.comment(issue, body)
+    }
+    fn report(
+        &self,
+        task: TicketId,
+        instance: &crate::domain::Instance,
+        body: &str,
+    ) -> Result<(), PortError> {
+        self.board.report(task, instance, body)
+    }
+    fn questions(&self) -> Result<Vec<Ticket>, PortError> {
+        let questions = self.board.questions();
+        if let Some(read) = once(&self.at_questions) {
+            read.send(()).expect("the filing waits for the tick's read");
+        }
+        questions
+    }
+    fn open_doors(&self) -> Result<Vec<TicketId>, PortError> {
+        self.board.open_doors()
+    }
+    fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
+        self.board.questions_on(task)
+    }
+    fn open_question(&self, question: &crate::ports::NewQuestion) -> Result<TicketId, PortError> {
+        self.board.open_question(question)
+    }
+    fn record_ruling(
+        &self,
+        question: TicketId,
+        ruling: &str,
+    ) -> Result<Option<TicketId>, PortError> {
+        self.board.record_ruling(question, ruling)
+    }
+}
+
+#[test]
+fn plan_file_by_hand_and_tick_file_each_node_once() {
+    use crate::app::plan::finish::Finished;
+    use crate::app::spawn::SpawnState;
+    use crate::app::spawn::tick::finish_half_filed;
+
+    let temp = project();
+    let board = board();
+    let (go, gone) = std::sync::mpsc::channel();
+    let (read, was_read) = std::sync::mpsc::channel();
+    let (by_hand, ticked) = std::thread::scope(|scope| {
+        // The tick reads the epic half-filed, record and no mark, while the filing holds the lock.
+        let (root, board) = (temp.path(), &board);
+        let tick = scope.spawn(move || {
+            gone.recv().expect("the filing lets the tick go");
+            let seen = Overlapped::new(board);
+            *seen.at_questions.lock().expect("unshared") = Some(read);
+            finish_half_filed(
+                root,
+                &manifest(),
+                &seen,
+                &FakeVcs::default(),
+                &SpawnState::default(),
+            )
+            .expect("the tick reads the board")
+        });
+        let overlapped = Overlapped::new(board);
+        *overlapped.at_file.lock().expect("unshared") = Some((go, was_read));
+        let by_hand = file(
+            root,
+            &manifest(),
+            &overlapped,
+            &FakeVcs::default(),
+            TicketId::from(EPIC),
+            fixture_12().as_bytes(),
+        );
+        drop(overlapped);
+        (by_hand, tick.join().expect("the tick ran"))
+    });
+
+    let filed = by_hand.expect("filed by hand");
+    assert_eq!(filed.filed.len(), 4);
+    assert_eq!(ticked.len(), 1, "the tick saw the epic half-filed");
+    assert!(
+        matches!(ticked[0].outcome, Ok(Finished::Nothing)),
+        "the tick waited and found the mark: {}",
+        ticked[0].line()
+    );
+
+    // Each node once, and one record and one mark on the epic.
+    let ids: Vec<String> = nodes(&board).into_iter().map(|(_, node)| node).collect();
+    assert_eq!(ids, ["A+B", "C", "D", "I@7.1"]);
+    assert_eq!(board.calls("file_task"), 4);
+    let comments = board.comments(EPIC.into());
+    assert_eq!(comments.len(), 2, "{comments:?}");
+    assert!(comments[0].parse::<PlanRecord>().is_ok());
+    assert!(comments[1].parse::<FilingMark>().is_ok());
+}

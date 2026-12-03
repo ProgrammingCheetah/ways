@@ -201,6 +201,8 @@ fn run_tick(board: &dyn Board, gathered: &Gathered) -> (PhaseTick, Vec<PlannedMo
         launches_here: 0,
         slots: 2,
         merge_per_tick: 1,
+        launched_now: 0,
+        owed: None,
     };
     // No other tick meets this one: its questions are raised under a lock of its own.
     let state_dir = tempfile::tempdir().expect("tempdir");

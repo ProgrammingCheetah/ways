@@ -7,10 +7,12 @@
 mod board;
 mod calls;
 mod ci_filter;
+mod container;
 mod design;
 mod forge;
 mod gate;
 mod graph_epic;
+mod processes;
 mod releases;
 mod runner;
 mod vcs;
@@ -28,10 +30,12 @@ pub const PLANNED_M_BODY: &str = "Node: A+B\n\
 
 pub use board::{FakeBoard, FakeComment, OWN_LOGIN, link as board_link};
 pub use ci_filter::FakeCiFilter;
+pub use container::{ContainerCall, FakeContainerRuntime, Inside};
 pub use design::FakeDesign;
 pub use forge::{FakeForge, PrRequest};
 pub use gate::FakeGate;
 pub use graph_epic::add_fixture_12;
+pub use processes::FakeProcesses;
 pub use releases::FakeReleases;
 pub use runner::FakeRunner;
 pub use vcs::FakeVcs;

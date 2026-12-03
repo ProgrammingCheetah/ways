@@ -28,7 +28,7 @@ use crate::app::plan::show::{PlanView, ShowError, show, show_before};
 use crate::app::plan::verify::verify;
 use crate::app::release::ReleaseFolder;
 use crate::app::schedule::record::{OUTPUT_FILE, PHASES_DIR, read_run, read_text};
-use crate::composition::{Composition, STATE_DIR};
+use crate::composition::Composition;
 use crate::domain::plan::shape::ShapeFailure;
 use crate::domain::schedule::RunRecord;
 use crate::domain::{DocumentSignature, TicketId, printable};
@@ -160,11 +160,12 @@ impl RunTail {
     }
 }
 
-/// Reads `look` in the project at `root`; `alive` says whether a recorded process still runs.
-pub fn read(root: &Path, look: Look, alive: &dyn Fn(&Holder) -> bool) -> Looked {
+/// Reads `look` in the project at `root`, whose state folder is `state_dir`; `alive` says whether
+/// a recorded process still runs.
+pub fn read(root: &Path, state_dir: &Path, look: Look, alive: &dyn Fn(&Holder) -> bool) -> Looked {
     match look {
         Look::Epic(epic) => Looked::Epic(read_epic(root, epic)),
-        Look::Ticket(ticket) => Looked::Ticket(read_ticket(&root.join(STATE_DIR), ticket, alive)),
+        Look::Ticket(ticket) => Looked::Ticket(read_ticket(state_dir, ticket, alive)),
         Look::Graph(epic) => Looked::Graph(Box::new(read_graph(root, epic))),
     }
 }

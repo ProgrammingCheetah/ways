@@ -77,6 +77,11 @@
       "node": false
     },
     {
+      "name": "container.rs",
+      "role": "container_spec: what a build's container is named, runs from and mounts",
+      "node": false
+    },
+    {
       "name": "check/",
       "role": "`zaf check` and `zaf verify`",
       "node": true
@@ -103,7 +108,7 @@
     },
     {
       "name": "forge.rs",
-      "role": "`zaf forge` open, merge, checks, head, log: input checked, one Forge port call each; the failed log cut to its last 80 lines",
+      "role": "`zaf forge` open, merge, checks, head, log: input checked, one Forge port call each; the failed log cut to its last 80 lines; the pull request text templates `[forge] pr_title` and `pr_body`, rendered for `zaf forge open --task` (forge/pr_templates.rs)",
       "node": false
     },
     {
@@ -133,7 +138,22 @@
     },
     {
       "name": "init.rs",
-      "role": "the manifest questions `zaf setup` asks: minimal manifest from four questions (a fifth, forge url, for a non-GitHub origin, which writes Forgejo kinds)",
+      "role": "the manifest questions `zaf setup` asks: minimal manifest from five questions, the board kind among them offering all four (github-issues, github-projects, forgejo-issues, local; local asks no repo and no token); one more, forge url, for a non-GitHub origin, which writes the Forgejo forge",
+      "node": false
+    },
+    {
+      "name": "isolate.rs",
+      "role": "`zaf setup --isolated`: zaf's own place, the store and zaf's clone, made from the team's checkout; a stand-in until 0.6.1's #1615",
+      "node": false
+    },
+    {
+      "name": "local_ci.rs",
+      "role": "the local CI the tick drives (ci_tick): a detached `spawn ci-run` per head with no record while a CI checkout is free (local_ci/run.rs), the checkouts at <state>/ci/<slot> taken by an OS lock and made a head or a tree (local_ci/checkout.rs), and the gate on one tree for delivery (local_ci/gate_tree.rs)",
+      "node": false
+    },
+    {
+      "name": "deliver.rs",
+      "role": "delivery in isolated mode: store-sync, a merge with no conflict, the gate on the merged tree and no zaf file outside carry, then the deliver action; a failed check raises one question on the version's lowest epic",
       "node": false
     },
     {

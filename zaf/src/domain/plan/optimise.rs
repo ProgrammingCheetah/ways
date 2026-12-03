@@ -3,7 +3,9 @@
 //! (`optimize` in `optimize.py`), each in its own file so no two tasks edit one.
 //!
 //! [`optimise`] is the entry. It returns the nodes by natural id, the waits by the edge key and
-//! the waits on other epics' tasks (`kept`), which no pass touches.
+//! the waits on other epics' tasks (`kept`), which no pass touches, and the waits the passes
+//! moved or dropped (`moved`, D18), sorted: met by existing code (derive), lifted to an
+//! interface (lift) or implied by another path (thin).
 
 use std::collections::BTreeSet;
 
@@ -39,6 +41,14 @@ pub struct Working {
 /// for a cycle (a split plan can hold one the whole plan did not show), then lifted (with
 /// `lift: All`), settled and thinned. `kept` is each need on a name in `outside` as a wait from
 /// the node `outside` maps it to, found on the nodes as they come out.
+///
+/// `moved` is each wait a pass moved or dropped, by the node of the result that waited (a node
+/// settle merged away is named by the node it went into), sorted and once each. A wait can be
+/// both lifted and then implied. A rerun on the result moves other waits, since its interfaces
+/// are already there: `moved` tells what this run did, not what the plan is.
+///
+/// Interface: implements `moved-waits` (the `moved` of [`Optimised`] and [`super::MovedWait`])
+/// and provides `moved.recorded`, the optimiser filling `moved`, which `plan show` prints.
 pub fn optimise(plan: &PlanInput, options: Options) -> Result<Optimised, Vec<Refusal>> {
     let plan = names::normalise(plan)?;
     refuse::refuse(&plan)?;
@@ -54,16 +64,23 @@ pub fn optimise(plan: &PlanInput, options: Options) -> Result<Optimised, Vec<Ref
             format!("{id}: a part of a split node takes the id another node holds"),
         )]);
     }
-    derive::derive(&mut working);
+    let mut moved = derive::derive(&mut working);
     if let Some(cycle) = cycle_of(&working) {
         let ids: Vec<&str> = cycle.iter().map(NodeId::as_str).collect();
         return Err(vec![Refusal::new(RefusalCode::Cycle, ids.join(" "))]);
     }
     if options.lift == Lift::All {
-        lift::lift(&mut working);
+        moved.extend(lift::lift(&mut working));
     }
-    settle::settle(&mut working).map_err(|refusal| vec![refusal])?;
-    thin::thin(&mut working);
+    let merged = settle::settle(&mut working).map_err(|refusal| vec![refusal])?;
+    for wait in &mut moved {
+        if let Some(into) = merged.get(&NodeId::from(wait.node.as_str())) {
+            wait.node = into.to_string();
+        }
+    }
+    moved.extend(thin::thin(&mut working));
+    moved.sort();
+    moved.dedup();
     let kept = kept(&working.plan);
     let mut nodes = working.plan.nodes;
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -71,6 +88,7 @@ pub fn optimise(plan: &PlanInput, options: Options) -> Result<Optimised, Vec<Ref
         nodes,
         orders: working.orders,
         kept,
+        moved,
     })
 }
 
@@ -120,3 +138,6 @@ fn kept(plan: &PlanInput) -> BTreeSet<KeptWait> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;

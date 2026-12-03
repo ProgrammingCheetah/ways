@@ -87,6 +87,41 @@ impl FromStr for PageId {
     }
 }
 
+/// The id the operating system gave a process, or the process group it leads: one zaf made for a
+/// run, or one a task's workspace left running.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    derive_more::From,
+    derive_more::Display,
+)]
+pub struct Pid(u32);
+
+impl Pid {
+    /// The bare number, for adapters that signal processes by it.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+
+    /// The id a line of text holds, such as a line of a run's `groups` file (design 0.6.1, I10).
+    ///
+    /// None for anything but a decimal number, and for 0 and 1: signalled as a group, 0 is the
+    /// sender's own group and 1 is init's, so neither is ever a group zaf made (ruling #1646).
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.trim();
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u32>().ok().filter(|&id| id > 1).map(Self)
+    }
+}
+
 text_newtype! {
     /// The id the VCS gave a commit: a pull request's head, or the head a phase run started at
     /// or left.

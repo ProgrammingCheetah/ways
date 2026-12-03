@@ -11,24 +11,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::adapters::container::CliRuntime;
 use crate::adapters::design::DirDesign;
 use crate::adapters::forgejo::{ForgejoApi, ForgejoBoard, ForgejoCiFilter, ForgejoForge, PageSize};
 use crate::adapters::gate::ShellGate;
 use crate::adapters::git::GitVcs;
 use crate::adapters::github::{GhCommand, GithubBoard, GithubCiFilter, GithubForge, ProjectRef};
 use crate::adapters::jj::JjVcs;
+use crate::adapters::local_board::LocalBoard;
+use crate::adapters::local_forge::LocalForge;
+use crate::adapters::processes::MachineProcesses;
 use crate::adapters::runner::{ProcessRunner, single_quote};
 use crate::adapters::shell::SystemShell;
 use crate::adapters::slot::{self, Slot};
+use crate::app::actions::{ActionPlaces, SliceRecords};
+use crate::app::brief::RUNS_DIR;
+use crate::app::environment::{Consumer, Env, environment_for};
 use crate::app::profile::{self, CONFIG_DIR_VAR};
-use crate::domain::{CHALLENGER_ROLE, Profile, RoleName};
+use crate::domain::{CHALLENGER_ROLE, Caller, Profile, RoleName};
 use crate::manifest::{
-    BoardKind, CommandLine, DEFAULT_STATE_FIELD, DesignKind, Effort, FOLDER_FILE, ForgeKind,
-    LEGACY_FILE, Manifest, ManifestError, ModelName, ProjectFiles, ROOT_FILE, RunnerName, VcsKind,
-    workspaces_path_lenient,
+    BoardKind, CommandLine, DEFAULT_STATE_FIELD, DEFAULT_STATE_ROOT, DesignKind, Effort,
+    FOLDER_FILE, ForgeKind, LEGACY_FILE, Manifest, ManifestError, ModelName, ProjectFiles,
+    ROOT_FILE, RunnerName, StateSection, VcsKind, workspaces_path_lenient,
 };
 use crate::ports::{
-    Board, CiFilter, Design, Forge, Gate, Login, RunRequest, Runner, Shell, SliceName, Vcs,
+    Board, CiFilter, ContainerProbe, ContainerRuntime, Design, Forge, Gate, Login, PortError,
+    Processes, RunRequest, Runner, Shell, SliceName, Vcs,
 };
 
 /// The retired manifest file name at the project root; `zaf setup` still writes it.
@@ -40,8 +48,29 @@ pub const ZAF_HOME_VAR: &str = "ZAF_HOME";
 /// The variable naming the user's home, under which `.zaf` is the zaf home by default.
 pub const HOME_VAR: &str = "HOME";
 
-/// The local, git-ignored state folder under the project root.
-pub const STATE_DIR: &str = ".zaf";
+/// The name of the state folder under the project root when the manifest names no `[state] root`.
+/// No production path joins it: the state folder is [`Composition::state_dir`], or
+/// [`state_dir_of`] for a project zaf does not run in.
+pub const STATE_DIR: &str = DEFAULT_STATE_ROOT;
+
+/// The zaf home's folder under the user's home, `~/.zaf`: the machine's, never a project's state
+/// folder, so `[state] root` does not move it.
+pub const USER_HOME_DIR: &str = ".zaf";
+
+/// The local forge's store, a bare repository beside the project in zaf's own place
+/// (`<place>/store.git` beside `<place>/repo`, 0.6.1 D2).
+pub const STORE_DIR: &str = "store.git";
+
+/// The folder under the state folder that holds the local forge's records (0.6.1 D5, I3).
+pub const FORGE_RECORDS_DIR: &str = "forge";
+
+/// The folder under the state folder that is the board on disk, `[board] kind = "local"`
+/// (0.6.1 D4).
+pub const BOARD_DIR: &str = "board";
+
+/// The folder under the state folder that is the project's zaf home when neither `[state] home`
+/// nor the machine names one.
+pub const HOME_FALLBACK_DIR: &str = "home";
 
 /// The runner a role's launch goes through: `[runners.claude]`.
 pub const ROLE_RUNNER: &str = "claude";
@@ -113,6 +142,14 @@ pub enum CompositionError {
         /// The kind.
         kind: String,
     },
+    /// The port's adapter could not be opened over what it works on.
+    #[error("the {port} port could not be opened: {source}")]
+    Open {
+        /// The port.
+        port: &'static str,
+        /// Why.
+        source: crate::ports::PortError,
+    },
     /// The manifest names no runner by that name.
     #[error("no [runners.{0}] in the manifest")]
     NoRunner(RunnerName),
@@ -135,6 +172,8 @@ pub enum CompositionError {
 pub struct Composition {
     root: PathBuf,
     manifest: Manifest,
+    /// The machine's zaf home the manifest was loaded with, if the machine has one.
+    machine_home: Option<PathBuf>,
     page_sizes: PageSizes,
 }
 
@@ -179,7 +218,31 @@ pub fn zaf_home_from(zaf_home: Option<OsString>, home: Option<OsString>) -> Opti
     let set = |value: Option<OsString>| value.filter(|value| !value.is_empty());
     set(zaf_home)
         .map(PathBuf::from)
-        .or_else(|| set(home).map(|home| PathBuf::from(home).join(STATE_DIR)))
+        .or_else(|| set(home).map(|home| PathBuf::from(home).join(USER_HOME_DIR)))
+}
+
+/// The state folder of the project whose manifest sits in `folder`, as its
+/// [`Composition::state_dir`] gives it: for a project zaf reads from outside (the hub's and the
+/// chair's list, a process asked about from another project). A folder whose manifest does not
+/// load has the default state folder.
+pub fn state_dir_of(folder: &Path) -> PathBuf {
+    Composition::load(folder)
+        .map_or_else(|_| default_state_dir(folder), |project| project.state_dir())
+}
+
+/// The state folder a project at `folder` has when its manifest names no `[state] root`: for a
+/// folder with no manifest to read it from.
+pub fn default_state_dir(folder: &Path) -> PathBuf {
+    StateSection::default().root_in(folder)
+}
+
+/// `path` as zaf prints it to the project at `root`: relative to the root when under it, else
+/// whole. The default state folder prints as `.zaf/…`, as it always has.
+pub fn shown_under(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
 }
 
 impl Composition {
@@ -195,6 +258,7 @@ impl Composition {
         Ok(Self {
             root: project_root.to_owned(),
             manifest,
+            machine_home: home.map(Path::to_owned),
             page_sizes: PageSizes::default(),
         })
     }
@@ -299,12 +363,48 @@ impl Composition {
         })
     }
 
-    /// The local state folder, `<root>/.zaf`.
+    /// The state folder, from `[state] root`: `<root>/.zaf` unless it names another, taken from
+    /// the manifest's folder when relative (0.6.1 D8).
+    ///
+    /// With [`home_dir`](Self::home_dir), the plan's `state-root.working`: the behaviour the state
+    /// home, the pack actions' install, the action variables and the local board wait for.
     pub fn state_dir(&self) -> PathBuf {
-        self.root.join(STATE_DIR)
+        self.manifest.state.root_in(&self.root)
     }
 
-    /// A profile's home, `<root>/.zaf/profiles/<profile>`: what `CLAUDE_CONFIG_DIR` points at.
+    /// The workspaces folder, from `[workspaces] path` under the project root: where every slice's
+    /// workspace lies.
+    pub fn workspaces_dir(&self) -> PathBuf {
+        self.root.join(&self.manifest.workspaces.path)
+    }
+
+    /// The state and workspaces folders the project's actions receive as `ZAF_STATE` and
+    /// `ZAF_WORKSPACES` (0.6.1 D8, I9).
+    pub fn action_places(&self) -> ActionPlaces {
+        ActionPlaces {
+            state: self.state_dir(),
+            workspaces: self.workspaces_dir(),
+        }
+    }
+
+    /// The project's zaf home, from `[state] home`: its `config.toml` layer and its machine-tier
+    /// actions, in place of the machine's (0.6.1 D8). Unset, it is the machine's zaf home; on a
+    /// machine with none, the project's own `<state>/home`, never the state folder itself, whose
+    /// `config.toml` and `actions` are the project's.
+    pub fn home_dir(&self) -> PathBuf {
+        self.manifest
+            .state
+            .home_in(&self.root)
+            .or_else(|| self.machine_home.clone())
+            .unwrap_or_else(|| self.state_dir().join(HOME_FALLBACK_DIR))
+    }
+
+    /// The project's slice records, kept in the state folder.
+    pub fn slice_records(&self) -> SliceRecords {
+        SliceRecords::in_state_dir(&self.state_dir())
+    }
+
+    /// A profile's home, `<state>/profiles/<profile>`: what `CLAUDE_CONFIG_DIR` points at.
     pub fn profile_dir(&self, profile: Profile) -> PathBuf {
         profile::home(&self.state_dir(), profile)
     }
@@ -314,7 +414,11 @@ impl Composition {
         &self.manifest
     }
 
-    /// The board the manifest names.
+    /// The board the manifest names. `[board] kind = "local"` opens the board on disk at
+    /// [`Self::board_dir`], written as `[board] login` for the caller this process runs as
+    /// (`ZAF_INSTANCE`, `ZAF_BROKERED`), so a write that came through the broker names its
+    /// instance (D4, I2); a caller the variables do not name is the board's error, failing
+    /// closed. In 0.6.1's plan that arm is `board.kind-local` (D4).
     pub fn board(&self) -> Result<Box<dyn Board>, CompositionError> {
         let section = &self.manifest.board;
         let trusted: Vec<Login> = section
@@ -371,18 +475,38 @@ impl Composition {
                 let api = self.paged(ForgejoApi::from_env(url, repo, section.token_env()));
                 Ok(Box::new(ForgejoBoard::from(api).trusting(trusted)))
             }
+            BoardKind::Local => {
+                let open = |source| CompositionError::Open {
+                    port: "Board",
+                    source,
+                };
+                let caller = Caller::from_env().map_err(|said| open(PortError::Rejected(said)))?;
+                let board = LocalBoard::open(&self.board_dir(), section.login.clone())
+                    .map_err(open)?
+                    .for_caller(caller);
+                Ok(Box::new(board.trusting(trusted)))
+            }
         }
     }
 
-    /// The version control the manifest names.
+    /// The board on disk's folder, `<state>/board` (0.6.1 D4).
+    pub fn board_dir(&self) -> PathBuf {
+        self.state_dir().join(BOARD_DIR)
+    }
+
+    /// The version control the manifest names. With `[container]` set, every git it runs on the
+    /// host has hooks and the file system monitor off (0.6.1 D13, QA C5).
     pub fn vcs(&self) -> Result<Box<dyn Vcs>, CompositionError> {
         let section = self.manifest.vcs.as_ref().ok_or(CompositionError::Absent {
             port: "Vcs",
             section: "vcs",
         })?;
-        match section.kind {
-            VcsKind::Jj => Ok(Box::new(JjVcs)),
-            VcsKind::Git => Ok(Box::new(GitVcs::new())),
+        let hooks_off = self.manifest.container.is_some();
+        match (section.kind, hooks_off) {
+            (VcsKind::Jj, false) => Ok(Box::new(JjVcs::new())),
+            (VcsKind::Jj, true) => Ok(Box::new(JjVcs::with_hooks_off())),
+            (VcsKind::Git, false) => Ok(Box::new(GitVcs::new())),
+            (VcsKind::Git, true) => Ok(Box::new(GitVcs::with_hooks_off())),
         }
     }
 
@@ -419,7 +543,26 @@ impl Composition {
                 }
                 Ok(Box::new(ForgejoForge::from(api)))
             }
+            ForgeKind::Local => {
+                let forge = LocalForge::open(&self.store_dir(), &self.forge_records_dir())
+                    .map_err(|source| CompositionError::Open {
+                        port: "Forge",
+                        source,
+                    })?;
+                Ok(Box::new(forge))
+            }
         }
+    }
+
+    /// The local forge's store: `store.git` beside the project root, in zaf's own place
+    /// (0.6.1 D2).
+    pub fn store_dir(&self) -> PathBuf {
+        self.root.parent().unwrap_or(&self.root).join(STORE_DIR)
+    }
+
+    /// The local forge's records folder, `<state>/forge` (0.6.1 D5, I3).
+    pub fn forge_records_dir(&self) -> PathBuf {
+        self.state_dir().join(FORGE_RECORDS_DIR)
     }
 
     /// The CI filter of the forge the manifest names, built from `[forge]` as [`Self::forge`] is.
@@ -437,13 +580,25 @@ impl Composition {
             key,
             kind: section.kind.to_string(),
         };
-        let repo = section.repo.clone().ok_or_else(|| missing("repo"))?;
+        let folders = section.workflow_folders();
         match section.kind {
-            ForgeKind::Github => Ok(Box::new(GithubCiFilter::from(GhCommand::from(repo)))),
+            ForgeKind::Github => {
+                let repo = section.repo.clone().ok_or_else(|| missing("repo"))?;
+                Ok(Box::new(
+                    GithubCiFilter::from(GhCommand::from(repo)).with_folders(folders),
+                ))
+            }
+            // The local CI runs the gate on every pull request: no workflows to filter, yet.
+            ForgeKind::Local => Err(CompositionError::NotBuilt {
+                port: "CiFilter",
+                section: "forge",
+                kind: section.kind.to_string(),
+            }),
             ForgeKind::Forgejo => {
+                let repo = section.repo.clone().ok_or_else(|| missing("repo"))?;
                 let url = section.url.clone().ok_or_else(|| missing("url"))?;
                 let api = ForgejoApi::from_env(url, repo, section.token_env());
-                Ok(Box::new(ForgejoCiFilter::from(api)))
+                Ok(Box::new(ForgejoCiFilter::from(api).with_folders(folders)))
             }
         }
     }
@@ -458,7 +613,7 @@ impl Composition {
                 section.token_env(),
                 None,
             )),
-            BoardKind::GithubIssues | BoardKind::GithubProjects => None,
+            BoardKind::GithubIssues | BoardKind::GithubProjects | BoardKind::Local => None,
         }
     }
 
@@ -484,6 +639,25 @@ impl Composition {
         Ok(Some(Box::new(DirDesign::at(dir, index))))
     }
 
+    /// The container runtime `[container] runtime` names (D13), built and never started; `None`
+    /// for a project without `[container]`. With the section's parse, the vocabulary's
+    /// `section.wired`.
+    pub fn container_runtime(&self) -> Option<Box<dyn ContainerRuntime>> {
+        self.manifest
+            .container
+            .as_ref()
+            .map(|section| Box::new(CliRuntime::new(section.runtime)) as Box<dyn ContainerRuntime>)
+    }
+
+    /// What doctor reads the runtime `[container] runtime` names through (D13): its probe, which
+    /// mounts the zaf binary at `zaf` into the image as a build's container does; `None` for a
+    /// project without `[container]`.
+    pub fn container_probe(&self, zaf: &Path) -> Option<Box<dyn ContainerProbe>> {
+        self.manifest.container.as_ref().map(|section| {
+            Box::new(CliRuntime::new(section.runtime).probing_zaf(zaf)) as Box<dyn ContainerProbe>
+        })
+    }
+
     /// The absolute design folder and index the design source reads, as one line for a
     /// failure message; `None` for a project without a design source.
     pub fn design_paths_tried(&self) -> Option<String> {
@@ -499,47 +673,36 @@ impl Composition {
 
     /// The gate the manifest names, run at the project root.
     pub fn gate(&self) -> Result<Box<dyn Gate>, CompositionError> {
-        let section = self
-            .manifest
-            .gate
-            .as_ref()
-            .ok_or(CompositionError::Absent {
-                port: "Gate",
-                section: "gate",
-            })?;
-        Ok(Box::new(
-            ShellGate::new(&self.root, section).with_slot(self.slot()),
-        ))
+        self.gate_in(&self.root)
     }
 
     /// The directory of a slice's workspace, open or not: the project root, the
     /// `[workspaces]` path and the slice name. The manifest alone answers it, so no port is called.
     pub fn slice_dir(&self, slice: &SliceName) -> PathBuf {
-        self.root
-            .join(&self.manifest.workspaces.path)
-            .join(slice.as_ref())
+        self.workspaces_dir().join(slice.as_ref())
     }
 
     /// The gate run inside `dir` instead of the project root (a slice workspace).
     pub fn gate_in(&self, dir: &Path) -> Result<Box<dyn Gate>, CompositionError> {
-        let section = self
-            .manifest
-            .gate
-            .as_ref()
-            .ok_or(CompositionError::Absent {
-                port: "Gate",
-                section: "gate",
-            })?;
-        Ok(Box::new(
-            ShellGate::new(dir, section).with_slot(self.slot()),
-        ))
+        self.gate_in_with_env(dir, &BTreeMap::new())
     }
 
-    /// [`gate_in`](Self::gate_in) with `env` set on every run, on top of the inherited
-    /// environment (see [`project_env`](Self::project_env)).
+    /// [`gate_in`](Self::gate_in) with `env` (see [`project_env`](Self::project_env)) over
+    /// zaf's own environment, shaped as [`gate_environment`](Self::gate_environment) says.
     pub fn gate_in_with_env(
         &self,
         dir: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Box<dyn Gate>, CompositionError> {
+        self.gate_in_from(dir, own_environment(), env)
+    }
+
+    /// [`gate_in_with_env`](Self::gate_in_with_env) with `own` standing for zaf's own
+    /// environment, so a test hands one over without touching the process's.
+    fn gate_in_from(
+        &self,
+        dir: &Path,
+        own: BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> Result<Box<dyn Gate>, CompositionError> {
         let section = self
@@ -551,10 +714,27 @@ impl Composition {
                 section: "gate",
             })?;
         Ok(Box::new(
-            ShellGate::new(dir, section)
-                .with_env(env.clone())
+            ShellGate::new(dir, &self.state_dir().join(RUNS_DIR), section)
+                .with_environment(self.gate_environment(own, env))
                 .with_slot(self.slot()),
         ))
+    }
+
+    /// The whole environment of every gate run, its levels and its named tests (release
+    /// 0.6.1, D12): `own` (zaf's own) with `env` over it, then `[environment.gate]` and the
+    /// fixed removal of every `token_env` name, as
+    /// [`environment_for`](crate::app::environment::environment_for) decides for the gate.
+    /// The gate runs code an instance wrote, so it never sees a token (QA C3).
+    fn gate_environment(
+        &self,
+        mut own: BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        own.extend(
+            env.iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        environment_for(&self.manifest, Consumer::Gate, &Env::from(own)).into_vars()
     }
 
     /// The build slot `[gate] slot` names, or none: when the manifest names none, or when
@@ -571,15 +751,27 @@ impl Composition {
     }
 
     /// The shell that runs a task's named tests in `dir` with `env` set: the `[gate] tests`
-    /// level, so inside the build slot when `[gate] slot` names one.
+    /// level, so inside the build slot when `[gate] slot` names one, and in the gate's
+    /// environment ([`gate_environment`](Self::gate_environment)).
     pub fn tests_shell_in_with_env(
         &self,
         dir: &Path,
         env: &BTreeMap<String, String>,
     ) -> Box<dyn Shell> {
+        self.tests_shell_in_from(dir, own_environment(), env)
+    }
+
+    /// [`tests_shell_in_with_env`](Self::tests_shell_in_with_env) with `own` standing for
+    /// zaf's own environment.
+    fn tests_shell_in_from(
+        &self,
+        dir: &Path,
+        own: BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+    ) -> Box<dyn Shell> {
         Box::new(
             SystemShell::new(dir, SHELL_TIMEOUT)
-                .with_env(env.clone())
+                .with_environment(self.gate_environment(own, env))
                 .with_slot(self.slot(), "tests"),
         )
     }
@@ -608,11 +800,56 @@ impl Composition {
         self.build_runner(name, Some(model))
     }
 
+    /// The command line `[runners.<name>]` runs for `request`, with `{model}` set to `model`
+    /// where given, `{root}` the project root and `{prompt}` and `{dir}` filled; nothing is run.
+    /// What `zaf ask` hands the launcher for a rung of its ladder.
+    pub fn runner_line(
+        &self,
+        name: &RunnerName,
+        model: Option<&ModelName>,
+        request: &RunRequest,
+    ) -> Result<String, CompositionError> {
+        Ok(self
+            .process_runner(name, model, None)?
+            .command_line(request))
+    }
+
     /// The runner a role launches through: `[runners.claude]` with `{model}` and `{effort}`
     /// from `[roles.<role>]`, run inside the role's profile (`CLAUDE_CONFIG_DIR` set to
     /// [`profile_dir`](Self::profile_dir) for requests carrying that profile).
     pub fn runner_for_role(&self, role: &RoleName) -> Result<Box<dyn Runner>, CompositionError> {
         Ok(Box::new(self.role_runner(role)?))
+    }
+
+    /// The runner the tick starts a planning or challenger instance through: the one launcher
+    /// (0.6.1 D9), as `zaf launch <role> --dir <the request's folder> --prompt <the prompt>`
+    /// run by `zaf`, the binary at that path, from the project root, so it finds the manifest
+    /// wherever the state folder lies. The launcher gives the instance its key, its environment
+    /// without a token and its recorded group; this runner keeps what the tick reads of a run:
+    /// the transcript in `report.md`, the holder and `[runners.claude]`'s time bound. A role
+    /// whose own runner cannot be built ([`runner_for_role`](Self::runner_for_role)) is refused
+    /// here, before anything starts.
+    pub fn launcher_for_role(
+        &self,
+        role: &RoleName,
+        zaf: &Path,
+    ) -> Result<Box<dyn Runner>, CompositionError> {
+        self.role_runner(role)?;
+        let section = self
+            .manifest
+            .runners
+            .get(&RunnerName::from(ROLE_RUNNER))
+            .ok_or_else(|| CompositionError::NoRunner(RunnerName::from(ROLE_RUNNER)))?;
+        let line = format!(
+            "cd {} && exec {} launch {} --dir {{dir}} --prompt {{prompt}}",
+            single_quote(&self.root.to_string_lossy()),
+            single_quote(&zaf.to_string_lossy()),
+            single_quote(role.as_str()),
+        );
+        Ok(Box::new(ProcessRunner::new(
+            CommandLine::from(line),
+            Duration::from_secs(section.timeout_minutes * 60),
+        )))
     }
 
     /// What [`runner_for_role`](Self::runner_for_role) would run for `request`, without
@@ -621,20 +858,43 @@ impl Composition {
         &self,
         request: &RunRequest,
     ) -> Result<(String, BTreeMap<String, String>), CompositionError> {
-        let runner = self.role_runner(&request.role)?;
+        self.role_launch_in(request, &self.root)
+    }
+
+    /// What `zaf launch` runs for `request`: [`role_launch`](Self::role_launch) with `{root}`
+    /// set to `root`, the instance's workspace, so the line never names the project root (0.6.1
+    /// QA C7). The command line and the environment the runner sets; nothing is run.
+    pub fn role_launch_in(
+        &self,
+        request: &RunRequest,
+        root: &Path,
+    ) -> Result<(String, BTreeMap<String, String>), CompositionError> {
+        let runner = self.role_runner_in(&request.role, root)?;
         Ok((runner.command_line(request), runner.env_for(request)))
     }
 
     fn role_runner(&self, role: &RoleName) -> Result<ProcessRunner, CompositionError> {
+        self.role_runner_in(role, &self.root)
+    }
+
+    /// The role's runner with `{root}` set to `root` and `{model}`, `{effort}` and `{turns}`
+    /// from `[roles.<role>]`.
+    fn role_runner_in(
+        &self,
+        role: &RoleName,
+        root: &Path,
+    ) -> Result<ProcessRunner, CompositionError> {
         let section = self
             .manifest
             .roles
             .get(role)
             .ok_or_else(|| CompositionError::NoRole(role.clone()))?;
-        let mut runner = self.process_runner(
+        let mut runner = self.process_runner_in(
             &RunnerName::from(ROLE_RUNNER),
             Some(&section.model),
             Some(section.effort),
+            Some(section.turns),
+            root,
         )?;
         if role.as_str() == CHALLENGER_ROLE {
             // The limit must hold where zaf can test it: a command it might not land on is
@@ -659,12 +919,24 @@ impl Composition {
                 CHALLENGER_DISALLOWED_TOOLS.join(" ")
             ));
         }
-        let home = self.profile_dir(section.profile);
-        Ok(runner.with_profile_env(
-            section.profile,
-            CONFIG_DIR_VAR,
-            home.to_string_lossy().into_owned(),
-        ))
+        Ok(self
+            .profile_env(section.profile)
+            .into_iter()
+            .fold(runner, |runner, (name, value)| {
+                runner.with_profile_env(section.profile, name, value)
+            }))
+    }
+
+    /// What an instance of `profile` runs with for its profile: `CLAUDE_CONFIG_DIR` at
+    /// [`profile_dir`](Self::profile_dir), and with `[profiles] home = "own"` the HOME the profile
+    /// gives it (0.6.1 D12). The runner sets these; it builds no path itself.
+    pub fn profile_env(&self, profile: Profile) -> BTreeMap<String, String> {
+        let mut env = profile::home_env(&self.state_dir(), profile, &self.manifest);
+        env.insert(
+            CONFIG_DIR_VAR.to_owned(),
+            self.profile_dir(profile).to_string_lossy().into_owned(),
+        );
+        env
     }
 
     fn build_runner(
@@ -684,6 +956,19 @@ impl Composition {
         model: Option<&ModelName>,
         effort: Option<Effort>,
     ) -> Result<ProcessRunner, CompositionError> {
+        self.process_runner_in(name, model, effort, None, &self.root)
+    }
+
+    /// [`process_runner`](Self::process_runner) with `{turns}` filled where given and `{root}`
+    /// set to `root`.
+    fn process_runner_in(
+        &self,
+        name: &RunnerName,
+        model: Option<&ModelName>,
+        effort: Option<Effort>,
+        turns: Option<u32>,
+        root: &Path,
+    ) -> Result<ProcessRunner, CompositionError> {
         let section = self
             .manifest
             .runners
@@ -696,9 +981,17 @@ impl Composition {
         if let Some(effort) = effort {
             command = command.replace("{effort}", &effort.to_string());
         }
-        command = command.replace("{root}", &single_quote(&self.root.to_string_lossy()));
+        if let Some(turns) = turns {
+            command = command.replace("{turns}", &turns.to_string());
+        }
+        command = command.replace("{root}", &single_quote(&root.to_string_lossy()));
         let timeout = Duration::from_secs(section.timeout_minutes * 60);
         Ok(ProcessRunner::new(CommandLine::from(command), timeout))
+    }
+
+    /// This machine's processes: the same for every project, whatever its manifest says.
+    pub fn processes(&self) -> Box<dyn Processes> {
+        Box::new(MachineProcesses)
     }
 
     /// A shell that runs command lines at the project root.
@@ -711,6 +1004,14 @@ impl Composition {
     pub fn shell_in_with_env(&self, dir: &Path, env: &BTreeMap<String, String>) -> Box<dyn Shell> {
         Box::new(SystemShell::new(dir, SHELL_TIMEOUT).with_env(env.clone()))
     }
+}
+
+/// zaf's own environment, as a child would inherit it: the base [`environment_for`] shapes. A
+/// name or a value that is not UTF-8 cannot be held by an [`Env`], so it is left out.
+fn own_environment() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
 }
 
 /// Whether two doors reach the same repository on the same instance with the same token

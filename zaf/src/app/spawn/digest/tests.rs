@@ -168,6 +168,7 @@ fn the_outcome_lines_are_what_the_tick_did() {
         }],
         questions: vec![id(10)],
         asked: Vec::new(),
+        passed_over: Vec::new(),
     };
     let mut block = Block::new(at(), 0);
     block

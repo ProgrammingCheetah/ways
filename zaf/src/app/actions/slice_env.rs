@@ -127,8 +127,8 @@ impl SliceEnv {
             .map_err(|error| format!("cannot name the slice of {task}: {error}"))?;
         // A pull request record that cannot be read stops the body: with `ZAF_PR` unset it would
         // act as if the task had none, and open a second.
-        let pr = match request.project_root {
-            Some(root) => SliceRecords::new(root)
+        let pr = match request.state_dir() {
+            Some(state) => SliceRecords::in_state_dir(&state)
                 .pr(task)
                 .map_err(|error| format!("cannot read {task}'s pull request record: {error}"))?,
             None => None,

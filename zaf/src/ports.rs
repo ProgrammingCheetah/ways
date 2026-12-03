@@ -7,10 +7,13 @@
 
 mod board;
 mod ci_filter;
+mod container;
+mod container_probe;
 mod design;
 mod errors;
 mod forge;
 mod gate;
+mod processes;
 mod releases;
 mod runner;
 mod shell;
@@ -24,6 +27,8 @@ pub use board::{
     QUESTION_TITLE_LIMIT,
 };
 pub use ci_filter::CiFilter;
+pub use container::ContainerRuntime;
+pub use container_probe::{ContainerProbe, Probes};
 pub use design::{Design, Page};
 pub use errors::PortError;
 pub use forge::{
@@ -32,6 +37,7 @@ pub use forge::{
     PrNumber, PrRef, PrTitle, PullRequest, ReviewComment, RuleId, ScanningAlert,
 };
 pub use gate::{Gate, GateLevel, GateRun, GateVerdict};
+pub use processes::{Found, Processes};
 pub use releases::Releases;
 pub use runner::{
     Holder, INSTANCE_VAR, MachineInstance, RUN_VAR, RunOutput, RunRequest, Runner, SIZE_VAR,
@@ -39,5 +45,8 @@ pub use runner::{
 };
 pub use shell::Shell;
 pub use tool_host::ToolHost;
-pub use vcs::{BaseName, CommitId, DiffStat, FileStat, SliceName, TreeId, Vcs};
+pub use vcs::{
+    BaseName, CommitId, DiffStat, FileStat, GIT_CONFIG_COUNT, HOST_GIT_CONFIG, SliceName, TreeId,
+    Vcs, host_git_config_env,
+};
 pub use verb_runner::{VerbOutcome, VerbRun, VerbRunner};

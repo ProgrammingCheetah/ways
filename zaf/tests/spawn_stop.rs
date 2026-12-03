@@ -1,6 +1,7 @@
 //! `zaf spawn stop <task>`: ends the instance running a task, with its group, and releases the
 //! task's claim, so a later tick starts it again; a task with no live instance is refused with
-//! exit 1 and nothing changes.
+//! exit 1 and nothing changes. With no task it stops the whole build, and `zaf spawn start` lifts
+//! the mark: only the phase whose run the stop ended runs again (design 0.6.1, D14).
 
 mod common;
 
@@ -14,14 +15,19 @@ use common::{Project, outcome};
 use zaf::adapters::process;
 use zaf::app::actions::{ActionKind, ListedPhase, PHASES_DIR, PhaseEnd};
 use zaf::app::schedule::gather::phases_of;
+use zaf::app::schedule::lock::Holding;
 use zaf::app::schedule::record::read_runs;
-use zaf::app::spawn::stop::{self, GRACE};
+use zaf::app::spawn::scheduler::{self, Launch};
+use zaf::app::spawn::stop::build::{Graces, stop_build};
+use zaf::app::spawn::stop::{self, GRACE, mark, run_stopped};
+use zaf::cli::spawn_start::start_said;
 use zaf::cli::spawn_stop::Machine;
 use zaf::domain::schedule::{Place, TicketFacts, place};
 use zaf::domain::{Instance, InstanceNumber, RoleName, TaskSize, Ticket, TicketId, TicketState};
 use zaf::fakes::FakeBoard;
 use zaf::manifest::ActionName;
 use zaf::ports::Board;
+use zaf::ports::Holder;
 
 const MANIFEST: &str = "[project]\nname = \"example\"\n\n\
     [board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n\
@@ -102,6 +108,11 @@ fn list() -> Vec<ListedPhase> {
 /// Where the core places the task from its run folders under `root` alone (no pull request, no
 /// epic, no question), as the tick places it.
 fn place_of(root: &Path) -> Place {
+    place_in(root, &list())
+}
+
+/// [`place_of`], with the task's type listing `phases`.
+fn place_in(root: &Path, phases: &[ListedPhase]) -> Place {
     let task = TicketId::from(TASK);
     let runs = read_runs(&root.join(".zaf").join(PHASES_DIR), task, &process::alive).expect("runs");
     let facts = TicketFacts {
@@ -111,7 +122,7 @@ fn place_of(root: &Path) -> Place {
         dependencies: Vec::new(),
         pull: None,
         runs,
-        phases: phases_of(&list()),
+        phases: phases_of(phases),
         size: TaskSize::S,
         priority: None,
         ruled: Vec::new(),
@@ -265,4 +276,121 @@ fn no_instance_exits_one_and_changes_nothing() {
     assert_eq!(code, 1, "{stderr}");
     assert!(project.gh_calls().is_empty());
     assert!(run.join("pid").exists(), "the run folder is left as it was");
+}
+
+/// A machine where no scheduler runs and one starts as pid 5150, as `zaf spawn start` asks it.
+struct NoScheduler;
+
+impl scheduler::Processes for NoScheduler {
+    fn program(&self) -> Result<PathBuf, String> {
+        Ok(PathBuf::from("/usr/local/bin/zaf"))
+    }
+
+    fn scheduler(&self, _state_dir: &Path) -> Option<Holding> {
+        None
+    }
+
+    fn terminate(&self, _holder: &Holder) {}
+
+    fn detach(&self, _launch: &Launch) -> Result<u32, String> {
+        Ok(5150)
+    }
+
+    fn ask_tick(&self, _state_dir: &Path) -> Result<Option<Holding>, String> {
+        Ok(None)
+    }
+}
+
+/// Two phases that each end when their run exits 0: `implement`, a model's, then `review`, a
+/// wait (two model phases in a row fold into one).
+fn implement_then_review() -> Vec<ListedPhase> {
+    [
+        ("implement", ActionKind::Model),
+        ("review", ActionKind::Wait),
+    ]
+    .into_iter()
+    .map(|(action, kind)| ListedPhase {
+        action: ActionName::from(action),
+        kind,
+        ends: PhaseEnd::Exit,
+        on_fail: None,
+    })
+    .collect()
+}
+
+/// Opens the run folder `name` of task 4 under `state_dir` for `action`; returns it.
+fn open_run(state_dir: &Path, name: &str, action: &str) -> PathBuf {
+    let run = state_dir.join(PHASES_DIR).join(name);
+    fs::create_dir_all(&run).expect("run folder");
+    fs::write(run.join("action"), action).expect("action");
+    fs::write(run.join("head"), "").expect("head");
+    fs::write(run.join("size"), "S").expect("size");
+    fs::write(run.join("instance"), format!("{action} instance 3 on #1")).expect("instance");
+    fs::write(run.join("task"), TASK.to_string()).expect("task");
+    run
+}
+
+#[test]
+fn started_build_reruns_only_the_stopped_phase() {
+    let root = tempfile::tempdir().expect("root");
+    let state_dir = root.path().join(".zaf");
+    let phases = implement_then_review();
+    // `implement` finished: its run exited 0, so its end fact holds.
+    let finished = open_run(&state_dir, "implement-instance-3-on-1-task-4", "implement");
+    fs::write(finished.join("exit"), "0\n").expect("exit");
+    std::thread::sleep(Duration::from_millis(20));
+    // `review` runs when the build is stopped.
+    let child = live_child();
+    let running = open_run(&state_dir, "review-instance-3-on-1-task-4", "review");
+    let holder = process::holder_of(child.id()).expect("the child runs");
+    fs::write(running.join("pid"), holder.to_string()).expect("pid");
+    let place = place_in(root.path(), &phases);
+    assert!(matches!(place, Place::Running(_)), "{place:?}");
+
+    let at = mark::Stopped {
+        version: "test".to_owned(),
+        at: SystemTime::now(),
+    };
+    let graces = Graces {
+        run: GRACE,
+        scheduler: Duration::from_secs(1),
+    };
+    let stopped = stop_build(
+        &state_dir,
+        &at,
+        &FakeBoard::default(),
+        &Machine,
+        graces,
+        None,
+    )
+    .expect("stops");
+    assert_eq!(stopped.runs.len(), 1, "{stopped:?}");
+    assert!(!reaped(child).success());
+    assert!(run_stopped(&running), "the stop marks the run it ended");
+    assert!(!run_stopped(&finished), "and no other");
+    assert!(mark::stopped(&state_dir).is_some());
+
+    let said = start_said(root.path(), "v1", &NoScheduler, false);
+
+    assert_eq!(said.code, 0, "{said:?}");
+    assert!(mark::stopped(&state_dir).is_none(), "the mark is lifted");
+    // The stopped run does not count: only the finished one is read.
+    let runs = read_runs(
+        &state_dir.join(PHASES_DIR),
+        TicketId::from(TASK),
+        &process::alive,
+    )
+    .expect("runs");
+    assert_eq!(
+        runs.iter()
+            .map(|run| run.action.to_string())
+            .collect::<Vec<_>>(),
+        ["implement"]
+    );
+    // So `review`, whose run was stopped, is open again, and `implement`, finished, is not.
+    let place = place_in(root.path(), &phases);
+    assert!(
+        matches!(place, Place::InLane { ref next, .. } if next.as_str() == "review"),
+        "{place:?}"
+    );
 }

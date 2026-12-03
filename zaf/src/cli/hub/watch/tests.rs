@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use super::*;
 use crate::app::spawn::record::watch_running;
 use crate::app::spawn::watch::Watches;
+use crate::composition::STATE_DIR;
 use crate::domain::DocumentSignature;
 
 const MANIFEST: &str = "[project]\nname = \"example\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n[vcs]\nkind = \"jj\"\n";

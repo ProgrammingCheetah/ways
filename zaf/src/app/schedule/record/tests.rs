@@ -312,22 +312,19 @@ fn another_tasks_folder_is_not_this_ones_and_runs_come_oldest_first() {
 
 #[test]
 fn the_head_now_is_the_forges_word_on_the_recorded_pull_request() {
-    let root = tempfile::tempdir().expect("temp dir");
+    let state = tempfile::tempdir().expect("temp dir");
     let forge = FakeForge::default();
 
     // No pull request recorded: the run left none, and the forge is not asked.
-    assert_eq!(head_now(None, root.path(), task()), HeadEnd::Left(None));
+    assert_eq!(head_now(None, state.path(), task()), HeadEnd::Left(None));
 
-    let slices = root
-        .path()
-        .join(crate::composition::STATE_DIR)
-        .join("slices");
+    let slices = state.path().join("slices");
     std::fs::create_dir_all(&slices).expect("slices");
     std::fs::write(slices.join("4.pr"), "12").expect("the record");
     // A forge that cannot be had, or cannot say: unknown, never a guess.
-    assert_eq!(head_now(None, root.path(), task()), HeadEnd::Unknown);
+    assert_eq!(head_now(None, state.path(), task()), HeadEnd::Unknown);
     assert_eq!(
-        head_now(Some(&forge), root.path(), task()),
+        head_now(Some(&forge), state.path(), task()),
         HeadEnd::Unknown
     );
 
@@ -341,13 +338,106 @@ fn the_head_now_is_the_forges_word_on_the_recorded_pull_request() {
         .expect("open pr");
     std::fs::write(slices.join("4.pr"), pr.get().to_string()).expect("the record");
     assert_eq!(
-        head_now(Some(&forge), root.path(), task()),
+        head_now(Some(&forge), state.path(), task()),
         HeadEnd::Left(None),
         "a pull request with no head"
     );
     forge.set_head(pr, Some("abc")).expect("head");
     assert_eq!(
-        head_now(Some(&forge), root.path(), task()),
+        head_now(Some(&forge), state.path(), task()),
         HeadEnd::Left(Some(CommitId::from("abc")))
     );
+}
+
+#[test]
+fn recorded_groups_read_back_in_order_each_once() {
+    let run = tempfile::tempdir().expect("run folder");
+    assert!(groups(run.path()).is_empty(), "no file is no groups");
+
+    for group in [4242, 4343, 4242] {
+        record_group(run.path(), Pid::from(group)).expect("recorded");
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(run.path().join(GROUPS_FILE)).expect("groups"),
+        "4242\n4343\n4242\n"
+    );
+    assert_eq!(groups(run.path()), vec![Pid::from(4242), Pid::from(4343)]);
+}
+
+#[test]
+fn a_group_recorded_with_its_leader_reads_back_with_it_and_as_an_id_alone() {
+    let run = tempfile::tempdir().expect("run folder");
+    let leader = Holder {
+        pid: 4242,
+        start: "98765".to_owned(),
+    };
+    record_led_group(run.path(), Pid::from(4242), Some(&leader)).expect("recorded");
+    record_group(run.path(), Pid::from(4343)).expect("recorded");
+    // A leader that is not the group's is not recorded as its leader.
+    record_led_group(run.path(), Pid::from(4444), Some(&leader)).expect("recorded");
+
+    assert_eq!(
+        std::fs::read_to_string(run.path().join(GROUPS_FILE)).expect("groups"),
+        "4242\n4242 98765\n4343\n4444\n"
+    );
+    // A reader of ids alone, as an older zaf or the local forge reads, skips the leader's line.
+    assert_eq!(
+        groups(run.path()),
+        vec![Pid::from(4242), Pid::from(4343), Pid::from(4444)]
+    );
+    assert_eq!(
+        recorded_groups(run.path()),
+        vec![
+            RecordedGroup {
+                group: Pid::from(4242),
+                leader: Some(leader),
+            },
+            RecordedGroup {
+                group: Pid::from(4343),
+                leader: None,
+            },
+            RecordedGroup {
+                group: Pid::from(4444),
+                leader: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_line_that_is_no_group_is_skipped() {
+    let run = tempfile::tempdir().expect("run folder");
+    std::fs::write(
+        run.path().join(GROUPS_FILE),
+        "4242\n0\n1\n-5\nkill\n\n 4343 \n12a\n",
+    )
+    .expect("groups");
+
+    assert_eq!(groups(run.path()), vec![Pid::from(4242), Pid::from(4343)]);
+}
+
+#[test]
+fn a_group_is_not_recorded_where_there_is_no_run_folder() {
+    let root = tempfile::tempdir().expect("root");
+    let gone = root.path().join("gone");
+
+    assert!(record_group(&gone, Pid::from(4242)).is_err());
+    assert!(!gone.exists(), "no folder was made");
+    assert!(groups(&gone).is_empty());
+}
+
+#[test]
+fn a_run_the_build_stop_ended_reads_as_no_run() {
+    let dir = tempfile::tempdir().expect("dir");
+    let finished = opened(dir.path(), "implement", None);
+    record_exit(&finished, 0).expect("exit");
+    let stopped = opened(dir.path(), "review", None);
+    crate::app::spawn::stop::mark_run_stopped(&stopped).expect("marked");
+
+    // Only the finished run counts; the stopped one is as if it never ran.
+    let run = read_one(dir.path(), &always_alive);
+    assert_eq!(run.action, ActionName::from("implement"));
+    assert_eq!(read_run(&stopped, task(), &always_alive), Ok(None));
+    assert_eq!(read_run(&finished, task(), &always_alive), Ok(Some(run)));
 }

@@ -22,7 +22,7 @@ use crate::adapters::process;
 use crate::app::actions::{Caller, INSTANCE_VAR};
 use crate::app::epic::instance_above;
 use crate::app::spawn::runs;
-use crate::domain::McpCaller;
+use crate::domain::{Instance, McpCaller};
 use crate::ports::Holder;
 
 /// Why the server could not tell who calls it. Each text names its reason.
@@ -90,7 +90,9 @@ impl ProcessProbe {
 impl CallerProbe for ProcessProbe {
     fn caller(&self) -> Result<McpCaller, Refusal> {
         match Caller::from_value(self.instance.as_deref()) {
-            Ok(Caller::Role(role)) => return Ok(McpCaller::Instance(role)),
+            Ok(Caller::Role(role) | Caller::Brokered(Instance { role, .. })) => {
+                return Ok(McpCaller::Instance(role));
+            }
             Err(unparsed) => return Err(Refusal::UnparsedInstance(unparsed)),
             // No name given: the process tree still has a say.
             Ok(Caller::Engineer) => {}

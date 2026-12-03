@@ -78,12 +78,35 @@ pub fn read(state_dir: &Path) -> Result<Option<Vec<Recorded>>, String> {
     }
 }
 
-/// How much of the trace's end [`last_at`] reads: many lines, the longest included.
+/// How much of the trace's end [`last_at`] and [`last`] read: many lines, the longest included.
 const TAIL: u64 = 256 * 1024;
 
 /// When the last tick in the trace under `state_dir` began: its last line that reads back, read
 /// from the file's end with no lock. None when there is no trace, or no line in its end reads.
 pub fn last_at(state_dir: &Path) -> Option<SystemTime> {
+    last(state_dir, 1).pop().map(|recorded| recorded.at)
+}
+
+/// The last `count` lines of the trace under `state_dir` that read back, oldest first, read from
+/// the file's end with no lock: fewer when the trace holds fewer, none when there is no trace. A
+/// line that does not read back is passed over.
+pub fn last(state_dir: &Path, count: usize) -> Vec<Recorded> {
+    let Some(text) = tail(state_dir) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<Recorded> = text
+        .lines()
+        .rev()
+        .filter_map(Recorded::parse)
+        .take(count)
+        .collect();
+    lines.reverse();
+    lines
+}
+
+/// The whole lines of the trace's last [`TAIL`] bytes under `state_dir`; none when it cannot be
+/// read.
+fn tail(state_dir: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(state_dir.join(TICKS_FILE)).ok()?;
     let len = file.metadata().ok()?.len();
@@ -91,18 +114,14 @@ pub fn last_at(state_dir: &Path) -> Option<SystemTime> {
     file.seek(SeekFrom::Start(from)).ok()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     // A read that began inside a line passes over that line's end.
-    let whole = if from > 0 {
-        text.split_once('\n').map_or("", |(_, rest)| rest)
+    Some(if from > 0 {
+        text.split_once('\n')
+            .map_or_else(String::new, |(_, rest)| rest.to_owned())
     } else {
-        &text
-    };
-    whole
-        .lines()
-        .rev()
-        .find_map(Recorded::parse)
-        .map(|recorded| recorded.at)
+        text
+    })
 }
 
 /// Takes the trace's lock, waiting for a tick that holds it; the OS lets it go with the file.

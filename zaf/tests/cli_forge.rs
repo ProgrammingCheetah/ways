@@ -29,7 +29,7 @@ repo = "example/tracker"
 kind = "forgejo"
 repo = "example/tracker"
 url = "http://forgejo.test"
-token_env = "ZAF_TEST_FORGE_TOKEN"
+token_env = "TEST_FORGE_TOKEN"
 "#;
 
 const SLICE: &str = "feature/v1-1-2";
@@ -303,7 +303,7 @@ fn forgejo_project() -> (Project, Curl) {
     project
         .env("PATH", &search_path.to_string_lossy())
         .env("FAKE_CURL_DIR", &curl.dir.to_string_lossy())
-        .env("ZAF_TEST_FORGE_TOKEN", "test-token");
+        .env("TEST_FORGE_TOKEN", "test-token");
     (project, curl)
 }
 
@@ -440,10 +440,10 @@ fn a_forgejo_merge_it_cannot_make_yet_says_so_and_exits_1() {
 #[test]
 fn a_forgejo_forge_without_its_token_fails_with_2() {
     let (mut project, _curl) = forgejo_project();
-    project.env("ZAF_TEST_FORGE_TOKEN", "");
+    project.env("TEST_FORGE_TOKEN", "");
     let (code, _, stderr) = forge(&project, &["head", "12"]);
     assert_eq!(code, 2, "{stderr}");
-    assert!(stderr.contains("ZAF_TEST_FORGE_TOKEN"), "{stderr}");
+    assert!(stderr.contains("TEST_FORGE_TOKEN"), "{stderr}");
 }
 
 #[test]

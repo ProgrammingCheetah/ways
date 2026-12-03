@@ -6,9 +6,10 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::step::{self, Step, StepContext};
+use super::step::{self, LOGS_DIR, Step, StepContext};
 use super::{CheckedFinding, Shell, Verdict, dedupe};
 use crate::app::actions::RunOutcome;
+use crate::app::brief::RUNS_DIR;
 use crate::domain::{Finding, FindingSource, Severity};
 use crate::manifest::RunnerName;
 use crate::ports::{Forge, PortError, PrNumber, Runner};
@@ -47,7 +48,9 @@ pub trait StepPorts: Shell + Send + Sync {
 pub struct EngineSettings {
     /// The project root.
     pub root: PathBuf,
-    /// Where runs leave their files, `.zaf/runs`.
+    /// The project's state folder, whose `logs` keeps each step's log.
+    pub state_dir: PathBuf,
+    /// Where runs leave their files, `<state>/runs`.
     pub runs_dir: PathBuf,
     /// The bound on every step.
     pub timeout: Duration,
@@ -58,11 +61,13 @@ pub struct EngineSettings {
 }
 
 impl EngineSettings {
-    /// The defaults for a project: [`STEP_TIMEOUT`], [`CI_POLL`] and [`CI_GRACE`].
-    pub fn new(root: PathBuf, runs_dir: PathBuf) -> Self {
+    /// The defaults for the project at `root` keeping its state in `state_dir`: [`STEP_TIMEOUT`],
+    /// [`CI_POLL`] and [`CI_GRACE`].
+    pub fn new(root: PathBuf, state_dir: PathBuf) -> Self {
         Self {
             root,
-            runs_dir,
+            runs_dir: state_dir.join(RUNS_DIR),
+            state_dir,
             timeout: STEP_TIMEOUT,
             poll: CI_POLL,
             ci_grace: CI_GRACE,
@@ -154,6 +159,7 @@ impl Engine {
             let context = StepContext {
                 pr,
                 root: self.settings.root.clone(),
+                logs: self.settings.state_dir.join(LOGS_DIR),
                 dir: run_dir.join(format!("step-{index}")),
                 deadline,
                 poll: self.settings.poll,

@@ -44,11 +44,13 @@ Exit codes of the `do` tool:
 Actions: zaf ships none. A project supplies them in `.zaf/actions/` and a machine in
 `~/.zaf/actions/`, the project's first, and the `do` tool with no `args` lists what you may run.
 
-The environment the tools read (the spawner sets both; by hand, set them yourself):
+The environment the tools read (an instance's launch sets both, with its launch key; by hand,
+leave `ZAF_INSTANCE` unset, since a session with `ZAF_INSTANCE` and no launch key is
+refused every call):
 - `ZAF_INSTANCE`: who you are, as `<role> instance <n> on #<epic>`. The `board` tool's
   `claim` and `report` exit 2 without it; `brief` and `ask` use `local`.
 - `ZAF_VERSION`: the release your branches build toward, for `{version}` in the
-  branch patterns.
+  branch patterns; by hand, set it yourself.
 
 Each row names the tool, then its `args`.
 
@@ -76,17 +78,22 @@ Each row names the tool, then its `args`.
 | `do` `["slice-open", "<task>"]` | in phase `claim`, straight after the claim: open the task's branch and workspace and print the workspace |
 | `changes` `["<task>"]`, `"--path", "<file>"` added for one file | see the task's change: stat first, one file's hunks on request |
 | `check` `["<task>"]` | run the task's checks: the gate, its named tests, its acceptance lines and interfaces (the `verify` tool with the same `args` is the same) |
+| `test` `["<name>"]` | run one named test through the manifest's `[gate] tests` line, with no token in its environment; the way you run a test |
 | `do` `["slice-pr", "<task>"]` | in `build`, `check` or `review`: commit what is left, publish the branch, open or update its pull request and print its number |
 | `do` `["sync-base", "<task>"]` | in `build` to `land`, when a merge's base conflicts (a fix round's `Why this run` says so): fetch the base and merge it into the task's workspace; a clean merge says so, a conflicted one stays in the workspace with its paths named for you to resolve and commit; your uncommitted work rides along, and nothing is pushed |
 | `check` `["pr:<n>:<task>"]` | run the pull request's review steps, wait for them, print the findings; `"--status"` added to `args` reads the last result |
 | `do` `["slice-merge", "<task>"]` | in `land`, when the last `check` of `pr:<n>:<task>` is clean for the pull request's head: merge it, mark the task done, remove the workspace; a base that moved and merges cleanly needs no new check, and one that conflicts is exit 1 with the paths named |
 | `do` `["slice-drop", "<task>"]` | in `build`, `check` or `done`: drop the task's workspace; the branch stays |
+| `clean` `["<task>"]` | refused to instances; zaf's own, run by `slice-merge`, `slice-drop` and the epic sweep: end the processes with no terminal under a merged or dropped task's workspace, warn about the rest, then drop the workspace |
 | `progress` `["plan", "<task>", "<phase>", …]`, `"--role", "<role>"` added for a role | declare the phases you will work through, when you start |
 | `progress` `["at", "<task>", "<phase>"]`, `"--role", "<role>"` added for a role | report the phase you are in, on each change; a phase the plan did not declare is refused |
 | `report` `["--epics"]` | print one row per epic: tokens and cost per role, tasks done |
 | `status` | the board, running instances, slots, guard and open questions on one screen |
 | `spawn` `["trace", "<ticket>", "--since", "<when>"]`, the ticket and `--since` optional | see where the tickets moved, tick by tick, oldest first, from the trace every tick leaves; `--since` takes a time or a span such as `2h`; `more` adds what each tick did |
+| `spawn` `["stop"]`, no task named | refused to instances; the Engineer's: stop the whole build, the scheduler, every phase and every instance, and mark it stopped so nothing new starts |
+| `launch` `["<role>", "--dir", "<path>", "--prompt", "<text>"]` | refused to instances; zaf's own, run by the actions: start a model instance of a role in a folder, with no token in its environment |
 | `doctor` | validate the manifest and the actions, and the tools they require |
+| `setup` `["--isolated", "<checkout>", "--root", "<dir>"]`, `--root` optional | refused to instances; the Engineer's: make zaf's own folder for a checkout, a bare store and zaf's clone of it, under `<dir>` or the zaf home |
 
 Asking well:
 - Ask everything you have at once: one call of the `ask` tool carries up to five questions.
@@ -100,7 +107,7 @@ Asking well:
 # The planning instance
 
 - **Purpose:** turn a signed epic into exact tasks.
-- **Input:** the epic your prompt names; the release's objectives and design documents it links, with the design's vocabulary block when it has one; the design pages they cite; `nodes chain <path>` for each area the tasks touch, when `nodes` is on PATH.
+- **Input:** the epic your prompt names; the release's objectives and design documents it links, with the design's vocabulary block when it has one; the design pages they cite; `nodes chain <path>` for each path a task's scope starts from, when `nodes` is on PATH.
 - **Output:** the epic's whole plan, handed to the `plan` tool, which files Task and Spike sub-issues of the epic in the task template; and your report comment on the epic listing what you could not scope and why.
 - **Lifecycle:** the spawner launches you for a signed epic with no tasks, once per signature. A re-plan after a ruling is another plan for the same epic, launched by hand for now: it adds tasks and never rewrites a filed one (see Re-plans). Ends when the plan is filed.
 - **Budget:** 80 turns.
@@ -131,7 +138,8 @@ Needs: <name>, <name>
 
 - `Node` is your key for the task: letters, digits, `-` and `_`. `.`, `+`, `:`, `@` and `#` are zaf's.
 - `Group` names the piece of work the task belongs to, reusing a group that fits; the `hub` tool shows a bar per group. `Type` is an issue type, `Task` unless named. Both are optional.
-- `Writes` lists the areas the task changes, `Provides` the names it makes exist, `Needs` the names it uses that something else makes exist. Take every name from the vocabulary block of the release's signed design.
+- `Writes` lists the areas the task changes, `Provides` the names it makes exist, `Needs` the names it uses that something else makes exist. Take every name from the vocabulary block of the release's signed design. An area is a part of the system in words, never a path.
+- A file that two areas both edit, such as a test file both areas' tests live in, is an area of its own: put that area in the `Writes` of every task that edits the file, beside the task's own areas. Take it from the vocabulary's areas for shared files; when the vocabulary lacks one, add it in `New names:` as `area <name>`. zaf then orders the tasks that write it, as it orders any two writers of one area.
 - `New names:` adds areas and names the vocabulary lacks, one item each, never a name the code already provides. A name you add must be provided by a task of the plan if anything needs it. A release whose design has no vocabulary block works the same way: declare every name the plan uses. A need that existing code already meets is left out.
 - Never write an edge: no task names another as its blocker. Order comes from the names; zaf's optimiser merges, splits and orders the tasks, not you.
 
@@ -143,7 +151,7 @@ A re-plan is another plan for an epic already planned, handed to the `plan` tool
 
 - One behaviour per task: the Goal is one sentence with no "and". A ticket is XS, S or M: S expects a pull request under 200 lines, M under 400. Anything larger is a planning defect: split it. L, XL and E are costs of the size table and of a release launch, not ticket sizes.
 - State scope, not files: the capability the task changes, in words, with a file or folder only as a place to start, and what it leaves alone. Tasks that touch the same area say so in `Writes`; zaf takes their turns from it.
-- Shared files get one skeleton task: when three or more tasks would each add lines to the same file (a module list, re-exports, a registry, a route table), plan one task that adds every one of those lines with an empty stand-in behind each (a module that compiles and does nothing yet) and `Provides` the stand-ins its fillers need; each filler `Needs` the one it fills in. Tasks built side by side then change only their own files, and their merges do not conflict.
+- A registry gets one skeleton task: when three or more tasks would each add lines to the same file (a module list, re-exports, a registry, a route table), plan one task that adds every one of those lines with an empty stand-in behind each (a module that compiles and does nothing yet) and `Provides` the stand-ins its fillers need; each filler `Needs` the one it fills in. Tasks built side by side then change only their own files, and their merges do not conflict. Any other file two areas both edit is a shared-file area in `Writes` (see The plan).
 - Every task names its design pages by id, and the module and interface ids it implements. A task that needs a page or an interface it does not name is a design gap: a question, not a guess.
 - Acceptance is checkable by the `check` tool with `args` `["<task>"]`: named tests, named HTTP outcomes, named UI states.
 - The security trigger is `yes` when the task touches a trigger the project lists; without a list: authentication, authorization, sessions, tokens, secrets and keys, cryptography, untrusted input, trust boundaries, network egress, personal data.

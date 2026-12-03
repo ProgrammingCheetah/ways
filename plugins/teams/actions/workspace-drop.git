@@ -4,11 +4,20 @@
 # zaf 2: a backend failed (git is missing or refused, or the directory could not be removed)
 # zaf mode: 750
 # zaf group: team, release, merge
+# changed: finds the workspaces in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
+# changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: the git version of `workspace-drop`: a git project takes this file for that name
+
+# The git the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; git on PATH
+# when unset. Every git call below goes through it.
+git() {
+    command "${ZAF_VCS_PROGRAM:-git}" "$@"
+}
+
 slice=$1
 
-if [ -z "$ZAF_ROOT" ] || [ "$#" -ne 1 ]; then
-    echo "usage: workspace-drop <slice>, with ZAF_ROOT set" >&2
+if [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ] || [ "$#" -ne 1 ]; then
+    echo "usage: workspace-drop <slice>, with ZAF_ROOT and ZAF_WORKSPACES set" >&2
     exit 1
 fi
 
@@ -31,7 +40,7 @@ case $slice in
         ;;
 esac
 
-workspaces=$ZAF_ROOT/.zaf/workspaces
+workspaces=$ZAF_WORKSPACES
 dir=$workspaces/$slice
 
 # `rm -rf` follows a symbolic link in the middle of a path, so no part of the slice's path below

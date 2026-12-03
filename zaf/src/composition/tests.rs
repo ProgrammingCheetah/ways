@@ -69,6 +69,50 @@ fn every_declared_port_is_built_from_its_kind() {
 }
 
 #[test]
+fn a_local_forge_loads_over_the_store_beside_the_project() {
+    let place = tempfile::tempdir().expect("a folder");
+    let root = place.path().join("repo");
+    fs::create_dir(&root).expect("the project");
+    // A local forge is isolated mode's, beside the board on disk.
+    let checkout = place.path().join("checkout");
+    fs::create_dir_all(checkout.join(".git")).expect("a checkout");
+    write_manifest(
+        &root,
+        &format!(
+            "[project]\nname = \"bookshelf\"\n[board]\nkind = \"local\"\n\
+             [forge]\nkind = \"local\"\n[isolated]\nsource = {}\n",
+            toml::Value::String(checkout.to_string_lossy().into_owned())
+        ),
+    );
+    let composition = Composition::load_with_home(&root, None).expect("a local forge loads");
+    assert_eq!(composition.store_dir(), place.path().join(STORE_DIR));
+    assert_eq!(
+        composition.forge_records_dir(),
+        root.join(STATE_DIR).join(FORGE_RECORDS_DIR)
+    );
+    assert!(
+        matches!(
+            composition.forge(),
+            Err(CompositionError::Open { port: "Forge", .. })
+        ),
+        "no store yet"
+    );
+    let made = std::process::Command::new("git")
+        .args(["init", "--quiet", "--bare", "--initial-branch=main"])
+        .arg(composition.store_dir())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs");
+    assert!(made.success());
+    let forge = composition.forge().expect("the local forge opens");
+    assert_eq!(
+        forge.default_branch(),
+        Ok(crate::ports::BranchName::from("main"))
+    );
+}
+
+#[test]
 fn git_manifest_builds_git_vcs() {
     let root = scratch_dir("git-vcs");
     write_manifest(
@@ -350,6 +394,113 @@ fn the_shell_runs_lines_at_the_project_root() {
     fs::remove_dir_all(&root).expect("clean up");
 }
 
+/// What a gate run and a named test print of the variables the environment tests look at.
+const SHOW_ENV: &str = "echo \"board=${BOARD_TOKEN-none} forge=${FORGE_TOKEN-none} \
+     kept=${KEPT-none} other=${OTHER-none} set=${SET-none} table=${FROM_ENV-none}\"";
+
+/// A project whose board and forge read their tokens from `BOARD_TOKEN` and `FORGE_TOKEN`, with
+/// a gate that prints what it sees, and `extra` after it.
+fn gate_manifest(extra: &str) -> String {
+    format!(
+        "[project]\nname = \"bookshelf\"\n\
+         [board]\nkind = \"github-issues\"\nrepo = \"example/b\"\ntoken_env = \"BOARD_TOKEN\"\n\
+         [forge]\nkind = \"github\"\nrepo = \"example/b\"\ntoken_env = \"FORGE_TOKEN\"\n\
+         [gate]\nfull = '{SHOW_ENV}'\n{extra}"
+    )
+}
+
+/// zaf's own environment as a test hands it over: both tokens, and the shell's `PATH`.
+fn own_with_tokens() -> BTreeMap<String, String> {
+    [
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("BOARD_TOKEN", "b".to_owned()),
+        ("FORGE_TOKEN", "f".to_owned()),
+        ("KEPT", "k".to_owned()),
+        ("OTHER", "o".to_owned()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect()
+}
+
+/// What the gate and the named tests print, run in `root` with `own` and `env`.
+fn gate_and_tests_see(
+    composition: &Composition,
+    root: &Path,
+    own: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+) -> (String, String) {
+    let gate = composition
+        .gate_in_from(root, own.clone(), env)
+        .expect("a gate");
+    let gate_run = gate
+        .run(crate::ports::GateLevel::Full)
+        .expect("the gate runs");
+    assert_eq!(gate_run.verdict, GateVerdict::Passed, "{}", gate_run.output);
+    let tests = composition.tests_shell_in_from(root, own.clone(), env);
+    let tests_run = tests
+        .run(&CommandLine::from(SHOW_ENV))
+        .expect("the named test runs");
+    assert_eq!(
+        tests_run.verdict,
+        GateVerdict::Passed,
+        "{}",
+        tests_run.output
+    );
+    (gate_run.output, tests_run.output)
+}
+
+#[test]
+fn gate_env_holds_no_token() {
+    let root = scratch_dir("gate-no-token");
+    // Neither zaf's own environment, nor `[env]`, nor a table brings a token back.
+    for extra in [
+        "",
+        "[env]\nBOARD_TOKEN = \"again\"\n",
+        "[environment.gate]\nclean = true\nkeep = [\"PATH\", \"BOARD_TOKEN\"]\n\
+         set = { FORGE_TOKEN = \"again\" }\n",
+    ] {
+        write_manifest(&root, &gate_manifest(extra));
+        let composition = Composition::load_with_home(&root, None).expect("loads");
+        let env = composition.project_env(None).expect("[env] resolves");
+        let (gate, tests) = gate_and_tests_see(&composition, &root, &own_with_tokens(), &env);
+        for seen in [&gate, &tests] {
+            assert!(
+                seen.starts_with("board=none forge=none "),
+                "a token reached a gate run with {extra:?}: {seen}"
+            );
+        }
+    }
+    fs::remove_dir_all(&root).expect("clean up");
+}
+
+#[test]
+fn environment_gate_clean_takes_effect() {
+    let root = scratch_dir("gate-clean");
+    let table = "[env]\nFROM_ENV = \"t\"\n\
+         [environment.gate]\nclean = true\nkeep = [\"PATH\", \"KEPT\"]\nset = { SET = \"s\" }\n";
+    write_manifest(&root, &gate_manifest(table));
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    let env = composition.project_env(None).expect("[env] resolves");
+    let (gate, tests) = gate_and_tests_see(&composition, &root, &own_with_tokens(), &env);
+    let clean = "board=none forge=none kept=k other=none set=s table=t\n";
+    assert_eq!(gate, clean, "the gate");
+    assert_eq!(tests, clean, "a named test");
+
+    // Not clean, `unset` takes a name out and the rest of zaf's own passes.
+    write_manifest(
+        &root,
+        &gate_manifest("[environment.gate]\nunset = [\"KEPT\"]\n"),
+    );
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    let (gate, tests) =
+        gate_and_tests_see(&composition, &root, &own_with_tokens(), &BTreeMap::new());
+    let unset = "board=none forge=none kept=none other=o set=none table=none\n";
+    assert_eq!(gate, unset, "the gate");
+    assert_eq!(tests, unset, "a named test");
+    fs::remove_dir_all(&root).expect("clean up");
+}
+
 /// A design folder with one decided page, so a read through the port proves where it is.
 fn write_design(dir: &Path) {
     fs::create_dir_all(dir).expect("design dir");
@@ -449,6 +600,72 @@ fn a_slice_dir_joins_the_root_the_workspaces_path_and_the_slice_name() {
     );
     fs::remove_dir_all(&default).expect("clean up");
     fs::remove_dir_all(&custom).expect("clean up");
+}
+
+#[test]
+fn state_root_moves_runs_workspaces_and_profiles() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().join("project");
+    let machine = temp.path().join("machine-home");
+    fs::create_dir_all(&root).expect("project dir");
+    let slice = SliceName::from("feature/0.6.1-1413-1628");
+
+    // Unset: the state folder is `<root>/.zaf` and the home is the machine's.
+    write_manifest(&root, HEAD);
+    let default = Composition::load_with_home(&root, Some(&machine)).expect("loads");
+    assert_eq!(default.state_dir(), root.join(".zaf"));
+    assert_eq!(default.home_dir(), machine);
+    // A machine with no zaf home: the project's own folder under its state, never the state
+    // folder itself, whose config.toml and actions are the project's.
+    let homeless = Composition::load_with_home(&root, None).expect("loads");
+    assert_eq!(homeless.home_dir(), root.join(".zaf/home"));
+
+    // Relative to the manifest's folder: the state, the profiles and the home move; the
+    // workspaces keep following `[workspaces] path`.
+    write_manifest(
+        &root,
+        &format!("{HEAD}[state]\nroot = \"var/zaf\"\nhome = \"../project-home\"\n"),
+    );
+    let moved = Composition::load_with_home(&root, Some(&machine)).expect("loads");
+    assert_eq!(moved.state_dir(), root.join("var/zaf"));
+    assert_eq!(
+        moved.profile_dir(Profile::Build),
+        root.join("var/zaf/profiles/build")
+    );
+    assert_eq!(moved.home_dir(), root.join("../project-home"));
+    assert_eq!(
+        moved.slice_dir(&slice),
+        root.join(".zaf/workspaces/feature/0.6.1-1413-1628")
+    );
+    let homeless = Composition::load_with_home(&root, None).expect("loads");
+    assert_eq!(
+        homeless.home_dir(),
+        root.join("../project-home"),
+        "[state] home wins over a missing machine home"
+    );
+
+    // Absolute: both stand as written, and a custom workspaces path still rules the workspaces.
+    let state = temp.path().join("elsewhere/state");
+    let home = temp.path().join("elsewhere/home");
+    write_manifest(
+        &root,
+        &format!(
+            "{HEAD}[state]\nroot = \"{}\"\nhome = \"{}\"\n[workspaces]\npath = \"slices\"\n",
+            state.display(),
+            home.display()
+        ),
+    );
+    let absolute = Composition::load_with_home(&root, Some(&machine)).expect("loads");
+    assert_eq!(absolute.state_dir(), state);
+    assert_eq!(
+        absolute.profile_dir(Profile::Lean),
+        state.join("profiles/lean")
+    );
+    assert_eq!(absolute.home_dir(), home);
+    assert_eq!(
+        absolute.slice_dir(&slice),
+        root.join("slices/feature/0.6.1-1413-1628")
+    );
 }
 
 #[test]
@@ -737,9 +954,9 @@ fn a_forgejo_board_and_forge_are_built_and_the_forge_beside_the_board_asks_docto
         &root,
         "[project]\nname = \"bookshelf\"\n\
          [board]\nkind = \"forgejo-issues\"\nrepo = \"example/b\"\nurl = \"http://forgejo.test\"\n\
-         token_env = \"ZAF_TEST_UNSET_TOKEN\"\n\
+         token_env = \"TEST_UNSET_FORGEJO_TOKEN\"\n\
          [forge]\nkind = \"forgejo\"\nrepo = \"example/b\"\nurl = \"http://forgejo.test/\"\n\
-         token_env = \"ZAF_TEST_UNSET_TOKEN\"\n",
+         token_env = \"TEST_UNSET_FORGEJO_TOKEN\"\n",
     );
     let composition = Composition::load_with_home(&root, None).expect("loads");
     assert!(composition.board().is_ok());
@@ -751,7 +968,7 @@ fn a_forgejo_board_and_forge_are_built_and_the_forge_beside_the_board_asks_docto
     assert_eq!(checks[0].what, "token");
     assert_eq!(
         checks[0].detail,
-        "`ZAF_TEST_UNSET_TOKEN` is not set: export a Forgejo access token in it, with read and write on the repository's issues and pull requests"
+        "`TEST_UNSET_FORGEJO_TOKEN` is not set: export a Forgejo access token in it, with read and write on the repository's issues and pull requests"
     );
     fs::remove_dir_all(&root).expect("clean up");
 }
@@ -898,4 +1115,40 @@ fn page_size_read_per_host() {
         ]
     );
     fs::remove_dir_all(&root).expect("clean up");
+}
+
+/// The program the composition's container runtime runs, read from the command it builds for an
+/// exec; none when the composition has no runtime.
+fn container_program(manifest: &str) -> Option<String> {
+    let root = tempfile::tempdir().expect("a scratch dir");
+    write_manifest(root.path(), manifest);
+    let composition = Composition::load_with_home(root.path(), None).expect("loads");
+    composition.container_runtime().map(|runtime| {
+        let command = runtime.exec(
+            &crate::domain::ContainerId::from("c1"),
+            root.path(),
+            &[],
+            &["true".to_owned()],
+        );
+        command.get_program().to_string_lossy().into_owned()
+    })
+}
+
+#[test]
+fn container_section_parses_and_takes_effect() {
+    let base = "[project]\nname = \"bookshelf\"\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n";
+    assert_eq!(
+        container_program(&format!(
+            "{base}[container]\nruntime = \"docker\"\nimage = \"alpine:3\"\ncaches = [\"cargo\"]\n"
+        ))
+        .as_deref(),
+        Some("docker"),
+        "docker makes the composition's runtime run docker"
+    );
+    assert_eq!(
+        container_program(&format!("{base}[container]\nimage = \"alpine:3\"\n")).as_deref(),
+        Some("podman"),
+        "podman when the section names no runtime"
+    );
+    assert_eq!(container_program(base), None, "no [container], no runtime");
 }

@@ -1,12 +1,12 @@
 #!/bin/sh
-# zaf description: land a task's slice with CI as the only gate: `merge-base --probe` asks whether the base merges into the slice cleanly, and a slice it does merges with no new round of checks, though the base moved on: `pr-merge` at `ZAF_HEAD`, the head Land was derived at, `zaf board done` and `workspace-drop`, stopping at the first that fails; nothing is pushed
-# zaf 1: refused: the arguments are not <task>, ZAF_HEAD is not set (a merge goes through the land phase, which sets it), the forge's head is not ZAF_HEAD (a push after Land was derived), the base conflicts (the paths are in the log, the slice is unchanged), or a step refused
-# zaf 2: a backend failed (git, gh or the board failed, or a step did not run (it exited 125), or a step ended with a code `slice-merge` does not know); after `pr-merge` the merge may already have happened
+# zaf description: land a task's slice with CI as the only gate: `merge-base --probe` asks whether the base merges into the slice cleanly, and a slice it does merges with no new round of checks, though the base moved on: `pr-merge` at `ZAF_HEAD`, the head Land was derived at, `zaf board done` and `zaf clean`, which ends the processes the task left and then drops its workspace, stopping at the first that fails; nothing is pushed
+# zaf 1: refused: the arguments are not <task>, ZAF_HEAD is not set (a merge goes through the land phase, which sets it), the forge's head is not ZAF_HEAD (a push after Land was derived), the base conflicts (the paths are in the log, the slice is unchanged), or a step refused, `zaf clean` among them
+# zaf 2: a backend failed (git, gh, the board or `zaf clean` failed, or a step did not run (it exited 125), or a step ended with a code `slice-merge` does not know); after `pr-merge` the merge may already have happened
 # zaf mode: 750
 # zaf group: team, release, merge
 # zaf target: task
 # zaf phases: land
-# changed: merges only at ZAF_HEAD, the head Land was derived at, never the workspace's parent; a run with no ZAF_HEAD is refused
+# changed: the merged task is cleaned with `zaf clean`, which ends the processes its runs left and then drops its workspace, in place of `workspace-drop`
 
 # zaf sets ZAF_SLICE, ZAF_BASE and ZAF_PR on a `target: task` run, ZAF_PR from the task's record;
 # a hand-written call has none of them. ZAF_HEAD it sets on a run of the land phase alone.
@@ -52,4 +52,7 @@ fi
 # task is then not marked done.
 zaf do pr-merge "$ZAF_PR" --match-head-commit "$ZAF_HEAD" || stop $?
 zaf board done "$1" || stop $?
-zaf do workspace-drop "$ZAF_SLICE" || stop $?
+# The pull request has merged, which is what lets `clean` through: it asks the forge, so nothing is
+# recorded first. It ends the processes the task's runs left in the workspace, then runs
+# `workspace-drop`.
+zaf clean "$1" || stop $?

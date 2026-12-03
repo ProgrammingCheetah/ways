@@ -329,6 +329,29 @@ pub struct Vocabulary {
     /// The epic each name is given to, for the names whose entry says `epic` (D13).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub epic: BTreeMap<Name, crate::domain::TicketId>,
+    /// Each area's note, as the block gives it (D19). A plan's vocabulary has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<Area, String>,
+    /// The path each `existing` name lives at, as the block gives it (D19). A plan's vocabulary
+    /// has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paths: BTreeMap<Name, std::path::PathBuf>,
+}
+
+/// The two readers of the interface `vocabulary.notes` (D19): what the brief reads of the block,
+/// through the type, never by parsing it again.
+impl Vocabulary {
+    /// The vocabulary's note on an area, if it gives one (D19).
+    pub fn area_note(&self, area: &str) -> Option<&str> {
+        self.notes.get(&Area::from(area)).map(String::as_str)
+    }
+
+    /// The path an `existing` name lives at, if the vocabulary says (D19).
+    pub fn existing_path(&self, name: &str) -> Option<&std::path::Path> {
+        self.paths
+            .get(&Name::from(name))
+            .map(std::path::PathBuf::as_path)
+    }
 }
 
 /// The names a plan adds to the vocabulary (D6). A list under any other key is the planner's
@@ -509,6 +532,28 @@ pub struct KeptWait {
     pub needs: Name,
 }
 
+/// Why the optimiser moved or dropped a wait (D18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WaitMove {
+    /// Lifted to the interface the name was lifted into.
+    Lifted,
+    /// Implied by another path of waits.
+    Implied,
+    /// Met by existing code.
+    Existing,
+}
+
+/// A wait the optimiser moved or dropped, with why (D18).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MovedWait {
+    /// The node that waited.
+    pub node: String,
+    /// The name the wait was on.
+    pub name: String,
+    /// Why it moved.
+    pub why: WaitMove,
+}
+
 /// Why a plan is refused. The code is the fixtures' `refused`, in kebab case.
 #[derive(
     Debug,
@@ -581,6 +626,8 @@ pub struct Optimised {
     pub orders: BTreeSet<Order>,
     /// The waits on other epics' tasks.
     pub kept: BTreeSet<KeptWait>,
+    /// The waits the optimiser moved or dropped, with why (D18).
+    pub moved: Vec<MovedWait>,
 }
 
 /// What a plan measures (I5): the keys the fixtures' `before` and `after` carry.

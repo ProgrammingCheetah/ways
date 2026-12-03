@@ -38,6 +38,9 @@
 //! file in the Claude home, so a rotated refresh token reaches every profile at once. The
 //! Claude home is `$HOME/.claude` and never `CLAUDE_CONFIG_DIR`, which in a spawned instance
 //! names a profile. A file already at the profile's path is left alone for doctor to report.
+//!
+//! With `[profiles] home = "own"`, each generated profile also gets its own HOME under its folder
+//! (see `own_home.rs`), which the runner sets for its instances.
 
 use std::env;
 use std::ffi::OsString;
@@ -50,6 +53,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 mod mcp;
+mod own_home;
 mod stamp;
 
 #[cfg(test)]
@@ -57,21 +61,29 @@ pub(crate) use mcp::GET_SHOWS_OURS;
 pub use mcp::{
     McpRegistration, ZAF_MCP_ENTRY, ZAF_MCP_NAME, mcp_add_line, mcp_get_line, mcp_remove_line,
 };
+pub use own_home::{GIT_CONFIG_GLOBAL_VAR, GITCONFIG_FILE, OWN_HOME_DIR, home_env, own_home};
 #[cfg(test)]
 pub use stamp::write_stamps;
 pub use stamp::{PARTS, Reason, STAMP_FILE, StaleProfile, stale, stale_homes, stale_line};
 
 use crate::app::actions::forbidden_action;
 use crate::app::brief::INTERFACE_PAGE;
+use crate::app::broker::{BROKER_SOCKET, LAUNCH_RECORD};
+use crate::app::schedule::record::PHASES_DIR;
+use crate::app::spawn::RUNS_DIR;
+use crate::app::spawn::runs::{HOLDER_FILE, LAUNCH_FILE};
 use crate::composition::HOME_VAR;
 use crate::domain::Profile;
-use crate::manifest::{CommandLine, Effort, Manifest, PackSection, RoleSection, ToolName, VcsKind};
+use crate::manifest::{
+    CommandLine, Effort, FOLDER_FILE, LEGACY_FILE, LOCAL_FILE, Manifest, PackSection, ROOT_FILE,
+    RoleSection, ToolName, VcsKind,
+};
 use crate::ports::{GateVerdict, Shell};
 
 /// The generation of what `zaf profile init` writes: raised by hand, and only when that changes
 /// (the settings, the denies, the pack step). Each stamp records it, and a stamp of another
 /// generation, or of none, is stale; a new zaf with the same number leaves profiles current.
-pub const GENERATION: u32 = 8;
+pub const GENERATION: u32 = 13;
 
 /// The folder under the state folder that holds the profiles.
 pub const PROFILES_DIR: &str = "profiles";
@@ -284,7 +296,15 @@ pub(super) fn init_with(
             }
         }
         let pack = pack_ref.as_ref().filter(|_| carries_pack(profile));
-        let settings = settings_for(profile, template, manifest, pack, &project_servers)?;
+        let boundary = Boundary { root, state_dir };
+        let settings = settings_for(
+            profile,
+            template,
+            manifest,
+            boundary,
+            pack,
+            &project_servers,
+        )?;
         let claude_md = claude_md(project.as_deref());
         let files = [("settings.json", settings), ("CLAUDE.md", claude_md)];
         // Before the pack: a failed install must never leave the profile without its denies.
@@ -317,8 +337,19 @@ pub(super) fn init_with(
                 ));
             }
         }
+        // `[profiles] home = "own"`: the HOME the runner gives the instance. Before the stamp, so
+        // a failed build leaves no fresh stamp. The user's home is the Claude home's parent, as
+        // `claude_home` makes it.
+        own_home::build(
+            state_dir,
+            profile,
+            manifest,
+            shell,
+            claude_home.and_then(Path::parent),
+            &mut report,
+        )?;
         // Last: a profile whose generation failed above keeps no stamp, or its old one.
-        let stamp = stamp::bytes(manifest, project.as_deref());
+        let stamp = stamp::bytes(manifest, project.as_deref(), boundary);
         record(state_dir, &home.join(STAMP_FILE), &stamp, &mut report)?;
         report.profiles.push(profile.to_string());
     }
@@ -775,17 +806,108 @@ pub(crate) const ZAF_ALLOW: &str = "mcp__zaf__*";
 /// The rules that deny a profile `zaf` in Bash, bare and with arguments: its verbs are MCP tools
 /// there. The Engineer's own settings keep Bash `zaf` (D14). A deny beats an allow, and
 /// `settings_for` drops an allow that is also a deny, so `Bash(zaf *)` never stays in `allow`,
-/// whether a template, a `[requires]` entry or a gate line brings it back.
+/// even when a template brings it back.
 pub(crate) const ZAF_DENY: [&str; 2] = ["Bash(zaf)", "Bash(zaf *)"];
 
 /// The read-only shell basics every profile allows, one `Bash(<word> *)` rule each, so a
 /// programmer never stops on a listing, a loop or a search. `sh -c` is not here: a shell
 /// run from a string can write. Neither are `env`, `find`, `sed` and `awk`: `env <cmd>` runs
-/// anything, `find -exec`/`-delete` and `sed -i` write, and `awk` can call `system()`.
-pub const READ_ONLY: [&str; 22] = [
+/// anything, `find -exec`/`-delete` and `sed -i` write, and `awk` can call `system()`. Nor is
+/// `printenv`, which prints the environment's secrets ([`SECRET_WORDS`]).
+pub const READ_ONLY: [&str; 21] = [
     "ls", "cat", "head", "tail", "wc", "diff", "rg", "grep", "fd", "pwd", "echo", "printf", "for",
-    "while", "test", "sort", "uniq", "cut", "stat", "du", "which", "printenv",
+    "while", "test", "sort", "uniq", "cut", "stat", "du", "which",
 ];
+
+/// The words that print the environment or reach the forge with its token, denied bare and with
+/// arguments in every profile (0.6.1 D11): `printenv`, `env` and `set` print every variable, and
+/// `gh` acts with the token it finds.
+pub const SECRET_WORDS: [&str; 4] = ["printenv", "gh", "env", "set"];
+
+/// The deny rules of `echo` printing a variable: right after the word, and after other words.
+const ECHO_VARIABLE: [&str; 2] = ["Bash(echo $*)", "Bash(echo *$*)"];
+
+/// The state folder's folders an instance may neither read nor write (0.6.1 D11): the board and
+/// the forge on disk, the phase records and the profiles. The workspaces are not among them,
+/// since the instances work there, and neither is the whole of `runs/`, where an instance reads
+/// its own pack (ruling on #1505).
+const STATE_DENIED_DIRS: [&str; 4] = ["board", "forge", PHASES_DIR, PROFILES_DIR];
+
+/// The records zaf keeps in a run folder and later acts on, which an instance may not write: a
+/// forged one would make zaf signal a process it did not make (ruling on #1505). `groups` and
+/// `stopped` are 0.6.1 D14's.
+const RUN_RECORDS: [&str; 4] = ["groups", "stopped", HOLDER_FILE, LAUNCH_FILE];
+
+/// The file tools a read deny names, and the ones an edit or a write deny names.
+const READ_TOOLS: [&str; 1] = ["Read"];
+const WRITE_TOOLS: [&str; 2] = ["Edit", "Write"];
+
+/// A path as a file rule names it: absolute, with the extra leading `/` Claude Code reads as
+/// "from the file system's root" (`//abs/path`).
+fn rule_path(path: &Path) -> String {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    format!("/{}", path.display())
+}
+
+/// One rule per tool over `pattern`, a path as [`rule_path`] spells it or a glob.
+fn file_rules(tools: &[&str], pattern: &str) -> impl Iterator<Item = String> {
+    tools.iter().map(move |tool| format!("{tool}({pattern})"))
+}
+
+/// The deny rules every generated profile carries whatever the manifest says (0.6.1 D11):
+///
+/// - the secret words ([`SECRET_WORDS`]) bare and with arguments, `echo` of a variable, and every
+///   read of the credentials file, by any tool or in any Bash line naming it;
+/// - edits and writes of the profiles, the manifest files under `root` and any `.git/config`;
+/// - reads and writes of the state folder's named paths under `state_dir` (the folders of
+///   [`STATE_DENIED_DIRS`] and the broker's socket) and of every run's launch record, which holds
+///   its key, and writes of the run records zaf acts on ([`RUN_RECORDS`]).
+///
+/// Every path comes from `root` and `state_dir`, so a moved state folder moves its rules. A Bash
+/// rule naming a path is a text match on the absolute path only: these rules guard the tools a
+/// model calls, and the container is the boundary (D11).
+fn boundary_rules(root: &Path, state_dir: &Path) -> Vec<String> {
+    let mut rules: Vec<String> = Vec::new();
+    for word in SECRET_WORDS {
+        rules.push(format!("Bash({word})"));
+        rules.push(format!("Bash({word} *)"));
+    }
+    rules.extend(ECHO_VARIABLE.iter().map(|rule| (*rule).to_owned()));
+    let credentials = format!("{CLAUDE_HOME_DIR}/{CREDENTIALS_FILE}");
+    for pattern in [
+        format!("**/{CREDENTIALS_FILE}"),
+        format!("//**/{CREDENTIALS_FILE}"),
+        format!("~/{credentials}"),
+    ] {
+        rules.extend(file_rules(&READ_TOOLS, &pattern));
+    }
+    rules.push(format!("Bash(*{CREDENTIALS_FILE}*)"));
+    for pattern in ["**/.git/config", "//**/.git/config"] {
+        rules.extend(file_rules(&WRITE_TOOLS, pattern));
+    }
+    for file in [ROOT_FILE, FOLDER_FILE, LOCAL_FILE, LEGACY_FILE] {
+        rules.extend(file_rules(&WRITE_TOOLS, &rule_path(&root.join(file))));
+    }
+    let both: Vec<&str> = READ_TOOLS.iter().chain(&WRITE_TOOLS).copied().collect();
+    for dir in STATE_DENIED_DIRS {
+        let path = rule_path(&state_dir.join(dir));
+        rules.extend(file_rules(&both, &format!("{path}/**")));
+        rules.push(format!("Bash(*{}*)", &path[1..]));
+    }
+    let socket = rule_path(&state_dir.join(BROKER_SOCKET));
+    rules.extend(file_rules(&both, &socket));
+    rules.push(format!("Bash(*{}*)", &socket[1..]));
+    let runs = rule_path(&state_dir.join(RUNS_DIR));
+    let launch = format!("{runs}/*/{LAUNCH_RECORD}");
+    rules.extend(file_rules(&both, &launch));
+    rules.push(format!("Bash(*{}*)", &launch[1..]));
+    for record in RUN_RECORDS {
+        let record = format!("{runs}/*/{record}");
+        rules.extend(file_rules(&WRITE_TOOLS, &record));
+        rules.push(format!("Bash(*{}*)", &record[1..]));
+    }
+    rules
+}
 
 /// The `git` read verbs a colocated repo (a manifest that requires `jj`) allows besides `jj`.
 /// A writing verb (`push`, `commit`, `checkout`, `reset`, ...) is never in this list.
@@ -837,9 +959,6 @@ const GIT_DENY: [&str; 7] = [
 /// proposed no further rule for either, only for the case a real run shows the hole open.
 pub const GIT_PROJECT_VERBS: [&str; 6] = ["status", "diff", "log", "show", "blame", "rev-parse"];
 
-/// The tool a git project never gets a `Bash(<tool> *)` rule for: its verbs are exact rules.
-const GIT_TOOL: &str = "git";
-
 /// Whether the manifest's `[vcs]` is `git`: a git project, whose models get
 /// [`GIT_PROJECT_VERBS`] and never a wildcard `git` rule.
 fn is_git_project(manifest: &Manifest) -> bool {
@@ -882,29 +1001,39 @@ fn read_only_rules(manifest: &Manifest) -> Vec<String> {
     rules
 }
 
-/// Whether `rule` is the wildcard `Bash(git *)`, which a git project never allows.
-fn is_git_wildcard(manifest: &Manifest, rule: &str) -> bool {
-    is_git_project(manifest) && rule == format!("Bash({GIT_TOOL} *)")
+/// Where the project's own files lie, which a profile's [`boundary_rules`] are drawn round.
+#[derive(Debug, Clone, Copy)]
+struct Boundary<'a> {
+    /// The project root, which holds the manifest files.
+    root: &'a Path,
+    /// The state folder, as `Composition::state_dir()` gives it.
+    state_dir: &'a Path,
 }
 
-/// The template with the manifest's parts merged in: `zaf`, every `[requires]` tool and the
-/// gate commands as allows (so the pack names no tool of its own), the fixed read-only
-/// rules ([`READ_ONLY`], and [`GIT_READ_ONLY`] in a colocated repo), the
+/// The template with the manifest's parts merged in: `zaf` and the exact gate lines as allows
+/// (so the pack names no tool of its own), the fixed read-only rules ([`READ_ONLY`], and
+/// [`GIT_READ_ONLY`] in a colocated repo), and no `Bash(<word> *)` rule drawn from a gate line's
+/// words or from `[requires]`: `cargo`, `make`, `uv`, `npm` and any interpreter each run any
+/// code, so an instance runs tests through `zaf test` and `zaf check` (0.6.1 D11, QA C15). The
 /// forbidden commands as denies, the model and effort of the roles using the profile, the
 /// pack enabled when the profile carries it, and every MCP server but zaf's own switched off:
 /// the Claude.ai connectors and each of the project's `.mcp.json` servers (`project_servers`,
 /// sorted). The template's `defaultMode` stays.
+///
+/// The allow list with no word rule is the plan's `word-star.gone`, which doctor's profile-gap
+/// check waits for.
 fn settings_for(
     profile: Profile,
     template: &str,
     manifest: &Manifest,
+    boundary: Boundary<'_>,
     pack: Option<&PackRef>,
     project_servers: &[String],
 ) -> Result<Vec<u8>, ProfileError> {
     let Ok(Value::Object(mut settings)) = serde_json::from_str::<Value>(template) else {
         return Err(ProfileError::Template(profile));
     };
-    let deny = deny_rules(manifest);
+    let deny = deny_rules(manifest, boundary);
     let permissions = settings
         .entry("permissions")
         .or_insert_with(|| Value::Object(Map::new()));
@@ -919,21 +1048,7 @@ fn settings_for(
         _ => Vec::new(),
     };
     allow.push(ZAF_ALLOW.to_owned());
-    allow.extend(
-        manifest
-            .requires
-            .keys()
-            .map(|tool| format!("Bash({tool} *)"))
-            .filter(|rule| !is_git_wildcard(manifest, rule)),
-    );
-    for command in gate_commands(manifest) {
-        allow.push(allow_rule(command));
-        allow.extend(
-            tool_rules(command)
-                .into_iter()
-                .filter(|rule| !is_git_wildcard(manifest, rule)),
-        );
-    }
+    allow.extend(gate_commands(manifest).into_iter().map(allow_rule));
     allow.extend(read_only_rules(manifest));
     let mut seen = Vec::new();
     allow.retain(|rule| {
@@ -1051,10 +1166,10 @@ fn is_shell_or_wrapper(tool: &str) -> bool {
     SHELL_OR_WRAPPER.contains(&name)
 }
 
-/// One `Bash(<tool> *)` rule per tool the command invokes, in order of appearance: the first
-/// word of each segment split on `&&`, `||`, `;` and `|` (`NAME=value` words aside), so a gate
-/// tool is allowed from any directory, not only as the verbatim line from the root. A segment
-/// that starts with a shell or wrapper tool ([`SHELL_OR_WRAPPER`]) yields no rule.
+/// One `Bash(<tool> *)` pattern per tool the command invokes, in order of appearance: the first
+/// word of each segment split on `&&`, `||`, `;` and `|` (`NAME=value` words aside). Only
+/// [`allowed_tools`] reads it, to deny each tool's hatches; it is never an allow (0.6.1 D11). A
+/// segment that starts with a shell or wrapper tool ([`SHELL_OR_WRAPPER`]) yields none.
 fn tool_rules(command: &CommandLine) -> Vec<String> {
     command
         .as_ref()
@@ -1192,8 +1307,9 @@ fn gh_api_write_rules() -> Vec<String> {
     rules
 }
 
-/// The tools the profile allows with a `Bash(<tool> *)` rule: every `[requires]` tool and every
-/// tool a gate line invokes.
+/// The tools whose escape hatches ([`HATCHES`]) the profile denies: every `[requires]` tool and
+/// every tool a gate line invokes. No profile allows them with a `Bash(<tool> *)` rule any more
+/// (0.6.1 D11); the denies stay, so a template that allows one is still closed round its hatches.
 fn allowed_tools(manifest: &Manifest) -> Vec<String> {
     let mut tools: Vec<String> = manifest.requires.keys().map(ToString::to_string).collect();
     for command in gate_commands(manifest) {
@@ -1217,9 +1333,11 @@ fn allowed_tools(manifest: &Manifest) -> Vec<String> {
 /// (`zaf --more do land 12`, `zaf do --json land 12`, `zaf do --tier=machine land 12`), so a
 /// flag cannot walk round it. Another forbidden zaf verb gets a flag-shaped gap between its words
 /// ([`zaf_gap_forms`]) and no between-words rule, which would deny free text holding the words;
-/// every other tool gets [`between_words`].
-fn deny_rules(manifest: &Manifest) -> Vec<String> {
-    let mut rules: Vec<String> = Vec::new();
+/// every other tool gets [`between_words`]. Then the rules every profile carries round the
+/// project's own files and secrets ([`boundary_rules`]). Last, unsorted, each rule of
+/// `[profiles] deny` that zaf's own do not already hold.
+fn deny_rules(manifest: &Manifest, boundary: Boundary<'_>) -> Vec<String> {
+    let mut rules: Vec<String> = boundary_rules(boundary.root, boundary.state_dir);
     for command in &manifest.forbidden.commands {
         let bare = allow_rule(command);
         let with_args = format!("{} *)", bare.trim_end_matches(')'));
@@ -1270,7 +1388,43 @@ fn deny_rules(manifest: &Manifest) -> Vec<String> {
     }
     rules.sort();
     rules.dedup();
+    // After zaf's own, in the manifest's order: the Engineer's rules add, never reorder or remove.
+    for rule in &manifest.profiles.deny {
+        if !rules.iter().any(|own| own == rule.as_str()) {
+            rules.push(rule.as_str().to_owned());
+        }
+    }
     rules
+}
+
+/// The deny rules every written profile must hold whatever the manifest says (0.6.1 D11): the
+/// secrets, the credentials file, the edits of the profiles, the manifest files and any
+/// `.git/config`, and the state folder's named paths, for a project at `root` whose state folder
+/// is `state_dir`. The one list: `profile init` writes it, and `zaf doctor` names each rule a
+/// profile lacks.
+pub fn hardened_deny(root: &Path, state_dir: &Path) -> Vec<String> {
+    boundary_rules(root, state_dir)
+}
+
+/// The rules of `allow` that are `Bash(<word> *)`, one word and then anything, other than the
+/// fixed read-only rules ([`READ_ONLY`]) and an exact gate line that reads so: the rules zaf no
+/// longer derives from a gate line's words or `[requires]` (0.6.1 D11), which `zaf doctor` names
+/// in a profile written before.
+pub fn word_star_allows<'a>(manifest: &Manifest, allow: &[&'a str]) -> Vec<&'a str> {
+    let kept: Vec<String> = read_only_rules(manifest)
+        .into_iter()
+        .chain(gate_commands(manifest).into_iter().map(allow_rule))
+        .collect();
+    allow
+        .iter()
+        .copied()
+        .filter(|rule| {
+            rule.strip_prefix("Bash(")
+                .and_then(|rest| rest.strip_suffix(" *)"))
+                .is_some_and(|word| !word.is_empty() && !word.contains(char::is_whitespace))
+        })
+        .filter(|rule| !kept.iter().any(|kept| kept == rule))
+        .collect()
 }
 
 /// Writes `bytes` when the file is missing or differs; says which.

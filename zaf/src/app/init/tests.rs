@@ -28,7 +28,7 @@ fn run(dir: &Path, answers: &str) -> (Result<PathBuf, InitError>, String) {
 const TAG: &str = "teams-v2.0.0";
 
 fn run_standard(dir: &Path) -> PathBuf {
-    run(dir, "bookshelf\nexample/shelf\n\ncargo test\n")
+    run(dir, "bookshelf\n\nexample/shelf\n\ncargo test\n")
         .0
         .expect("written")
 }
@@ -120,7 +120,7 @@ fn a_tag_that_cannot_be_learned_writes_nothing() {
     let result = init(
         dir.path(),
         &mut learn,
-        &mut Cursor::new("a\nb/c\n\n\n".to_owned()),
+        &mut Cursor::new("a\n\nb/c\n\n\n".to_owned()),
         &mut Vec::new(),
     );
     assert!(matches!(result, Err(InitError::Pack(_))));
@@ -189,7 +189,10 @@ fn standard_manifest_passes_doctor_manifest_checks() {
 #[test]
 fn scripted_answers_write_a_manifest_the_loader_accepts() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let (result, prompts) = run(dir.path(), "bookshelf\nexample/shelf\n\ncargo test --all\n");
+    let (result, prompts) = run(
+        dir.path(),
+        "bookshelf\n\nexample/shelf\n\ncargo test --all\n",
+    );
     let path = result.expect("written");
     assert_eq!(path, dir.path().join(MANIFEST_FILE));
     assert!(
@@ -218,7 +221,7 @@ fn scripted_answers_write_a_manifest_the_loader_accepts() {
 #[test]
 fn a_separate_forge_repo_and_a_blank_gate_are_kept() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let (result, _) = run(dir.path(), "bookshelf\nexample/board\nexample/code\n\n");
+    let (result, _) = run(dir.path(), "bookshelf\n\nexample/board\nexample/code\n\n");
     let manifest = Manifest::load(&result.expect("written")).expect("loads");
     let forge = manifest.forge.expect("a forge section");
     assert_eq!(forge.repo.as_ref().map(AsRef::as_ref), Some("example/code"));
@@ -230,7 +233,7 @@ fn quotes_in_an_answer_survive() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (result, _) = run(
         dir.path(),
-        "the \"shelf\"\nexample/b\n\necho \"hi\" \\ done\n",
+        "the \"shelf\"\n\nexample/b\n\necho \"hi\" \\ done\n",
     );
     let manifest = Manifest::load(&result.expect("written")).expect("loads");
     assert_eq!(manifest.project.name.as_ref(), "the \"shelf\"");
@@ -255,15 +258,15 @@ fn an_existing_manifest_is_refused_untouched_and_unasked() {
 fn a_blank_name_or_board_and_a_short_input_write_nothing() {
     let dir = tempfile::tempdir().expect("temp dir");
     assert!(matches!(
-        run(dir.path(), "\n\n").0,
+        run(dir.path(), "\n\n\n").0,
         Err(InitError::Blank(_))
     ));
     assert!(matches!(
-        run(dir.path(), "a\n\n").0,
+        run(dir.path(), "a\n\n\n").0,
         Err(InitError::Blank(_))
     ));
     assert!(matches!(
-        run(dir.path(), "a\nb/c\n").0,
+        run(dir.path(), "a\n\nb/c\n").0,
         Err(InitError::Closed(_))
     ));
     assert!(!dir.path().join(MANIFEST_FILE).exists());
@@ -293,7 +296,7 @@ fn repo_folder(url: Option<&str>) -> (tempfile::TempDir, PathBuf) {
 fn init_defaults_from_folder_and_remote() {
     for url in ["git@github.com:o/zabo.git", "https://github.com/o/zabo.git"] {
         let (_root, dir) = repo_folder(Some(url));
-        let (result, prompts) = run(&dir, "\n\n\n\n");
+        let (result, prompts) = run(&dir, "\n\n\n\n\n");
         let manifest = Manifest::load(&result.expect("written")).expect("loads");
         assert_eq!(manifest.project.name.as_ref(), "zabo", "{url}");
         assert_eq!(
@@ -316,7 +319,7 @@ fn init_defaults_from_folder_and_remote() {
 #[test]
 fn init_typed_answer_wins() {
     let (_root, dir) = repo_folder(Some("git@github.com:o/zabo.git"));
-    let (result, _) = run(&dir, "shelf\nx/board\nx/code\ncargo test\n");
+    let (result, _) = run(&dir, "shelf\n\nx/board\nx/code\ncargo test\n");
     let manifest = Manifest::load(&result.expect("written")).expect("loads");
     assert_eq!(manifest.project.name.as_ref(), "shelf");
     assert_eq!(
@@ -331,7 +334,7 @@ fn init_typed_answer_wins() {
 #[test]
 fn init_no_remote_requires_repo() {
     let (_root, dir) = repo_folder(None);
-    let (result, _) = run(&dir, "\n\n\n\n");
+    let (result, _) = run(&dir, "\n\n\n\n\n");
     assert!(
         matches!(result, Err(InitError::Blank("Board"))),
         "a blank board repo is refused by name"
@@ -339,7 +342,7 @@ fn init_no_remote_requires_repo() {
     assert!(!dir.join(MANIFEST_FILE).exists());
 
     let (_root, dir) = repo_folder(Some("git@gitlab.com:o/zabo.git"));
-    let (result, _) = run(&dir, "\n\n\n\n");
+    let (result, _) = run(&dir, "\n\n\n\n\n");
     assert!(
         matches!(result, Err(InitError::Blank(_))),
         "not GitHub: no default"
@@ -493,7 +496,7 @@ fn a_forgejo_origin_asks_the_url_and_writes_forgejo_kinds() {
     use crate::manifest::{BoardKind, ForgeKind};
     let (_root, dir) = repo_folder(Some(FORGEJO_ORIGIN));
     let (result, prompts, asked) =
-        run_with_probe(&dir, "\n\n\n\n\n", "http://yagdrassyl.local:3000");
+        run_with_probe(&dir, "\n\n\n\n\n\n", "http://yagdrassyl.local:3000");
     let path = result.expect("written");
     assert_eq!(
         asked,
@@ -606,7 +609,7 @@ fn assert_blocks_jj_git_push(path: &Path, merge_denies: &[&str]) {
 #[test]
 fn a_forgejo_profile_blocks_jj_git_push() {
     let (_root, dir) = repo_folder(Some(FORGEJO_ORIGIN));
-    let (result, _, _) = run_with_probe(&dir, "\n\n\n\n\n", "http://yagdrassyl.local:3000");
+    let (result, _, _) = run_with_probe(&dir, "\n\n\n\n\n\n", "http://yagdrassyl.local:3000");
     let path = result.expect("written");
     assert_blocks_jj_git_push(&path, &["zaf forge merge", "zaf do pr-merge"]);
 }
@@ -624,14 +627,14 @@ fn a_github_profile_blocks_jj_git_push() {
 #[test]
 fn a_forgejo_origin_with_no_answering_instance_needs_the_url_typed() {
     let (_root, dir) = repo_folder(Some(FORGEJO_ORIGIN));
-    let (result, prompts, _) = run_with_probe(&dir, "\n\n\n\n\n", "");
+    let (result, prompts, _) = run_with_probe(&dir, "\n\n\n\n\n\n", "");
     assert!(
         matches!(result, Err(InitError::Blank("Forge address"))),
         "{prompts}"
     );
     assert!(!dir.join(MANIFEST_FILE).exists());
 
-    let (result, _, _) = run_with_probe(&dir, "\n\n\nhttp://forge.test:3000/\n\n", "");
+    let (result, _, _) = run_with_probe(&dir, "\n\n\n\nhttp://forge.test:3000/\n\n", "");
     let manifest = Manifest::load(&result.expect("written")).expect("loads");
     let url = manifest.forge.expect("forge").url;
     assert_eq!(
@@ -643,7 +646,7 @@ fn a_forgejo_origin_with_no_answering_instance_needs_the_url_typed() {
 #[test]
 fn no_origin_asks_no_url() {
     let (_root, dir) = repo_folder(None);
-    let (result, prompts, asked) = run_with_probe(&dir, "\nx/y\n\n\n", "");
+    let (result, prompts, asked) = run_with_probe(&dir, "\n\nx/y\n\n\n", "");
     result.expect("written");
     assert!(asked.is_empty());
     assert!(!prompts.contains("Forge address"), "{prompts}");
@@ -662,13 +665,19 @@ fn meaning<'a>(questions: &'a [Question], label: &str) -> &'a str {
 }
 
 #[test]
-fn a_github_origin_asks_four_explained_questions() {
+fn a_github_origin_asks_five_explained_questions() {
     for url in [Some("git@github.com:o/zabo.git"), None] {
         let (_root, dir) = repo_folder(url);
         let list = questions(&dir);
         assert_eq!(
             labels(&list),
-            ["Project name", "Board", "Forge", "Check command"]
+            [
+                "Project name",
+                "Board kind",
+                "Board",
+                "Forge",
+                "Check command"
+            ]
         );
         assert_eq!(
             meaning(&list, "Project name"),
@@ -683,31 +692,147 @@ fn a_github_origin_asks_four_explained_questions() {
             "the command that proves the code is good, e.g. cargo test (empty: none)"
         );
         assert_eq!(list[0].default.as_deref(), Some("zabo"));
-        assert_eq!(list[3].default, None);
-        assert!(!list[3].required);
+        assert_eq!(list[1].default.as_deref(), Some("github-issues"));
+        assert_eq!(list[4].default, None);
+        assert!(!list[4].required);
         let expected = url.map(|_| "o/zabo".to_owned());
-        assert_eq!(list[1].default, expected);
         assert_eq!(list[2].default, expected);
+        assert_eq!(list[3].default, expected);
     }
 }
 
 #[test]
-fn a_forgejo_origin_asks_five() {
+fn a_forgejo_origin_asks_six() {
     let (_root, dir) = repo_folder(Some(FORGEJO_ORIGIN));
     let list = questions(&dir);
     assert_eq!(
         labels(&list),
         [
             "Project name",
+            "Board kind",
             "Board",
             "Forge",
             "Forge address",
             "Check command"
         ]
     );
-    assert_eq!(list[1].default.as_deref(), Some("zuri/ways"));
-    assert_eq!(list[3].default, None, "the address is found when asked");
-    assert!(list[3].required);
+    assert_eq!(list[1].default.as_deref(), Some("forgejo-issues"));
+    assert_eq!(list[2].default.as_deref(), Some("zuri/ways"));
+    assert_eq!(list[4].default, None, "the address is found when asked");
+    assert!(list[4].required);
+}
+
+/// Writes a manifest in a fresh folder whose `origin` is `url` from `answers`, and loads it.
+fn written(url: Option<&str>, answers: &str) -> (Manifest, String, String) {
+    let (_root, dir) = repo_folder(url);
+    let (result, prompts, _) = run_with_probe(&dir, answers, "http://yagdrassyl.local:3000");
+    let path = result.unwrap_or_else(|error| panic!("{error}: {prompts}"));
+    let text = fs::read_to_string(&path).expect("text");
+    (Manifest::load(&path).expect("loads"), text, prompts)
+}
+
+#[test]
+fn setup_offers_every_board_kind() {
+    use crate::manifest::{BoardKind, ForgeKind};
+    const KIND: &str = "how your tickets are kept: \
+                        github-issues, github-projects, forgejo-issues, local";
+    const GITHUB: &str = "git@github.com:o/zabo.git";
+
+    // Asked on every origin, all four offered, the origin's own issues the default.
+    for (url, default) in [
+        (Some(GITHUB), "github-issues"),
+        (None, "github-issues"),
+        (Some(FORGEJO_ORIGIN), "forgejo-issues"),
+    ] {
+        let (_root, dir) = repo_folder(url);
+        let list = questions(&dir);
+        assert_eq!(meaning(&list, "Board kind"), KIND, "{url:?}");
+        assert_eq!(list[1].default.as_deref(), Some(default), "{url:?}");
+    }
+
+    // github-issues, the default on a GitHub origin.
+    let (manifest, _, _) = written(Some(GITHUB), "\n\n\n\n\n");
+    assert_eq!(manifest.board.kind, BoardKind::GithubIssues);
+
+    // github-projects asks the Project's number.
+    let (manifest, _, prompts) = written(Some(GITHUB), "\ngithub-projects\n\n7\n\n\n");
+    assert_eq!(manifest.board.kind, BoardKind::GithubProjects);
+    assert_eq!(manifest.board.project, Some(7));
+    assert_eq!(
+        manifest.board.repo.as_ref().map(AsRef::as_ref),
+        Some("o/zabo")
+    );
+    assert!(prompts.contains("Board project"), "{prompts}");
+
+    // forgejo-issues on a GitHub origin asks the board's own address; the forge stays GitHub's.
+    let (manifest, _, prompts) = written(
+        Some(GITHUB),
+        "\nforgejo-issues\nz/w\nhttps://forge.example/\n\n\n",
+    );
+    assert_eq!(manifest.board.kind, BoardKind::ForgejoIssues);
+    assert_eq!(
+        manifest.board.url.as_ref().map(AsRef::as_ref),
+        Some("https://forge.example")
+    );
+    assert_eq!(manifest.board.repo.as_ref().map(AsRef::as_ref), Some("z/w"));
+    assert_eq!(manifest.board.token_env().as_str(), "FORGEJO_TOKEN");
+    assert_eq!(manifest.forge.expect("forge").kind, ForgeKind::Github);
+    assert!(prompts.contains("Board address"), "{prompts}");
+
+    // forgejo-issues on a Forgejo origin shares the forge's address and asks no other.
+    let (manifest, _, prompts) = written(Some(FORGEJO_ORIGIN), "\n\n\n\n\n\n");
+    assert_eq!(manifest.board.kind, BoardKind::ForgejoIssues);
+    assert_eq!(
+        manifest.board.url.as_ref().map(AsRef::as_ref),
+        Some("http://yagdrassyl.local:3000")
+    );
+    assert!(!prompts.contains("Board address"), "{prompts}");
+
+    // local, on each origin: no repository asked, no token written.
+    for (url, answers) in [
+        (Some(GITHUB), "\nlocal\n\n\n"),
+        (Some(FORGEJO_ORIGIN), "\nlocal\n\n\n\n"),
+        (None, "\nLocal\nx/y\n\n"),
+    ] {
+        let (manifest, text, prompts) = written(url, answers);
+        assert_eq!(manifest.board.kind, BoardKind::Local, "{url:?}");
+        assert!(manifest.board.repo.is_none(), "{url:?}");
+        assert!(
+            text.contains("[board]\nkind = \"local\"\n\n[vcs]"),
+            "{text}"
+        );
+        assert!(!prompts.contains("  Board  "), "{prompts}");
+    }
+}
+
+#[test]
+fn an_unknown_board_kind_or_project_number_writes_nothing() {
+    let (_root, dir) = repo_folder(Some("git@github.com:o/zabo.git"));
+    let (result, _) = run(&dir, "\njira\n\n\n\n");
+    let error = result.expect_err("refused");
+    assert!(
+        matches!(
+            error,
+            InitError::Answer {
+                label: "Board kind",
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("local"), "{error}");
+    let (result, _) = run(&dir, "\ngithub-projects\n\nseven\n\n\n");
+    assert!(
+        matches!(
+            result,
+            Err(InitError::Answer {
+                label: "Board project",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(!dir.join(MANIFEST_FILE).exists());
 }
 
 #[test]
@@ -734,6 +859,11 @@ fn a_question_is_drawn_plain_as_the_mock() {
     );
     assert_eq!(
         list[1].plain(),
+        "  Board kind     how your tickets are kept: github-issues, github-projects, \
+         forgejo-issues, local\n  › [github-issues] "
+    );
+    assert_eq!(
+        list[2].plain(),
         "  Board          where your tickets live: GitHub issues of owner/name\n  › "
     );
 }
@@ -763,7 +893,7 @@ fn required(path: &Path) -> Vec<String> {
 #[test]
 fn plain_git_writes_kind_git() {
     let (_root, dir) = repo_folder(Some("git@github.com:o/zabo.git"));
-    let path = run(&dir, "\n\n\n\n").0.expect("written");
+    let path = run(&dir, "\n\n\n\n\n").0.expect("written");
     let manifest = Manifest::load(&path).expect("loads");
     assert_eq!(manifest.vcs.expect("[vcs]").kind, VcsKind::Git);
     assert!(
@@ -776,11 +906,11 @@ fn plain_git_writes_kind_git() {
 #[test]
 fn plain_git_requires_no_jj() {
     let (_root, dir) = repo_folder(Some("git@github.com:o/zabo.git"));
-    let path = run(&dir, "\n\n\n\n").0.expect("written");
+    let path = run(&dir, "\n\n\n\n\n").0.expect("written");
     assert_eq!(required(&path), ["gh"]);
 
     let (_root, dir) = repo_folder(Some(FORGEJO_ORIGIN));
-    let (result, _, _) = run_with_probe(&dir, "\n\n\nhttps://forge.example\n\n", "none");
+    let (result, _, _) = run_with_probe(&dir, "\n\n\n\nhttps://forge.example\n\n", "none");
     assert!(required(&result.expect("written")).is_empty());
 }
 
@@ -788,7 +918,7 @@ fn plain_git_requires_no_jj() {
 fn colocated_is_jj() {
     let (_root, dir) = repo_folder(Some("git@github.com:o/zabo.git"));
     fs::create_dir(dir.join(".jj")).expect(".jj");
-    let path = run(&dir, "\n\n\n\n").0.expect("written");
+    let path = run(&dir, "\n\n\n\n\n").0.expect("written");
     let manifest = Manifest::load(&path).expect("loads");
     assert_eq!(manifest.vcs.expect("[vcs]").kind, VcsKind::Jj);
     assert_eq!(required(&path), ["gh", "jj"]);
@@ -822,7 +952,7 @@ fn rerun_keeps_vcs() {
     let path = dir.join(MANIFEST_FILE);
     let text = "[vcs]\nkind = \"jj\"\n";
     fs::write(&path, text).expect("manifest");
-    let (result, prompts) = run(&dir, "\n\n\n\n");
+    let (result, prompts) = run(&dir, "\n\n\n\n\n");
     assert!(matches!(result, Err(InitError::Exists(_))));
     assert_eq!(fs::read_to_string(&path).expect("read"), text);
     assert_eq!(prompts, "");

@@ -10,8 +10,11 @@ use crate::domain::WorkflowFilter;
 
 /// The workflow files a forge runs, read at a branch.
 pub trait CiFilter {
-    /// Every workflow file of the forge's own folder (`.forgejo/workflows` or `.github/workflows`)
-    /// at `base`, `.yml` and `.yaml` both, each as its `pull_request` filter, in name order.
+    /// Every workflow file of the forge's own folder (`.github/workflows` on GitHub;
+    /// `.forgejo/workflows` on Forgejo, else `.github/workflows` when the first is absent),
+    /// or of each folder `[forge] workflows` names in its place, at `base`, `.yml` and `.yaml`
+    /// both, each as its `pull_request` filter: folder by folder in order, in name order within
+    /// one.
     /// A file the forge refuses or that cannot be read is
     /// [`crate::domain::PullRequestFilter::Unsure`], never left out, so the rule expects a check.
     /// A base with no such folder has no workflows; a base the forge does not have, or a list the

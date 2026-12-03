@@ -15,6 +15,7 @@ use crate::adapters::forgejo::ForgejoApi;
 use crate::adapters::shell::SystemShell;
 use crate::app::actions::Terminal;
 use crate::app::init::{InitError, Question, init_with_home};
+use crate::app::isolate::isolate;
 use crate::app::profile::{ProfileError, current_pack_tag};
 use crate::app::release::next_version;
 use crate::app::setup::{
@@ -272,7 +273,7 @@ fn go_ahead<R: BufRead, W: Write>(
 /// project's missing token is reported) and prints the fixes; exits 1 while anything is left for the Engineer (a
 /// pack refusal included) and 2 when a profile cannot be generated. A `ZAF.toml` beside a new manifest file exits 1 and
 /// moves nothing. It installs no tool; the one thing it copies is the installed pack's actions into
-/// the zaf home's `actions/`, in one line: a missing action is copied, and an installed one that
+/// the project's zaf home's `actions/` (`[state] home`, else the machine's), in one line: a missing action is copied, and an installed one that
 /// differs is replaced only on the Engineer's yes at the terminal, its old copy kept.
 ///
 /// Before any of that it works out the plan of the run and, on a terminal outside an instance and
@@ -297,8 +298,19 @@ pub fn run(cli: &Cli) -> u8 {
         Ok(composition) => composition.root().to_owned(),
         Err(start) => start.clone(),
     };
+    // The pack's actions go into the project's own zaf home when `[state] home` names one.
+    let actions_home = found
+        .as_ref()
+        .ok()
+        .map(Composition::home_dir)
+        .or_else(|| zaf_home.clone());
     // Nothing is written before the answer: not the manifest, not its move, not the homes.
-    let rows = plan(&here, zaf_home.as_deref(), as_instance());
+    let rows = plan(
+        &here,
+        zaf_home.as_deref(),
+        actions_home.as_deref(),
+        as_instance(),
+    );
     if !go_ahead(
         &rows,
         as_instance(),
@@ -360,6 +372,7 @@ pub fn run(cli: &Cli) -> u8 {
     let mut report = match setup(
         composition.root(),
         zaf_home.as_deref(),
+        Some(&composition.home_dir()),
         composition.manifest(),
         &ShellCommands::new(composition.shell()),
         composition.shell().as_ref(),
@@ -413,6 +426,41 @@ pub fn run(cli: &Cli) -> u8 {
         }
         print!("{}", draw_fixes(&screen, &fixes));
         REFUSED
+    }
+}
+
+/// `zaf setup --isolated <checkout> [--root <dir>]` (0.6.1 D2): makes zaf's own place from the
+/// team's checkout and prints where it is and what was copied in, then the next step: `zaf setup`
+/// in zaf's clone. Refused (exit 1) inside an instance, for a path that is no git checkout, a
+/// place already made or a git step that fails; exit 2 when a file cannot be written.
+pub fn run_isolated(checkout: &std::path::Path, root: Option<&std::path::Path>) -> u8 {
+    if as_instance() {
+        crate::eprintln_zaf!(
+            "zaf setup --isolated: zaf's own place is the Engineer's to make; raise a question"
+        );
+        return REFUSED;
+    }
+    match isolate(checkout, root) {
+        Ok(made) => {
+            println!("store {}", made.store.display());
+            println!("clone {}", made.repo.display());
+            for copied in &made.copied {
+                println!("copied {copied}");
+            }
+            println!(
+                "next: cd {} && zaf setup; run zaf from there",
+                made.repo.display()
+            );
+            OK
+        }
+        Err(error @ SetupError::Isolate(_)) => {
+            crate::eprintln_zaf!("zaf setup --isolated: {error}");
+            REFUSED
+        }
+        Err(error) => {
+            crate::eprintln_zaf!("zaf setup --isolated: {error}");
+            BACKEND
+        }
     }
 }
 
@@ -696,6 +744,39 @@ mod tests {
         assert!(terminal_asker(false, Terminal::Present).is_some());
     }
 
+    #[test]
+    fn setup_takes_isolated_and_a_root_only_beside_it() {
+        let parse = |args: &[&str]| {
+            <crate::cli::Cli as clap::Parser>::try_parse_from(
+                std::iter::once("zaf").chain(args.iter().copied()),
+            )
+        };
+        let cli = parse(&[
+            "setup",
+            "--isolated",
+            "/work/project",
+            "--root",
+            "/zaf/place",
+        ])
+        .expect("parses");
+        assert!(matches!(
+            cli.verb,
+            crate::cli::Verb::Setup {
+                isolated: Some(ref checkout),
+                root: Some(ref root),
+            } if checkout == Path::new("/work/project") && root == Path::new("/zaf/place")
+        ));
+        assert_eq!(cli.verb.path(), "setup");
+        assert!(parse(&["setup", "--root", "/zaf/place"]).is_err());
+        assert!(matches!(
+            parse(&["setup"]).expect("plain setup").verb,
+            crate::cli::Verb::Setup {
+                isolated: None,
+                root: None
+            }
+        ));
+    }
+
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
@@ -753,7 +834,7 @@ mod tests {
     fn no_at_continue_changes_nothing() {
         let (dir, root, home) = legacy_folder();
         let before = tree(dir.path());
-        let rows = plan(&root, Some(&home), false);
+        let rows = plan(&root, Some(&home), Some(&home), false);
         assert!(writes(&rows));
         let (went, said) = agree(&rows, false, Terminal::Present, "n\n");
         assert!(!went);
@@ -773,7 +854,7 @@ mod tests {
     fn closed_input_at_continue_changes_nothing() {
         let (dir, root, home) = legacy_folder();
         let before = tree(dir.path());
-        let rows = plan(&root, Some(&home), false);
+        let rows = plan(&root, Some(&home), Some(&home), false);
         let (went, said) = agree(&rows, false, Terminal::Present, "");
         assert!(!went);
         assert!(said.contains("Nothing changed."), "{said}");
@@ -783,7 +864,7 @@ mod tests {
     #[test]
     fn enter_and_yes_go_ahead() {
         let (_dir, root, home) = legacy_folder();
-        let rows = plan(&root, Some(&home), false);
+        let rows = plan(&root, Some(&home), Some(&home), false);
         for answer in ["\n", "y\n", "Yes\n"] {
             assert!(
                 agree(&rows, false, Terminal::Present, answer).0,
@@ -797,7 +878,7 @@ mod tests {
         let (_dir, root, home) = legacy_folder();
         fs::rename(root.join("ZAF.toml"), root.join(".zaf.toml")).expect("renamed");
         ensure_homes(Some(&root), Some(&home)).expect("homes");
-        let rows = plan(&root, Some(&home), false);
+        let rows = plan(&root, Some(&home), Some(&home), false);
         assert!(!writes(&rows));
         // Closed input would refuse any question: it goes ahead, so none was asked.
         let (went, said) = agree(&rows, false, Terminal::Present, "");
@@ -809,12 +890,12 @@ mod tests {
     fn an_instance_is_never_asked() {
         let (dir, root, home) = legacy_folder();
         let before = tree(dir.path());
-        let rows = plan(&root, Some(&home), true);
+        let rows = plan(&root, Some(&home), Some(&home), true);
         let (went, said) = agree(&rows, true, Terminal::Present, "n\n");
         assert!(went);
         assert_eq!(said, "");
         // Nor is anyone asked with no terminal, a plan that writes included.
-        let rows = plan(&root, Some(&home), false);
+        let rows = plan(&root, Some(&home), Some(&home), false);
         assert!(writes(&rows));
         let (went, said) = agree(&rows, false, Terminal::Absent, "n\n");
         assert!(went);
@@ -838,7 +919,7 @@ mod tests {
         .expect("manifest");
         ensure_homes(Some(&root), Some(&home)).expect("homes");
         let before = tree(dir.path());
-        let rows = plan(&root, Some(&home), false);
+        let rows = plan(&root, Some(&home), Some(&home), false);
         assert!(writes(&rows));
         let (went, said) = agree(&rows, false, Terminal::Present, "n\n");
         assert!(!went);
@@ -851,12 +932,12 @@ mod tests {
     #[test]
     fn the_plan_is_drawn_as_the_mock() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let rows = plan(&dir.path().join("empty"), None, false);
+        let rows = plan(&dir.path().join("empty"), None, None, false);
         let shown = draw_plan(&PLAIN, &rows);
         assert_eq!(
             shown,
             "\nzaf setup connects zaf to this project. It will do 5 things:\n\n  \
-             1. Ask      4 questions              what zaf needs to know about this project\n  \
+             1. Ask      5 questions              what zaf needs to know about this project\n  \
              2. Write    .zaf.toml                your answers, so zaf remembers them\n  \
              3. Make     .zaf/                    where zaf keeps its state\n  \
              4. Install  the standard actions     the steps zaf runs: open a PR, merge, release\n  \

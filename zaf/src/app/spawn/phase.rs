@@ -34,6 +34,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use super::stop::mark;
 use super::{Released, SpawnError, lock, release_orphaned};
 use crate::app::actions::{ActionKind, ActionName, ListedPhase, PHASES_DIR, parse, resolve};
 use crate::app::schedule::gather::{Skip, gather_one, gather_one_in, model_runs};
@@ -172,12 +173,16 @@ pub struct Ports<'a> {
 /// before the lock is let go: the run reads as running from the moment it is written, and the
 /// launcher replaces the record with the action's own process. A launcher that recorded the
 /// action first keeps its record: the launcher's process is written only while no `pid` is there.
+/// First of all, while the build is marked stopped ([`mark::stopped`]) it is refused in the mark's
+/// words and nothing is read or written; the mark is read again once the lock is held, so a stop
+/// that marked the build while this start waited for the lock is refused too.
 pub fn start(
     ports: &Ports<'_>,
     task: TicketId,
     action: &str,
     launch: &dyn Fn(&Started) -> Result<Holder, String>,
 ) -> Result<Started, PhaseError> {
+    refuse_if_stopped(ports.state_dir)?;
     let ticket = ports.board.task(task)?;
     let size = ticket
         .task_body()
@@ -194,6 +199,8 @@ pub fn start(
     }
 
     let _held = lock(ports.state_dir)?;
+    // Again under the lock, which the build stop holds while it writes the mark.
+    refuse_if_stopped(ports.state_dir)?;
     let action_name = ActionName::from(action);
     // A ticket the tick skips is refused, or fails, in the words the tick skips it with.
     let (facts, beside) = match gather_one(ports, task) {
@@ -263,6 +270,15 @@ pub fn start(
     // Only while no record is there: a launcher that was faster has recorded the action (#223).
     record_launcher(&started.run_dir, &holder).map_err(PhaseError::Failed)?;
     Ok(started)
+}
+
+/// Refuses, in the mark's words, while the build under `state_dir` is marked stopped
+/// ([`mark::stopped`]).
+fn refuse_if_stopped(state_dir: &Path) -> Result<(), PhaseError> {
+    match mark::stopped(state_dir) {
+        Some(mark) => Err(PhaseError::Refused(mark.why(state_dir))),
+        None => Ok(()),
+    }
 }
 
 /// The task's phase list with what each action declares. An action that cannot be found or read,
@@ -383,7 +399,9 @@ pub fn end(run_dir: &Path, code: i32, head_end: &HeadEnd, after: &dyn Fn()) -> R
 ///
 /// A ticket the gate holds, one no longer in the lane at `action`, one whose action is not of the
 /// `zaf` kind, and one that cannot be read now are [`PhaseError::Refused`], in the gate's words: the
-/// action is not run, and the next tick places the ticket again. A folder that cannot be written is
+/// action is not run, and the next tick places the ticket again. So is every ticket while the build
+/// is marked stopped ([`mark::stopped`]), read under the lock, in the mark's words: a tick in flight
+/// when the stop came opens nothing after it. A folder that cannot be written is
 /// [`PhaseError::Failed`].
 ///
 /// `group` is what the tick's group of merges remembers, in memory ([`GroupBase`]): the gate
@@ -398,6 +416,7 @@ pub fn open_inline(
     group: Option<&GroupBase>,
 ) -> Result<InlineOpened, PhaseError> {
     let _held = lock(ports.state_dir)?;
+    refuse_if_stopped(ports.state_dir)?;
     let (facts, beside) = match gather_one_in(ports, task, group) {
         Ok(Some(gathered)) => gathered,
         Ok(None) => {

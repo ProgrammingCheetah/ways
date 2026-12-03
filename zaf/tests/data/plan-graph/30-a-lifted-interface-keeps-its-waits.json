@@ -1,0 +1,176 @@
+{
+ "name": "30-a-lifted-interface-keeps-its-waits",
+ "why": "Two epics. Epic #1004 builds the type store.Record, whose signature is in its interface ticket I@1004.1. In epic #1005, A builds the reader on that type and B uses the reader, so reader.api is lifted into I@1005.1. The signature of reader.api uses store.Record, so the interface keeps A's need of it: a kept wait from I@1004.1 to I@1005.1 (epic #1004 for store.Record), beside A's own. Without it, I@1005.1 could be written before the type it names exists (D18 of 0.6.1).",
+ "options": {
+  "lift": "all",
+  "interfaces": "one"
+ },
+ "plan": {
+  "outside": {
+   "store.Record": "I@1004.1"
+  },
+  "nodes": [
+   {
+    "id": "A",
+    "epic": "1005",
+    "behaviours": [
+     {
+      "text": "a builds the reader on the record type",
+      "size": 1,
+      "writes": [
+       "reader"
+      ],
+      "provides": [
+       "reader.api"
+      ],
+      "needs": [
+       "store.Record"
+      ]
+     }
+    ]
+   },
+   {
+    "id": "B",
+    "epic": "1005",
+    "behaviours": [
+     {
+      "text": "b lists what the reader gives",
+      "size": 1,
+      "writes": [
+       "cli"
+      ],
+      "provides": [],
+      "needs": [
+       "reader.api"
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "before": {
+   "nodes": 2,
+   "interfaces": 0,
+   "chain": 2,
+   "width": [
+    1,
+    1
+   ],
+   "narrow_layers": [
+    0,
+    1
+   ],
+   "work": 2,
+   "critical": 2,
+   "critical_path": [
+    "A",
+    "B"
+   ]
+  },
+  "after": {
+   "nodes": 3,
+   "interfaces": 1,
+   "chain": 2,
+   "width": [
+    1,
+    2
+   ],
+   "narrow_layers": [
+    0,
+    1
+   ],
+   "work": 3,
+   "critical": 2,
+   "critical_path": [
+    "I@1005.1",
+    "A"
+   ]
+  },
+  "plan": {
+   "nodes": [
+    {
+     "id": "A",
+     "epic": "1005",
+     "behaviours": [
+      {
+       "text": "a builds the reader on the record type",
+       "size": 1,
+       "writes": [
+        "reader"
+       ],
+       "provides": [],
+       "needs": [
+        "reader.api",
+        "store.Record"
+       ]
+      }
+     ],
+     "kind": "body"
+    },
+    {
+     "id": "B",
+     "epic": "1005",
+     "behaviours": [
+      {
+       "text": "b lists what the reader gives",
+       "size": 1,
+       "writes": [
+        "cli"
+       ],
+       "provides": [],
+       "needs": [
+        "reader.api"
+       ]
+      }
+     ],
+     "kind": "body"
+    },
+    {
+     "id": "I@1005.1",
+     "kind": "interface",
+     "behaviours": [
+      {
+       "text": "the signature of reader.api",
+       "size": 1,
+       "writes": [
+        "sig:reader.api"
+       ],
+       "provides": [
+        "reader.api"
+       ],
+       "needs": [
+        "store.Record"
+       ]
+      }
+     ],
+     "epic": "1005"
+    }
+   ],
+   "orders": [
+    {
+     "from": "I@1005.1",
+     "to": "A",
+     "needs": "reader.api"
+    },
+    {
+     "from": "I@1005.1",
+     "to": "B",
+     "needs": "reader.api"
+    }
+   ],
+   "kept": [
+    {
+     "from": "I@1004.1",
+     "to": "A",
+     "needs": "store.Record"
+    },
+    {
+     "from": "I@1004.1",
+     "to": "I@1005.1",
+     "needs": "store.Record"
+    }
+   ]
+  }
+ }
+}

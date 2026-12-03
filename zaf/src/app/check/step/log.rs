@@ -1,5 +1,5 @@
 //! A step's log: everything a `runner:` or `command:` step printed, kept in
-//! `.zaf/logs/<YYYYMMDDTHHMMSSZ>_<step>.log` as an action's run is (the actions
+//! `<state>/logs/<YYYYMMDDTHHMMSSZ>_<step>.log` as an action's run is (the actions
 //! design, §3 and ruling 30). The step returns a short reason and the path, never
 //! the output.
 
@@ -9,28 +9,23 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::composition::STATE_DIR;
 use crate::domain::FindingSource;
 use crate::ports::PortError;
 
 /// The folder of the logs inside the state folder.
-const LOGS_DIR: &str = "logs";
+pub(crate) const LOGS_DIR: &str = "logs";
 
 /// The longest a step's name runs in a log's file name.
 const NAME_LIMIT: usize = 80;
 
-/// Writes `output` whole to a new log of the project's `.zaf/logs` and returns its path.
+/// Writes `output` whole to a new log in `dir`, the project's `<state>/logs`, and returns its
+/// path.
 ///
 /// The file is named for the step as written (`command:cargo test` is
 /// `command-cargo-test`), stamped in UTC to the second; a log of the same name in the
 /// same second gets `.2`, `.3` and so on, so two steps never share a file.
-pub(super) fn keep(
-    root: &Path,
-    source: &FindingSource,
-    output: &str,
-) -> Result<PathBuf, PortError> {
-    let dir = root.join(STATE_DIR).join(LOGS_DIR);
-    let (path, mut file) = create(&dir, source.as_ref()).map_err(|error| failed(&dir, &error))?;
+pub(super) fn keep(dir: &Path, source: &FindingSource, output: &str) -> Result<PathBuf, PortError> {
+    let (path, mut file) = create(dir, source.as_ref()).map_err(|error| failed(dir, &error))?;
     file.write_all(output.as_bytes())
         .map_err(|error| failed(&path, &error))?;
     Ok(path)

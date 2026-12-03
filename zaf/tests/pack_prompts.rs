@@ -70,8 +70,8 @@ fn scan_markdown(label: &str, text: &str, verbs: &[String]) -> Vec<String> {
 }
 
 /// The physical lines (1-based) of an action that are prompt text: a `prompt="..."` assignment,
-/// closed by its first unescaped double quote, and the lines of a `claude -p` command, joined by
-/// trailing backslashes.
+/// closed by its first unescaped double quote, and the lines of a `claude -p` or `zaf launch`
+/// command, joined by trailing backslashes.
 fn prompt_lines(text: &str) -> Vec<usize> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
@@ -88,7 +88,7 @@ fn prompt_lines(text: &str) -> Vec<usize> {
                 }
                 index += 1;
             }
-        } else if line.contains("claude -p") {
+        } else if line.contains("claude -p") || line.starts_with(LAUNCH) {
             while index < lines.len() {
                 found.push(index + 1);
                 if !lines[index].trim_end().ends_with('\\') {
@@ -119,6 +119,10 @@ fn unescaped_quotes(line: &str) -> usize {
     count
 }
 
+/// How an action starts an instance (0.6.1 D9): the action's own shell, read only from its
+/// `--prompt` on.
+const LAUNCH: &str = "zaf launch ";
+
 /// `label:line: text` for each offence in an action's prompt strings. A prompt is written in a
 /// shell string, so its code spans arrive as escaped backticks; every line of it is read as a
 /// code line too.
@@ -127,6 +131,11 @@ fn scan_action(label: &str, text: &str, verbs: &[String]) -> Vec<String> {
     let mut found = Vec::new();
     for number in prompt_lines(text) {
         let raw = lines[number - 1];
+        let raw = match raw.split_once("--prompt ") {
+            Some((_, prompt)) => prompt,
+            None if raw.trim_start().starts_with(LAUNCH) => continue,
+            None => raw,
+        };
         let line = raw
             .replace("\\`", "`")
             .replace("\\\"", "\"")
@@ -236,5 +245,12 @@ fn the_matcher_fails_a_zaf_line_and_passes_the_rule_sentence() {
             "a/implement:3: zaf epic show 1",
             "a/implement:6: zaf check pr:1:2"
         ]
+    );
+
+    // A launch's own words are the action's shell; its `--prompt` is the model's.
+    let launch = "#!/bin/sh\nzaf launch fix --dir \"$w\" \\\n    --prompt \"Findings: \\`zaf check pr:1:2\\`\" || exit 2\nzaf launch implement --dir \"$w\" --prompt \"Run \\`zaf board ready\\`.\"\n";
+    assert_eq!(
+        scan_action("a/fix", launch, &verbs),
+        ["a/fix:3: zaf check pr:1:2", "a/fix:4: zaf board ready"]
     );
 }

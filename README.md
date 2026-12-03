@@ -67,7 +67,7 @@ It changes nothing else and touches no project. Run it again to repair or replac
 6. **Install** `zaf`: open https://github.com/ProgrammingCheetah/ways/releases, download the latest `zaf-v*` archive for your platform (Linux x86_64 or macOS Apple silicon), unpack it, and put its `zaf` binary on your PATH. From then on, `zaf update` brings the binary, the teams plugin and the machine's actions to the newest, after showing a plan and asking once (`zaf update --check` only says whether a release is out).
    `zaf --version`
    Done when: it prints a version number.
-7. **Run** `zaf setup` at your work project's root folder and answer its four questions (project name, board repo, forge repo, gate command).
+7. **Run** `zaf setup` at your work project's root folder and answer its five questions (project name, board kind, board repo, forge repo, gate command).
    `cd <your project root> && zaf setup`
    Done when: the output ends with `wrote .zaf.toml`.
 8. **Run** `zaf setup`, do the steps it prints, and run it again until nothing is left.

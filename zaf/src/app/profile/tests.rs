@@ -228,6 +228,16 @@ fn init_here(state: &Path, manifest: &Manifest) -> Result<Report, ProfileError> 
     report
 }
 
+/// [`stale`] for the project [`init_here`] makes: its root is the state folder's parent.
+fn stale_here(state: &Path, manifest: &Manifest) -> Vec<StaleProfile> {
+    stale(state.parent().expect("a parent"), state, manifest)
+}
+
+/// [`stale_homes`] for the project [`init_here`] makes.
+fn stale_homes_here(state: &Path, manifest: &Manifest) -> Vec<StaleProfile> {
+    stale_homes(state.parent().expect("a parent"), state, manifest)
+}
+
 const HEAD: &str =
     "[project]\nname = \"bookshelf\"\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n";
 
@@ -420,17 +430,63 @@ fn settings_carry_the_forbidden_commands_as_denies_and_the_gate_as_allows() {
             assert!(deny.contains(&wanted), "{profile} denies {wanted}");
         }
         let allow = strings(&permissions["allow"]);
-        for wanted in [
-            "mcp__zaf__*",
-            "Bash(jj *)",
-            "Bash(gh *)",
-            "Bash(cargo *)",
-            "Bash(just gate)",
-            "Bash(cargo test -p * *)",
-        ] {
+        for wanted in ["mcp__zaf__*", "Bash(just gate)", "Bash(cargo test -p * *)"] {
             assert!(allow.contains(&wanted), "{profile} allows {wanted}");
         }
         assert!(settings.get("mcpServers").is_none());
+    }
+}
+
+/// `[profiles] deny` (0.6.1 D11, #575 3.4): each rule lands in every profile's deny list after
+/// zaf's own, in the manifest's order, and zaf's own rules stay as they were; a rule zaf already
+/// holds is not written twice; a changed list makes the profiles stale; a value that is not a
+/// rule string is refused when the manifest loads.
+#[test]
+fn profiles_deny_setting_takes_effect() {
+    let base = "[requires]\ngh = \"*\"\n[forbidden]\ncommands = [\"git push\"]\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join(".zaf");
+    init_here(&state, &manifest(base)).expect("generates without the setting");
+    let own: Vec<Vec<String>> = ["lean", "build"]
+        .iter()
+        .map(|profile| {
+            strings(&settings(&state, profile)["permissions"]["deny"])
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect();
+    let with = manifest(&format!(
+        "{base}[profiles]\ndeny = [\"WebFetch\", \"Bash(curl *)\", \"Bash(gh)\"]\n"
+    ));
+    assert!(
+        !stale_here(&state, &with).is_empty(),
+        "a profile written without the rules is stale against a manifest with them"
+    );
+    init_here(&state, &with).expect("generates with the setting");
+    assert!(stale_here(&state, &with).is_empty());
+    for (profile, own) in ["lean", "build"].iter().zip(&own) {
+        let written = settings(&state, profile);
+        let deny = strings(&written["permissions"]["deny"]);
+        assert!(own.contains(&"Bash(gh)".to_owned()), "zaf denies gh itself");
+        let mut wanted: Vec<&str> = own.iter().map(String::as_str).collect();
+        wanted.extend(["WebFetch", "Bash(curl *)"]);
+        assert_eq!(deny, wanted, "{profile}: zaf's own, then the Engineer's");
+    }
+    for bad in [
+        "[profiles]\ndeny = [3]\n",
+        "[profiles]\ndeny = \"Bash(curl *)\"\n",
+        "[profiles]\ndeny = [\"\"]\n",
+        "[profiles]\ndeny = [\"Bash(curl *\"]\n",
+        "[profiles]\ndeny = [\"Bash()\"]\n",
+        "[profiles]\ndeny = [\" Bash(curl *)\"]\n",
+        "[profiles]\ndeny = [\"curl http://x\"]\n",
+        "[profiles]\ndeny = [\"(curl)\"]\n",
+    ] {
+        assert!(
+            format!("{HEAD}{bad}").parse::<Manifest>().is_err(),
+            "refused: {bad}"
+        );
     }
 }
 
@@ -552,22 +608,101 @@ fn existing_session_folders_are_left_alone() {
     assert_eq!(fs::read_to_string(kept).expect("reads"), "x");
 }
 
+/// `[requires]` and the gate's words allow no `Bash(<word> *)` rule (0.6.1 D11, QA C15): each of
+/// these runs any code, so an instance runs its tests through `zaf test` and `zaf check`.
 #[test]
-fn the_allow_list_comes_from_requires_not_from_the_pack() {
+fn profile_derives_no_word_star_rule() {
     let dir = tempfile::tempdir().expect("temp dir");
     let state = dir.path().join(".zaf");
     init_here(
         &state,
-        &manifest("[requires]\nmake = \"*\"\njj = \">=0.20\"\nzaf = \"2.0.0\"\n"),
+        &manifest(
+            "[requires]\nmake = \"*\"\njj = \">=0.20\"\nzaf = \"2.0.0\"\ncargo = \"*\"\n\
+             uv = \"*\"\nnpm = \"*\"\npython = \"*\"\nsh = \"*\"\n\
+             [gate]\nfull = \"cd zaf && cargo fmt --check && make check && uv run pytest\"\n\
+             light = \"npm test\"\ntests = \"python -m pytest -k {name}\"\n",
+        ),
     )
     .expect("generates");
+    let fixed: Vec<String> = read_only_tail(true);
     for profile in ["lean", "build"] {
         let settings = settings(&state, profile);
+        let allow = strings(&settings["permissions"]["allow"]);
+        for word in [
+            "make", "jj", "zaf", "cargo", "uv", "npm", "python", "sh", "cd",
+        ] {
+            let rule = format!("Bash({word} *)");
+            assert!(!allow.contains(&rule.as_str()), "{profile} allows {rule}");
+        }
+        let derived: Vec<&&str> = allow
+            .iter()
+            .filter(|rule| rule.starts_with("Bash(") && rule.ends_with(" *)"))
+            .filter(|rule| !rule[5..rule.len() - 3].contains(' '))
+            .filter(|rule| !fixed.iter().any(|kept| kept == **rule))
+            .collect();
+        assert!(derived.is_empty(), "{profile} allows {derived:?}");
         assert_eq!(
-            strings(&settings["permissions"]["allow"]),
-            with_read_only(&["mcp__zaf__*", "Bash(jj *)", "Bash(make *)"], true),
-            "{profile}: zaf once, each required tool, then the read-only rules"
+            allow,
+            with_read_only(
+                &[
+                    "mcp__zaf__*",
+                    "Bash(cd zaf && cargo fmt --check && make check && uv run pytest)",
+                    "Bash(npm test)",
+                    "Bash(python -m pytest -k *)",
+                ],
+                true
+            ),
+            "{profile}: zaf, the exact gate lines, then the fixed read-only rules"
         );
+    }
+}
+
+/// What the profile still allows with no word rule: each gate line exactly as written, the fixed
+/// read-only basics, and git's read verbs, in a colocated repo and in a git project alike.
+#[test]
+fn profile_keeps_exact_gate_lines_and_git_read_verbs() {
+    let gate = "[gate]\nfull = \"cd zaf && cargo fmt --check && cargo test\"\n\
+                light = \"cargo fmt --check\"\ntests = \"cargo test -p {crate} {name}\"\n";
+    for (extra, verbs) in [
+        (
+            "[requires]\njj = \"*\"\n",
+            &["log", "show", "diff", "status", "blame"][..],
+        ),
+        (
+            "[requires]\ngit = \"*\"\n[vcs]\nkind = \"git\"\n",
+            &["status", "diff", "log", "show", "blame", "rev-parse"][..],
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = dir.path().join(".zaf");
+        init_here(&state, &manifest(&format!("{extra}{gate}"))).expect("generates");
+        for profile in ["lean", "build"] {
+            let settings = settings(&state, profile);
+            let allow = strings(&settings["permissions"]["allow"]);
+            for wanted in [
+                "Bash(cd zaf && cargo fmt --check && cargo test)",
+                "Bash(cargo fmt --check)",
+                "Bash(cargo test -p * *)",
+            ] {
+                assert!(allow.contains(&wanted), "{profile} lacks {wanted}");
+            }
+            for word in READ_ONLY {
+                let rule = format!("Bash({word} *)");
+                assert!(allow.contains(&rule.as_str()), "{profile} lacks {rule}");
+            }
+            for verb in verbs {
+                let rule = format!("Bash(git {verb} *)");
+                assert!(allow.contains(&rule.as_str()), "{profile} lacks {rule}");
+            }
+            for rule in ["Bash(cargo *)", "Bash(git *)", "Bash(jj *)"] {
+                assert!(!allow.contains(&rule), "{profile} allows {rule}");
+            }
+            assert!(
+                permitted(&settings, "cargo test -p zaf profile"),
+                "{profile}"
+            );
+            assert!(!permitted(&settings, "cargo run"), "{profile}");
+        }
     }
 }
 
@@ -606,7 +741,7 @@ fn every_profile_allows_the_read_only_shell_basics() {
         let allow = strings(&settings["permissions"]["allow"]);
         for word in [
             "ls", "cat", "head", "tail", "wc", "diff", "rg", "grep", "fd", "pwd", "echo", "printf",
-            "for", "while", "test", "sort", "uniq", "cut", "stat", "du", "which", "printenv",
+            "for", "while", "test", "sort", "uniq", "cut", "stat", "du", "which",
         ] {
             let rule = format!("Bash({word} *)");
             assert!(allow.contains(&rule.as_str()), "{profile} allows {rule}");
@@ -807,51 +942,8 @@ fn a_project_requiring_nothing_allows_only_zaf_and_its_gate() {
     let settings = settings(&state, "lean");
     assert_eq!(
         strings(&settings["permissions"]["allow"]),
-        with_read_only(&["mcp__zaf__*", "Bash(make check)", "Bash(make *)"], false)
+        with_read_only(&["mcp__zaf__*", "Bash(make check)"], false)
     );
-}
-
-#[test]
-fn a_chained_gate_adds_exactly_one_rule_for_its_one_tool() {
-    let gate = "cd zaf && cargo fmt --check && cargo build && cargo clippy --all-targets -- -D warnings && cargo test";
-    let dir = tempfile::tempdir().expect("temp dir");
-    let state = dir.path().join(".zaf");
-    init_here(&state, &manifest(&format!("[gate]\nfull = \"{gate}\"\n"))).expect("generates");
-    let verbatim = format!("Bash({gate})");
-    for profile in ["lean", "build"] {
-        assert_eq!(
-            strings(&settings(&state, profile)["permissions"]["allow"]),
-            with_read_only(&["mcp__zaf__*", verbatim.as_str(), "Bash(cargo *)"], false),
-            "{profile}"
-        );
-    }
-}
-
-#[test]
-fn a_gate_and_its_tests_allow_each_tool_once() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let state = dir.path().join(".zaf");
-    init_here(
-        &state,
-        &manifest("[gate]\nfull = \"just gate\"\ntests = \"cargo test -p {crate} {name}\"\n"),
-    )
-    .expect("generates");
-    for profile in ["lean", "build"] {
-        assert_eq!(
-            strings(&settings(&state, profile)["permissions"]["allow"]),
-            with_read_only(
-                &[
-                    "mcp__zaf__*",
-                    "Bash(just gate)",
-                    "Bash(just *)",
-                    "Bash(cargo test -p * *)",
-                    "Bash(cargo *)"
-                ],
-                false
-            ),
-            "{profile}"
-        );
-    }
 }
 
 #[test]
@@ -911,15 +1003,6 @@ fn a_shell_gate_command_is_allowed_exactly_and_never_as_a_wildcard_shell() {
         );
         assert!(!allow.contains(&"Bash(sh *)"), "{profile}");
     }
-}
-
-#[test]
-fn a_required_shell_tool_is_still_allowed() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let state = dir.path().join(".zaf");
-    init_here(&state, &manifest("[requires]\nsh = \"*\"\n")).expect("generates");
-    let settings = settings(&state, "build");
-    assert!(strings(&settings["permissions"]["allow"]).contains(&"Bash(sh *)"));
 }
 
 #[test]
@@ -1668,10 +1751,13 @@ fn forbidden_denies_match_flags_before_the_name() {
         let deny = strings(&settings["permissions"]["deny"]);
         let denied = |line: &str| {
             deny.iter().any(|rule| {
-                let pattern = rule
+                // File rules (`Read(...)`, `Edit(...)`) match no command line.
+                let Some(pattern) = rule
                     .strip_prefix("Bash(")
                     .and_then(|rest| rest.strip_suffix(')'))
-                    .expect("a Bash rule");
+                else {
+                    return false;
+                };
                 // The rules that deny every `zaf` are not what this test is about.
                 pattern != "zaf" && pattern != "zaf *" && pattern_matches(pattern, line)
             })
@@ -1706,21 +1792,25 @@ fn forbidden_denies_match_flags_before_the_name() {
 }
 
 /// The deny patterns of `manifest`'s generated profiles, per profile.
+///
+/// Only the Bash patterns the manifest brings: the boundary rules every profile carries whatever
+/// the manifest says ([`boundary_rules`]) are left out, and tested on their own.
 fn denies_of(manifest: &Manifest) -> Vec<(&'static str, Vec<String>)> {
     let dir = tempfile::tempdir().expect("temp dir");
     let state = dir.path().join(".zaf");
     init_here(&state, manifest).expect("generates");
+    let boundary = boundary_rules(dir.path(), &state);
     ["lean", "build"]
         .into_iter()
         .map(|profile| {
             let settings = settings(&state, profile);
             let patterns = strings(&settings["permissions"]["deny"])
                 .into_iter()
-                .map(|rule| {
+                .filter(|rule| !boundary.iter().any(|own| own == rule))
+                .filter_map(|rule| {
                     rule.strip_prefix("Bash(")
                         .and_then(|rest| rest.strip_suffix(')'))
-                        .expect("a Bash rule")
-                        .to_owned()
+                        .map(str::to_owned)
                 })
                 .collect();
             (profile, patterns)
@@ -1887,8 +1977,10 @@ fn profile_denies_gh_api_writes() {
     );
 }
 
+/// The hatch rules of `gh` leave its reads alone; the profile denies `gh` altogether all the same
+/// (0.6.1 D11, `profile_denies_printenv_gh_and_credentials`).
 #[test]
-fn profile_allows_gh_api_reads() {
+fn gh_hatches_leave_api_reads_alone() {
     let gh = manifest("[requires]\ngh = \"*\"\n");
     for (profile, patterns) in denies_of(&gh) {
         for line in [
@@ -2271,7 +2363,7 @@ fn profile_init_writes_a_stamp() {
             .iter()
             .any(|file| file.path.ends_with(STAMP_FILE))
     );
-    assert!(stale(&state, &manifest).is_empty());
+    assert!(stale_here(&state, &manifest).is_empty());
 
     let second = init_here(&state, &manifest).expect("second");
     assert!(
@@ -2287,7 +2379,7 @@ fn editing_forbidden_makes_a_profile_stale() {
     let state = dir.path().join(".zaf");
     init_here(&state, &manifest(FORBIDDEN_PUSH)).expect("init");
     let edited = manifest(FORBIDDEN_MERGE);
-    let named = stale(&state, &edited);
+    let named = stale_here(&state, &edited);
     assert_eq!(named.len(), 2, "lean and build");
     for profile in &named {
         assert_eq!(profile.reasons, [Reason::Changed("forbidden".to_owned())]);
@@ -2298,7 +2390,54 @@ fn editing_forbidden_makes_a_profile_stale() {
     );
 
     init_here(&state, &edited).expect("init again");
-    assert!(stale(&state, &edited).is_empty());
+    assert!(stale_here(&state, &edited).is_empty());
+}
+
+/// The deny rules name the project's root and state folder by absolute path, so a project moved
+/// since its profiles were made has them stale, never run with rules for the old paths.
+#[test]
+fn a_moved_project_makes_its_profiles_stale() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join("before/.zaf");
+    let manifest = manifest(FORBIDDEN_PUSH);
+    init_here(&state, &manifest).expect("init");
+    assert!(stale_here(&state, &manifest).is_empty());
+
+    fs::rename(dir.path().join("before"), dir.path().join("after")).expect("moved");
+    let moved = dir.path().join("after/.zaf");
+    let named = stale_here(&moved, &manifest);
+    assert_eq!(named.len(), 2, "lean and build");
+    for profile in &named {
+        assert_eq!(
+            profile.reasons,
+            [
+                Reason::Changed("root".to_owned()),
+                Reason::Changed("state".to_owned())
+            ]
+        );
+    }
+
+    // Generated again where it is, each profile guards the paths it now has.
+    init_here(&moved, &manifest).expect("init again");
+    assert!(stale_here(&moved, &manifest).is_empty());
+    let deny = strings(&settings(&moved, "build")["permissions"]["deny"])
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let before = dir.path().join("before").display().to_string();
+    assert!(
+        deny.iter().all(|rule| !rule.contains(&before)),
+        "a rule for the old path is left: {deny:?}"
+    );
+
+    // A state folder moved alone, its root staying, is named too.
+    let elsewhere = dir.path().join("state-elsewhere");
+    fs::rename(&moved, &elsewhere).expect("moved");
+    let named = stale(&dir.path().join("after"), &elsewhere, &manifest);
+    assert_eq!(named.len(), 2, "lean and build");
+    for profile in &named {
+        assert_eq!(profile.reasons, [Reason::Changed("state".to_owned())]);
+    }
 }
 
 #[test]
@@ -2308,7 +2447,7 @@ fn a_changed_gate_and_changed_project_rules_are_named_too() {
     init_here(&state, &manifest("")).expect("init");
     let gated = manifest("[gate]\nfull = \"just gate\"\n");
     assert_eq!(
-        stale(&state, &gated)[0].reasons,
+        stale_here(&state, &gated)[0].reasons,
         [Reason::Changed("gate".to_owned())]
     );
 
@@ -2316,7 +2455,7 @@ fn a_changed_gate_and_changed_project_rules_are_named_too() {
     fs::create_dir_all(state.join("roles")).expect("roles");
     fs::write(state.join("roles/project.md"), "Be brief.\n").expect("rules");
     assert_eq!(
-        stale(&state, &gated)[0].reasons,
+        stale_here(&state, &gated)[0].reasons,
         [Reason::Changed("roles/project.md".to_owned())]
     );
 }
@@ -2328,7 +2467,7 @@ fn a_profile_without_a_stamp_is_stale() {
     let manifest = manifest("");
     init_here(&state, &manifest).expect("init");
     fs::remove_file(state.join("profiles/build").join(STAMP_FILE)).expect("remove");
-    let named = stale(&state, &manifest);
+    let named = stale_here(&state, &manifest);
     assert_eq!(named.len(), 1);
     assert_eq!(named[0].reasons, [Reason::NoStamp]);
     assert_eq!(
@@ -2337,7 +2476,7 @@ fn a_profile_without_a_stamp_is_stale() {
     );
 
     fs::write(state.join("profiles/build").join(STAMP_FILE), "not json").expect("garbage");
-    assert_eq!(stale(&state, &manifest)[0].reasons, [Reason::NoStamp]);
+    assert_eq!(stale_here(&state, &manifest)[0].reasons, [Reason::NoStamp]);
 }
 
 /// Rewrites the build profile's stamp after `edit` changed its JSON.
@@ -2369,7 +2508,7 @@ fn stamp_from_another_zaf_with_same_generation_is_current() {
     let manifest = manifest(FORBIDDEN_PUSH);
     init_here(&state, &manifest).expect("init");
     edit_build_stamp(&state, |stamp| stamp["zaf"] = Value::from("0.0.1"));
-    assert!(stale(&state, &manifest).is_empty());
+    assert!(stale_here(&state, &manifest).is_empty());
 }
 
 #[test]
@@ -2382,7 +2521,7 @@ fn a_stamp_of_another_generation_reads_plainly() {
         stamp["zaf"] = Value::from("0.0.1");
         stamp["generation"] = Value::from(GENERATION + 1);
     });
-    let named = stale(&state, &manifest);
+    let named = stale_here(&state, &manifest);
     assert_eq!(named.len(), 1);
     assert_eq!(named[0].reasons, [Reason::Generation("0.0.1".to_owned())]);
     assert_eq!(
@@ -2401,7 +2540,7 @@ fn a_newer_generation_is_not_called_older() {
         stamp["zaf"] = Value::from("9.0.0");
         stamp["generation"] = Value::from(GENERATION + 1);
     });
-    let named = stale(&state, &manifest);
+    let named = stale_here(&state, &manifest);
     let line = stale_line(&named).expect("stale");
     assert_eq!(
         line,
@@ -2465,11 +2604,11 @@ fn previous_generation_stamp_is_stale() {
     let state = dir.path().join(".zaf");
     let manifest = manifest(FORBIDDEN_PUSH);
     init_here(&state, &manifest).expect("init");
-    assert!(stale(&state, &manifest).is_empty());
+    assert!(stale_here(&state, &manifest).is_empty());
     edit_build_stamp(&state, |stamp| {
         stamp["generation"] = Value::from(GENERATION - 1);
     });
-    let named = stale(&state, &manifest);
+    let named = stale_here(&state, &manifest);
     assert_eq!(named.len(), 1);
     assert!(matches!(named[0].reasons[..], [Reason::Generation(_)]));
 }
@@ -2483,7 +2622,7 @@ fn stamp_without_generation_is_stale_once() {
     edit_build_stamp(&state, |stamp| {
         stamp.as_object_mut().expect("object").remove("generation");
     });
-    let named = stale(&state, &manifest);
+    let named = stale_here(&state, &manifest);
     assert_eq!(named.len(), 1);
     assert_eq!(
         named[0].reasons,
@@ -2491,7 +2630,7 @@ fn stamp_without_generation_is_stale_once() {
     );
 
     init_here(&state, &manifest).expect("init again");
-    assert!(stale(&state, &manifest).is_empty());
+    assert!(stale_here(&state, &manifest).is_empty());
 }
 
 #[test]
@@ -2501,7 +2640,7 @@ fn stamp_with_same_generation_and_changed_part_is_stale() {
     init_here(&state, &manifest("")).expect("init");
     let changed = manifest(FORBIDDEN_PUSH);
     edit_build_stamp(&state, |stamp| stamp["zaf"] = Value::from("0.0.1"));
-    let named = stale(&state, &changed);
+    let named = stale_here(&state, &changed);
     assert!(
         named
             .iter()
@@ -2519,16 +2658,16 @@ fn a_missing_home_is_stale_for_the_spawner_and_unnamed_by_doctor_and_status() {
     let dir = tempfile::tempdir().expect("temp dir");
     let state = dir.path().join(".zaf");
     let manifest = manifest("");
-    let all = stale(&state, &manifest);
+    let all = stale_here(&state, &manifest);
     assert_eq!(all.len(), 2);
     assert!(
         all.iter()
             .all(|profile| profile.reasons == [Reason::NoStamp])
     );
-    assert!(stale_homes(&state, &manifest).is_empty());
+    assert!(stale_homes_here(&state, &manifest).is_empty());
 
     fs::create_dir_all(state.join("profiles/build")).expect("a home");
-    let named = stale_homes(&state, &manifest);
+    let named = stale_homes_here(&state, &manifest);
     assert_eq!(named.len(), 1);
     assert_eq!(named[0].profile.to_string(), "build");
 }
@@ -2599,13 +2738,13 @@ fn stale_line_of_one_profile_matches_its_line() {
 
 /// The generation and the hash of what `init` writes for [`GUARD_FIXTURE`], fixed together: the
 /// pair that was current when `GENERATION` was last raised. Raising `GENERATION` means updating both.
-const GUARDED_GENERATION: u32 = 8;
-const GUARDED_HASH: &str = "feee97e19372bb7496479bda944549acef0aef867a5e7edefb930dba0cab177a";
+const GUARDED_GENERATION: u32 = 13;
+const GUARDED_HASH: &str = "622a9c4f3003d54b7631fea22303911f379d998990961b4960f52704f7d917e0";
 
 /// The generation and the hash of what `init` does for [`PACK_GUARD_FIXTURE`], fixed together as
 /// the first case's pair is: the commands the pack step ran, in order, and every file written.
-const GUARDED_PACK_GENERATION: u32 = 8;
-const GUARDED_PACK_HASH: &str = "1a47b4d165a556f4e886bf8722675a0dd6d9d9e1791ac0af9b08fc619923f80e";
+const GUARDED_PACK_GENERATION: u32 = 13;
+const GUARDED_PACK_HASH: &str = "2f65d62e8832797d6df340e90ac4e22f42e3774708194c2b1a25e09f2b86c6b0";
 
 /// A fixture manifest with a `[pack]` section, reaching the plugin commands, the pack's tag record
 /// and the settings written after the install.
@@ -2633,10 +2772,17 @@ fn files_under(root: &Path, relative: &Path, found: &mut Vec<PathBuf>) {
 
 /// A sha256 over `commands` (one per line) and every file `init` wrote under `profiles`, but the
 /// stamp: each file's path relative to the profiles folder (with `/` separators), its length and
-/// its bytes, in sorted order, so the hash is the same on every machine. With no commands it is
-/// the hash of the files alone.
+/// its bytes, in sorted order, so the hash is the same on every machine. The project root
+/// (`profiles`' grandparent), which the deny rules name, is written `<root>` in the bytes. With no
+/// commands it is the hash of the files alone.
 fn hash_of(commands: &[String], profiles: &Path) -> String {
     use sha2::{Digest, Sha256};
+    let root = profiles
+        .parent()
+        .and_then(Path::parent)
+        .expect("the profiles sit under <root>/<state>")
+        .display()
+        .to_string();
     let mut files = Vec::new();
     files_under(profiles, Path::new(""), &mut files);
     let mut hasher = Sha256::new();
@@ -2650,6 +2796,10 @@ fn hash_of(commands: &[String], profiles: &Path) -> String {
             .collect::<Vec<_>>()
             .join("/");
         let bytes = fs::read(profiles.join(file)).expect("reads");
+        let bytes = match String::from_utf8(bytes) {
+            Ok(text) => text.replace(&root, "<root>").into_bytes(),
+            Err(binary) => binary.into_bytes(),
+        };
         hasher.update(format!("{name}\n{}\n", bytes.len()));
         hasher.update(&bytes);
     }
@@ -2788,18 +2938,30 @@ const STAMP_FIXTURE: &str = "[requires]\njj = \"*\"\ngh = \"*\"\n[gate]\nfull = 
 /// The digest of each stamped part of [`STAMP_FIXTURE`] with the project rules `Be brief.`,
 /// fixed. A stamp written by another zaf of the same generation is compared digest by digest, so
 /// the text a part digests must not move from one zaf to the next.
-const STAMP_DIGESTS: [(&str, &str); 6] = [
+const STAMP_DIGESTS: [(&str, &str); 8] = [
     ("requires", "11f7f4bca7145a9a"),
     ("gate", "871f642f32fee599"),
     ("forbidden", "8b7b298afffcb29a"),
     ("roles", "bd1d02a488152960"),
     ("pack", "417ec911e22d5a08"),
     ("roles/project.md", "82218ced4e7eff32"),
+    ("root", "577ec49d84bf8b44"),
+    ("state", "4fd3d01dfb717eae"),
 ];
+
+/// The project root [`STAMP_DIGESTS`] are taken for, its state folder `.zaf` under it.
+const STAMP_ROOT: &str = "/project/bookshelf";
 
 #[test]
 fn stamp_digests_of_a_fixed_manifest_do_not_move() {
-    let live = stamp::parts(&manifest(STAMP_FIXTURE), Some("Be brief.\n"));
+    let live = stamp::parts(
+        &manifest(STAMP_FIXTURE),
+        Some("Be brief.\n"),
+        Boundary {
+            root: Path::new(STAMP_ROOT),
+            state_dir: &Path::new(STAMP_ROOT).join(".zaf"),
+        },
+    );
     let names: Vec<&str> = live.keys().map(String::as_str).collect();
     let mut expected: Vec<&str> = STAMP_DIGESTS.iter().map(|(part, _)| *part).collect();
     expected.sort_unstable();
@@ -2817,4 +2979,368 @@ fn stamp_digests_of_a_fixed_manifest_do_not_move() {
             live[part]
         );
     }
+}
+
+/// Whether one of `settings`' file deny rules for `tool` covers `path`, matched as Claude Code
+/// documents its gitignore-style paths: `//` starts an absolute path, `*` stays within one folder
+/// and `**` crosses folders. Relative and `~` patterns are not tried: every path here is absolute.
+fn file_denied(settings: &Value, tool: &str, path: &Path) -> bool {
+    let prefix = format!("{tool}(");
+    strings(&settings["permissions"]["deny"])
+        .iter()
+        .filter_map(|rule| rule.strip_prefix(prefix.as_str())?.strip_suffix(')'))
+        .filter_map(|pattern| pattern.strip_prefix('/'))
+        .any(|pattern| {
+            globset::GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .expect("a glob")
+                .compile_matcher()
+                .is_match(path)
+        })
+}
+
+#[test]
+fn profile_denies_printenv_gh_and_credentials() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join(".zaf");
+    init_here(&state, &manifest("[requires]\ngh = \"*\"\n")).expect("generates");
+    let credentials = Path::new("/home/someone/.claude").join(CREDENTIALS_FILE);
+    for profile in ["lean", "build"] {
+        let settings = settings(&state, profile);
+        let allow = strings(&settings["permissions"]["allow"]);
+        for rule in ["Bash(printenv *)", "Bash(gh *)"] {
+            assert!(!allow.contains(&rule), "{profile} allows {rule}");
+        }
+        for line in [
+            "printenv",
+            "printenv FORGEJO_TOKEN",
+            "gh",
+            "gh pr list",
+            "gh api /user",
+            "env",
+            "env FOO=1 cargo test",
+            "set",
+            "set -o",
+            "echo $FORGEJO_TOKEN",
+            "echo token is $FORGEJO_TOKEN",
+            "cat ~/.claude/.credentials.json",
+            "head -c 40 /home/someone/.claude/.credentials.json",
+        ] {
+            assert!(!permitted(&settings, line), "{profile} lets `{line}` run");
+        }
+        assert!(permitted(&settings, "echo hello"), "{profile}: plain echo");
+        assert!(
+            file_denied(&settings, "Read", &credentials),
+            "{profile} lets Read reach {}",
+            credentials.display()
+        );
+        let profile_link = state.join("profiles").join(profile).join(CREDENTIALS_FILE);
+        assert!(
+            file_denied(&settings, "Read", &profile_link),
+            "{profile} lets Read reach its own login link"
+        );
+        let deny = strings(&settings["permissions"]["deny"]);
+        assert!(
+            deny.contains(&"Read(~/.claude/.credentials.json)"),
+            "{profile}: {deny:?}"
+        );
+    }
+}
+
+#[test]
+fn profile_denies_edits_of_profile_manifest_and_git_config() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let state = root.join("state-elsewhere");
+    init_here(&state, &manifest("")).expect("generates");
+    let workspace = root.join("work/feature/one");
+    for profile in ["lean", "build"] {
+        let settings = settings(&state, profile);
+        let mut guarded: Vec<PathBuf> = [".zaf.toml", ".zaf/config.toml", ".zaf/local.toml"]
+            .iter()
+            .chain(&["ZAF.toml"])
+            .map(|file| root.join(file))
+            .collect();
+        guarded.extend([
+            state.join("profiles").join(profile).join("settings.json"),
+            state.join("profiles/build/CLAUDE.md"),
+            root.join(".git/config"),
+            workspace.join(".git/config"),
+            Path::new("/elsewhere/repo/.git/config").to_owned(),
+        ]);
+        for path in &guarded {
+            for tool in ["Edit", "Write"] {
+                assert!(
+                    file_denied(&settings, tool, path),
+                    "{profile} lets {tool} reach {}",
+                    path.display()
+                );
+            }
+        }
+        // The instances' own work stays theirs: a workspace's files and its manifest copy.
+        for path in [
+            workspace.join("src/main.rs"),
+            workspace.join(".git/HEAD"),
+            workspace.join(".zaf.toml"),
+        ] {
+            for tool in ["Read", "Edit", "Write"] {
+                assert!(
+                    !file_denied(&settings, tool, &path),
+                    "{profile} denies {tool} of {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn profile_denies_the_state_folders_named_paths() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    // Not the default `.zaf`: every rule must follow the state folder it is given.
+    let state = root.join("zaf-state");
+    init_here(&state, &manifest("")).expect("generates");
+    let run = state.join("runs/implement-instance-7-on-12");
+    for profile in ["lean", "build"] {
+        let settings = settings(&state, profile);
+        let deny = strings(&settings["permissions"]["deny"]);
+        // Only the manifest file inside `.zaf/` may name it; no state path does.
+        let manifest_files = [FOLDER_FILE, LOCAL_FILE].map(|file| format!("{file})"));
+        assert!(
+            !deny.iter().any(|rule| rule.contains("/.zaf/")
+                && !manifest_files
+                    .iter()
+                    .any(|file| rule.ends_with(file.as_str()))),
+            "{profile} names a literal .zaf: {deny:?}"
+        );
+        let read_write = [
+            state.join("board/tickets/1/0001-open.md"),
+            state.join("forge/prs/1.toml"),
+            state.join("phases/12/record.toml"),
+            state.join("profiles/build/settings.json"),
+            state.join("broker.sock"),
+            run.join("launch.toml"),
+        ];
+        for path in &read_write {
+            for tool in ["Read", "Edit", "Write"] {
+                assert!(
+                    file_denied(&settings, tool, path),
+                    "{profile} lets {tool} reach {}",
+                    path.display()
+                );
+            }
+            let line = format!("cat {}", path.display());
+            assert!(!permitted(&settings, &line), "{profile} lets `{line}` run");
+        }
+        for record in ["groups", "stopped", "pid", "launch.json"] {
+            let path = run.join(record);
+            for tool in ["Edit", "Write"] {
+                assert!(
+                    file_denied(&settings, tool, &path),
+                    "{profile} lets {tool} reach {}",
+                    path.display()
+                );
+            }
+        }
+        // An instance reads its own pack, and the planner works in its run folder.
+        let brief = run.join("brief-12.md");
+        assert!(
+            !file_denied(&settings, "Read", &brief),
+            "{profile} denies reading {}",
+            brief.display()
+        );
+        let line = format!("cat {}", brief.display());
+        assert!(permitted(&settings, &line), "{profile} denies `{line}`");
+        for tool in ["Edit", "Write"] {
+            let notes = run.join("notes.md");
+            assert!(
+                !file_denied(&settings, tool, &notes),
+                "{profile} denies {tool} of {}",
+                notes.display()
+            );
+        }
+        // The workspaces are not denied: the instances work there (QA C7).
+        let source = state.join("workspaces/feature/0.6.1-1-2/src/lib.rs");
+        for tool in ["Read", "Edit", "Write"] {
+            assert!(
+                !file_denied(&settings, tool, &source),
+                "{profile} denies {tool} of {}",
+                source.display()
+            );
+        }
+    }
+}
+
+/// A shell whose `git config --global --get user.<key>` answers from `identity`, a key it does not
+/// hold failing as git's does; every other line goes to a [`RecordingShell`].
+struct IdentityShell {
+    identity: Vec<(&'static str, &'static str)>,
+    inner: RecordingShell,
+}
+
+impl Shell for IdentityShell {
+    fn run(&self, line: &CommandLine) -> Result<GateRun, PortError> {
+        let text: &str = line.as_ref();
+        if !text.starts_with("git config ") {
+            return self.inner.run(line);
+        }
+        let found = self
+            .identity
+            .iter()
+            .find(|(key, _)| text.ends_with(&format!("'user.{key}'")));
+        Ok(match found {
+            Some((_, value)) => GateRun {
+                verdict: GateVerdict::Passed,
+                output: format!("{value}\n"),
+            },
+            None => GateRun {
+                verdict: GateVerdict::Failed,
+                output: String::new(),
+            },
+        })
+    }
+}
+
+/// A user's home as a developer's is: personal instructions, a login, a git config with a
+/// credential helper (and one more under `.config/git`), and a toolchain folder.
+fn a_user_home(dir: &Path) -> PathBuf {
+    let user = dir.join("user");
+    fs::create_dir_all(user.join(".claude")).expect("claude home");
+    fs::write(user.join(".claude/CLAUDE.md"), "call me Sir\n").expect("CLAUDE.md");
+    fs::write(user.join(".claude").join(CREDENTIALS_FILE), "login").expect("login");
+    fs::write(
+        user.join(".gitconfig"),
+        "[user]\n\tname = U\n\temail = u@example.org\n[credential]\n\thelper = store\n",
+    )
+    .expect("gitconfig");
+    fs::create_dir_all(user.join(".config/git")).expect("xdg git");
+    fs::write(
+        user.join(".config/git/config"),
+        "[credential]\n\thelper = xdg-store\n",
+    )
+    .expect("xdg git config");
+    fs::create_dir_all(user.join(".cargo/bin")).expect("cargo");
+    user
+}
+
+#[test]
+fn profiles_own_home_hides_user_claude_md() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let user = a_user_home(dir.path());
+    let root = dir.path().join("project");
+    let state = root.join(".zaf");
+    fs::create_dir_all(&state).expect("state");
+    let plain_manifest = manifest("");
+    let manifest = manifest("[profiles]\nhome = \"own\"\nhome_links = [\".cargo\"]\n");
+    let shell = IdentityShell {
+        identity: vec![("name", "Ada \"A\" L"), ("email", "ada@example.org")],
+        inner: RecordingShell::answering(GateVerdict::Failed).registered(&state),
+    };
+    let claude_home = user.join(".claude");
+    init_with(&root, &state, &manifest, &shell, Some(&claude_home)).expect("generates");
+
+    for profile in [Profile::Lean, Profile::Build] {
+        let own = home(&state, profile).join(OWN_HOME_DIR);
+        assert_eq!(own_home(&state, profile, &manifest), Some(own.clone()));
+        let env = home_env(&state, profile, &manifest);
+        assert_eq!(env["HOME"], own.display().to_string(), "the runner's HOME");
+        assert_eq!(
+            env[GIT_CONFIG_GLOBAL_VAR],
+            own.join(GITCONFIG_FILE).display().to_string()
+        );
+
+        assert!(
+            !own.join(".claude").exists(),
+            "no Claude home, so no personal CLAUDE.md, under the own HOME"
+        );
+        assert_eq!(
+            fs::read_to_string(own.join(GITCONFIG_FILE)).expect("the own gitconfig"),
+            "[user]\n\tname = \"Ada \\\"A\\\" L\"\n\temail = \"ada@example.org\"\n",
+            "the user's name and email only"
+        );
+        assert_eq!(
+            fs::read_link(own.join(".cargo")).expect("a link"),
+            user.join(".cargo")
+        );
+
+        // What git, started as the instance is, reads: the identity, and no credential helper
+        // from the user's `~/.gitconfig` or from an inherited `XDG_CONFIG_HOME`.
+        let git = |key: &str| {
+            std::process::Command::new("git")
+                .args(["config", "--get", key])
+                .current_dir(&own)
+                .env_clear()
+                .env("PATH", env::var("PATH").unwrap_or_default())
+                .env("XDG_CONFIG_HOME", user.join(".config"))
+                // The machine's own config is not the user's; it stays out of the test.
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .envs(&env)
+                .output()
+                .expect("git runs")
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&git("user.email").stdout).trim(),
+            "ada@example.org"
+        );
+        let helper = git("credential.helper");
+        assert!(
+            helper.stdout.is_empty(),
+            "no helper reaches the instance: {}",
+            String::from_utf8_lossy(&helper.stdout)
+        );
+    }
+
+    // The stamp holds the own HOME, so a profile built before it is stale; a rerun changes nothing.
+    assert!(stale_here(&state, &manifest).is_empty());
+    assert!(
+        !stamp::parts(
+            &plain_manifest,
+            None,
+            Boundary {
+                root: &root,
+                state_dir: &state
+            }
+        )
+        .contains_key(stamp::HOME_PART),
+        "the default stamps no home"
+    );
+    assert!(
+        stamp::parts(
+            &manifest,
+            None,
+            Boundary {
+                root: &root,
+                state_dir: &state
+            }
+        )
+        .contains_key(stamp::HOME_PART)
+    );
+    let rerun = init_with(&root, &state, &manifest, &shell, Some(&claude_home)).expect("reruns");
+    assert!(rerun.unchanged(), "{:?}", rerun.lines());
+
+    // The default keeps the user's HOME: nothing is built, nothing is set.
+    let plain = dir.path().join("plain/.zaf");
+    init_here(&plain, &plain_manifest).expect("generates");
+    assert!(!home(&plain, Profile::Build).join(OWN_HOME_DIR).exists());
+    assert!(home_env(&plain, Profile::Build, &plain_manifest).is_empty());
+    assert_eq!(own_home(&plain, Profile::Build, &plain_manifest), None);
+}
+
+#[test]
+fn an_own_home_leaves_out_an_identity_key_the_user_has_not_set() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join(".zaf");
+    let manifest = manifest("[profiles]\nhome = \"own\"\n");
+    let shell = IdentityShell {
+        identity: vec![("name", "Ada")],
+        inner: RecordingShell::answering(GateVerdict::Failed).registered(&state),
+    };
+    init_with(dir.path(), &state, &manifest, &shell, None).expect("generates");
+    let own = home(&state, Profile::Lean).join(OWN_HOME_DIR);
+    assert_eq!(
+        fs::read_to_string(own.join(GITCONFIG_FILE)).expect("the own gitconfig"),
+        "[user]\n\tname = \"Ada\"\n"
+    );
 }

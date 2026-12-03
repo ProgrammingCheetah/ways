@@ -128,35 +128,48 @@ impl Place {
     /// home's `config.toml`, the only manifest there is. A broken manifest is an error, never
     /// outside a project: the project's actions must not silently turn into the machine's.
     fn here() -> Result<Self, String> {
-        Self::found(Composition::discover_here())
+        Self::found(Composition::discover_here(), zaf_home())
     }
 
     /// [`here`](Self::here) from `start` instead of the current directory: the chair runs a phase
     /// in the project of the tab it was started from.
     fn at(start: &Path) -> Result<Self, String> {
-        Self::found(Composition::discover(start))
+        Self::found(Composition::discover(start), zaf_home())
     }
 
-    fn found(discovered: Result<Composition, CompositionError>) -> Result<Self, String> {
-        let home = zaf_home().ok_or("no zaf home: set ZAF_HOME or HOME")?;
-        let home = std::path::absolute(&home)
-            .map_err(|error| format!("cannot read the zaf home {}: {error}", home.display()))?;
+    /// The place of what was discovered. In a project the home is the project's, whose
+    /// `actions/` is the machine tier: `[state] home` when it names one, else the machine's
+    /// (0.6.1 D8). Outside a project it is `machine_home`.
+    fn found(
+        discovered: Result<Composition, CompositionError>,
+        machine_home: Option<PathBuf>,
+    ) -> Result<Self, String> {
         match discovered {
             Ok(composition) => Ok(Self {
+                home: absolute_home(composition.home_dir())?,
                 root: Some(composition.root().to_owned()),
                 actions: composition.manifest().actions.clone(),
                 project: Some(composition),
-                home,
             }),
-            Err(CompositionError::NoProject { .. }) => Ok(Self {
-                root: None,
-                project: None,
-                actions: machine_actions(&home)?,
-                home,
-            }),
+            Err(CompositionError::NoProject { .. }) => {
+                let home = machine_home.ok_or("no zaf home: set ZAF_HOME or HOME")?;
+                let home = absolute_home(home)?;
+                Ok(Self {
+                    root: None,
+                    project: None,
+                    actions: machine_actions(&home)?,
+                    home,
+                })
+            }
             Err(error) => Err(error.to_string()),
         }
     }
+}
+
+/// `home` as an absolute path, for the bodies that run in another directory.
+fn absolute_home(home: PathBuf) -> Result<PathBuf, String> {
+    std::path::absolute(&home)
+        .map_err(|error| format!("cannot read the zaf home {}: {error}", home.display()))
 }
 
 /// `[actions]` of the home's `config.toml`, the default when it has none: outside a project, the
@@ -357,6 +370,7 @@ fn run_named_at(
         args,
         cwd: &cwd,
         project_root: place.root.as_deref(),
+        places: place.project.as_ref().map(Composition::action_places),
         home: &place.home,
         timeout_minutes: place.actions.timeout_minutes,
         minute: MINUTE,
@@ -365,14 +379,14 @@ fn run_named_at(
         only,
         slice,
         env,
+        manifest: place.project.as_ref().map(|project| project.manifest()),
         terminal,
         run,
         phase: None,
         vcs: place
             .project
             .as_ref()
-            .and_then(|project| project.manifest().vcs.as_ref())
-            .map(|vcs| vcs.kind),
+            .and_then(|project| project.manifest().vcs.clone()),
         settings: place
             .actions
             .settings(name)
@@ -516,3 +530,6 @@ fn show(cli: &Cli, name: &str, only: Option<Tier>) -> u8 {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests;

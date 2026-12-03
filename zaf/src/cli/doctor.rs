@@ -1,6 +1,7 @@
 //! `zaf doctor`: validate the manifest and verify the required tools.
 
 use std::io;
+use std::path::PathBuf;
 
 use super::Cli;
 use super::exit::{self, OK, REFUSED};
@@ -8,11 +9,13 @@ use super::screen::Screen;
 
 use crate::adapters::process;
 use crate::app::doctor::{
-    BackendCheck, CommandOutput, Commands, Report, board_checks, doctor, forge_checks, hub,
+    BackendCheck, CommandOutput, Commands, Report, board_checks, container, doctor, forge_checks,
+    home_actions_check, hub, local_board,
 };
 use crate::app::hub::lan_address;
 use crate::composition::{Composition, CompositionError, zaf_home};
-use crate::manifest::CommandLine;
+use crate::domain::without_deleted;
+use crate::manifest::{BoardKind, CommandLine};
 use crate::ports::{GateVerdict, Shell};
 
 /// The shell exit codes for a program that is not there or cannot be run.
@@ -83,14 +86,37 @@ fn quote(text: &str) -> String {
 
 /// Fills `report`'s board and forge checks by asking the project's backends; shared by
 /// `zaf doctor` and the doctor run `zaf setup` ends with. A manifest with no `[forge]` asks no
-/// forge. It asks the hub service's unit too, which never fails the report.
+/// forge. It asks the hub service's unit too, which never fails the report, and with
+/// `[container]` the container runtime, on this host's OS (read here once, ruling #1664). The
+/// project's own lines are [`add_project_checks`]'.
 pub(super) fn add_backend_checks(report: &mut Report, composition: &Composition) {
+    let zaf = std::env::current_exe()
+        .map(without_deleted)
+        .unwrap_or_else(|_| PathBuf::from("zaf"));
+    report.container = composition
+        .manifest()
+        .container
+        .as_ref()
+        .zip(composition.container_probe(&zaf))
+        .map(|(section, probe)| container::check(section, probe.as_ref(), std::env::consts::OS));
     report.hub = Some(hub::check(
         zaf_home().as_deref(),
         &ShellCommands::new(composition.shell()),
         lan_address(),
         &process::alive,
     ));
+    add_project_checks(report, composition);
+}
+
+/// Fills `report`'s lines that read the project through its composition: the board's and the
+/// forge's backends, a local board's folder and trust (read before the board is opened, which
+/// makes the folder; 0.6.1 D4) and the pack's actions in the project's zaf home (D8). A local
+/// board answers no token and no network check.
+pub(crate) fn add_project_checks(report: &mut Report, composition: &Composition) {
+    let manifest = composition.manifest();
+    report.local_board = (manifest.board.kind == BoardKind::Local)
+        .then(|| local_board::check(&composition.board_dir(), manifest.container.is_some()));
+    report.home_actions = home_actions_check(composition.root(), manifest, &composition.home_dir());
     report.board = match composition.board() {
         Ok(board) => board_checks(board.as_ref()),
         Err(error) => vec![unbuilt(&error)],
@@ -190,6 +216,9 @@ mod tests {
             logins: Vec::new(),
             mcp: McpCheck::Ok,
             profile_mcp: Vec::new(),
+            profile_gaps: Vec::new(),
+            isolation: false,
+            isolated_without_home: false,
             role_overrides: Vec::new(),
             packs: Vec::new(),
             stale: Vec::new(),
@@ -209,9 +238,13 @@ mod tests {
             phases: Vec::new(),
             manifest: Vec::new(),
             unread: Vec::new(),
+            no_design_section: false,
             board: Vec::new(),
             forge: Vec::new(),
             hub: None,
+            container: None,
+            local_board: None,
+            home_actions: None,
             repository: None,
             git_version: None,
         }
@@ -241,7 +274,7 @@ mod tests {
         assert!(coloured.contains(&paint(Meaning::Failed, "missing")));
         assert!(coloured.contains(&paint(
             Meaning::Dim,
-            "  shadows the machine file /home/.zaf/actions/gate"
+            "  /p/.zaf/actions/gate shadows the machine file /home/.zaf/actions/gate"
         )));
     }
 

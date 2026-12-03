@@ -12,7 +12,9 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 
 use common::{Project, REPO, jj, outcome, run, write};
 
@@ -32,6 +34,17 @@ repo = "example/tracker"
 
 [vcs]
 kind = "jj"
+
+# `implement` starts its programmer with `zaf launch implement` (0.6.1 D9): the role's runner,
+# whose second word is the prompt the fake programmer reads.
+[runners.claude]
+command = "claude -p {prompt}"
+
+[roles.implement]
+model = "sonnet"
+effort = "high"
+profile = "lean"
+turns = 150
 
 # `zaf brief --phase implement` builds a pack only for a phase the task's type lists.
 [phases]
@@ -423,6 +436,98 @@ fn slice_merge_runs_the_steps_in_order() {
     assert_eq!(bookmark_at(&project.root, SLICE), head);
 }
 
+/// `sleep 300` in `dir`, in a session of its own, so it holds no terminal whatever the test's: a
+/// process task 2's run left in its workspace, carrying a phase run of the task in `project` as
+/// its `ZAF_RUN`, which `zaf clean` ends and `workspace-drop` alone would leave.
+fn left_behind(project: &Project, dir: &Path) -> Child {
+    let run = project
+        .root
+        .join(".zaf/phases/implement-instance-1-on-1-task-2");
+    fs::create_dir_all(&run).expect("the phase run");
+    fs::write(run.join("task"), "2\n").expect("its task");
+    sleeping(dir, Some(&run))
+}
+
+/// `sleep 300` in `dir` with no run: a process the Engineer started there, which `zaf clean`
+/// names and leaves.
+fn stranger(dir: &Path) -> Child {
+    sleeping(dir, None)
+}
+
+/// `sleep 300` in `dir`, in a session of its own, carrying `run` as its `ZAF_RUN`, or none.
+fn sleeping(dir: &Path, run: Option<&Path>) -> Child {
+    let mut command = Command::new("sleep");
+    command
+        .arg("300")
+        .current_dir(dir)
+        .env_remove("ZAF_RUN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(run) = run {
+        command.env("ZAF_RUN", run);
+    }
+    // SAFETY: `setsid` is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    command.spawn().expect("sleep starts")
+}
+
+/// Whether `child` was ended by a signal; a live one is killed first, so no test leaves it.
+fn ended_by_a_signal(child: &mut Child) -> bool {
+    let status = child.try_wait().expect("waits");
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    status.is_some_and(|status| status.signal().is_some())
+}
+
+#[test]
+fn ways_slice_merge_runs_clean() {
+    // The action's last step is `zaf clean`, in place of its own `workspace-drop`.
+    let text = action_text("slice-merge");
+    assert!(
+        text.lines()
+            .any(|line| line == "zaf clean \"$1\" || stop $?"),
+        "{text}"
+    );
+    assert!(!text.contains("zaf do workspace-drop"), "{text}");
+
+    let (project, dir, _) = landing();
+    let mut sleep = left_behind(&project, &dir);
+
+    let (code, text) = action(&project, &["slice-merge", "2"]);
+
+    // Linux alone tells a run's process by its environment: elsewhere it is left, and named.
+    let ended = ended_by_a_signal(&mut sleep) || !cfg!(target_os = "linux");
+    assert_eq!(code, 0, "{text}");
+    // `clean` asked the forge whether the pull request merged, after the merge, and let it through.
+    assert!(!text.contains("is not merged or dropped"), "{text}");
+    let calls = project.gh_calls();
+    let merge = calls
+        .iter()
+        .position(|call| call.starts_with("pr merge 7 "))
+        .unwrap_or_else(|| panic!("{calls:?}"));
+    let asked = calls
+        .iter()
+        .rposition(|call| call.starts_with("pr view 7 --json state"))
+        .unwrap_or_else(|| panic!("{calls:?}"));
+    assert!(merge < asked, "{calls:?}");
+    // It ended what the task left in the workspace, then dropped it through `workspace-drop`.
+    assert!(
+        ended,
+        "the process left in the workspace still runs: {text}"
+    );
+    assert!(text.contains("zaf do workspace-drop"), "{text}");
+    assert!(!dir.exists(), "the workspace is still there");
+    assert_eq!(record(&project, "2"), None);
+}
+
 #[test]
 fn slice_merge_pins_the_checked_head() {
     let (project, _dir, head) = landing();
@@ -793,6 +898,45 @@ fn slice_pr_titles_the_request() {
     assert_eq!(record(&project, "2.pr").as_deref(), Some("7"));
 }
 
+#[test]
+fn pr_title_template_takes_effect() {
+    let project = project();
+    // `[forge]` sits just above `[vcs]`: the templates join it there.
+    let manifest = project.root.join(".zaf.toml");
+    let text = fs::read_to_string(&manifest).expect("manifest");
+    fs::write(
+        &manifest,
+        text.replacen(
+            "[vcs]",
+            "pr_title = \"{version} [{epic}] {title}, task {task}\"\n\
+             pr_body = \"{body}Tracked in JIRA-7.\"\n\n[vcs]",
+            1,
+        ),
+    )
+    .expect("manifest");
+    let dir = open(&project);
+    write(&dir, "writer.csv", "a,b\n");
+
+    let (code, text) = action(&project, &["slice-pr", "2"]);
+
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(handed_back(&text), "7", "{text}");
+    // The title and body are the templates', filled with the version, the task's epic from the
+    // board, the task's title and its number: none of today's default text is left.
+    let create = project
+        .gh_calls()
+        .into_iter()
+        .find(|call| call.starts_with("pr create"))
+        .expect("a pr create call");
+    assert!(
+        create.contains(&format!(
+            "--head {SLICE} --base {BASE} --title v1 [1] Export the list, task 2 --body Tracked in JIRA-7."
+        )),
+        "{create}"
+    );
+    assert!(!create.contains("Refs #2"), "{create}");
+}
+
 /// Moves the base on the remote, as another merged pull request would, and fetches it into the
 /// root, so the local base bookmark is past the commit the slice was opened on.
 fn move_base_on(project: &Project) {
@@ -891,6 +1035,50 @@ fn slice_drop_keeps_the_branch() {
 }
 
 #[test]
+fn ways_slice_drop_runs_clean() {
+    // The action's step is `zaf clean`, in place of its own `workspace-drop`.
+    let text = action_text("slice-drop");
+    assert!(
+        text.lines().any(|line| line == "zaf clean \"$1\""),
+        "{text}"
+    );
+    assert!(!text.contains("zaf do workspace-drop"), "{text}");
+
+    let project = project();
+    let dir = open(&project);
+    write(&dir, "writer.csv", "a,b\n");
+    let mut sleep = left_behind(&project, &dir);
+    let mut editor = stranger(&dir);
+    let editor_pid = editor.id();
+
+    let (code, text) = action(&project, &["slice-drop", "2"]);
+
+    // Linux alone tells a run's process by its environment: elsewhere it is left, and named.
+    let ended = ended_by_a_signal(&mut sleep) || !cfg!(target_os = "linux");
+    let editor_ended = ended_by_a_signal(&mut editor);
+    // zaf recorded the drop before the body ran, so `clean` did not refuse the task.
+    assert_eq!(code, 0, "{text}");
+    assert!(!text.contains("is not merged or dropped"), "{text}");
+    assert!(!text.contains("no slice record"), "{text}");
+    // It ended what the task left in the workspace, then dropped it through `workspace-drop`.
+    assert!(
+        ended,
+        "the process left in the workspace still runs: {text}"
+    );
+    // What no run of the task started is named and left running.
+    assert!(!editor_ended, "a process no run started was ended: {text}");
+    assert!(
+        text.contains(&format!(
+            "process {editor_pid} in #2's workspace was started by no run of #2; left running"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("zaf do workspace-drop"), "{text}");
+    assert!(!dir.exists(), "the workspace is still there");
+    assert_eq!(record(&project, "2"), None);
+}
+
+#[test]
 fn drop_in_check_then_reopen() {
     let project = project();
     let dir = open(&project);
@@ -975,19 +1163,40 @@ fn programmer(project: &Project) -> PathBuf {
 
 /// A project whose task 2 is claimed by the implement instance, which runs every action, with a
 /// fake `claude` first on `PATH`. The fake programmer keeps each prompt in `prompts` and, in
-/// `draft`, what `draft.txt` held in its workspace when it started; it raises the question the
-/// file `question` holds, when the test has left one, with `zaf board question`; then it copies
+/// `draft`, what `draft.txt` held in its workspace when it started. When the test has left the
+/// file `hold`, it takes it, writes `draft.txt` uncommitted into its workspace, leaves `holding`
+/// and works on until a stop ends it, as a programmer mid-work. Otherwise it raises the question the
+/// file `question` holds, when the test has left one, through the broker
+/// ([`ASK_THROUGH_THE_BROKER`]); then it copies
 /// the file `work`, when the test has left one, into its workspace as `writer.csv`, and changes
 /// nothing when there is none, as a programmer who stopped to ask the Engineer.
 fn implementing() -> Project {
     implementing_with(IMPLEMENTING)
 }
 
+/// How the fake programmer raises the question in `@RECORD@/question` on task 2: as a launched
+/// instance does, through its `zaf mcp`, which sends the call to the broker with its launch key
+/// (0.6.1 D10). It waits for each reply before it goes on, and keeps the server's input open until
+/// the call's reply is in `@RECORD@/mcp.out`.
+const ASK_THROUGH_THE_BROKER: &str = r#"q=$(cat '@RECORD@/question')
+out='@RECORD@/mcp.out'
+: > "$out"
+replied() { i=0; until grep -q "\"id\":$1" "$out" || [ $i -ge 600 ]; do sleep 0.1; i=$((i+1)); done; }
+{
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"programmer","version":"0"}}}'
+replied 1
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board","arguments":{"args":["question","2","%s"]}}}\n' "$q"
+replied 2
+} | zaf mcp > "$out" 2>> '@RECORD@/asked'
+"#;
+
 /// [`implementing`], with task 2 as `gh issue view` prints `ticket`.
 fn implementing_with(ticket: &str) -> Project {
     let mut project = project_with(ticket);
     let folder = programmer(&project);
     let record = folder.to_string_lossy().into_owned();
+    let ask = ASK_THROUGH_THE_BROKER.replace("@RECORD@", &record);
     let script = format!(
         "#!/bin/sh\n\
          if [ \"$1\" = mcp ]; then [ \"$2\" = get ] && exit 1; exit 0; fi\n\
@@ -995,8 +1204,14 @@ fn implementing_with(ticket: &str) -> Project {
          workspace=${{2##*Workspace: }}\n\
          workspace=${{workspace%.}}\n\
          cat \"$workspace/draft.txt\" > '{record}/draft' 2>/dev/null || true\n\
+         if [ -f '{record}/hold' ]; then\n\
+         rm '{record}/hold'\n\
+         printf 'kept\\n' > \"$workspace/draft.txt\"\n\
+         : > '{record}/holding'\n\
+         sleep 60\n\
+         fi\n\
          if [ -f '{record}/question' ]; then\n\
-         zaf board question 2 \"$(cat '{record}/question')\" >> '{record}/asked' 2>&1\n\
+         {ask}\
          fi\n\
          if [ -f '{record}/work' ]; then cp '{record}/work' \"$workspace/writer.csv\"; fi\n"
     );
@@ -1004,11 +1219,13 @@ fn implementing_with(ticket: &str) -> Project {
     write(&bin, "claude", &script);
     fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).expect("mode");
     fs::create_dir_all(&folder).expect("the programmer's folder");
-    // The brief reads the open questions too: there are none.
+    // The brief reads the open questions too: there are none. The broker answers, so the
+    // launcher starts the programmer.
     project
         .on("issue list --label question *", "[]")
         .env("PATH", &common::path_with_zaf(&[&bin, &common::fixtures()]))
-        .env("ZAF_INSTANCE", IMPLEMENTER);
+        .env("ZAF_INSTANCE", IMPLEMENTER)
+        .serve_broker();
     project
 }
 
@@ -1227,6 +1444,110 @@ fn implement_runs_a_second_time_after_its_question_is_ruled() {
     assert_eq!(pushed_file(&project, "writer.csv"), "a,b\n");
 }
 
+/// A machine where no scheduler runs and one starts as pid 5150: `zaf spawn start`'s own start,
+/// with nothing really started.
+struct NoScheduler;
+
+impl zaf::app::spawn::scheduler::Processes for NoScheduler {
+    fn program(&self) -> Result<PathBuf, String> {
+        Ok(PathBuf::from("/usr/local/bin/zaf"))
+    }
+
+    fn scheduler(&self, _state_dir: &Path) -> Option<zaf::app::schedule::lock::Holding> {
+        None
+    }
+
+    fn terminate(&self, _holder: &zaf::ports::Holder) {}
+
+    fn detach(&self, _launch: &zaf::app::spawn::scheduler::Launch) -> Result<u32, String> {
+        Ok(5150)
+    }
+
+    fn ask_tick(
+        &self,
+        _state_dir: &Path,
+    ) -> Result<Option<zaf::app::schedule::lock::Holding>, String> {
+        Ok(None)
+    }
+}
+
+/// Waits for `file` to be there; a hang fails the test.
+fn appears(file: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never appeared",
+            file.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn restarted_implement_keeps_the_workspace_changes() {
+    let mut project = implementing_with(&claimed_by_implement(1));
+    project
+        .on("issue edit *", "")
+        .on("issue comment *", "")
+        // A start gathers the task from the open tickets, as the tick does, and reads the open
+        // epics: none here, so no epic holds the task.
+        .on(
+            "issue list --label task --state open *",
+            &format!("[{}]", claimed_by_implement(1)),
+        )
+        .on("issue list --label epic *", "[]")
+        .on("issue list --label task --state all *", "[]");
+    let programmer = programmer(&project);
+    write(&programmer, "hold", "");
+
+    // The first run: the programmer leaves `draft.txt` uncommitted in the workspace and works on.
+    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "phase", "2", "implement"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    appears(&programmer.join("holding"));
+    let dir = workspace(&project);
+    let first = implement_runs(&project);
+    assert_eq!(first.len(), 1, "{first:?}");
+
+    // The build is stopped mid-work: the run is ended and marked, and nothing new starts.
+    let (_, stdout, stderr) = outcome(&project.zaf(&["spawn", "stop"]));
+    assert!(
+        zaf::app::spawn::stop::run_stopped(&first[0]),
+        "{stdout}{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("draft.txt")).expect("the stop leaves the workspace"),
+        "kept\n"
+    );
+    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "phase", "2", "implement"]));
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert_eq!(implement_runs(&project).len(), 1, "no run while stopped");
+
+    // Started again: the mark is lifted, and the stopped run does not count.
+    let state = project.root.join(".zaf");
+    let said = zaf::cli::spawn_start::start_said(&project.root, "v1", &NoScheduler, false);
+    assert_eq!(said.code, 0, "{said:?}");
+    assert!(zaf::app::spawn::stop::mark::stopped(&state).is_none());
+
+    // `implement` runs again on the workspace as it stands: the programmer finds the file it left,
+    // does the work, and `slice-pr` publishes both.
+    write(&programmer, "work", "a,b\n");
+    project.on_first("issue view 2 *", &claimed_by_implement(2));
+    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "phase", "2", "implement"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let runs = implement_runs(&project);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(exit_of(&runs[1]), "0\n");
+    assert_eq!(programmer_workspaces(&project), [dir.clone(), dir.clone()]);
+    assert_eq!(
+        fs::read_to_string(programmer.join("draft")).expect("what the programmer saw"),
+        "kept\n"
+    );
+    assert_eq!(record(&project, "2.pr").as_deref(), Some("7"));
+    assert_eq!(pushed_file(&project, "draft.txt"), "kept\n");
+    assert_eq!(pushed_file(&project, "writer.csv"), "a,b\n");
+}
+
 /// The manifest of a project whose tick runs: [`MANIFEST`] with a runner and a role, as the
 /// spawner needs them.
 const TICK_MANIFEST: &str = r#"[project]
@@ -1244,7 +1565,7 @@ repo = "example/tracker"
 kind = "jj"
 
 [runners.claude]
-command = "true"
+command = "claude -p {prompt}"
 
 [roles.team]
 model = "opus"
@@ -1252,6 +1573,12 @@ effort = "xhigh"
 profile = "build"
 turns = 5
 batch = 2
+
+[roles.implement]
+model = "sonnet"
+effort = "high"
+profile = "lean"
+turns = 150
 
 [phases]
 Task = ["implement"]

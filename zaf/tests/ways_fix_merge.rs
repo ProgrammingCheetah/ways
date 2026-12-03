@@ -37,8 +37,16 @@ repo = "example/tracker"
 [vcs]
 kind = "jj"
 
+# `fix` starts its programmer with `zaf launch fix` (0.6.1 D9): the role's runner, whose second
+# word is the prompt the fake programmer reads.
 [runners.claude]
-command = "true"
+command = "claude -p {prompt}"
+
+[roles.fix]
+model = "sonnet"
+effort = "high"
+profile = "lean"
+turns = 150
 
 [phases]
 Task = ["implement", "ci", "review", "merge"]
@@ -175,7 +183,8 @@ impl Scene {
             .on("*", "[]")
             .env("ZAF_VERSION", "v1");
 
-        // The `gh` in front: the head and the checks are the remote's, the rest the fake's.
+        // The `gh` in front: the head and the checks are the remote's, the rest the fake's. Once a
+        // merge is asked for, the state `zaf clean` reads says merged.
         let front = temp.join("front-bin");
         let script = format!(
             "#!/bin/sh\n\
@@ -200,6 +209,15 @@ impl Scene {
              printf '[{{\"name\":\"ci\",\"bucket\":\"pending\",\"completedAt\":null}}]\\n'\n\
              fi\n\
              exit 0 ;;\n\
+             \"pr view 7 --json state --repo \"*)\n\
+             if [ -f \"$FAKE_GH_DIR/merged\" ]; then\n\
+             printf '{{\"state\":\"MERGED\"}}\\n'\n\
+             else\n\
+             printf '{{\"state\":\"OPEN\"}}\\n'\n\
+             fi\n\
+             exit 0 ;;\n\
+             \"pr merge 7 \"*)\n\
+             : > \"$FAKE_GH_DIR/merged\" ;;\n\
              esac\n\
              exec '{fixtures}/gh' \"$@\"\n",
             remote = remote.display(),
@@ -249,6 +267,8 @@ impl Scene {
         project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));
         let (code, stdout, stderr) = outcome(&project.zaf(&["profile", "init"]));
         assert_eq!(code, 0, "{stdout}{stderr}");
+        // The broker answers, so the launcher starts the programmer.
+        project.serve_broker();
         Self { project }
     }
 

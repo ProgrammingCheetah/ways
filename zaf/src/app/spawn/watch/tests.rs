@@ -189,6 +189,35 @@ fn a_stop_waits_for_the_current_tick_and_the_watch_ends_after_it() {
 }
 
 #[test]
+fn the_builds_stop_mark_ends_the_watch_after_its_tick_and_its_line_says_hub() {
+    let dir = tempfile::tempdir().expect("state");
+    let watches = Watches::new();
+    let handle = watches.handle();
+    let ticks = Arc::new(Ticks::default());
+    handle
+        .start(dir.path(), "0.4.0", DAY, ticks.clone())
+        .expect("started");
+    until("the first tick", || ticks.ran() == 1);
+    let holding = lock::running(dir.path(), &process::alive).expect("held");
+    assert!(holding.hub, "the line says a hub's watch holds it");
+
+    mark::mark_stopped(
+        dir.path(),
+        &mark::Stopped {
+            version: "0.4.0".to_owned(),
+            at: SystemTime::now(),
+        },
+    )
+    .expect("marked");
+
+    until("the watch to end on the mark", || {
+        !watch_running(dir.path())
+    });
+    assert!(!handle.runs(dir.path()));
+    assert_eq!(ticks.ran(), 1, "no tick began once the build was stopped");
+}
+
+#[test]
 fn dropping_the_owner_ends_every_watch() {
     let (one, two) = (
         tempfile::tempdir().expect("one"),

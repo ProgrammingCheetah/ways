@@ -47,7 +47,7 @@ fn vocabulary() -> Vocabulary {
         signature: names(&["sig"]),
         no_signature: names(&["doc"]),
         existing: names(&["cli"]),
-        epic: Default::default(),
+        ..Vocabulary::default()
     }
 }
 

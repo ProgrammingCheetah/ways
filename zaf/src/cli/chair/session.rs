@@ -430,7 +430,12 @@ impl Work<'_> {
         };
         let word = phase_word(phase);
         // The session's own name: a file or a link left by anyone earlier can never end it.
-        let ready = begin::ready_file(root, self.version, phase, &begin::session_token());
+        let ready = begin::ready_file(
+            &crate::composition::state_dir_of(root),
+            self.version,
+            phase,
+            &begin::session_token(),
+        );
         let _ = self.said.send(Heard::Started {
             phase: word.to_owned(),
             ready: ready.clone(),

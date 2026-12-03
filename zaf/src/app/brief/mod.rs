@@ -3,11 +3,15 @@
 //! The pack holds, in order: the ticket body, the questions raised on the task
 //! with their rulings (`## Rulings`, newest last, so a settled question is not asked again),
 //! each design page the ticket names
-//! in full, `nodes chain <path>` for each owned path (or, when the cli passes no
+//! in full, for a planned ticket `## Areas` (each area it writes with its vocabulary note, D19),
+//! `nodes chain <path>` for each owned path (or, when the cli passes no
 //! chain, a note and the plain list of owned paths), the project's style file,
 //! the actions the reader may read (`## Actions`: name, tier and description, left out when
 //! there are none) and the interface help page. Each place gets one map, and a node that two
 //! maps share is printed once, under the first place that reaches it.
+//! A planned ticket's owned paths are the `existing` paths of the names it needs, provides or
+//! implements ([`existing_paths`], D19), never a path from its prose; an older ticket's are its
+//! `Owned paths` field.
 //! A resumed phase's pack ([`brief_for_phase`] with a [`PhaseView`]) gains, after the rulings,
 //! `## Diff` (the recorded pull request's change against its base), `## Findings` (the review
 //! comments made at its current head and its failed checks) and `## Hand-off` (the comment the
@@ -17,15 +21,16 @@
 //! It is written to `.zaf/runs/<instance slug>/brief-<task>.md`, the slug being
 //! [`Instance::slug_of`] of the instance's name.
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use super::actions::{Caller, ListedAction, ResolveError, list_actions};
-use crate::composition::STATE_DIR;
+use crate::domain::plan::{Area, Name, PlannedTicket, Vocabulary};
 use crate::domain::{Instance, PageId, TaskBody, Ticket, TicketId};
-use crate::manifest::VcsKind;
+use crate::manifest::{VcsKind, project_dir};
 use crate::ports::{Board, Design, NewQuestion, Page, PortError};
 
 mod phase;
@@ -86,6 +91,9 @@ pub struct BriefQuery<'a> {
     pub state_dir: &'a Path,
     /// The project's style file, when it declares one.
     pub style: Option<&'a Path>,
+    /// The release's vocabulary, whose notes the `## Areas` section of a planned ticket gives
+    /// (D19); `None` when the release's design cannot be read, and each area is listed bare.
+    pub vocabulary: Option<&'a Vocabulary>,
 }
 
 /// What the use case reads through.
@@ -191,11 +199,11 @@ pub fn brief_for_run(
     phase: Option<&PhaseView<'_>>,
     why: Option<&str>,
 ) -> Result<Brief, BriefActionsError> {
-    // No machine home: the machine tier is pointed at the project's own state folder, whose
+    // No machine home: the machine tier is pointed at the project's own folder, whose
     // `actions/` is the project tier. Every name then resolves to the project, so none is listed
     // from the machine.
-    let project_state = view.project_root.join(STATE_DIR);
-    let home = view.home.unwrap_or(&project_state);
+    let project_folder = project_dir(view.project_root);
+    let home = view.home.unwrap_or(&project_folder);
     let actions = list_actions(view.vcs, Some(view.project_root), home, view.caller)
         .map_err(BriefActionsError::Actions)?;
     Ok(build(query, ports, &actions, phase, why)?)
@@ -293,6 +301,42 @@ pub(crate) fn owned_paths(field: &str) -> Vec<String> {
     paths
 }
 
+/// The code paths of a planned ticket (D19): the `existing` path of each name its behaviours
+/// need, provide or implement, read through the vocabulary (`vocabulary.notes`), in name order.
+///
+/// No path is read from the ticket's prose. A name with no `existing` path, or no vocabulary at
+/// all, gives none.
+pub(crate) fn existing_paths(
+    planned: &PlannedTicket,
+    vocabulary: Option<&Vocabulary>,
+) -> Vec<String> {
+    let Some(vocabulary) = vocabulary else {
+        return Vec::new();
+    };
+    let names: BTreeSet<&Name> = planned
+        .sections
+        .iter()
+        .flat_map(|section| {
+            section
+                .needs
+                .iter()
+                .chain(&section.provides)
+                .chain(&section.implements)
+        })
+        .collect();
+    let mut paths: Vec<String> = Vec::new();
+    for name in names {
+        let Some(path) = vocabulary.existing_path(name.as_str()) else {
+            continue;
+        };
+        let path = path.to_string_lossy().into_owned();
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
 /// Creates `<state>/runs` with its ignore-everything `.gitignore`, as the gate does.
 pub(crate) fn ensure_runs_dir(state_dir: &Path) -> io::Result<PathBuf> {
     let runs = state_dir.join(RUNS_DIR);
@@ -365,6 +409,28 @@ struct Parts<'a> {
     why: Option<&'a str>,
 }
 
+/// `## Areas`: each area a planned ticket writes, with its note from the vocabulary
+/// (`vocabulary.notes`, D19). An area the vocabulary gives no note, such as one a plan added in
+/// `New names:`, is listed bare.
+fn write_areas(
+    text: &mut String,
+    areas: &BTreeSet<&Area>,
+    vocabulary: Option<&Vocabulary>,
+) -> fmt::Result {
+    writeln!(text, "## Areas\n")?;
+    if areas.is_empty() {
+        writeln!(text, "The ticket writes no area.\n")?;
+        return Ok(());
+    }
+    for area in areas {
+        match vocabulary.and_then(|vocabulary| vocabulary.area_note(area.as_str())) {
+            Some(note) => writeln!(text, "- `{area}`: {note}")?,
+            None => writeln!(text, "- `{area}`")?,
+        }
+    }
+    writeln!(text)
+}
+
 fn render(
     query: &BriefQuery<'_>,
     ports: &BriefPorts<'_>,
@@ -430,8 +496,20 @@ fn render(
         )?;
     }
 
+    if let Some(TaskBody::Planned(planned)) = template {
+        let areas: BTreeSet<&Area> = planned
+            .sections
+            .iter()
+            .flat_map(|section| &section.writes)
+            .collect();
+        write_areas(&mut text, &areas, query.vocabulary)?;
+    }
+
     writeln!(text, "## Owned paths\n")?;
-    let paths = template.map(|body| owned_paths(&body.owned_paths().join("\n")));
+    let paths = template.map(|body| match body {
+        TaskBody::Planned(planned) => existing_paths(planned, query.vocabulary),
+        TaskBody::Template(_) => owned_paths(&body.owned_paths().join("\n")),
+    });
     match (ports.nodes, paths) {
         (_, None) => {}
         (None, Some(paths)) => {

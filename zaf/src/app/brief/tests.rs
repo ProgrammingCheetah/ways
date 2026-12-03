@@ -68,6 +68,7 @@ fn query<'a>(state_dir: &'a Path, style: Option<&'a Path>) -> BriefQuery<'a> {
         instance: "programmer-3",
         state_dir,
         style,
+        vocabulary: None,
     }
 }
 
@@ -809,9 +810,10 @@ fn brief_of_merged_ticket_names_both_sections_pages() {
     assert!(!pages.contains("1003"));
     assert_eq!(pages.matches("### 1001").count(), 1, "a shared page once");
 
+    // A planned ticket's paths come from the vocabulary's `existing` names, never its prose (D19).
     let owned = section(&text, "Owned paths");
-    assert!(owned.contains("### src/export\n"));
-    assert!(owned.contains("### src/lists\n"));
+    assert!(!owned.contains("src/export"));
+    assert!(!owned.contains("src/lists"));
 }
 
 #[test]
@@ -824,4 +826,163 @@ fn brief_of_older_ticket_unchanged() {
     let owned = section(&text, "Owned paths");
     assert!(owned.find("### src/export\n").unwrap() < owned.find("### src/cli/export.rs").unwrap());
     assert!(!text.contains("does not follow the task template"));
+}
+
+/// A planned ticket of one behaviour that writes `writes`.
+fn planned_body(writes: &str) -> String {
+    format!(
+        "Node: export\nGoal: Members export their reading list.\n\
+         Scope: the export\nOut of scope: the import\nInterfaces: none\nDesign pages: 1001\n\
+         Acceptance:\n- an empty list exports the header row only\nTests: exports_header\n\
+         Security trigger: no\nModel: sonnet\nSize: S\n\
+         Writes: {writes}\nProvides: none\nNeeds: none\n"
+    )
+}
+
+/// The pack of a ticket with `body`, its areas' notes read from the design's vocabulary block.
+fn pack_with_design(body: &str, design_text: &str) -> String {
+    let state = tempfile::tempdir().expect("temp dir");
+    let board = board_with(body);
+    let vocabulary = crate::app::release::design_vocabulary(design_text);
+    let ports = BriefPorts {
+        board: &board,
+        design: None,
+        nodes: None,
+    };
+    let query = BriefQuery {
+        vocabulary: Some(&vocabulary),
+        ..query(state.path(), None)
+    };
+    let brief = brief(&query, &ports).expect("brief");
+    fs::read_to_string(brief.path).expect("pack")
+}
+
+const VOCABULARY_DESIGN: &str = r#"# The design
+
+```toml vocabulary
+[areas]
+"export" = "the CSV export and its header row"
+"lists" = "reading lists and who owns them"
+"import" = "the CSV import"
+```
+"#;
+
+#[test]
+fn brief_lists_the_tasks_areas_with_their_notes() {
+    let text = pack_with_design(&planned_body("export, lists"), VOCABULARY_DESIGN);
+
+    assert_eq!(
+        section(&text, "Areas"),
+        "## Areas\n\n- `export`: the CSV export and its header row\n- `lists`: reading lists and who owns them\n"
+    );
+    let headings: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("## "))
+        .collect();
+    let at = |heading: &str| headings.iter().position(|known| *known == heading);
+    assert!(at("## Design pages") < at("## Areas"));
+    assert!(at("## Areas") < at("## Owned paths"));
+}
+
+#[test]
+fn brief_lists_an_area_the_vocabulary_gives_no_note_bare() {
+    let text = pack_with_design(&planned_body("export, export-tests"), VOCABULARY_DESIGN);
+
+    assert_eq!(
+        section(&text, "Areas"),
+        "## Areas\n\n- `export`: the CSV export and its header row\n- `export-tests`\n"
+    );
+}
+
+#[test]
+fn brief_of_older_ticket_has_no_areas() {
+    let text = pack_with_design(BODY, VOCABULARY_DESIGN);
+
+    assert!(!text.contains("## Areas"));
+}
+
+/// A design whose vocabulary gives `lists.store` an `existing` path and `export.csv` none.
+const EXISTING_DESIGN: &str = r#"# The design
+
+```toml vocabulary
+[areas]
+"export" = "the CSV export and its header row"
+
+[names."lists.store"]
+no_signature = true
+existing = "src/lists/store.rs"
+
+[names."export.csv"]
+no_signature = true
+```
+"#;
+
+/// The pack of a ticket with `body`, read with `EXISTING_DESIGN`'s vocabulary and a node chain
+/// that records each path it is asked for.
+fn pack_with_chain(body: &str) -> (String, Vec<String>) {
+    let state = tempfile::tempdir().expect("temp dir");
+    let board = board_with(body);
+    let vocabulary = crate::app::release::design_vocabulary(EXISTING_DESIGN);
+    let chained = RefCell::new(Vec::new());
+    let chain = |path: &str| {
+        chained.borrow_mut().push(path.to_owned());
+        Ok(format!("{path}  the node of {path}"))
+    };
+    let ports = BriefPorts {
+        board: &board,
+        design: None,
+        nodes: Some(&chain),
+    };
+    let query = BriefQuery {
+        vocabulary: Some(&vocabulary),
+        ..query(state.path(), None)
+    };
+    let brief = brief(&query, &ports).expect("brief");
+    let text = fs::read_to_string(brief.path).expect("pack");
+    (text, chained.into_inner())
+}
+
+#[test]
+fn brief_reads_no_path_from_scope_prose() {
+    let body = [
+        "Node: export",
+        "Goal: Members export their reading list.",
+        "Scope: the export, writing to `/dev/zero` and to A/B",
+        "Out of scope: the import",
+        "Interfaces: none",
+        "Design pages: 1001",
+        "Acceptance:",
+        "- an empty list exports the header row only",
+        "Tests: exports_header",
+        "Security trigger: no",
+        "Model: sonnet",
+        "Size: S",
+        "Writes: export",
+        "Provides: export.csv",
+        "Needs: lists.store",
+        "",
+    ]
+    .join("\n");
+
+    let (text, chained) = pack_with_chain(&body);
+
+    assert_eq!(chained, ["src/lists/store.rs"]);
+    let owned = section(&text, "Owned paths");
+    assert_eq!(
+        owned,
+        "## Owned paths\n\n### src/lists/store.rs\n\n```\nsrc/lists/store.rs  the node of src/lists/store.rs\n```\n"
+    );
+    assert!(!owned.contains("/dev/zero"));
+    assert!(!owned.contains("A/B"));
+}
+
+#[test]
+fn brief_keeps_owned_paths_of_a_pre_plan_ticket() {
+    let (text, chained) = pack_with_chain(BODY);
+
+    assert_eq!(chained, ["src/export", "src/cli/export.rs"]);
+    let owned = section(&text, "Owned paths");
+    assert!(owned.contains("### src/export\n"));
+    assert!(owned.contains("### src/cli/export.rs\n"));
+    assert!(!owned.contains("src/lists/store.rs"));
 }

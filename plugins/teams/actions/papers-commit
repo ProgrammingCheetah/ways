@@ -5,7 +5,15 @@
 # zaf mode: 750
 # zaf group: release
 # zaf vcs: jj
+# changed: runs the jj `[vcs] program` names (ZAF_VCS_PROGRAM), else jj on PATH
 # changed: marked `vcs: jj`: a git project takes a `papers-commit.git` and never this file
+
+# The jj the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; jj on PATH
+# when unset. Every jj call below goes through it.
+jj() {
+    command "${ZAF_VCS_PROGRAM:-jj}" "$@"
+}
+
 branch=$ZAF_BASE
 dir=$ZAF_RELEASE_DIR
 

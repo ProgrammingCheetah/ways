@@ -2,7 +2,7 @@
   "path": "zaf/tests",
   "charted": "2026-11-16",
   "short": "binary-level integration tests with a fake gh and a fake curl",
-  "is": "Integration tests that run the built zaf binary in a temp project against a scripted fake gh or fake curl and, for slices, a throwaway jj repository with a bare remote; the ways_*.rs crates run the ways repository's own actions through `zaf do`, and the pack_*.rs crates check the teams pack's files. Three crates read no binary: architecture.rs holds the layers to their imports, board_contract.rs checks every Board backend the same way, and forge_contract.rs takes one pull request through the Forgejo forge on a real instance.",
+  "is": "Integration tests that run the built zaf binary in a temp project against a scripted fake gh or fake curl and, for slices, a throwaway jj repository with a bare remote; the ways_*.rs crates run the ways repository's own actions through `zaf do`, and the pack_*.rs crates check the teams pack's files. Three crates read no binary: architecture.rs holds the layers to their imports, board_contract.rs checks every Board backend the same way, and forge_contract.rs checks every Forge backend the same way.",
   "type": "code",
   "tags": [
     "category:tests",
@@ -96,8 +96,23 @@
       "node": false
     },
     {
+      "name": "local_ci.rs",
+      "role": "the local CI's ticks against zaf's own place in a temporary folder, the real zaf binary as each run: once per head, the integration head after a merge, a dead pending run again, the clean checkout, no token in the gate, and the gate on a tree",
+      "node": false
+    },
+    {
+      "name": "isolated_e2e.rs",
+      "role": "isolated mode end to end: a scratch checkout with a bare team origin, zaf setup --isolated, a fake epic on the local board built by zaf spawn --watch with a fake runner through the local forge and local CI and the pack's actions, then delivered; the team's refs are unchanged and the checkout gains one branch, feature/<v>",
+      "node": false
+    },
+    {
+      "name": "local_forge.rs",
+      "role": "the forge contract (forge_contract/shared.rs) on the local forge: a bare store in a temporary folder, branches pushed from a working clone, checks written as the local CI writes them with this test's process group as the live run",
+      "node": false
+    },
+    {
       "name": "forge_contract.rs",
-      "role": "the Forgejo forge on a real instance when ZAF_CONTRACT_FORGEJO_URL, _REPO and _TOKEN_ENV are set: a new branch, a pull request opened, a pending then a passing status, the hand-off, the merge; the branch deleted after",
+      "role": "the forge contract, one suite shared by every forge (forge_contract/shared.rs: `forge_contract` over a `ForgeFixture`), run on the fake forge every time and on the Forgejo forge on a real instance when ZAF_CONTRACT_FORGEJO_URL, _REPO and _TOKEN_ENV are set: per check a new branch and its pull request, opened once, its head and one file, a pending, failed then passed check, the hand-off, the pinned merge; the branches deleted and the open pull requests closed after",
       "node": false
     },
     {
@@ -152,12 +167,12 @@
     },
     {
       "name": "memory_scheduler.rs",
-      "role": "zaf's scheduler memory note takes a planned epic's waits from the graph and keeps Blocked by lines for an epic with no plan",
+      "role": "zaf's scheduler memory note takes a planned epic's waits from the graph and keeps Blocked by lines for an epic with no plan, and says how the tick treats a stopped build, the local CI's runs and the epic sweep",
       "node": false
     },
     {
       "name": "memory_vocabulary.rs",
-      "role": "zaf's Vocabulary memory note holds the plan graph's terms and relationship words",
+      "role": "zaf's Vocabulary memory note holds the plan graph's terms and relationship words, and each concept 0.6.1 adds",
       "node": false
     },
     {

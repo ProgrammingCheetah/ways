@@ -5,6 +5,8 @@
 //! needs a `.git` (folder or file, as a worktree has) and no `.jj`, since a colocated repository
 //! is one jj runs. Each failure names its fix. A git project also fails below [`GIT_FLOOR`], the
 //! oldest git whose `merge-tree --write-tree` the lane relies on (docs/git-lane-spike.md §2).
+//! A local forge (`[forge] kind = "local"`, 0.6.1 D5) squash-merges with the same command, so it
+//! asks for the same floor, and its failure names the command.
 
 use std::path::Path;
 
@@ -120,8 +122,12 @@ pub(super) fn check_repository(root: &Path, kind: VcsKind) -> RepositoryCheck {
     }
 }
 
-/// Runs `git --version` and checks it against [`GIT_FLOOR`].
-pub(super) fn check_git_version(commands: &dyn Commands) -> GitVersionCheck {
+/// What a local forge needs of git, which a failure of [`check_git_version`] names.
+const LOCAL_FORGE_NEEDS: &str = "the local forge merges with `git merge-tree --write-tree`";
+
+/// Runs `git --version` and checks it against [`GIT_FLOOR`]; for a `local_forge`, a failure also
+/// names the command the local forge merges with.
+pub(super) fn check_git_version(commands: &dyn Commands, local_forge: bool) -> GitVersionCheck {
     let floor = GIT_FLOOR.to_string();
     let (found, ok, detail) = match commands.run("git", &["--version"]) {
         Err(_) => (
@@ -144,6 +150,11 @@ pub(super) fn check_git_version(commands: &dyn Commands) -> GitVersionCheck {
                 format!("git {version} is older than the floor, git {floor}: upgrade git"),
             ),
         },
+    };
+    let detail = if ok || !local_forge {
+        detail
+    } else {
+        format!("{detail} ({LOCAL_FORGE_NEEDS}, which needs git {floor})")
     };
     GitVersionCheck {
         found,

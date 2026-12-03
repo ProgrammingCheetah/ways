@@ -87,6 +87,7 @@ fn failed_ci(task: u64, size: TaskSize, on_fail: Option<&str>) -> (TicketFacts, 
         reviews: Vec::new(),
         mergeable: None,
         checks_expected: true,
+        no_workflow: false,
     };
     let facts = support::facts(task, &list, size, time(1), Some(pull), Vec::new());
     (facts, list)
@@ -643,6 +644,7 @@ fn a_starved_phase_lets_zaf_actions_run() {
         reviews: Vec::new(),
         mergeable: None,
         checks_expected: true,
+        no_workflow: false,
     };
     // D1: the list has no `pr-open` phase, so implement's `exit` is keyed on the head: the run
     // left the pull request's head.

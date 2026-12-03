@@ -13,14 +13,14 @@ use super::Cli;
 use super::exit::{self, BACKEND, REFUSED};
 use super::screen::Screen;
 use super::slice::{VERSION_VAR, refuse_not_open};
-use crate::adapters::gate::RUNS_DIR;
-use crate::app::actions::{RunOutcome, SliceRecords, Terminal};
+use crate::app::actions::{RunOutcome, Terminal};
+use crate::app::brief::RUNS_DIR;
 use crate::app::check::{
     CheckRecord, Engine, EngineSettings, Shell, Step, StepPorts, Target, TaskInputs, check_task,
 };
 use crate::composition::{Composition, CompositionError};
 use crate::domain::screen::{Line, Meaning, Text, clean};
-use crate::domain::{SecurityTrigger, TaskTemplate, TicketId};
+use crate::domain::{SecurityTrigger, TaskBody, TicketId};
 use crate::manifest::{CheckTarget, CommandLine, RunnerName};
 use crate::ports::{Board, Forge, Gate, GateRun, PortError, PrNumber, Runner, Shell as ShellPort};
 
@@ -146,7 +146,7 @@ fn check_task_in_slice(
     target: &Target,
     task: TicketId,
 ) -> Result<(CheckRecord, String), u8> {
-    let Some(dir) = SliceRecords::new(composition.root()).workspace(task) else {
+    let Some(dir) = composition.slice_records().workspace(task) else {
         return Err(refuse_not_open(path, composition, task));
     };
     let ticket = ports
@@ -205,16 +205,14 @@ fn check_pr_target(
         })?;
     // Without the task, a `?flagged` step runs: a security review is never skipped by omission.
     let flagged = match task {
-        Some(task) => {
-            task_template(path, composition, task)?.security_trigger != SecurityTrigger::No
-        }
+        Some(task) => security_flagged(&task_body(path, composition, task)?),
         None => true,
     };
     let ports: Arc<dyn StepPorts> = Arc::new(LivePorts {
         composition: composition.clone(),
         env: env.clone(),
     });
-    let mut settings = EngineSettings::new(composition.root().to_owned(), runs_dir(composition));
+    let mut settings = EngineSettings::new(composition.root().to_owned(), composition.state_dir());
     settings.ci_grace = Duration::from_secs(composition.manifest().check.ci_grace_seconds);
     Ok(run_steps(ports, settings, &steps, target, pr, flagged))
 }
@@ -242,23 +240,24 @@ fn run_steps(
     CheckRecord::from_report(target, &report, head, began)
 }
 
-fn task_template(
-    path: &str,
-    composition: &Composition,
-    task: TicketId,
-) -> Result<TaskTemplate, u8> {
+/// Whether any behaviour of the task carries a security trigger, so a `?flagged` step runs.
+fn security_flagged(body: &TaskBody) -> bool {
+    body.behaviours()
+        .iter()
+        .any(|behaviour| behaviour.security_trigger != SecurityTrigger::No)
+}
+
+/// The task's body as the shape it claims, planned or the older template, so a pull request
+/// check reads a planned ticket as the task check does.
+fn task_body(path: &str, composition: &Composition, task: TicketId) -> Result<TaskBody, u8> {
     let board = composition
         .board()
         .map_err(|error| exit::fail_composition(path, &error))?;
     let ticket = board.task(task).map_err(|error| exit::fail(path, &error))?;
-    ticket
-        .body
-        .as_str()
-        .parse::<TaskTemplate>()
-        .map_err(|error| {
-            crate::eprintln_zaf!("zaf {path}: {task} is not a task ticket: {error}");
-            REFUSED
-        })
+    ticket.task_body().map_err(|error| {
+        crate::eprintln_zaf!("zaf {path}: {task} is not a task ticket: {error}");
+        REFUSED
+    })
 }
 
 /// The live ports a check reaches, built from the composition inside each step's thread.
@@ -304,10 +303,10 @@ fn unavailable(error: CompositionError) -> PortError {
 }
 
 fn runs_dir(composition: &Composition) -> PathBuf {
-    composition.root().join(RUNS_DIR)
+    composition.state_dir().join(RUNS_DIR)
 }
 
-/// Where a target's record is stored: `.zaf/runs/check-<slug>.json`, one per task and
+/// Where a target's record is stored: `<state>/runs/check-<slug>.json`, one per task and
 /// per pull request.
 fn stored_path(composition: &Composition, target: &Target) -> PathBuf {
     runs_dir(composition).join(format!("check-{}.json", target.slug()))
@@ -438,6 +437,7 @@ fn record_line_pieces(line: &crate::app::check::RecordLine, words: &dyn Fn(&str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::composition::STATE_DIR;
     use crate::domain::TaskBody;
 
     fn project(manifest: &str) -> tempfile::TempDir {
@@ -690,6 +690,21 @@ mod tests {
             .map(|line| line.subject.as_str())
             .collect();
         assert_eq!(acceptance, ["behaviour a holds", "behaviour b holds"]);
+    }
+
+    #[test]
+    fn pr_check_reads_a_planned_ticket_and_flags_any_triggered_behaviour() {
+        let plain = TaskBody::parse(&merged_body()).expect("a planned body parses");
+        assert!(!security_flagged(&plain));
+        let triggered = merged_body().replacen(
+            "Security trigger: no",
+            "Security trigger: yes it signals processes",
+            1,
+        );
+        let triggered = TaskBody::parse(&triggered).expect("a planned body parses");
+        assert!(security_flagged(&triggered));
+        let older = TaskBody::parse(ticket().body.as_str()).expect("an older body parses");
+        assert!(!security_flagged(&older));
     }
 
     #[test]
@@ -947,7 +962,7 @@ HOME = "/overridden"
     fn run_lint(ports: MovingPorts) -> CheckRecord {
         let dir = tempfile::tempdir().expect("temp dir");
         let pr = ports.pr;
-        let settings = EngineSettings::new(dir.path().to_owned(), dir.path().join(".zaf/runs"));
+        let settings = EngineSettings::new(dir.path().to_owned(), dir.path().join(STATE_DIR));
         let steps = vec!["command:lint".parse::<Step>().expect("step")];
         let target = Target::Pr { pr, task: None };
         run_steps(Arc::new(ports), settings, &steps, &target, pr, false)
@@ -1004,7 +1019,7 @@ HOME = "/overridden"
         let (forge, _) = pull_request(None);
         let elsewhere = PrNumber::from(99);
         let dir = tempfile::tempdir().expect("temp dir");
-        let settings = EngineSettings::new(dir.path().to_owned(), dir.path().join(".zaf/runs"));
+        let settings = EngineSettings::new(dir.path().to_owned(), dir.path().join(STATE_DIR));
         let steps = vec!["command:lint".parse::<Step>().expect("step")];
         let target = Target::Pr {
             pr: elsewhere,

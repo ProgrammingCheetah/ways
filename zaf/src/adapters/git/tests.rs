@@ -465,6 +465,69 @@ fn vcs_path_at_reads_a_local_branch_the_remote_does_not_have() {
     );
 }
 
+/// A slice with its [`change`] made, whose repository then plants, as code in a container could, a
+/// `post-index-change` hook and a `core.fsmonitor` command, each of which leaves a file in the
+/// folder handed back when it runs.
+fn slice_with_planted_commands() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, main, work) = slice();
+    // Before the plant: the fixture's own `git commit` would run them.
+    change(&work);
+    let ran = temp.path().join("ran");
+    std::fs::create_dir_all(&ran).expect("mkdir");
+    let plant = |path: &Path, marker: &str| {
+        let script = format!(
+            "#!/bin/sh\ntouch '{}'\nexit 1\n",
+            ran.join(marker).display()
+        );
+        std::fs::write(path, script).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    };
+    let hooks = main.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).expect("mkdir");
+    plant(&hooks.join("post-index-change"), "hook");
+    let monitor = temp.path().join("monitor.sh");
+    plant(&monitor, "fsmonitor");
+    let monitor = monitor.to_str().expect("utf8");
+    git(&main, &["config", "core.fsmonitor", monitor]);
+    (temp, ran, work)
+}
+
+/// What the planted commands left: `fsmonitor`, `hook`, both or neither.
+fn ran(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn host_git_runs_with_hooks_and_fsmonitor_off_in_the_git_adapter() {
+    let (_temp, folder, work) = slice_with_planted_commands();
+    let vcs = GitVcs::with_hooks_off();
+    vcs.diff_stat(&work, &base()).expect("stat");
+    vcs.diff_hunks(&work, &base(), "notes.txt").expect("hunks");
+    vcs.latest_commit(&work).expect("latest commit");
+    assert_eq!(ran(&folder), Vec::<String>::new(), "a planted command ran");
+}
+
+#[test]
+fn host_git_unchanged_without_container_in_the_git_adapter() {
+    // The same read runs what the repository plants when no `[container]` turns it off, so the
+    // test above does not pass only because git would have run nothing anyway.
+    let (_temp, folder, work) = slice_with_planted_commands();
+    GitVcs::new().diff_stat(&work, &base()).expect("stat");
+    assert_eq!(ran(&folder), ["fsmonitor", "hook"]);
+}
+
 #[test]
 fn vcs_path_at_no_repository_is_not_found() {
     let temp = tempfile::tempdir().expect("temp dir");

@@ -33,7 +33,7 @@ def load_fixtures():
 
 class Fixtures(unittest.TestCase):
     def test_there_are_fixtures(self):
-        self.assertGreaterEqual(len(load_fixtures()), 29)
+        self.assertGreaterEqual(len(load_fixtures()), 30)
 
     def test_every_fixture_gives_its_expected_result(self):
         for fixture in load_fixtures():
@@ -77,6 +77,24 @@ class Fixtures(unittest.TestCase):
                 for wait in out["kept"]:
                     if wait["needs"] not in out["no_signature"]:
                         self.assertTrue(wait["from"].startswith("I"), wait)
+
+    def test_one_interface_node_drops_a_need_that_would_close_a_cycle(self):
+        # Ruled on #1432 (#1685): y's behaviour needs z, which has no signature, and z's task needs
+        # x, which is in the same interface node. The interface drops its need of z, the body keeps
+        # it, and the plan is not refused.
+        plan = {"no_signature": ["z"], "nodes": [
+            {"id": "W", "epic": "1005", "behaviours": [{"text": "w uses y", "needs": ["y"]}]},
+            {"id": "X", "epic": "1005", "behaviours": [{"text": "x", "provides": ["x"]}]},
+            {"id": "Y", "epic": "1005", "behaviours": [{"text": "y on z", "provides": ["y"], "needs": ["z"]}]},
+            {"id": "Z", "epic": "1005", "behaviours": [{"text": "z on x", "provides": ["z"], "needs": ["x"]}]},
+        ]}
+        out, _ = optimize(plan, "all", "one")
+        by_id = {n["id"]: n for n in out["nodes"]}
+        signatures = {b["provides"][0]: b["needs"] for b in by_id["I@1005.1"]["behaviours"]}
+        self.assertEqual(signatures, {"x": [], "y": []})
+        self.assertEqual(by_id["Y"]["behaviours"][0]["needs"], ["y", "z"])
+        self.assertNotIn("I@1005.1", {o["to"] for o in out["orders"]})
+        self.assertIn({"from": "I@1005.1", "to": "Z", "needs": "x"}, out["orders"])
 
     def test_listing_order_gives_the_same_plan(self):
         by_name = {f["name"]: f for f in load_fixtures()}
@@ -359,7 +377,10 @@ class Properties(unittest.TestCase):
             self.assertFalse(any(to == path[0] for _, to in edges))
 
     def test_lifting_never_makes_the_chain_longer_than_the_plan_as_written_plus_one(self):
-        # Lifting alone gives a chain of 2. Conflicts put in order are what can lengthen it.
+        # Conflicts put in order are what can lengthen a chain past this. D18 of 0.6.1: an
+        # interface keeps the waits of what it was lifted from, so with an interface node per name
+        # the signatures form the plan's own chain, and the bodies one layer after it; with one
+        # node per epic every signature is in it, nothing waits into it, and the chain is 2.
         for plan, lift_mode, interfaces in self.plans(kinds=("plain",)):
             if lift_mode != "all" or plan["no_signature"]:
                 continue
@@ -367,7 +388,24 @@ class Properties(unittest.TestCase):
                 dict(n, behaviours=[dict(b, writes=[]) for b in n["behaviours"]]) for n in plan["nodes"]
             ])
             _, after = optimize(quiet, lift_mode, interfaces)
-            self.assertLessEqual(after["chain"], 2)
+            if interfaces == "one":
+                self.assertLessEqual(after["chain"], 2)
+            else:
+                self.assertLessEqual(after["chain"], baseline(quiet)[1]["chain"] + 1)
+
+    def test_an_interface_waits_only_on_what_its_behaviour_needed(self):
+        # D18 of 0.6.1: each signature keeps needs of the behaviour it was lifted from, never more.
+        for plan, lift_mode, interfaces in self.plans(kinds=("plain", "outside", "one epic")):
+            if lift_mode != "all":
+                continue
+            written = {
+                name: set(b["needs"]) for n in plan["nodes"] for b in n["behaviours"] for name in b["provides"]
+            }
+            out, _ = optimize(plan, lift_mode, interfaces)
+            for node in out["nodes"]:
+                if node["kind"] == "interface":
+                    for b in node["behaviours"]:
+                        self.assertLessEqual(set(b["needs"]), written[b["provides"][0]], b)
 
     def test_a_kept_wait_on_a_name_with_a_signature_comes_from_an_interface(self):
         # O3 as signed (D13).

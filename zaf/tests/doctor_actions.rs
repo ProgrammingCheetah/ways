@@ -442,6 +442,33 @@ fn doctor_fails_on_an_unshadowable_name() {
     assert!(text.contains("action fixed (project): invalid"), "{text}");
 }
 
+#[test]
+fn doctor_names_a_project_git_twin_shadowing() {
+    let project = Project::new(&format!("{MANIFEST}\n[vcs]\nkind = \"git\"\n"));
+    project.provide_slice_actions();
+    let (project_dir, machine_dir) = (project_actions(&project), project.home.join("actions"));
+    let metadata = ["description: push it", "1: refused", "mode: 750"];
+    put(&machine_dir, "push", &metadata, true);
+    put(&project_dir, "push.git", &metadata, true);
+
+    // The repository row may fail here, the folder being no git repository; the actions are what
+    // this test reads.
+    let (_, text) = doctor(&project);
+
+    assert!(
+        text.contains("action push (project): ok, mode 750"),
+        "the twin is the action `zaf do push` runs: {text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "{} shadows the machine file {}",
+            project_dir.join("push.git").display(),
+            machine_dir.join("push").display()
+        )),
+        "{text}"
+    );
+}
+
 /// Writes an executable action to `dir/<name>` with a valid header and the given body.
 fn put_body(dir: &Path, name: &str, body: &str) {
     write(

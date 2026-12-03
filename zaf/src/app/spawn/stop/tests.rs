@@ -30,6 +30,8 @@ struct Table {
     stubborn: bool,
     sent: RefCell<Vec<(u32, Option<u32>, Signal)>>,
     paused: RefCell<Duration>,
+    /// The start each pid that runs now was given, for the pids a test names.
+    starts: Vec<(u32, &'static str)>,
 }
 
 impl Table {
@@ -39,6 +41,7 @@ impl Table {
             stubborn,
             sent: RefCell::default(),
             paused: RefCell::default(),
+            starts: Vec::new(),
         }
     }
 }
@@ -61,6 +64,13 @@ impl Processes for Table {
 
     fn pause(&self, time: Duration) {
         *self.paused.borrow_mut() += time;
+    }
+
+    fn started(&self, pid: u32) -> Option<String> {
+        self.starts
+            .iter()
+            .find(|(of, _)| *of == pid)
+            .map(|(_, start)| (*start).to_owned())
     }
 }
 
@@ -246,4 +256,79 @@ fn an_unclaimed_task_is_stopped_and_releases_nothing() {
 
     assert!(stopped.released.is_empty());
     assert_eq!(stopped.runs.len(), 1);
+}
+
+#[test]
+fn every_recorded_group_gets_each_signal() {
+    let state = state_with_run(TASK, 700, None);
+    let run = state
+        .path()
+        .join(PHASES_DIR)
+        .join("implement-instance-3-on-1-task-13");
+    // The holder's own group, the action body's, and a line that is no group.
+    std::fs::write(run.join("groups"), "900\n950\nkill\n").expect("groups");
+    let board = claimed_board();
+    let table = Table::with(&[700], true);
+
+    stop(
+        TicketId::from(TASK),
+        state.path(),
+        &board,
+        &table,
+        Duration::from_millis(100),
+    )
+    .expect("stops");
+
+    // The holder's group once, the body's too, for the terminate and for the kill.
+    assert_eq!(
+        *table.sent.borrow(),
+        vec![
+            (700, Some(900), Signal::Terminate),
+            (700, Some(950), Signal::Terminate),
+            (700, Some(900), Signal::Kill),
+            (700, Some(950), Signal::Kill),
+        ]
+    );
+}
+
+#[test]
+fn a_recorded_group_whose_id_another_process_now_leads_is_not_signalled() {
+    let state = state_with_run(TASK, 700, None);
+    let run = state
+        .path()
+        .join(PHASES_DIR)
+        .join("implement-instance-3-on-1-task-13");
+    // 950 was recorded led by the body that started at 111; 960 by one that started at 222, and
+    // its id now runs a process that started at 333; 970 lost its leader, 980 has no leader line.
+    std::fs::write(
+        run.join("groups"),
+        "950\n950 111\n960\n960 222\n970\n970 444\n980\n",
+    )
+    .expect("groups");
+    let board = claimed_board();
+    let table = Table {
+        starts: vec![(950, "111"), (960, "333")],
+        ..Table::with(&[700], false)
+    };
+
+    stop(
+        TicketId::from(TASK),
+        state.path(),
+        &board,
+        &table,
+        Duration::from_millis(100),
+    )
+    .expect("stops");
+
+    let groups: BTreeSet<Option<u32>> = table
+        .sent
+        .borrow()
+        .iter()
+        .map(|(_, group, _)| *group)
+        .collect();
+    assert_eq!(
+        groups,
+        BTreeSet::from([Some(900), Some(950), Some(970), Some(980)]),
+        "960 is another's now; its old members are gone, as the OS hands the id on only then"
+    );
 }

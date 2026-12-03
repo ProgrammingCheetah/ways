@@ -96,7 +96,7 @@ jobs:
           workspaces: zaf
           key: x86_64-unknown-linux-musl
       - name: Install musl-tools (the bundled SQLite is C)
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: (sudo apt-get update || true) && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked --target x86_64-unknown-linux-musl
 
   web-build-fresh:

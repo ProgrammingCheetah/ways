@@ -19,13 +19,13 @@ use crate::manifest::BoardKind;
 /// The least time from the start of one read of a GitHub board to the start of the next.
 pub const GITHUB_FLOOR: Duration = Duration::from_secs(20);
 
-/// The floor of a project whose board is `kind`: 20 seconds on GitHub, none on Forgejo, whose
-/// reads keep the cadence as it stands.
+/// The floor of a project whose board is `kind`: 20 seconds on GitHub, none on Forgejo or on
+/// disk, whose reads keep the cadence as it stands.
 #[must_use]
 pub const fn floor_of(kind: BoardKind) -> Duration {
     match kind {
         BoardKind::GithubIssues | BoardKind::GithubProjects => GITHUB_FLOOR,
-        BoardKind::ForgejoIssues => Duration::ZERO,
+        BoardKind::ForgejoIssues | BoardKind::Local => Duration::ZERO,
     }
 }
 

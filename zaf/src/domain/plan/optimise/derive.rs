@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Working;
-use crate::domain::plan::{Name, Node, NodeId, Order};
+use crate::domain::plan::{MovedWait, Name, Node, NodeId, Order, WaitMove};
 
 /// Adds the order edges to `working.orders`, which sort by the reference's edge key (natural
 /// from, natural to, name).
@@ -19,10 +19,15 @@ use crate::domain::plan::{Name, Node, NodeId, Order};
 ///   in the plan; one after a node that is gone (a done ticket) is over and drops.
 ///
 /// Nothing is removed: the waits already in `working.orders` stay.
-pub fn derive(working: &mut Working) {
+///
+/// Returns each need that makes no wait because the code meets it (a name in `existing`, which
+/// holds what the done filed tickets provided too), as a [`MovedWait`] of [`WaitMove::Existing`].
+pub fn derive(working: &mut Working) -> Vec<MovedWait> {
     let provider = providers(&working.plan.nodes);
     let ids: BTreeSet<&NodeId> = working.plan.nodes.iter().map(|node| &node.id).collect();
+    let existing = working.plan.existing.as_ref();
     let mut orders = Vec::new();
+    let mut moved = Vec::new();
     for node in &working.plan.nodes {
         for turn in &node.turns {
             if ids.contains(&turn.0) {
@@ -45,10 +50,19 @@ pub fn derive(working: &mut Working) {
                     to: node.id.clone(),
                     needs: name.clone(),
                 });
+            } else if !provider.contains_key(name)
+                && existing.is_some_and(|existing| existing.contains(name))
+            {
+                moved.push(MovedWait {
+                    node: node.id.to_string(),
+                    name: name.to_string(),
+                    why: WaitMove::Existing,
+                });
             }
         }
     }
     working.orders.extend(orders);
+    moved
 }
 
 /// The node that provides each name. A plan that gives one name two providers is refused before

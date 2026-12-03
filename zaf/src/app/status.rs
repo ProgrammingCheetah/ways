@@ -16,6 +16,9 @@
 //! next action under `--more`), and a `waiting` line counts the tickets that wait, each with what
 //! it waits on under `--more` (`waiting(question #45)`, `waiting(ticket #5)`). A ticket the core
 //! does not place keeps its label's word.
+//!
+//! Each ready phase the last tick passed over because its slot went to a launch is one line after
+//! the waiting ones, as the tick's own output named it, read from the trace's last line (D21).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -29,8 +32,10 @@ use super::profile::{StaleProfile, stale_line};
 use super::release::{self, DueRelease};
 use super::schedule::gather::Gathered;
 use super::schedule::shadow;
+use super::schedule::ticks;
 use super::schedule::trace::ShortPlace;
 use super::spawn::{self, blockers, blockers::DeadLine};
+use super::workspaces::UnknownWorkspace;
 use crate::domain::schedule::Place;
 use crate::domain::screen::{Line, Meaning, Text, clean};
 use crate::domain::{
@@ -263,6 +268,12 @@ pub struct Status {
     /// The machine budget against the live use; no machine cap until
     /// [`Status::with_budget`] gives the manifest's.
     pub budget: BudgetLine,
+    /// The ready phases the last tick passed over because their slot went to a launch, each as
+    /// the tick's output named it: `passed over implement #7: its slot went to a launch` (D21).
+    pub passed_over: Vec<String>,
+    /// The folders under the workspaces folder that no slice record names, warned of as the
+    /// tick warns of them and never removed (D15); empty until [`Status::with_unknown_workspaces`].
+    pub unknown_workspaces: Vec<UnknownWorkspace>,
     /// What the item rules of the Next for you list read, gathered as the screen is: the epics
     /// with their links, releases and waits, the questions with their doors and links, the
     /// scheduler's state and the releases due. [`Status::needs_you`] builds the items from it.
@@ -507,8 +518,21 @@ pub fn status(
         problems,
         machine: Machine::default(),
         budget: BudgetLine::default(),
+        passed_over: last_passed_over(state_dir),
+        unknown_workspaces: Vec::new(),
         inbox,
     })
+}
+
+/// The ready phases the last tick in the trace under `state_dir` passed over, each as the tick's
+/// output named it ([`spawn::PassedOver::line`]); none when there is no trace, or its last tick passed
+/// none over.
+fn last_passed_over(state_dir: &Path) -> Vec<String> {
+    ticks::last(state_dir, 1)
+        .iter()
+        .flat_map(|recorded| &recorded.did.passed_over)
+        .map(|step| step.passed_over().line())
+        .collect()
 }
 
 /// An epic as the item rules read it. An unsigned epic carries the link its signer opens, which
@@ -732,6 +756,13 @@ impl Status {
         self
     }
 
+    /// The screen with the folders [`crate::app::workspaces::unknown`] finds.
+    #[must_use]
+    pub fn with_unknown_workspaces(mut self, unknown: Vec<UnknownWorkspace>) -> Self {
+        self.unknown_workspaces = unknown;
+        self
+    }
+
     /// The screen as text: [`Self::lines`] with no colour.
     pub fn render_text(&self) -> String {
         self.render(false)
@@ -768,6 +799,11 @@ impl Status {
         self.running_lines(&mut out);
         self.ready_lines(more, &mut out);
         self.waiting_lines(more, &mut out);
+        out.extend(
+            self.passed_over
+                .iter()
+                .map(|line| vec![piece(Meaning::Waiting, line.clone())]),
+        );
         self.claimed_lines(&mut out);
         for epic in self
             .epics
@@ -1056,7 +1092,7 @@ impl Status {
     }
 
     /// The problems that are not an orphan or a ready task that does not parse: stale profiles,
-    /// cycles, dead blockers, the board's problems and the guard's stop.
+    /// cycles, dead blockers, the board's problems, the guard's stop and the unknown workspaces.
     fn trouble_lines(&self, out: &mut Vec<Line>) {
         if let Some(stale) = stale_line(&self.stale) {
             out.push(vec![piece(Meaning::Failed, stale)]);
@@ -1087,6 +1123,12 @@ impl Status {
         if self.guard_stopped() {
             out.push(self.guard_line());
         }
+        // The tick's own warning, word for word.
+        out.extend(
+            self.unknown_workspaces
+                .iter()
+                .map(|unknown| vec![piece(Meaning::Waiting, unknown.line())]),
+        );
     }
 
     /// One open question: its line, or with `more` its whole text, where it was raised and the

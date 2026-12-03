@@ -25,8 +25,24 @@
 //! Engineer's own Claude holds zaf's MCP server at user scope, asked as `claude mcp get zaf` (see
 //! [`McpCheck`]). Each generated profile is asked the same of its own Claude and its `settings.json`
 //! is read for the MCP rules and keys; a part missing or wrong fails the report (see
-//! [`ProfileMcpCheck`]). A project's own `.zaf/roles/*.md` that tells a model to type `zaf` in Bash
-//! gets a note, informational too (see [`RoleOverrideNote`]).
+//! [`ProfileMcpCheck`]). Its settings are read again for the hardened rules (0.6.1 D11): each deny
+//! rule of the profile module's list it lacks, and each `Bash(<word> *)` allow rule it still
+//! holds, is a line of its own that fails the report (see [`ProfileGap`]). A manifest that still
+//! sets `[isolation]` gets a warning that it does nothing, which never fails the report, and an
+//! isolated project with no `[state] home` a warning that the machine's own actions serve it
+//! (0.6.1 D8), which never fails it either. A project's own `.zaf/roles/*.md` that tells a model to
+//! type `zaf` in Bash gets a note, informational too (see [`RoleOverrideNote`]). A manifest with
+//! no `[design]` section gets a warning that names what the section is for; it never fails the
+//! report (D24). A manifest with `[container]` gets a line each for the runtime, its rootless
+//! mode, the image, and `claude` and `zaf` inside it, read through the container probe (see
+//! [`ContainerCheck`]); without it, none. A `[vcs] kind = "git"` project or a
+//! `[forge] kind = "local"` gets one `git version` line against [`GIT_FLOOR`]; below it fails the
+//! report, and for a local forge the line names `git merge-tree --write-tree` (see
+//! [`GitVersionCheck`]). A `[board] kind = "local"` board asks no token and no network: it gets a
+//! line for its folder, which must be makeable and writable, and without `[container]` a warning
+//! that its trust is advisory (see [`LocalBoardCheck`]). The pack's actions are checked against
+//! the project's zaf home, `[state] home` when set, each missing one named (see
+//! [`HomeActionsCheck`]).
 
 use std::fmt;
 use std::fs;
@@ -36,10 +52,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::app::actions::ACTIONS_DIR;
 use crate::app::profile::{self, CONFIG_DIR_VAR, CREDENTIALS_FILE};
-use crate::composition::STATE_DIR;
 use crate::domain::screen::{Line, Meaning};
 use crate::manifest::{
-    BoardKind, DesignSection, ForgeKind, Manifest, Requirement, ToolName, VcsKind, files_read,
+    BoardKind, DesignSection, ForgeKind, Manifest, PROJECT_DIR, Requirement, ToolName, VcsKind,
+    declares_section, files_read, project_dir,
 };
 use crate::ports::{AccessCheck, Board, Forge};
 
@@ -47,22 +63,30 @@ pub(crate) use paint::plain;
 use paint::{bold, piece, with_commands};
 
 mod actions;
+pub mod container;
 pub mod fake;
+mod home_actions;
 pub mod hub;
+pub mod local_board;
 mod mcp;
 mod needed;
 mod overrides;
 mod paint;
 mod phases;
+mod profile_gaps;
 mod profile_mcp;
 mod repository;
 
 pub use actions::ActionCheck;
+pub use container::ContainerCheck;
+pub use home_actions::{HomeActionsCheck, check as home_actions_check};
 pub use hub::HubCheck;
+pub use local_board::LocalBoardCheck;
 pub use mcp::McpCheck;
 pub use needed::NeededCheck;
 pub use overrides::{RoleOverrideNote, bash_zaf_lines};
 pub use phases::PhaseCheck;
+pub use profile_gaps::{GapKind, ProfileGap};
 pub use profile_mcp::ProfileMcpCheck;
 pub use repository::{GIT_FLOOR, GitVersionCheck, RepositoryCheck};
 
@@ -458,6 +482,16 @@ pub struct Report {
     /// One entry per generated profile whose home exists: zaf's MCP server and the settings that
     /// go with it; a missing or wrong part fails the report.
     pub profile_mcp: Vec<ProfileMcpCheck>,
+    /// One entry per hardened rule a written profile lacks and per `Bash(<word> *)` allow rule it
+    /// still holds (0.6.1 D11); any fails the report.
+    pub profile_gaps: Vec<ProfileGap>,
+    /// Whether the manifest still sets `[isolation]` (`kind = "process"`, the only kind that
+    /// loads), which does nothing (release 0.6.1, D1); a warning, it never fails the report.
+    pub isolation: bool,
+    /// Whether the manifest sets `[isolated]` with no `[state] home` (0.6.1 D8), so the machine's
+    /// own actions serve it and one such as `bug-report` could file a work project's details on
+    /// the Engineer's own board; a warning, it never fails the report.
+    pub isolated_without_home: bool,
     /// One entry per project role override that tells a model to type `zaf` in Bash;
     /// informational, it never fails the report.
     pub role_overrides: Vec<RoleOverrideNote>,
@@ -481,8 +515,8 @@ pub struct Report {
     /// fails the report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<RepositoryCheck>,
-    /// `git --version` against the floor, for a `[vcs] kind = "git"` project; a failure fails the
-    /// report.
+    /// `git --version` against the floor, for a `[vcs] kind = "git"` project or a
+    /// `[forge] kind = "local"`; a failure fails the report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_version: Option<GitVersionCheck>,
     /// The manifest files the load read, highest layer first; informational. Printed as
@@ -491,6 +525,9 @@ pub struct Report {
     /// The other `.toml` files directly inside the project's `.zaf/` folder, which nothing
     /// reads; a warning, it never fails the report.
     pub unread: Vec<PathBuf>,
+    /// Whether no manifest file declares a `[design]` section (D24); a warning, it never fails
+    /// the report.
+    pub no_design_section: bool,
     /// What the board's backend answered, when `zaf doctor` asked it (see [`board_checks`]);
     /// empty for a board reached through a required tool. A failed one fails the report.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -504,6 +541,23 @@ pub struct Report {
     /// report. Filled by the caller, which holds the process table and the LAN address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hub: Option<HubCheck>,
+    /// The container of `[container]`, when the manifest sets it (see [`container::check`]);
+    /// none without it, which prints no container line. Filled by the caller, which holds the
+    /// probe and the host's OS. A missing runtime or image, a tool that fails inside the image,
+    /// or a macOS host fails the report; a rootful runtime only warns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerCheck>,
+    /// The board on disk's folder and its trust, for `[board] kind = "local"` (see
+    /// [`local_board::check`]); none for any other board. Filled by the caller, which knows the
+    /// folder. A folder that cannot be made or written fails the report; the advisory trust only
+    /// warns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_board: Option<LocalBoardCheck>,
+    /// The pack's actions against the project's zaf home (see [`home_actions_check`]); none
+    /// without an installed pack. Filled by the caller, which knows the home. A missing action
+    /// fails the report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_actions: Option<HomeActionsCheck>,
 }
 
 impl Report {
@@ -512,6 +566,7 @@ impl Report {
         self.tools.iter().all(|check| check.status.is_ok())
             && self.packs.iter().all(|check| check.ok)
             && self.profile_mcp.iter().all(|check| check.ok)
+            && self.profile_gaps.is_empty()
             && self.stale.is_empty()
             && self.actions.iter().all(|check| check.ok)
             && self.actions_error.is_none()
@@ -525,6 +580,9 @@ impl Report {
             && self.actions_dir.ok
             && self.board.iter().all(|check| check.ok)
             && self.forge.iter().all(|check| check.ok)
+            && self.container.as_ref().is_none_or(ContainerCheck::passed)
+            && self.local_board.as_ref().is_none_or(|check| check.ok)
+            && self.home_actions.as_ref().is_none_or(HomeActionsCheck::ok)
     }
 
     /// The tools that are missing, too old or unknown.
@@ -570,15 +628,57 @@ impl Report {
         groups.extend(each(&self.design, |c| !c.ok, PathCheck::painted));
         groups.extend(each(&self.design_index, |c| !c.ok, PathCheck::painted));
         groups.extend(each(&self.board, |c| !c.ok, |check| check.painted("board")));
+        groups.extend(
+            self.local_board
+                .iter()
+                .flat_map(LocalBoardCheck::painted)
+                .map(|(failed, line)| Group {
+                    failed,
+                    lines: vec![line],
+                }),
+        );
         groups.extend(each(&self.forge, |c| !c.ok, |check| check.painted("forge")));
         groups.extend(each(&self.repository, |c| !c.ok, RepositoryCheck::painted));
         groups.extend(each(&self.git_version, |c| !c.ok, GitVersionCheck::painted));
+        groups.extend(self.container.iter().flat_map(ContainerCheck::painted).map(
+            |(failed, line)| Group {
+                failed,
+                lines: vec![line],
+            },
+        ));
         groups.extend(each([&self.actions_dir], |c| !c.ok, PathCheck::painted));
+        groups.extend(each(
+            &self.home_actions,
+            |c| !c.ok(),
+            HomeActionsCheck::painted,
+        ));
         // Informational: a missing login never fails the report, so it keeps its place.
         groups.extend(each(&self.logins, |_| false, LoginCheck::painted));
         groups.push(Group::passing(self.mcp.painted()));
         groups.extend(each(&self.packs, |c| !c.ok, PackCheck::painted));
         groups.extend(each(&self.profile_mcp, |c| !c.ok, ProfileMcpCheck::painted));
+        groups.extend(each(&self.profile_gaps, |_| true, ProfileGap::painted));
+        if self.isolation {
+            groups.push(Group::passing(vec![
+                bold("[isolation]: "),
+                piece(
+                    Meaning::Waiting,
+                    "does nothing and can be removed from the manifest",
+                ),
+                piece(Meaning::Dim, " (containers are the [container] section)"),
+            ]));
+        }
+        if self.isolated_without_home {
+            groups.push(Group::passing(vec![
+                bold("state home: "),
+                piece(Meaning::Waiting, "not set (warning)"),
+                piece(
+                    Meaning::Dim,
+                    ": an isolated project should set `[state] home`, so a machine action such \
+                     as bug-report cannot file this project's details on the machine's own board",
+                ),
+            ]));
+        }
         groups.extend(each(
             &self.role_overrides,
             |_| false,
@@ -608,6 +708,9 @@ impl Report {
         }));
         groups.extend(each([&self.workspaces], |c| !c.ok, PathCheck::painted));
         groups.extend(each(&self.hub, |_| false, HubCheck::painted));
+        if self.no_design_section {
+            groups.push(Group::passing(no_design_line()));
+        }
         if !self.manifest.is_empty() {
             let files: Vec<String> = self
                 .manifest
@@ -625,7 +728,7 @@ impl Report {
                     bold("unread: "),
                     piece(
                         Meaning::Noun,
-                        format!("{STATE_DIR}/{}", name.to_string_lossy()),
+                        format!("{PROJECT_DIR}/{}", name.to_string_lossy()),
                     ),
                 ]));
             }
@@ -650,10 +753,22 @@ impl Group {
     }
 }
 
+/// The warning for a manifest with no `[design]` section: what is missing, then what it is for.
+fn no_design_line() -> Line {
+    vec![
+        bold("design: "),
+        piece(Meaning::Waiting, "no [design] section (warning)"),
+        piece(
+            Meaning::Dim,
+            ": it names where the design pages live, which `zaf ask` and `zaf brief` read",
+        ),
+    ]
+}
+
 /// The `.toml` files directly inside `<root>/.zaf/` that no load reads: every one but the
 /// project's `config.toml` and `local.toml`, in name order.
 fn unread_tomls(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(root.join(STATE_DIR)) else {
+    let Ok(entries) = fs::read_dir(project_dir(root)) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries
@@ -776,7 +891,7 @@ pub fn logins(
     claude_home: Option<&Path>,
     now: SystemTime,
 ) -> Vec<LoginCheck> {
-    let state_dir = root.join(STATE_DIR);
+    let state_dir = manifest.state.root_in(root);
     profile::generated(manifest)
         .into_iter()
         .map(|name| {
@@ -852,7 +967,7 @@ pub fn packs(root: &Path, manifest: &Manifest) -> Vec<PackCheck> {
         .path
         .as_deref()
         .and_then(|path| declared_version(&root.join(path)));
-    let state_dir = root.join(STATE_DIR);
+    let state_dir = manifest.state.root_in(root);
     profile::generated(manifest)
         .into_iter()
         .filter(|name| profile::carries_pack(*name))
@@ -941,7 +1056,7 @@ pub fn doctor_with(
         ok: creatable(&workspaces_path),
         path: workspaces_path,
     };
-    let actions_path = root.join(STATE_DIR).join(ACTIONS_DIR);
+    let actions_path = project_dir(root).join(ACTIONS_DIR);
     let actions_dir = PathCheck {
         what: "actions dir",
         ok: actions_path.is_dir(),
@@ -954,11 +1069,17 @@ pub fn doctor_with(
         .vcs
         .as_ref()
         .map(|vcs| repository::check_repository(root, vcs.kind));
-    let git_version = manifest
+    // A git project and a local forge both merge with `git merge-tree --write-tree`: one row.
+    let local_forge = manifest
+        .forge
+        .as_ref()
+        .is_some_and(|forge| forge.kind == ForgeKind::Local);
+    let git_project = manifest
         .vcs
         .as_ref()
-        .filter(|vcs| vcs.kind == VcsKind::Git)
-        .map(|_| repository::check_git_version(commands));
+        .is_some_and(|vcs| vcs.kind == VcsKind::Git);
+    let git_version =
+        (git_project || local_forge).then(|| repository::check_git_version(commands, local_forge));
     Report {
         tools,
         design,
@@ -968,20 +1089,27 @@ pub fn doctor_with(
         logins: logins(root, manifest, commands, claude_home, now),
         mcp: mcp::check(commands),
         profile_mcp: profile_mcp::check(root, manifest, commands),
-        role_overrides: overrides::check(root),
+        profile_gaps: profile_gaps::check(root, manifest),
+        isolation: manifest.isolation.is_some(),
+        isolated_without_home: manifest.isolated.is_some() && manifest.state.home.is_none(),
+        role_overrides: overrides::check(root, &manifest.state.root_in(root)),
         packs: packs(root, manifest),
-        stale: profile::stale_homes(&root.join(STATE_DIR), manifest),
+        stale: profile::stale_homes(root, &manifest.state.root_in(root), manifest),
         actions,
         actions_error,
         needed,
         phases,
         manifest: files_read(root, zaf_home),
         unread: unread_tomls(root),
+        no_design_section: !declares_section(root, zaf_home, "design"),
         repository,
         git_version,
         board: Vec::new(),
         forge: Vec::new(),
         hub: None,
+        container: None,
+        local_board: None,
+        home_actions: None,
     }
 }
 

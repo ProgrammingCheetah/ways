@@ -1182,6 +1182,113 @@ fn ci_filter_reads_yml_and_yaml_files_at_the_base_and_nothing_else() {
     }
 }
 
+/// A manifest with a Forgejo forge whose `[forge]` ends with `extra`.
+fn forgejo_manifest(
+    extra: &str,
+) -> Result<crate::manifest::Manifest, crate::manifest::ManifestError> {
+    format!(
+        "[project]\nname = \"b\"\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n\
+         [forge]\nkind = \"forgejo\"\nrepo = \"example/b\"\nurl = \"https://forgejo.test\"\n{extra}"
+    )
+    .parse()
+}
+
+#[test]
+fn forge_workflows_setting_sets_the_folders() {
+    let manifest = forgejo_manifest("workflows = [\"ci/flows\"]\n").expect("the manifest loads");
+    let folders = manifest.forge.expect("a forge").workflow_folders();
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/contents/ci/flows?ref=main"),
+        200,
+        &json!([entry("build.yml", "file")]),
+    );
+    fake.on(
+        &format!("GET {API}/contents/ci/flows/build.yml?ref=main"),
+        200,
+        &file_reply("on: pull_request\njobs: {}\n"),
+    );
+    fake.on(
+        &format!("GET {API}/contents/{WORKFLOWS}?ref=main"),
+        200,
+        &json!([entry("default.yml", "file")]),
+    );
+    fake.on(
+        &format!("GET {API}/contents/{WORKFLOWS}/default.yml?ref=main"),
+        200,
+        &file_reply("on: pull_request\njobs: {}\n"),
+    );
+    let found = ForgejoCiFilter::from(fake.api())
+        .with_folders(folders)
+        .workflows(&BranchName::from("main"))
+        .expect("the workflows read");
+    assert_eq!(
+        found,
+        [workflow_at(
+            "ci/flows/build.yml",
+            PullRequestFilter::AnyChange
+        )]
+    );
+    for asked in fake.asked() {
+        assert!(!asked.contains(WORKFLOWS), "{asked}");
+    }
+    // An absolute folder is refused when the manifest loads.
+    let error = forgejo_manifest("workflows = [\"/ci/flows\"]\n").expect_err("refused");
+    assert!(
+        error
+            .to_string()
+            .contains("relative to the repository root"),
+        "{error}"
+    );
+}
+
+#[test]
+fn ci_filter_reads_the_named_folders_in_order_and_skips_an_absent_one() {
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/contents/b?ref=main"),
+        200,
+        &json!([entry("z.yml", "file")]),
+    );
+    fake.on(
+        &format!("GET {API}/contents/b/z.yml?ref=main"),
+        200,
+        &file_reply("on: push\njobs: {}\n"),
+    );
+    fake.on(
+        &format!("GET {API}/contents/gone?ref=main"),
+        404,
+        &json!({ "message": "not found" }),
+    );
+    fake.on(
+        &format!("GET {API}/branches/main"),
+        200,
+        &json!({ "commit": { "id": SHA } }),
+    );
+    fake.on(
+        &format!("GET {API}/contents/a?ref=main"),
+        200,
+        &json!([entry("y.yml", "file")]),
+    );
+    fake.on(
+        &format!("GET {API}/contents/a/y.yml?ref=main"),
+        200,
+        &file_reply("on: push\njobs: {}\n"),
+    );
+    let folders = ["b", "gone", "a"].map(RepoPath::from).to_vec();
+    let found = ForgejoCiFilter::from(fake.api())
+        .with_folders(Some(folders))
+        .workflows(&BranchName::from("main"))
+        .expect("the workflows read");
+    assert_eq!(
+        found,
+        [
+            workflow_at("b/z.yml", PullRequestFilter::AnyChange),
+            workflow_at("a/y.yml", PullRequestFilter::AnyChange),
+        ]
+    );
+}
+
 #[test]
 fn ci_filter_marks_a_refused_file_unreadable() {
     let fake = FakeCurl::new();
@@ -1258,6 +1365,11 @@ fn ci_filter_has_no_workflows_in_a_base_with_no_folder_but_fails_on_a_missing_ba
         &json!({ "message": "not found" }),
     );
     fake.on(
+        &format!("GET {API}/contents/.github/workflows?ref=main"),
+        404,
+        &json!({ "message": "not found" }),
+    );
+    fake.on(
         &format!("GET {API}/branches/main"),
         200,
         &json!({ "commit": { "id": SHA } }),
@@ -1282,6 +1394,99 @@ fn ci_filter_has_no_workflows_in_a_base_with_no_folder_but_fails_on_a_missing_ba
         filter.workflows(&BranchName::from("-main")),
         Err(PortError::Rejected(_))
     ));
+}
+
+#[test]
+fn forgejo_ci_reads_github_workflows_when_no_forgejo_folder() {
+    const GITHUB: &str = ".github/workflows";
+    // A base with `.github/workflows` alone: Forgejo runs those, and so the lookup reads them.
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/contents/{WORKFLOWS}?ref=main"),
+        404,
+        &json!({ "message": "not found" }),
+    );
+    fake.on(
+        &format!("GET {API}/branches/main"),
+        200,
+        &json!({ "commit": { "id": SHA } }),
+    );
+    fake.on(
+        &format!("GET {API}/contents/{GITHUB}?ref=main"),
+        200,
+        &json!([entry("gate.yml", "file")]),
+    );
+    fake.on(
+        &format!("GET {API}/contents/{GITHUB}/gate.yml?ref=main"),
+        200,
+        &file_reply("on: pull_request\njobs: {}\n"),
+    );
+    let found = ForgejoCiFilter::from(fake.api())
+        .workflows(&BranchName::from("main"))
+        .expect("the workflows read");
+    assert_eq!(
+        found,
+        [workflow_at(
+            ".github/workflows/gate.yml",
+            PullRequestFilter::AnyChange
+        )]
+    );
+
+    // A base with both folders: only `.forgejo/workflows` is read, `.github`'s never asked.
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/contents/{WORKFLOWS}?ref=main"),
+        200,
+        &json!([entry("own.yml", "file")]),
+    );
+    fake.on(
+        &format!("GET {API}/contents/{WORKFLOWS}/own.yml?ref=main"),
+        200,
+        &file_reply("on: pull_request\njobs: {}\n"),
+    );
+    fake.on(
+        &format!("GET {API}/contents/{GITHUB}?ref=main"),
+        200,
+        &json!([entry("gate.yml", "file")]),
+    );
+    fake.on(
+        &format!("GET {API}/contents/{GITHUB}/gate.yml?ref=main"),
+        200,
+        &file_reply("on: pull_request\njobs: {}\n"),
+    );
+    let found = ForgejoCiFilter::from(fake.api())
+        .workflows(&BranchName::from("main"))
+        .expect("the workflows read");
+    assert_eq!(
+        found,
+        [workflow_at(
+            ".forgejo/workflows/own.yml",
+            PullRequestFilter::AnyChange
+        )]
+    );
+    for asked in fake.asked() {
+        assert!(!asked.contains(GITHUB), "{asked}");
+    }
+
+    // A missing base still fails, never falling through to `.github/workflows`.
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/contents/{WORKFLOWS}?ref=gone"),
+        404,
+        &json!({ "message": "not found" }),
+    );
+    fake.on(
+        &format!("GET {API}/branches/gone"),
+        404,
+        &json!({ "message": "not found" }),
+    );
+    assert!(matches!(
+        ForgejoCiFilter::from(fake.api()).workflows(&BranchName::from("gone")),
+        Err(PortError::Backend(_))
+    ));
+    for asked in fake.asked() {
+        assert!(!asked.contains(GITHUB), "{asked}");
+    }
 }
 
 #[test]

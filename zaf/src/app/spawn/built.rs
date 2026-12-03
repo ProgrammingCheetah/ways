@@ -4,7 +4,8 @@
 //! Built is worked out on every read from the board's epics and stored nowhere: the epics whose
 //! `Release:` line is the version are all done, and there is at least one. The pull request is
 //! opened by the pack action `release-open`, run through the one action runner
-//! ([`build::open_release`]) with `ZAF_VERSION` and `ZAF_BASE` set.
+//! ([`build::open_release`]) with `ZAF_VERSION` and `ZAF_BASE` set; in isolated mode that one
+//! step delivers the integration branch in its place (0.6.1 D7).
 
 use std::path::Path;
 
@@ -34,8 +35,9 @@ pub fn version_built(composition: &Composition, version: &str) -> bool {
         .is_some_and(|epics| is_built(&epics, version))
 }
 
-/// Runs `release-open` for `version`, with the zaf home `home` when given, and hands back the pull
-/// request: a refusal or a failure is its sentence.
+/// Releases `version` through the one [`build::open_release`], with the zaf home `home` when given:
+/// the release pull request, or in isolated mode the branch delivered. A refusal or a failure is
+/// its sentence.
 pub fn open_release(
     composition: &Composition,
     version: &str,
@@ -43,7 +45,7 @@ pub fn open_release(
 ) -> Result<Opened, String> {
     let built = Version::parse(version)
         .map_err(|error| format!("`{version}` is not a version: {error}"))?;
-    let pull_request = match home {
+    let released = match home {
         Some(home) => {
             let home = std::path::absolute(home).map_err(|error| error.to_string())?;
             build::open_release_with_home(composition, version, &home)
@@ -53,8 +55,7 @@ pub fn open_release(
     .map_err(|error| error.to_string())?;
     Ok(Opened {
         version: built,
-        number: pull_request.number,
-        link: pull_request.link,
+        released,
     })
 }
 

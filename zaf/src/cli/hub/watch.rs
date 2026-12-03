@@ -8,7 +8,9 @@
 //! project's lock would only ask the scheduler for a tick, so it is told whose tick it is
 //! ([`SCHEDULED_BY_VAR`]) and runs. The tick is a process group of its own and the hub waits for it
 //! to its end: a Ctrl-C meant for the hub never reaches a tick half done, and a hub that ends leaves
-//! the tick running to its end.
+//! the tick running to its end. While the build is marked stopped
+//! ([`crate::app::spawn::stop::mark::stopped`]) the watch is refused in the mark's words before the
+//! build start runs, and each tick it would run refuses on its own.
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -23,8 +25,9 @@ use crate::app::hub::controls::{Failure, WatchStarted, WatchStopped, Watcher};
 use crate::app::schedule::binary;
 use crate::app::schedule::scheduler::{Asked, Opened};
 use crate::app::spawn::built;
+use crate::app::spawn::stop::mark;
 use crate::app::spawn::watch::{SCHEDULED_BY_VAR, Tick, WatchHandle};
-use crate::composition::{Composition, STATE_DIR};
+use crate::composition::{Composition, state_dir_of};
 
 /// Starts and stops the watches of the hub's [`Watches`](crate::app::spawn::watch::Watches).
 #[derive(Debug, Clone)]
@@ -78,6 +81,11 @@ impl Watcher for Hub {
     fn start(&self, root: &Path, version: &str) -> Result<WatchStarted, Failure> {
         let composition = Composition::discover_with_home(root, self.home.as_deref())
             .map_err(|error| Failure::Failed(error.to_string()))?;
+        // A build marked stopped starts nothing: not the build start, not the loop.
+        let state_dir = composition.state_dir();
+        if let Some(mark) = mark::stopped(&state_dir) {
+            return Err(Failure::Refused(mark.why(&state_dir)));
+        }
         self.open_the_build(&composition, version)?;
         let program = match &self.program {
             Some(program) => program.clone(),
@@ -104,7 +112,7 @@ impl Watcher for Hub {
 
     fn stop(&self, root: &Path) -> Result<WatchStopped, Failure> {
         self.watches
-            .stop(&root.join(STATE_DIR))
+            .stop(&state_dir_of(root))
             .map_err(Failure::from)
     }
 }

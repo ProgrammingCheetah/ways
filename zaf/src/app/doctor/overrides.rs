@@ -9,7 +9,7 @@ use std::path::Path;
 
 use super::paint::{bold, piece, plain};
 use crate::app::spawn::ROLES_DIR;
-use crate::composition::STATE_DIR;
+use crate::composition::shown_under;
 use crate::domain::screen::{Line, Meaning};
 
 /// The tool every `zaf` verb is reached through; a line that names it is already in tool form.
@@ -70,10 +70,11 @@ fn has_word(line: &str, word: &str) -> bool {
         .any(|part| part == word)
 }
 
-/// One note per `<root>/.zaf/roles/*.md` with a firing line, in name order; none when the folder
-/// is missing or empty. Reads only.
-pub fn check(root: &Path) -> Vec<RoleOverrideNote> {
-    let Ok(entries) = fs::read_dir(root.join(STATE_DIR).join(ROLES_DIR)) else {
+/// One note per `<state>/roles/*.md` of the state folder `state_dir` with a firing line, in name
+/// order, each named as shown from the project at `root`; none when the folder is missing or
+/// empty. Reads only.
+pub fn check(root: &Path, state_dir: &Path) -> Vec<RoleOverrideNote> {
+    let Ok(entries) = fs::read_dir(state_dir.join(ROLES_DIR)) else {
         return Vec::new();
     };
     let mut files: Vec<_> = entries
@@ -87,9 +88,8 @@ pub fn check(root: &Path) -> Vec<RoleOverrideNote> {
         .filter_map(|path| {
             let text = fs::read_to_string(&path).ok()?;
             let line = *bash_zaf_lines(&text).first()?;
-            let name = path.file_name()?.to_string_lossy().into_owned();
             Some(RoleOverrideNote {
-                file: format!("{STATE_DIR}/{ROLES_DIR}/{name}"),
+                file: shown_under(root, &path),
                 line,
             })
         })

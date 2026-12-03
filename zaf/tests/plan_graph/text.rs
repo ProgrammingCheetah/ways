@@ -105,8 +105,9 @@ fn plan_text_parses_every_fixture_plan() {
         covered += 1;
         nodes_covered += expected.len();
     }
-    assert_eq!(covered, 20, "every other non-refused fixture is read");
-    assert_eq!(nodes_covered, 54, "the nodes a plan can say");
+    assert_eq!(covered, 21, "every other non-refused fixture is read");
+    // Fixture 30 adds B alone: A needs `store.Record`, a name no planner writes.
+    assert_eq!(nodes_covered, 55, "the nodes a plan can say");
 }
 
 /// A plan of two sections, the second taking its extra lines.

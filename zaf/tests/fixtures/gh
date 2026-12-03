@@ -9,9 +9,22 @@
 #   stdin/       the same call numbers: what the call read on stdin, kept only when $FAKE_GH_STDIN is set
 set -eu
 scene=${FAKE_GH_DIR:?FAKE_GH_DIR is not set}
+# A scene that is gone (its test ended) is never made again: the call ends.
+[ -d "$scene" ] || exit 97
 mkdir -p "$scene/calls"
-# Calls may run together: a lock makes each call's number its own.
-until mkdir "$scene/calls.lock" 2>/dev/null; do sleep 0.01; done
+# Calls may run together: a lock makes each call's number its own. A call gives up once the scene
+# is gone, or after about 30 seconds (3000 tries) on a lock whose holder died holding it, rather
+# than waiting for ever.
+tries=0
+until mkdir "$scene/calls.lock" 2>/dev/null; do
+    [ -d "$scene" ] || exit 97
+    tries=$((tries + 1))
+    if [ "$tries" -ge 3000 ]; then
+        echo "fake gh: $scene/calls.lock was never let go" >&2
+        exit 97
+    fi
+    sleep 0.01
+done
 count=$(ls "$scene/calls" | wc -l)
 number=$(printf '%05d' "$count")
 printf '%s\0' "$@" > "$scene/calls/$number"

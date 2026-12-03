@@ -42,8 +42,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use semver::Version;
 
+use crate::app::build::Released;
 use crate::domain::schedule::Placement;
-use crate::ports::PrNumber;
 
 /// What the scheduler keeps between two ticks. A cache: each tick gathers the facts again, and
 /// what a tick read replaces what is kept; nothing here is ever read to decide what a tick does.
@@ -143,23 +143,20 @@ pub enum Ended {
     Failed(String),
 }
 
-/// The release pull request `release-open` handed back for a built version.
+/// How a built version was released: the release pull request `release-open` handed back, or in
+/// isolated mode the branch delivered (0.6.1 D7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
     /// The version that is built.
     pub version: Version,
-    /// The pull request's number.
-    pub number: PrNumber,
-    /// Its link, when the action gave one.
-    pub link: Option<String>,
+    /// Its release.
+    pub released: Released,
 }
 
-/// The line that says a version is built: `zaf built 0.5.2: release pull request #12, <link>`.
-pub fn built_line(version: &Version, number: PrNumber, link: Option<&str>) -> String {
-    match link {
-        Some(link) => format!("zaf built {version}: release pull request {number}, {link}"),
-        None => format!("zaf built {version}: release pull request {number}"),
-    }
+/// The line that says a version is built: `zaf built 0.5.2: release pull request #12, <link>`, or
+/// `zaf built 0.6.1: delivered feature/0.6.1 at <commit>`.
+pub fn built_line(version: &Version, released: &Released) -> String {
+    format!("zaf built {version}: {released}")
 }
 
 /// The world the loop acts in.
@@ -202,15 +199,15 @@ pub trait Host {
     fn version_built(&mut self) -> bool {
         false
     }
-    /// Runs the pack action `release-open` for the version, through the one action runner, and
-    /// gives the pull request it handed back; the error is its refusal (exit 1) or failure
-    /// (exit 2) in one sentence.
+    /// Releases the version through the one `open_release`: the pack action `release-open`, or in
+    /// isolated mode the delivery, and gives the release; the error is its refusal (exit 1) or
+    /// failure (exit 2) in one sentence.
     fn open_release(&mut self) -> Result<Opened, String> {
         Err("this host opens no release pull request".to_owned())
     }
-    /// The event: the version is built and its release pull request is `number` at `link`.
-    fn built(&mut self, version: &Version, number: PrNumber, link: Option<&str>) {
-        let _ = (version, number, link);
+    /// The event: the version is built and `released`.
+    fn built(&mut self, version: &Version, released: &Released) {
+        let _ = (version, released);
     }
     /// Says when the timer asks next, `interval` after the tick that just ended.
     fn next_tick(&mut self, interval: Duration);
@@ -328,7 +325,7 @@ fn open_release_once(host: &mut dyn Host) -> bool {
     }
     match host.open_release() {
         Ok(opened) => {
-            host.built(&opened.version, opened.number, opened.link.as_deref());
+            host.built(&opened.version, &opened.released);
             true
         }
         Err(why) => {

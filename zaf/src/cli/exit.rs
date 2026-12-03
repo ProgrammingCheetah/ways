@@ -68,8 +68,8 @@ pub fn refuse_challenger_filing(path: &str) -> Option<u8> {
     use crate::app::actions::Caller;
     use crate::domain::CHALLENGER_ROLE;
 
-    match Caller::from_env() {
-        Ok(Caller::Role(role)) if role.as_str() == CHALLENGER_ROLE => {
+    match Caller::from_env().as_ref().map(Caller::role) {
+        Ok(Some(role)) if role.as_str() == CHALLENGER_ROLE => {
             crate::eprintln_zaf!(
                 "zaf {path}: refused: the challenger checks the graph and files nothing; raise a question with `board question`"
             );

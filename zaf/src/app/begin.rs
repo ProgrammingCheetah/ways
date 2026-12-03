@@ -23,7 +23,6 @@ use super::actions::{PhaseEnv, RunOutcome, RunResult, Terminal};
 use super::epic::{EpicError, EpicLine, SignGuard, instance_above};
 use super::release::{EpicToSign, MalformedBlock, Phase, ReleaseFolder, phase_due};
 use super::spawn::runs;
-use crate::composition::STATE_DIR;
 use crate::domain::{DocumentSignature, Epic, SignatureState, of_version};
 use crate::ports::{Board, PortError};
 
@@ -160,15 +159,15 @@ pub fn phase_env(folder: &ReleaseFolder, version: &str, phase: Phase) -> PhaseEn
     }
 }
 
-/// The folder under `.zaf/` that holds the ready files.
+/// The folder under the state folder that holds the ready files.
 pub const READY_DIR: &str = "begin";
 
 /// The file a session run from the chair writes when it judges `phase`'s document of `version`
-/// done: `<root>/.zaf/begin/<version>/<phase>.<token>.ready`, the chair's `ZAF_READY`. `token`
-/// is the session's own ([`session_token`]), so no file or link left there beforehand can stand
-/// in for it.
-pub fn ready_file(root: &Path, version: &str, phase: Phase, token: &str) -> PathBuf {
-    root.join(STATE_DIR)
+/// done: `<state>/begin/<version>/<phase>.<token>.ready` under the state folder `state_dir`, the
+/// chair's `ZAF_READY`. `token` is the session's own ([`session_token`]), so no file or link left
+/// there beforehand can stand in for it.
+pub fn ready_file(state_dir: &Path, version: &str, phase: Phase, token: &str) -> PathBuf {
+    state_dir
         .join(READY_DIR)
         .join(version)
         .join(format!("{}.{token}.ready", phase_word(phase)))

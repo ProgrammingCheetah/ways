@@ -15,7 +15,7 @@ use super::exit::{self, BACKEND, OK};
 use crate::adapters::clock;
 use crate::app::schedule::ticks::{self, TICKS_FILE};
 use crate::app::schedule::trace::listing::{self, Filter};
-use crate::composition::{Composition, STATE_DIR};
+use crate::composition::{Composition, shown_under};
 use crate::domain::TicketId;
 
 /// Prints the trace's moves the filters keep.
@@ -38,7 +38,13 @@ pub fn run(cli: &Cli, ticket: Option<TicketId>, since: Option<SystemTime>) -> u8
         return OK;
     }
     if recorded.is_empty() {
-        println!("no trace yet: no tick has written {STATE_DIR}/{TICKS_FILE}");
+        println!(
+            "no trace yet: no tick has written {}",
+            shown_under(
+                composition.root(),
+                &composition.state_dir().join(TICKS_FILE)
+            )
+        );
         return OK;
     }
     let now = SystemTime::now();

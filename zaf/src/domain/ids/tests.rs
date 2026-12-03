@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn pid_parses_only_a_number_above_one() {
+    assert_eq!(Pid::parse("4242"), Some(Pid::from(4242)));
+    assert_eq!(Pid::parse(" 4242\n"), Some(Pid::from(4242)));
+    assert_eq!(Pid::parse("2").map(Pid::get), Some(2));
+    assert_eq!(Pid::parse("0"), None);
+    assert_eq!(Pid::parse("1"), None);
+    assert_eq!(Pid::parse("-5"), None);
+    assert_eq!(Pid::parse("+5"), None);
+    assert_eq!(Pid::parse("12a"), None);
+    assert_eq!(Pid::parse(""), None);
+    assert_eq!(Pid::parse("99999999999"), None);
+}
+
+#[test]
 fn issue_number_parses_with_and_without_hash() {
     let expected = TicketId::from(412);
     assert_eq!("#412".parse::<TicketId>(), Ok(expected));

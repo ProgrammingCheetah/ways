@@ -6,17 +6,25 @@
 //! plan record and no planned ticket: it has one view, of its tickets, and [`ViewKind::Older`]
 //! says so (D4). The result is data only: each reader of the graph (the text of `plan show`, its
 //! JSON, the chair) draws it itself and depends on [`PlanView`], never on the domain's graph.
+//!
+//! The waits the optimiser moved or dropped are not on the board: [`moved_waits`] derives them by
+//! optimising the epic's plan records again, for the readers that print them (D18).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
+use super::check::{CheckError, optimised, prepare};
+use super::replan::of_record;
 use crate::domain::plan::graph::Dag;
 use crate::domain::plan::read::{BadRecord, KeptRead, PlanGraph};
 use crate::domain::plan::text::parse_plan;
 use crate::domain::plan::{
-    Behaviour, Measures, Node, NodeId, NodeKind, Optimised, Order, PlanInput, Size, Weight,
+    Behaviour, Measures, MovedWait, Node, NodeId, NodeKind, Optimised, Order, PlanInput, Size,
+    Weight,
 };
 use crate::domain::{Epic, TaskBody, TicketId};
-use crate::ports::{Board, PortError};
+use crate::manifest::Manifest;
+use crate::ports::{Board, PortError, Vcs};
 
 /// A node of the view: one planned ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,6 +276,7 @@ fn assemble(
         orders: orders.clone(),
         // `measure` weighs no kept wait.
         kept: Default::default(),
+        moved: Vec::new(),
     };
     Ok(PlanView {
         epic,
@@ -278,6 +287,59 @@ fn assemble(
         layers: dag.layers(),
         measures: crate::domain::plan::measure::measure(&measured, PlanInput::of(Vec::new()).lanes),
     })
+}
+
+/// Each wait the optimiser moved or dropped when it optimised the epic's plan records (D18),
+/// record by record, each record's sorted; empty for an epic with no plan record.
+///
+/// Nothing stores them, so they are derived on read: each record's plan is prepared as a finish
+/// of that record prepares it ([`prepare`] with the record's number) and optimised again with
+/// today's vocabulary. A wait is kept only when the node that waited is one of that record's
+/// own, so a later record's tickets, which enter an earlier record's run as fixed nodes, add none.
+/// A separate reader from [`show`], which needs no vocabulary: the view stays the board's alone.
+///
+/// # Errors
+/// The first [`CheckError`] of a record: the board, the vocabulary, or a record that no longer
+/// optimises.
+pub fn moved_waits(
+    root: &Path,
+    manifest: &Manifest,
+    board: &dyn Board,
+    vcs: &dyn Vcs,
+    epic: TicketId,
+) -> Result<Vec<MovedWait>, CheckError> {
+    let found = board.epic(epic).map_err(|error| match error {
+        PortError::NotFound(_) => CheckError::NotAnEpic(epic),
+        other => CheckError::Board(other),
+    })?;
+    let mut moved = Vec::new();
+    for filed in &found.records {
+        let record = &filed.record;
+        let prepared = prepare(
+            root,
+            manifest,
+            board,
+            vcs,
+            epic,
+            record.plan.as_bytes(),
+            Some(record.k),
+        )?;
+        let ids: Vec<NodeId> = prepared
+            .parsed
+            .input
+            .nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .collect();
+        let (optimised, _) = optimised(&prepared.input)?;
+        moved.extend(
+            optimised
+                .moved
+                .into_iter()
+                .filter(|wait| of_record(&NodeId::from(wait.node.as_str()), &ids, epic, record.k)),
+        );
+    }
+    Ok(moved)
 }
 
 /// What each planned ticket of the epic weighs as a node.

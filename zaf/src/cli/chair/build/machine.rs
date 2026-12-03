@@ -30,7 +30,7 @@ use crate::app::schedule::lock::{self, Holding};
 use crate::app::schedule::{binary, request};
 pub use crate::app::spawn::scheduler::{Launch, Processes, dropped};
 use crate::app::spawn::scheduler::{Start, start};
-use crate::composition::STATE_DIR;
+use crate::composition::state_dir_of;
 use crate::domain::TicketId;
 use crate::ports::Holder;
 
@@ -44,12 +44,17 @@ const LOOK: Duration = Duration::from_millis(50);
 const WHO: &str = "zaf chair (t)";
 
 /// The process `B` sends SIGTERM to: the scheduler `holding` names, when it is still the one the
-/// Engineer was asked about (`pid`). Another, or none, is refused and nothing is sent.
+/// Engineer was asked about (`pid`). Another, or none, is refused and nothing is sent, and so is a
+/// hub's watch, since the process it names is the hub itself.
 pub fn signal_target(holding: Option<&Holding>, pid: u32) -> Result<Holder, Failure> {
     match holding {
         None => Err(Failure::Refused("no scheduler runs now".to_owned())),
         Some(holding) if holding.pid != pid => Err(Failure::Refused(format!(
             "another scheduler holds the lock now ({}); read again first",
+            holding.whereabouts()
+        ))),
+        Some(holding) if holding.hub => Err(Failure::Refused(format!(
+            "the scheduler is a hub's watch ({}): stop it from the hub, which a signal would end",
             holding.whereabouts()
         ))),
         Some(holding) => Ok(holding.holder()),
@@ -100,7 +105,7 @@ impl<P: Processes> Controls for Machine<P> {
     }
 
     fn stop(&self, root: &Path, pid: u32) -> Result<String, Failure> {
-        let holding = self.processes.scheduler(&root.join(STATE_DIR));
+        let holding = self.processes.scheduler(&state_dir_of(root));
         let holder = signal_target(holding.as_ref(), pid)?;
         self.processes.terminate(&holder);
         Ok(format!("the scheduler (pid {pid}) stops after its tick"))
@@ -125,7 +130,7 @@ impl<P: Processes> Controls for Machine<P> {
     }
 
     fn tick(&self, root: &Path) -> Result<String, Failure> {
-        match self.processes.ask_tick(&root.join(STATE_DIR)) {
+        match self.processes.ask_tick(&state_dir_of(root)) {
             Ok(Some(holding)) => Ok(format!(
                 "asked the running scheduler for a tick: {}",
                 holding.whereabouts()

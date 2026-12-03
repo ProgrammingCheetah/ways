@@ -347,6 +347,49 @@ fn json_carries_the_whole_screen() {
 }
 
 #[test]
+fn status_warns_on_unknown_workspace() {
+    use crate::app::actions::SliceRecords;
+    use crate::app::workspaces::unknown;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("real path");
+    let workspaces = root.join(".zaf/workspaces");
+    let named = workspaces.join("feature/0.6.1-1412-7");
+    let stray = workspaces.join("stray");
+    for folder in [&named, &stray] {
+        std::fs::create_dir_all(folder).expect("mkdir");
+    }
+    std::fs::create_dir_all(root.join(".zaf/slices")).expect("mkdir");
+    std::fs::write(root.join(".zaf/slices/7"), named.display().to_string()).expect("write");
+    let found = unknown(&workspaces, &SliceRecords::new(&root));
+    let tick_line = found[0].line();
+
+    let screen = status(&board(), &root.join(".zaf"), 1, &all_alive)
+        .expect("status")
+        .with_unknown_workspaces(found);
+
+    let text = screen.render_text();
+    let warned: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("unknown workspace "))
+        .collect();
+    assert_eq!(warned, vec![tick_line.as_str()], "the tick's own line");
+    assert_eq!(
+        tick_line,
+        format!(
+            "unknown workspace {}: no slice record names it, and zaf leaves it",
+            stray.display()
+        )
+    );
+    let json: serde_json::Value = serde_json::from_str(&screen.to_json()).expect("json");
+    assert_eq!(
+        json["unknown_workspaces"],
+        serde_json::json!([stray.display().to_string()])
+    );
+    assert!(stray.is_dir() && named.is_dir(), "nothing is removed");
+}
+
+#[test]
 fn status_prints_one_line_for_stale_profiles() {
     use crate::app::profile;
 
@@ -363,11 +406,11 @@ fn status_prints_one_line_for_stale_profiles() {
         format!("{HEAD}[forbidden]\ncommands = [\"gh pr merge\"]\n")
             .parse()
             .expect("manifest");
-    profile::write_stamps(dir.path(), &before);
+    profile::write_stamps(dir.path(), dir.path(), &before);
 
     let screen = status(&board(), dir.path(), 1, &all_alive)
         .expect("status")
-        .with_stale(profile::stale(dir.path(), &after));
+        .with_stale(profile::stale(dir.path(), dir.path(), &after));
     let text = screen.render_text();
     let lines: Vec<&str> = text.lines().filter(|l| l.contains("older than")).collect();
     assert_eq!(
@@ -393,16 +436,16 @@ fn status_names_a_stale_profile() {
         format!("{HEAD}[forbidden]\ncommands = [\"gh pr merge\"]\n")
             .parse()
             .expect("manifest");
-    profile::write_stamps(dir.path(), &before);
+    profile::write_stamps(dir.path(), dir.path(), &before);
 
     let current = status(&board(), dir.path(), 1, &all_alive)
         .expect("status")
-        .with_stale(profile::stale(dir.path(), &before));
+        .with_stale(profile::stale(dir.path(), dir.path(), &before));
     assert!(!current.render_text().contains("older than"));
 
     let screen = status(&board(), dir.path(), 1, &all_alive)
         .expect("status")
-        .with_stale(profile::stale(dir.path(), &after));
+        .with_stale(profile::stale(dir.path(), dir.path(), &after));
     let text = screen.render_text();
     assert!(
         text.contains("profiles lean and build are older than the manifest (forbidden changed)"),
@@ -1004,6 +1047,7 @@ fn status_prints_the_waits_of_a_merge_as_it_prints_the_others() {
             reviews: Vec::new(),
             mergeable: None,
             checks_expected: true,
+            no_workflow: false,
         };
         facts(task, &list, TaskSize::S, since, Some(pull), Vec::new())
     };

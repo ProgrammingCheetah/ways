@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use crate::domain::{Budget, DEFAULT_RESERVE, Profile, SizeTable, TaskSize};
+use crate::domain::{
+    Budget, DEFAULT_RESERVE, ImageRef, Login, Profile, RepoPath, RuntimeKind, SizeTable, TaskSize,
+    VolumeName,
+};
 use crate::newtype::text_newtype;
 
 text_newtype! {
@@ -27,6 +30,28 @@ text_newtype! {
     /// The name of an environment variable, such as the one holding a forge's token
     /// (`[board] token_env`); never its value.
     EnvVarName
+}
+
+/// The one `ZAF_` variable the scheduler keeps: the zaf home it was given.
+pub const SCHEDULER_KEEPS: &str = "ZAF_HOME";
+
+/// The prefix of every Claude variable (`CLAUDECODE`, `CLAUDE_CONFIG_DIR`, ...), none of which
+/// the scheduler inherits.
+pub const CLAUDE_PREFIX: &str = "CLAUDE";
+
+/// Whether the scheduler drops the variable `name` from what it inherits: every `ZAF_` one but
+/// [`SCHEDULER_KEEPS`], and every one whose name starts with [`CLAUDE_PREFIX`]. The one rule the
+/// scheduler drops by and the manifest refuses a `token_env` by (D24), so the two cannot drift.
+pub fn scheduler_drops(name: &str) -> bool {
+    (name.starts_with("ZAF_") && name != SCHEDULER_KEEPS) || name.starts_with(CLAUDE_PREFIX)
+}
+
+/// The rule [`scheduler_drops`] holds, in words, for a refusal to name.
+pub fn scheduler_drop_rule() -> String {
+    format!(
+        "the scheduler drops every `ZAF_` variable but `{SCHEDULER_KEEPS}`, \
+         and every one starting `{CLAUDE_PREFIX}`"
+    )
 }
 
 text_newtype! {
@@ -84,6 +109,9 @@ pub enum BoardKind {
     /// Issues of a repository on a Forgejo instance, read and written over its REST API: an
     /// epic depends on its tasks, and a ticket's type and state are scoped labels.
     ForgejoIssues,
+    /// Files under the state folder's `board/`, with no token and no repository (0.6.1 D4): each
+    /// ticket a folder of change files, written as `[board] login`.
+    Local,
 }
 
 /// The variable a Forgejo board or forge reads its token from, unless `token_env` names another.
@@ -125,6 +153,48 @@ pub struct BoardSection {
     /// whatever the case of its letters. When none is listed, only the token's own login is.
     #[serde(default)]
     pub trusted_logins: Vec<String>,
+    /// The login zaf writes with where the board records its authors itself (the local board,
+    /// 0.6.1 D4); the operating system's user when absent, read once at load.
+    #[serde(default = "os_user")]
+    pub login: Login,
+}
+
+/// The operating system's user: the name the user database gives the process's real user, else
+/// `USER`, else `uid <n>`. The database comes first, so the environment cannot change it.
+pub(crate) fn os_user() -> Login {
+    // SAFETY: `getuid` takes nothing and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    passwd_name(uid)
+        .or_else(|| std::env::var("USER").ok().filter(|name| !name.is_empty()))
+        .map_or_else(|| Login::from(format!("uid {uid}")), Login::from)
+}
+
+/// The name the user database gives `uid`, when it has one that is UTF-8 and not empty.
+fn passwd_name(uid: libc::uid_t) -> Option<String> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is to memory this frame owns and that outlives the call, and
+    // `buffer`'s length goes with it.
+    let code = unsafe {
+        libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &raw mut found,
+        )
+    };
+    if code != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: on success `found` points at `entry`, whose `pw_name` is a NUL-terminated string
+    // in `buffer`; both are still alive.
+    let name = unsafe { std::ffi::CStr::from_ptr((*found).pw_name) };
+    name.to_str()
+        .ok()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 impl BoardSection {
@@ -147,12 +217,57 @@ pub enum VcsKind {
     Git,
 }
 
+text_newtype! {
+    /// The `git` or `jj` the actions run (`[vcs] program`): a program name looked up on `PATH`,
+    /// or a path to one.
+    VcsProgram
+}
+
+/// How many times an action tries a refused remote command again when `[vcs]` names none.
+pub const DEFAULT_VCS_RETRIES: u32 = 3;
+
+/// How many seconds an action waits between two tries when `[vcs]` names none.
+pub const DEFAULT_VCS_RETRY_WAIT_SECONDS: u32 = 30;
+
 /// `[vcs]`: absent means no VCS port.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VcsSection {
     /// The backend.
     pub kind: VcsKind,
+    /// The program the actions run; the kind's own (`jj` or `git`) when absent.
+    #[serde(default)]
+    pub program: Option<VcsProgram>,
+    /// How many times an action tries a refused remote command again;
+    /// [`DEFAULT_VCS_RETRIES`] when absent. A negative or non-number value is refused at load.
+    #[serde(default)]
+    pub retries: Option<u32>,
+    /// The seconds between two tries; [`DEFAULT_VCS_RETRY_WAIT_SECONDS`] when absent. A negative
+    /// or non-number value is refused at load.
+    #[serde(default)]
+    pub retry_wait_seconds: Option<u32>,
+}
+
+impl VcsSection {
+    /// The program the actions run: `program`, else the kind's own.
+    pub fn program(&self) -> VcsProgram {
+        self.program
+            .clone()
+            .unwrap_or_else(|| VcsProgram::from(self.kind.to_string()))
+    }
+
+    /// How many times a refused remote command is tried again: `retries`, else
+    /// [`DEFAULT_VCS_RETRIES`].
+    pub fn retries(&self) -> u32 {
+        self.retries.unwrap_or(DEFAULT_VCS_RETRIES)
+    }
+
+    /// The seconds between two tries: `retry_wait_seconds`, else
+    /// [`DEFAULT_VCS_RETRY_WAIT_SECONDS`].
+    pub fn retry_wait_seconds(&self) -> u32 {
+        self.retry_wait_seconds
+            .unwrap_or(DEFAULT_VCS_RETRY_WAIT_SECONDS)
+    }
 }
 
 /// The forge backends zaf knows.
@@ -165,6 +280,20 @@ pub enum ForgeKind {
     /// A repository on a Forgejo instance, read and written over its REST API: checks are the
     /// commit statuses of a pull request's head.
     Forgejo,
+    /// zaf's own forge in isolated mode (0.6.1 D5): the store `store.git` beside the project and
+    /// the records under `<state>/forge/`; it needs no `repo`, `url` or token.
+    Local,
+}
+
+impl ForgeKind {
+    /// Whether zaf reads this forge's CI workflows, so `[forge] workflows` can name their
+    /// folders. A forge with no CI lookup (the local forge, D5) refuses that key at load.
+    pub fn has_ci_lookup(self) -> bool {
+        match self {
+            Self::Github | Self::Forgejo => true,
+            Self::Local => false,
+        }
+    }
 }
 
 /// `[forge]`: absent means no forge port and no PR checks.
@@ -183,9 +312,214 @@ pub struct ForgeSection {
     /// absent.
     #[serde(default)]
     pub token_env: Option<EnvVarName>,
+    /// The folders the CI lookup reads, in order, in place of the forge's own (D22); absent
+    /// means the forge's own. An empty list is refused when the manifest loads.
+    #[serde(default)]
+    pub workflows: Option<Vec<WorkflowsFolder>>,
+    /// What a pull request the CI lookup finds no workflow for counts as (D22): absent, the phase
+    /// raises the `No check:` question at once; `"pass"`, no CI is expected and it passes. Any
+    /// other value is refused when the manifest loads.
+    #[serde(default)]
+    pub no_check: Option<NoCheck>,
+    /// `local`: how many CI checkouts the local CI keeps, so how many gate runs go at once
+    /// (0.6.1 D6, Q4); absent means [`DEFAULT_CI_SLOTS`]. Zero, or the key on another forge, is
+    /// refused when the manifest loads.
+    #[serde(default)]
+    pub ci_slots: Option<NonZeroU32>,
+    /// `local`: the folders of a CI checkout its cleaning keeps, such as build caches (`target`),
+    /// as paths in the repository (0.6.1 Q4). A path that leaves the repository, or the key on
+    /// another forge, is refused when the manifest loads.
+    #[serde(default)]
+    pub keep: Vec<RepoPath>,
+    /// The pull request's title, a template over [`PR_PLACEHOLDERS`] (0.6.1 D17); absent means
+    /// the mode's default, which `zaf forge open` picks.
+    #[serde(default)]
+    pub pr_title: Option<PrTemplate>,
+    /// The pull request's body, a template over [`PR_PLACEHOLDERS`] (0.6.1 D17); absent means
+    /// the mode's default, which `zaf forge open` picks.
+    #[serde(default)]
+    pub pr_body: Option<PrTemplate>,
+}
+
+/// The names a pull request template may hold, each as `{name}` (0.6.1 D17).
+pub const PR_PLACEHOLDERS: [&str; 5] = ["title", "body", "task", "epic", "version"];
+
+/// One piece of a [`PrTemplate`]: text as written, or a placeholder of [`PR_PLACEHOLDERS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrPiece<'a> {
+    /// Text kept as it is.
+    Text(&'a str),
+    /// A placeholder's name, without its braces.
+    Name(&'a str),
+}
+
+/// `[forge] pr_title` or `pr_body`: text with `{title}`, `{body}`, `{task}`, `{epic}` and
+/// `{version}` in it. Any other `{name}` is refused when the manifest loads; a `{` with no `}`
+/// after it is text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct PrTemplate(String);
+
+impl PrTemplate {
+    /// The template as written.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The template's pieces, in order.
+    pub fn pieces(&self) -> Vec<PrPiece<'_>> {
+        pr_pieces(&self.0)
+    }
+}
+
+impl TryFrom<String> for PrTemplate {
+    type Error = String;
+
+    /// Takes any text whose every `{name}` is one of [`PR_PLACEHOLDERS`]; refuses the first
+    /// other, naming the ones it takes.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let unknown = pr_pieces(&text).into_iter().find_map(|piece| match piece {
+            PrPiece::Name(name) if !PR_PLACEHOLDERS.contains(&name) => Some(name.to_owned()),
+            _ => None,
+        });
+        match unknown {
+            Some(name) => Err(format!(
+                "a pull request template holds `{{{name}}}`, which zaf cannot fill; it takes \
+                 only {}",
+                PR_PLACEHOLDERS
+                    .map(|name| format!("`{{{name}}}`"))
+                    .join(", ")
+            )),
+            None => Ok(Self(text)),
+        }
+    }
+}
+
+impl From<&str> for PrTemplate {
+    /// A template zaf writes itself (a mode's default), whose names are all known.
+    fn from(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+}
+
+/// `text` cut into its text and its `{name}` groups: a group runs from a `{` to the next `}`, and
+/// a `{` with no `}` after it is text.
+fn pr_pieces(text: &str) -> Vec<PrPiece<'_>> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else {
+            break;
+        };
+        if open > 0 {
+            pieces.push(PrPiece::Text(&rest[..open]));
+        }
+        pieces.push(PrPiece::Name(&rest[open + 1..open + close]));
+        rest = &rest[open + close + 1..];
+    }
+    if !rest.is_empty() {
+        pieces.push(PrPiece::Text(rest));
+    }
+    pieces
+}
+
+/// How many CI checkouts the local CI keeps when `[forge] ci_slots` names none.
+pub const DEFAULT_CI_SLOTS: u32 = 1;
+
+/// `[forge] no_check`: what a pull request with no workflow counts as, when the project says.
+/// Its one value is `"pass"`; any other is refused when the manifest loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub enum NoCheck {
+    /// No CI is expected: no workflow counts as a passing check, and no question is raised.
+    Pass,
+}
+
+impl TryFrom<String> for NoCheck {
+    type Error = String;
+
+    /// Takes `pass`; refuses anything else, naming the one value and what leaving it out does.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        match text.as_str() {
+            "pass" => Ok(Self::Pass),
+            _ => Err(format!(
+                "`[forge] no_check` takes only \"pass\" (no CI is expected), not \"{text}\"; \
+                 leave it out to raise the `No check:` question when no workflow is found"
+            )),
+        }
+    }
+}
+
+/// A folder of workflow files, relative to the repository root, as `a/b`: one or more parts of
+/// letters, digits, `.`, `-` and `_`, none of them `.` or `..`. A path that is absolute, leaves
+/// the repository or names a part a forge's contents API could not address is refused when the
+/// manifest loads (`[forge] workflows`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, derive_more::Display)]
+#[serde(try_from = "String")]
+pub struct WorkflowsFolder(String);
+
+impl WorkflowsFolder {
+    /// The folder, as `a/b`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for WorkflowsFolder {
+    type Error = String;
+
+    /// Takes `ci/flows` and `ci/flows/`; refuses an empty path, an absolute one (`/ci`, `\ci`,
+    /// `C:ci`), one with a `.` or `..` part, and a part with any other character.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let refuse = |why: &str| Err(format!("`[forge] workflows` entry `{text}` {why}"));
+        if text.starts_with(['/', '\\']) || text.contains(':') {
+            return refuse("must be relative to the repository root");
+        }
+        let trimmed = text.strip_suffix('/').unwrap_or(&text);
+        if trimmed.is_empty() {
+            return refuse("must name a folder below the repository root");
+        }
+        for part in trimmed.split('/') {
+            if part == ".." {
+                return refuse("must stay inside the repository");
+            }
+            if part.is_empty() || part == "." {
+                return refuse("must name each folder once, as `a/b`");
+            }
+            if !part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+            {
+                return refuse("must be letters, digits, `.`, `-`, `_` and `/` only");
+            }
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
 }
 
 impl ForgeSection {
+    /// How many CI checkouts the local CI keeps: `ci_slots`, else [`DEFAULT_CI_SLOTS`].
+    pub fn ci_slots(&self) -> u32 {
+        self.ci_slots.map_or(DEFAULT_CI_SLOTS, NonZeroU32::get)
+    }
+
+    /// The folders the CI lookup reads in place of the forge's own, in order; `None` when
+    /// `workflows` is left out.
+    pub fn workflow_folders(&self) -> Option<Vec<RepoPath>> {
+        self.workflows.as_ref().map(|folders| {
+            folders
+                .iter()
+                .map(|folder| RepoPath::from(folder.as_str()))
+                .collect()
+        })
+    }
+
+    /// Whether a pull request the CI lookup finds no workflow for passes with no check
+    /// (`no_check = "pass"`); false when the key is left out, and the phase asks instead.
+    pub fn no_workflow_passes(&self) -> bool {
+        self.no_check == Some(NoCheck::Pass)
+    }
+
     /// The variable the forge's token is read from: `token_env`, else [`DEFAULT_TOKEN_ENV`].
     pub fn token_env(&self) -> EnvVarName {
         self.token_env
@@ -271,7 +605,8 @@ pub struct StyleSection {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspacesSection {
-    /// A path relative to the project. Default: `.zaf/workspaces`.
+    /// A path below the manifest's folder, since discovery walks up from a workspace to find
+    /// its project. Default: `.zaf/workspaces`.
     pub path: PathBuf,
 }
 
@@ -281,6 +616,63 @@ impl Default for WorkspacesSection {
             path: PathBuf::from(".zaf/workspaces"),
         }
     }
+}
+
+/// The default of `[state] root`: the state folder under the manifest's folder.
+pub const DEFAULT_STATE_ROOT: &str = ".zaf";
+
+/// `[state]`: where zaf keeps a project's state, and the zaf home it reads for it (0.6.1 D8).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StateSection {
+    /// The state folder: runs, logs, phases, profiles and slice records. A relative path is
+    /// taken from the manifest's folder. Default: `.zaf`.
+    pub root: PathBuf,
+    /// The project's zaf home, in place of the machine's. A relative path is taken from the
+    /// manifest's folder. Default: none, the machine's zaf home.
+    pub home: Option<PathBuf>,
+}
+
+impl Default for StateSection {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::from(DEFAULT_STATE_ROOT),
+            home: None,
+        }
+    }
+}
+
+impl StateSection {
+    /// The state folder of the project whose manifest sits in `root`.
+    pub fn root_in(&self, root: &Path) -> PathBuf {
+        root.join(&self.root)
+    }
+
+    /// The zaf home `[state] home` names for the project whose manifest sits in `root`; none
+    /// when it names none.
+    pub fn home_in(&self, root: &Path) -> Option<PathBuf> {
+        self.home.as_ref().map(|home| root.join(home))
+    }
+}
+
+/// `[container]`: the one container a build runs its instances and local CI in (0.6.1 D13).
+/// Absent means no container; set or not independently of `[isolated]`. A runtime zaf does
+/// not know, or a missing `image`, refuses the manifest at load, naming the key (O2). The
+/// vocabulary's `container.section`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerSection {
+    /// The runtime; podman when absent.
+    #[serde(default)]
+    pub runtime: RuntimeKind,
+    /// The image the build's container runs from.
+    pub image: ImageRef,
+    /// Named volumes to mount, such as a package cache. Each sits at `/caches/<name>` inside
+    /// the container, read-write (ruling #1737). A project points its tool at one through the
+    /// environment tables, for example `CARGO_HOME = "/caches/cargo"` under
+    /// `[environment.instances] set`.
+    #[serde(default)]
+    pub caches: Vec<VolumeName>,
 }
 
 /// `[branches]`: how integration and task branches are named.
@@ -358,7 +750,7 @@ pub struct GateSection {
     pub slot: Option<CommandLine>,
 }
 
-/// `[runners.<name>]`: a command that runs a role, with `{prompt}`, `{dir}` and `{root}` placeholders (`{model}` and `{effort}` for a role).
+/// `[runners.<name>]`: a command that runs a role, with `{prompt}`, `{dir}` and `{root}` placeholders (`{model}`, `{effort}` and `{turns}` for a role).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerSection {
@@ -563,6 +955,11 @@ impl TryFrom<RawActions> for ActionsSection {
 }
 
 impl ActionsSection {
+    /// The actions with an `[actions.<name>]` table, in name order.
+    pub fn names(&self) -> impl Iterator<Item = &ActionName> {
+        self.settings.keys()
+    }
+
     /// The settings of the action `name`, as ordered key/value pairs; none when it has no table.
     pub fn settings(&self, name: &str) -> impl Iterator<Item = (&str, &str)> {
         self.settings
@@ -715,26 +1112,87 @@ impl SizesSection {
     }
 }
 
-/// How instances are kept apart from the host.
+/// The kind an old `[isolation]` section names (release 0.6.1, D1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, strum::Display)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum IsolationKind {
-    /// Hermetic profiles and lock dirs in the project.
+    /// What zaf already does; the section changes nothing, and doctor says it can go.
     #[default]
     Process,
-    /// Every instance in a declared image.
+    /// Refused at load: containers are the `[container]` section.
     Container,
 }
 
-/// `[isolation]`: default `process`.
+/// `[isolation]`, kept only so a manifest that sets it still loads (release 0.6.1, D1): nothing
+/// acts on it. `kind = "process"` loads and doctor warns that it can be removed;
+/// `kind = "container"` refuses the manifest, naming `[container]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IsolationSection {
-    /// The level.
+    /// The kind; default `process`.
     pub kind: IsolationKind,
-    /// The image, for `container`.
+    /// The image an old `container` kind named; read only so such a section is refused for its
+    /// kind, not for an unknown key.
     pub image: Option<String>,
+}
+
+/// The team's checkout an isolated project was made from (`[isolated] source`): the store
+/// fetches the base from it and delivers into it (0.6.1 D2). The manifest refuses one that is
+/// not an absolute path to a git checkout.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
+#[serde(transparent)]
+pub struct CheckoutPath(PathBuf);
+
+impl CheckoutPath {
+    /// The checkout at `path`.
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    /// The checkout's folder.
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+text_newtype! {
+    /// A ref of the team's checkout, such as `origin/main` or `main` (`[isolated] base`).
+    RefName
+}
+
+/// The default of `[isolated] branch`: the branch the delivery makes in the checkout.
+pub const DEFAULT_ISOLATED_BRANCH: &str = "feature/{version}";
+
+/// The default of `[release] folder` in isolated mode: inside the excluded `.zaf/`, so the
+/// papers stay in zaf's place and are never committed (0.6.1 D3).
+pub const ISOLATED_RELEASE_FOLDER: &str = ".zaf/releases/{version}";
+
+/// `[isolated]`: zaf works in its own place, made from the team's checkout, and delivers one
+/// branch back to it (0.6.1 D1, D2, D7). An unknown key, a `source` that is not an absolute
+/// path to a git checkout, an empty `base` or `branch`, or a `carry` path that leaves the
+/// repository refuses the manifest at load, naming the key (O2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolatedSection {
+    /// The team's checkout.
+    pub source: CheckoutPath,
+    /// The checkout's ref the base is fetched from; `None` when the key is absent, and the
+    /// `store-sync` action then picks the checkout's `origin/main`, else `main` (ruling #1644).
+    #[serde(default)]
+    pub base: Option<RefName>,
+    /// The branch the delivery makes in the checkout; may hold `{version}`. Default:
+    /// `feature/{version}`.
+    #[serde(default = "default_isolated_branch")]
+    pub branch: BranchPattern,
+    /// zaf's files the delivery may carry all the same, as paths in the repository. Default:
+    /// none.
+    #[serde(default)]
+    pub carry: Vec<RepoPath>,
+}
+
+fn default_isolated_branch() -> BranchPattern {
+    BranchPattern::from(DEFAULT_ISOLATED_BRANCH)
 }
 
 /// `[pack]`: where the pack a profile carries comes from: a local checkout or a release tag.
@@ -763,6 +1221,140 @@ impl PackSection {
 pub struct ForbiddenSection {
     /// The commands.
     pub commands: Vec<CommandLine>,
+}
+
+/// `[profiles]`: what every generated profile carries beyond zaf's own rules (0.6.1 D11).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProfilesSection {
+    /// The Engineer's own deny rules, appended after zaf's to every profile's deny list.
+    /// Default: none.
+    pub deny: Vec<PermissionRule>,
+    /// Whose HOME an instance runs with (0.6.1 D12): the user's, the default, or its profile's
+    /// own under the state folder. Any other value is refused at load.
+    pub home: HomeKind,
+    /// The paths under the user's home an own HOME links to, such as `.cargo` and `.rustup`.
+    /// Read only when `home` is `"own"`. Default: none.
+    pub home_links: Vec<HomeLink>,
+}
+
+/// `[profiles] home`: the HOME an instance runs with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, strum::Display)]
+#[serde(rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case")]
+pub enum HomeKind {
+    /// The user's own HOME, as zaf was started with.
+    #[default]
+    User,
+    /// The profile's own HOME under the state folder: a `.gitconfig` with the user's name and
+    /// email only and a link for each `home_links` path, so the user's `~/.claude/CLAUDE.md` and
+    /// git credential helper are out of reach.
+    Own,
+}
+
+/// The paths an own HOME never links: what it hides (`.claude`) or writes itself (`.gitconfig`).
+const UNLINKABLE: [&str; 2] = [".claude", ".gitconfig"];
+
+/// One `[profiles] home_links` entry: a path relative to the user's home, with no `..`, that is
+/// neither `.claude` nor `.gitconfig` nor under them. Anything else is refused when the manifest
+/// loads, so a link never reaches outside the user's home or brings back what an own HOME hides.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, derive_more::Display)]
+#[serde(try_from = "String")]
+#[display("{}", _0.display())]
+pub struct HomeLink(PathBuf);
+
+impl HomeLink {
+    /// The path, relative to a home.
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for HomeLink {
+    type Error = String;
+
+    /// Takes `.cargo` and `.local/bin`; refuses an empty path, an absolute one, one with `..`
+    /// and one that is or lies under `.claude` or `.gitconfig`.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let refuse = |why: &str| {
+            Err(format!(
+                "`[profiles] home_links` entry `{text}` {why}; a link is a path under the user's \
+                 home, such as `.cargo`"
+            ))
+        };
+        let path = PathBuf::from(&text);
+        let mut parts = path.components();
+        let first = match parts.next() {
+            Some(std::path::Component::Normal(first)) => first,
+            Some(std::path::Component::CurDir) | None => return refuse("names no path"),
+            Some(_) => return refuse("is not relative to the home"),
+        };
+        if !parts.all(|part| matches!(part, std::path::Component::Normal(_))) {
+            return refuse("leaves the home");
+        }
+        if UNLINKABLE
+            .iter()
+            .any(|hidden| first == std::ffi::OsStr::new(hidden))
+        {
+            return refuse("is what an own home hides or writes itself");
+        }
+        Ok(Self(path))
+    }
+}
+
+/// One Claude Code permission rule, as `Tool` or `Tool(specifier)`: a tool name of letters,
+/// digits, `_`, `-` and `*` that starts with a letter, then at most one bracketed, non-empty
+/// specifier that closes the rule. Anything else is refused when the manifest loads, so a rule
+/// Claude Code would not read never reaches a profile as a deny it silently ignores.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, derive_more::Display)]
+#[serde(try_from = "String")]
+pub struct PermissionRule(String);
+
+impl PermissionRule {
+    /// The rule, as a profile's settings write it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PermissionRule {
+    type Error = String;
+
+    /// Takes `Bash(curl *)`, `WebFetch` and `mcp__github__*`; refuses an empty rule, one with
+    /// space round it, a tool name with any other character, and a specifier that is empty, does
+    /// not close the rule or is not opened.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let refuse = |why: &str| {
+            Err(format!(
+                "`[profiles] deny` entry `{text}` {why}; a rule is `Tool` or `Tool(specifier)`, \
+                 such as `Bash(curl *)`"
+            ))
+        };
+        if text.trim() != text {
+            return refuse("has space round it");
+        }
+        let (tool, specifier) = match text.split_once('(') {
+            Some((tool, rest)) => match rest.strip_suffix(')') {
+                Some(inner) => (tool, Some(inner)),
+                None => return refuse("does not close its `(` at its end"),
+            },
+            None => (text.as_str(), None),
+        };
+        if !tool.starts_with(|first: char| first.is_ascii_alphabetic()) {
+            return refuse("does not start with a tool name");
+        }
+        if !tool
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'*'))
+        {
+            return refuse("names no tool Claude Code knows the shape of");
+        }
+        match specifier {
+            Some(inner) if inner.trim().is_empty() => refuse("has an empty specifier"),
+            None if text.contains(')') => refuse("closes a `(` it never opened"),
+            _ => Ok(Self(text)),
+        }
+    }
 }
 
 /// The placeholder in an `[env]` value for the absolute project root.
@@ -866,26 +1458,106 @@ impl EnvSection {
 
 /// Refuses a name a child process cannot carry or zaf reserves.
 fn check_env_name(name: &str) -> Result<(), String> {
+    check_variable_name("[env]", name)?;
+    check_settable_name("[env]", name)
+}
+
+/// Refuses a name a child process cannot carry; `place` names where it was written.
+fn check_variable_name(place: &str, name: &str) -> Result<(), String> {
     let mut chars = name.chars();
     let starts_well = chars
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic() || first == '_');
     if !starts_well || !chars.all(|rest| rest.is_ascii_alphanumeric() || rest == '_') {
         return Err(format!(
-            "[env] `{name}` is not a variable name: use letters, digits and `_`, not starting with a digit"
+            "{place} `{name}` is not a variable name: use letters, digits and `_`, not starting with a digit"
         ));
     }
+    Ok(())
+}
+
+/// Refuses a name zaf sets itself, so no manifest may set it; `place` names where it was written.
+fn check_settable_name(place: &str, name: &str) -> Result<(), String> {
     if name.to_ascii_uppercase().starts_with(RESERVED_PREFIX) {
         return Err(format!(
-            "[env] `{name}` starts with `{RESERVED_PREFIX}`: those variables are zaf's own and no manifest sets them"
+            "{place} `{name}` starts with `{RESERVED_PREFIX}`: those variables are zaf's own and no manifest sets them"
         ));
     }
     if name.eq_ignore_ascii_case(PROFILE_HOME_VAR) {
         return Err(format!(
-            "[env] `{name}` is not allowed: zaf sets it for each profile, and no manifest may point an instance away from its profile's denies"
+            "{place} `{name}` is not allowed: zaf sets it for each profile, and no manifest may point an instance away from its profile's denies"
         ));
     }
     Ok(())
+}
+
+/// `[environment]`: one table for each kind of process zaf starts, which shapes the environment
+/// it gets (release 0.6.1, D12). A key or a table other than these three fails the load.
+///
+/// The rule that reads them, and the fixed removal of every `token_env` name from the gate and
+/// the instances, is `crate::app::environment::environment_for`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EnvironmentSection {
+    /// `[environment.gate]`: the gate, its levels and named tests, and the local CI's runs.
+    pub gate: EnvironmentTable,
+    /// `[environment.actions]`: an action's body.
+    pub actions: EnvironmentTable,
+    /// `[environment.instances]`: a model launch.
+    pub instances: EnvironmentTable,
+}
+
+/// One `[environment.<consumer>]` table. Default: today's environment, as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EnvironmentTable {
+    /// Start from an empty environment, but for `keep` and `[env]`'s names. Default: `false`.
+    pub clean: bool,
+    /// What passes through when `clean`.
+    pub keep: Vec<EnvVarName>,
+    /// What is removed.
+    pub unset: Vec<EnvVarName>,
+    /// What is set, `NAME = "value"`, after `unset`; no `ZAF_` name nor `CLAUDE_CONFIG_DIR`.
+    pub set: EnvironmentSet,
+}
+
+/// The `set` of an `[environment.<consumer>]` table: names checked as `[env]`'s are, values
+/// plain strings without a NUL character.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "BTreeMap<String, toml::Value>")]
+pub struct EnvironmentSet {
+    vars: BTreeMap<String, String>,
+}
+
+impl TryFrom<BTreeMap<String, toml::Value>> for EnvironmentSet {
+    type Error = String;
+
+    fn try_from(table: BTreeMap<String, toml::Value>) -> Result<Self, Self::Error> {
+        const PLACE: &str = "[environment] set";
+        let mut vars = BTreeMap::new();
+        for (name, value) in table {
+            check_variable_name(PLACE, &name)?;
+            check_settable_name(PLACE, &name)?;
+            let toml::Value::String(text) = value else {
+                return Err(format!(
+                    "{PLACE} `{name}` must be a string, got {}",
+                    value.type_str()
+                ));
+            };
+            if text.contains('\0') {
+                return Err(format!("{PLACE} `{name}` must not hold a NUL character"));
+            }
+            vars.insert(name, text);
+        }
+        Ok(Self { vars })
+    }
+}
+
+impl EnvironmentSet {
+    /// The variables, by name.
+    pub fn vars(&self) -> &BTreeMap<String, String> {
+        &self.vars
+    }
 }
 
 #[cfg(test)]
@@ -897,6 +1569,37 @@ mod tests {
         let section: VcsSection = toml::from_str("kind = \"git\"").expect("parses");
         assert_eq!(section.kind, VcsKind::Git);
         assert_eq!(section.kind.to_string(), "git");
+    }
+
+    #[test]
+    fn vcs_keys_default_to_the_kind_and_three_tries_thirty_seconds_apart() {
+        let section: VcsSection = toml::from_str("kind = \"git\"").expect("parses");
+        assert_eq!(section.program().as_str(), "git");
+        assert_eq!(section.retries(), DEFAULT_VCS_RETRIES);
+        assert_eq!(section.retries(), 3);
+        assert_eq!(section.retry_wait_seconds(), 30);
+        let set: VcsSection = toml::from_str(
+            "kind = \"jj\"\nprogram = \"/opt/jj/bin/jj\"\nretries = 5\nretry_wait_seconds = 0",
+        )
+        .expect("parses");
+        assert_eq!(set.program().as_str(), "/opt/jj/bin/jj");
+        assert_eq!(set.retries(), 5);
+        assert_eq!(set.retry_wait_seconds(), 0);
+    }
+
+    #[test]
+    fn vcs_retries_refuse_a_negative_or_non_number_value() {
+        for bad in [
+            "retries = -1",
+            "retries = \"three\"",
+            "retries = 2.5",
+            "retry_wait_seconds = -30",
+            "retry_wait_seconds = \"soon\"",
+        ] {
+            let text = format!("kind = \"git\"\n{bad}");
+            assert!(toml::from_str::<VcsSection>(&text).is_err(), "{bad}");
+        }
+        assert!(toml::from_str::<VcsSection>("retries = 5").is_err());
     }
 
     #[test]

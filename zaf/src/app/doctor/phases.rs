@@ -11,9 +11,8 @@ use std::path::Path;
 
 use super::paint::{bold, piece, with_commands};
 use crate::app::actions::{parse, resolve};
-use crate::composition::STATE_DIR;
 use crate::domain::screen::{Line, Meaning};
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, project_dir};
 
 /// One action of one task type's phase list, checked.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -75,9 +74,9 @@ pub(super) fn check_phases(
     manifest: &Manifest,
 ) -> Vec<PhaseCheck> {
     // With no home there is no machine tier; `resolve` always takes one, so it is given the
-    // project's own state folder, whose `actions` the project tier already covers.
-    let state_dir = root.join(STATE_DIR);
-    let machine_home = zaf_home.unwrap_or(&state_dir);
+    // project's own folder, whose `actions` the project tier already covers.
+    let project_folder = project_dir(root);
+    let machine_home = zaf_home.unwrap_or(&project_folder);
     manifest
         .phases
         .iter()

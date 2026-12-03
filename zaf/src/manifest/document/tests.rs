@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::domain::Profile;
+use crate::domain::{Profile, RuntimeKind};
 use crate::manifest::{
-    BranchPattern, CheckTarget, CommandLine, Effort, ForgeUrl, ModelName, ProjectName, RepoName,
-    Rung, RunnerName,
+    BranchPattern, CheckTarget, CommandLine, Effort, ForgeUrl, HomeKind, HomeLink, ModelName,
+    ProjectName, RepoName, Rung, RunnerName,
 };
 
 const MINIMAL: &str = r#"
@@ -44,7 +44,11 @@ path = "../bookshelf-design"
 index = "docs/index.md"
 
 [workspaces]
-path = "../bookshelf-workspaces"
+path = "build/workspaces"
+
+[state]
+root = "build/zaf"
+home = "/srv/zaf-home"
 
 [branches]
 integration = "release/{version}"
@@ -79,8 +83,7 @@ slots = 2
 guard = [60, 80, 90]
 
 [isolation]
-kind = "container"
-image = "example/runner:1"
+kind = "process"
 
 [forbidden]
 commands = ["rm -rf /"]
@@ -304,6 +307,8 @@ fn project_and_board_alone_load_with_the_pack_defaults() {
     assert_eq!(manifest.gate, None);
     assert_eq!(manifest.design.kind, DesignKind::None);
     assert_eq!(manifest.workspaces.path, PathBuf::from(".zaf/workspaces"));
+    assert_eq!(manifest.state.root, PathBuf::from(".zaf"));
+    assert_eq!(manifest.state.home, None);
     assert_eq!(
         manifest.branches.integration,
         BranchPattern::from("feature/{version}")
@@ -324,7 +329,7 @@ fn project_and_board_alone_load_with_the_pack_defaults() {
     assert_eq!(manifest.style, None);
     assert_eq!(manifest.spawn.slots, 1);
     assert_eq!(manifest.spawn.guard, [70, 85, 95]);
-    assert_eq!(manifest.isolation.kind, IsolationKind::Process);
+    assert_eq!(manifest.isolation, None);
     assert!(manifest.forbidden.commands.is_empty());
     let role_names: Vec<&str> = manifest.roles.keys().map(AsRef::as_ref).collect();
     assert_eq!(role_names, ["challenger", "planning", "programmer", "team"]);
@@ -349,9 +354,12 @@ fn every_section_reads() {
     assert_eq!(manifest.check.ci_grace_seconds, 45);
     assert_eq!(manifest.ask.max, 3);
     assert_eq!(
-        manifest.isolation.image.as_deref(),
-        Some("example/runner:1")
+        manifest.isolation.map(|isolation| isolation.kind),
+        Some(IsolationKind::Process)
     );
+    assert_eq!(manifest.workspaces.path, PathBuf::from("build/workspaces"));
+    assert_eq!(manifest.state.root, PathBuf::from("build/zaf"));
+    assert_eq!(manifest.state.home, Some(PathBuf::from("/srv/zaf-home")));
     let programmer = &manifest.roles[&RoleName::from("programmer")];
     assert_eq!(programmer.model, ModelName::from("small-model"));
     assert_eq!(programmer.effort, Effort::Medium);
@@ -381,6 +389,84 @@ fn requires_versions_parse() {
         message.contains("latest"),
         "the error names the value: {message}"
     );
+}
+
+#[test]
+fn profiles_home_refuses_an_unknown_value() {
+    let manifest = load(&with("")).expect("loads");
+    assert_eq!(
+        manifest.profiles.home,
+        HomeKind::User,
+        "the user's by default"
+    );
+    assert!(manifest.profiles.home_links.is_empty());
+    let manifest = load(&with(
+        "[profiles]\nhome = \"own\"\nhome_links = [\".cargo\", \".local/bin\"]\n",
+    ))
+    .expect("an own home loads");
+    assert_eq!(manifest.profiles.home, HomeKind::Own);
+    let links: Vec<&Path> = manifest
+        .profiles
+        .home_links
+        .iter()
+        .map(HomeLink::as_path)
+        .collect();
+    assert_eq!(links, [Path::new(".cargo"), Path::new(".local/bin")]);
+
+    let message = load(&with("[profiles]\nhome = \"shared\"\n"))
+        .expect_err("a home zaf does not know refuses the manifest")
+        .to_string();
+    assert!(
+        message.contains("home") && message.contains("shared"),
+        "the error names the key and the value: {message}"
+    );
+    for link in [
+        "",
+        ".",
+        "/etc",
+        "../other",
+        ".cargo/../..",
+        ".claude",
+        ".claude/CLAUDE.md",
+        ".gitconfig",
+    ] {
+        let message = load(&with(&format!(
+            "[profiles]\nhome = \"own\"\nhome_links = [\"{link}\"]\n"
+        )))
+        .expect_err("a link zaf cannot honour refuses the manifest")
+        .to_string();
+        assert!(
+            message.contains("home_links"),
+            "the error names the key for `{link}`: {message}"
+        );
+    }
+}
+
+#[test]
+fn container_section_refuses_an_unknown_runtime() {
+    let message = load(&with(
+        "[container]\nruntime = \"lxc\"\nimage = \"alpine:3\"\n",
+    ))
+    .expect_err("a runtime zaf does not know refuses the manifest")
+    .to_string();
+    assert!(
+        message.contains("runtime") && message.contains("lxc"),
+        "the error names the key and the value: {message}"
+    );
+    let message = load(&with("[container]\nruntime = \"docker\"\n"))
+        .expect_err("a missing image refuses the manifest")
+        .to_string();
+    assert!(
+        message.contains("image"),
+        "the error names the key: {message}"
+    );
+    let manifest = load(&with("[container]\nimage = \"alpine:3\"\n")).expect("loads");
+    assert_eq!(
+        manifest.container.map(|container| container.runtime),
+        Some(RuntimeKind::Podman),
+        "podman when no runtime is named"
+    );
+    assert_eq!(load(MINIMAL).expect("loads").container, None);
 }
 
 #[test]
@@ -463,20 +549,84 @@ fn a_kind_needs_its_keys() {
             ..
         })
     ));
-    let container_without_image = with("[isolation]\nkind = \"container\"\n");
-    assert!(matches!(
-        load(&container_without_image),
-        Err(ManifestError::MissingKey {
-            section: "isolation",
-            key: "image",
-            ..
-        })
-    ));
     let unknown_kind = with("[vcs]\nkind = \"tarball\"\n");
     let message = load(&unknown_kind)
         .expect_err("an unknown kind fails")
         .to_string();
     assert!(message.contains("tarball"), "{message}");
+}
+
+#[test]
+fn manifest_refuses_workspaces_outside_the_manifest_folder() {
+    for outside in [
+        "..",
+        "../bookshelf-workspaces",
+        "slices/../../elsewhere",
+        ".",
+        "a/..",
+    ] {
+        let text = with(&format!("[workspaces]\npath = \"{outside}\"\n"));
+        let error = load(&text).expect_err(outside);
+        assert!(
+            matches!(
+                error,
+                ManifestError::Invalid {
+                    section: "workspaces",
+                    key: "path",
+                    ..
+                }
+            ),
+            "{outside}: {error:?}"
+        );
+        let said = error.to_string();
+        assert!(
+            said.contains("below the manifest's folder") && said.contains(outside),
+            "{said}"
+        );
+    }
+    let absolute = with("[workspaces]\npath = \"/home/someone/workspaces\"\n");
+    assert!(matches!(
+        load(&absolute),
+        Err(ManifestError::AbsolutePath {
+            section: "workspaces",
+            ..
+        })
+    ));
+    for below in ["slices", "./slices", ".zaf/workspaces", "a/../slices"] {
+        let text = with(&format!("[workspaces]\npath = \"{below}\"\n"));
+        let manifest = load(&text).unwrap_or_else(|error| panic!("{below}: {error}"));
+        assert_eq!(manifest.workspaces.path, PathBuf::from(below));
+    }
+}
+
+#[test]
+fn a_state_path_zaf_cannot_honour_is_refused() {
+    for (key, value) in [
+        ("root", ""),
+        ("root", "~/zaf-state"),
+        ("home", ""),
+        ("home", "~/.zaf"),
+    ] {
+        let text = with(&format!("[state]\n{key} = \"{value}\"\n"));
+        let error = load(&text).expect_err(value);
+        assert!(
+            matches!(error, ManifestError::Invalid { section: "state", key: found, .. } if found == key),
+            "{key} = {value:?}: {error:?}"
+        );
+    }
+    let unknown = with("[state]\nfolder = \"x\"\n");
+    assert!(load(&unknown).is_err(), "an unknown [state] key is refused");
+    for (root, home) in [
+        ("var/zaf", "zaf-home"),
+        (".", "home"),
+        ("../shared-state", "../zaf-home"),
+        ("/srv/zaf-state", "/srv/zaf-home"),
+    ] {
+        let text = with(&format!("[state]\nroot = \"{root}\"\nhome = \"{home}\"\n"));
+        let manifest = load(&text).unwrap_or_else(|error| panic!("{root}: {error}"));
+        assert_eq!(manifest.state.root, PathBuf::from(root));
+        assert_eq!(manifest.state.home, Some(PathBuf::from(home)));
+    }
 }
 
 #[test]
@@ -1073,6 +1223,16 @@ fn a_forgejo_board_needs_its_url_and_repo_and_reads_its_token_variable() {
     assert_eq!(manifest.board.token_env().as_str(), "MY_FORGEJO");
 }
 
+/// 0.6.1 D4: a board on disk needs no repository, no URL and no token.
+#[test]
+fn a_local_board_needs_no_repo_and_no_token() {
+    let manifest = load("[project]\nname = \"b\"\n[board]\nkind = \"local\"\nlogin = \"alice\"\n")
+        .expect("a local board loads");
+    assert_eq!(manifest.board.kind, BoardKind::Local);
+    assert_eq!(manifest.board.repo, None);
+    assert_eq!(manifest.board.login.as_str(), "alice");
+}
+
 #[test]
 fn a_board_lists_its_trusted_logins() {
     let none = load(&with("")).expect("loads");
@@ -1080,6 +1240,68 @@ fn a_board_lists_its_trusted_logins() {
     let listed = "[project]\nname = \"b\"\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\ntrusted_logins = [\"alice\", \"bob\"]\n";
     let manifest = load(listed).expect("loads");
     assert_eq!(manifest.board.trusted_logins, ["alice", "bob"]);
+}
+
+#[test]
+fn board_login_defaults_to_the_os_user() {
+    let defaulted = load(&with("")).expect("loads");
+    assert_eq!(defaulted.board.login, crate::manifest::sections::os_user());
+    let id = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .expect("id runs");
+    // A uid with no entry in the user database has no name for `id` to give.
+    if id.status.success() {
+        let user = String::from_utf8(id.stdout).expect("a UTF-8 name");
+        assert_eq!(defaulted.board.login.as_str(), user.trim());
+    }
+    let named = "[project]\nname = \"b\"\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\nlogin = \"alice\"\n";
+    let manifest = load(named).expect("a named login loads");
+    assert_eq!(manifest.board.login.as_str(), "alice");
+}
+
+#[test]
+fn forge_workflows_takes_relative_folders_and_refuses_what_cannot_be_read() {
+    let forge = |workflows: &str| {
+        with(&format!(
+            "[forge]\nkind = \"github\"\nrepo = \"example/b\"\nworkflows = {workflows}\n"
+        ))
+    };
+    let manifest = load(&forge("[\"ci/flows/\", \".ci\"]")).expect("relative folders load");
+    let folders = manifest.forge.expect("a forge").workflow_folders();
+    assert_eq!(
+        folders,
+        Some(vec![
+            crate::domain::RepoPath::from("ci/flows"),
+            crate::domain::RepoPath::from(".ci"),
+        ])
+    );
+    let left_out = load(&with("[forge]\nkind = \"github\"\nrepo = \"example/b\"\n"))
+        .expect("a forge without workflows loads");
+    assert_eq!(left_out.forge.expect("a forge").workflow_folders(), None);
+    assert!(matches!(
+        load(&forge("[]")),
+        Err(ManifestError::Invalid {
+            section: "forge",
+            key: "workflows",
+            ..
+        })
+    ));
+    for (bad, why) in [
+        ("/ci", "relative to the repository root"),
+        ("C:/ci", "relative to the repository root"),
+        ("\\\\ci", "relative to the repository root"),
+        ("../ci", "stay inside the repository"),
+        ("ci/../../x", "stay inside the repository"),
+        ("", "a folder below the repository root"),
+        ("./ci", "each folder once"),
+        ("ci//flows", "each folder once"),
+        ("ci flows", "letters, digits"),
+        ("ci?x=1", "letters, digits"),
+    ] {
+        let error = load(&forge(&format!("[\"{bad}\"]"))).expect_err(bad);
+        assert!(error.to_string().contains(why), "{bad}: {error}");
+    }
 }
 
 #[test]
@@ -1228,3 +1450,35 @@ fn non_string_action_setting_is_refused() {
     let message = load(&bad_name).expect_err("name").to_string();
     assert!(message.contains("a b"), "{message}");
 }
+
+#[test]
+fn a_token_env_the_scheduler_drops_is_refused_at_load() {
+    for name in ["ZAF_TOKEN", "CLAUDE_TOKEN", "CLAUDECODE"] {
+        let board = format!("{MINIMAL}token_env = \"{name}\"\n");
+        let forge = with(&format!(
+            "[forge]\nkind = \"github\"\nrepo = \"example/b\"\ntoken_env = \"{name}\"\n"
+        ));
+        for (section, text) in [("board", board), ("forge", forge)] {
+            let error = load(&text).expect_err(name);
+            assert!(
+                matches!(
+                    error,
+                    ManifestError::Invalid { section: s, key: "token_env", .. } if s == section
+                ),
+                "{section} {name}: {error}"
+            );
+            assert!(
+                error.to_string().contains(&scheduler_drop_rule()),
+                "the refusal names the rule: {error}"
+            );
+        }
+    }
+    for name in ["ZAF_HOME", "FORGEJO_TOKEN", "MY_ZAF_TOKEN"] {
+        let text = format!("{MINIMAL}token_env = \"{name}\"\n");
+        load(&text).unwrap_or_else(|error| panic!("{name} loads: {error}"));
+    }
+}
+
+mod isolated;
+mod local_ci;
+mod pr_templates;

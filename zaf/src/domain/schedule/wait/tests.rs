@@ -68,6 +68,7 @@ fn none_expected_with(checks: Vec<CheckFact>) -> TicketFacts {
     facts.pull = Some(PullFacts {
         checks,
         checks_expected: false,
+        no_workflow: false,
         ..pull("h1", 20)
     });
     facts

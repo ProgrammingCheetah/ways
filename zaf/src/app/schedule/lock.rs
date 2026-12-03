@@ -23,6 +23,10 @@
 //! then cut to its length, so a reader finds a whole line at the head of the file at every moment.
 //! A scheduler that stops clears the line ([`SchedulerLock::release`]).
 //!
+//! A hub's watch takes the lock in the hub's process ([`SchedulerLock::take_in_hub`]), and its line
+//! says so ([`Holding::hub`]): that process serves more than this project's build, so a build stop
+//! asks it to end through the stop mark and never signals it.
+//!
 //! Whether a process lives is the caller's to say, so this module reads no process table.
 
 use std::fs::{File, OpenOptions, TryLockError};
@@ -58,6 +62,20 @@ pub struct Holding {
     pub zaf: String,
     /// The milestone it ticks for, its `--version`.
     pub version: String,
+    /// Whether the holder is a hub's watch, a loop on a thread of the hub's process: it ends on the
+    /// build's stop mark, and the process it names is the hub, never signalled by a build stop. A
+    /// line an older zaf wrote has none, which reads as no hub.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hub: bool,
+}
+
+/// Whether `value` is false: a line that is no hub's leaves [`Holding::hub`] out.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if hands the field by reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Holding {
@@ -178,6 +196,29 @@ impl SchedulerLock {
         version: &str,
         now: SystemTime,
     ) -> Result<(Self, Taken), LockError> {
+        Self::take_as(dir, me, zaf, version, now, false)
+    }
+
+    /// Takes the lock as [`SchedulerLock::take`] does, for a hub's watch in `me`, the hub's
+    /// process: its line says [`Holding::hub`].
+    pub fn take_in_hub(
+        dir: &Path,
+        me: &Holder,
+        zaf: &str,
+        version: &str,
+        now: SystemTime,
+    ) -> Result<(Self, Taken), LockError> {
+        Self::take_as(dir, me, zaf, version, now, true)
+    }
+
+    fn take_as(
+        dir: &Path,
+        me: &Holder,
+        zaf: &str,
+        version: &str,
+        now: SystemTime,
+        hub: bool,
+    ) -> Result<(Self, Taken), LockError> {
         let path = dir.join(LOCK_FILE);
         let io = |source: io::Error| LockError::Io {
             path: path.clone(),
@@ -211,6 +252,7 @@ impl SchedulerLock {
             since,
             zaf: zaf.to_owned(),
             version: version.to_owned(),
+            hub,
         };
         rewrite(&mut file, &holding.line()).map_err(io)?;
         Ok((Self { file, holding }, taken))

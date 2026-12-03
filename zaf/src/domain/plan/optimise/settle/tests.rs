@@ -369,3 +369,23 @@ fn a_merge_into_a_filed_tickets_id_is_refused() {
     assert_eq!(ids, ["A2+B2", "A+B"]);
     assert_eq!(measure(&optimised, plan.lanes).nodes, 2);
 }
+
+/// D19: a file two areas both edit is an area of its own, in the `Writes` of each task that edits
+/// it. Settle orders two such tasks as it orders any two writers of one area.
+#[test]
+fn settle_orders_two_areas_sharing_a_file_area() {
+    // Too big together to merge (2 and 2, over the limit of 2), so they take turns.
+    let before = working(
+        vec![
+            node("A", 2, &["a", "tests.x"]),
+            node("B", 2, &["b", "tests.x"]),
+        ],
+        &[],
+    );
+    let after = settled(before);
+    assert_eq!(ids(&after), ["A", "B"]);
+    assert_eq!(
+        after.orders,
+        BTreeSet::from([order("A", "B", "turn:tests.x")])
+    );
+}

@@ -2,6 +2,9 @@ use super::*;
 use crate::adapters::shell::SystemShell;
 use crate::ports::Shell;
 
+/// Where a test's gate keeps its output, under the folder it runs in.
+const RUNS_DIR: &str = ".zaf/runs";
+
 fn gate_section(full: &str, light: Option<&str>) -> GateSection {
     GateSection {
         full: CommandLine::from(full),
@@ -18,7 +21,11 @@ fn temp_dir() -> tempfile::TempDir {
 #[test]
 fn a_passing_command_logs_exit_code_zero() {
     let dir = temp_dir();
-    let gate = ShellGate::new(dir.path(), &gate_section("true", None));
+    let gate = ShellGate::new(
+        dir.path(),
+        &dir.path().join(RUNS_DIR),
+        &gate_section("true", None),
+    );
     let gate_log = gate.run_logged(GateLevel::Full).expect("run");
     assert_eq!(gate_log.exit_code, Some(0));
     assert!(gate_log.path.starts_with(dir.path().join(RUNS_DIR)));
@@ -29,7 +36,11 @@ fn a_passing_command_logs_exit_code_zero() {
 #[test]
 fn a_failing_command_logs_its_exit_code() {
     let dir = temp_dir();
-    let gate = ShellGate::new(dir.path(), &gate_section("true", Some("false")));
+    let gate = ShellGate::new(
+        dir.path(),
+        &dir.path().join(RUNS_DIR),
+        &gate_section("true", Some("false")),
+    );
     let gate_log = gate.run_logged(GateLevel::Light).expect("run");
     assert_eq!(gate_log.exit_code, Some(1));
     assert!(gate_log.path.is_file());
@@ -45,7 +56,11 @@ fn a_failing_command_logs_its_exit_code() {
 fn stdout_and_stderr_land_in_one_file_in_the_gate_directory() {
     let dir = temp_dir();
     let command = "pwd; echo to-stdout; echo to-stderr >&2; exit 3";
-    let gate = ShellGate::new(dir.path(), &gate_section(command, None));
+    let gate = ShellGate::new(
+        dir.path(),
+        &dir.path().join(RUNS_DIR),
+        &gate_section(command, None),
+    );
     let gate_log = gate.run_logged(GateLevel::Full).expect("run");
     assert_eq!(gate_log.exit_code, Some(3));
     let captured = std::fs::read_to_string(&gate_log.path).expect("log");
@@ -57,7 +72,11 @@ fn stdout_and_stderr_land_in_one_file_in_the_gate_directory() {
 #[test]
 fn every_run_gets_its_own_ignored_file() {
     let dir = temp_dir();
-    let gate = ShellGate::new(dir.path(), &gate_section("echo again", None));
+    let gate = ShellGate::new(
+        dir.path(),
+        &dir.path().join(RUNS_DIR),
+        &gate_section("echo again", None),
+    );
     let port: &dyn Gate = &gate;
     let passed_run = GateRun {
         verdict: GateVerdict::Passed,
@@ -79,7 +98,11 @@ fn every_run_gets_its_own_ignored_file() {
 #[test]
 fn an_undeclared_level_is_unavailable_and_runs_nothing() {
     let dir = temp_dir();
-    let gate = ShellGate::new(dir.path(), &gate_section("true", None));
+    let gate = ShellGate::new(
+        dir.path(),
+        &dir.path().join(RUNS_DIR),
+        &gate_section("true", None),
+    );
     assert!(matches!(
         gate.run_logged(GateLevel::Light),
         Err(PortError::Unavailable(_))
@@ -88,18 +111,24 @@ fn an_undeclared_level_is_unavailable_and_runs_nothing() {
 }
 
 #[test]
-fn env_is_set_beside_the_inherited_environment_and_wins_over_it() {
+fn the_environment_given_is_the_whole_environment_of_a_run() {
     let dir = temp_dir();
-    let command = "echo \"$FROM_ENV_TABLE $HOME\"; test -n \"$PATH\"";
-    let env = BTreeMap::from([
+    // `HOME` is in zaf's own environment and not in the one given, so it must not arrive.
+    let command = "echo \"$FROM_ENV_TABLE ${HOME-none}\"; test -n \"$PATH\"";
+    let environment = BTreeMap::from([
         ("FROM_ENV_TABLE".to_owned(), "set".to_owned()),
-        ("HOME".to_owned(), "/overridden".to_owned()),
+        ("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()),
     ]);
-    let gate = ShellGate::new(dir.path(), &gate_section(command, None)).with_env(env);
+    let gate = ShellGate::new(
+        dir.path(),
+        &dir.path().join(RUNS_DIR),
+        &gate_section(command, None),
+    )
+    .with_environment(environment);
     let gate_log = gate.run_logged(GateLevel::Full).expect("run");
     assert_eq!(gate_log.exit_code, Some(0));
     let captured = std::fs::read_to_string(&gate_log.path).expect("log");
-    assert_eq!(captured, "set /overridden\n");
+    assert_eq!(captured, "set none\n");
 }
 
 /// A stub slot: it logs each call and what `.zaf/slots/` holds at that moment, then runs its
@@ -133,8 +162,12 @@ impl Rig {
     }
 
     fn gate(&self, full: &str, light: &str) -> ShellGate {
-        ShellGate::new(self.work.path(), &gate_section(full, Some(light)))
-            .with_slot(Some(self.slot()))
+        ShellGate::new(
+            self.work.path(),
+            &self.work.path().join(RUNS_DIR),
+            &gate_section(full, Some(light)),
+        )
+        .with_slot(Some(self.slot()))
     }
 
     fn calls(&self) -> usize {
@@ -221,7 +254,8 @@ fn a_nested_gate_takes_no_second_slot() {
     assert!(held.is_none(), "a run inside a held slot takes none");
 
     let section = composition.manifest().gate.clone().expect("gate");
-    let nested = ShellGate::new(rig.work.path(), &section).with_slot(held);
+    let nested =
+        ShellGate::new(rig.work.path(), &rig.work.path().join(RUNS_DIR), &section).with_slot(held);
     let log = nested.run_logged(GateLevel::Full).expect("runs");
     assert_eq!(log.exit_code, Some(0));
     assert_eq!(std::fs::read_to_string(&log.path).expect("log"), "nested\n");
@@ -244,7 +278,11 @@ fn an_action_inside_the_slot_sees_the_variable() {
 #[test]
 fn no_slot_runs_the_line_as_before() {
     let dir = temp_dir();
-    let gate = ShellGate::new(dir.path(), &gate_section("echo plain", None));
+    let gate = ShellGate::new(
+        dir.path(),
+        &dir.path().join(RUNS_DIR),
+        &gate_section("echo plain", None),
+    );
     let log = gate.run_logged(GateLevel::Full).expect("runs");
     assert_eq!(log.exit_code, Some(0));
     assert_eq!(std::fs::read_to_string(&log.path).expect("log"), "plain\n");

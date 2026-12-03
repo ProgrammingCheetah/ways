@@ -14,6 +14,11 @@
 //! tick, which is how the loop ends anywhere; it never ends a phase or a tick. A watch the hub did
 //! not start is never stopped by it.
 //!
+//! The build's stop mark (`<state>/build.stopped`, which `zaf spawn stop` writes first) ends the
+//! loop the same way, at its next look. Its lock line says it is a hub's
+//! ([`SchedulerLock::take_in_hub`]), so the build stop waits for the lock instead of signalling
+//! the process it names, which is the hub, serving more than this build.
+//!
 //! Every watch ends with the hub: dropping the owner asks each loop to end and waits for them, and
 //! a hub that ends with no drop (a signal) takes its threads with the process, and the OS lets go of
 //! the locks. [`WatchHandle`] is what the hub's server holds: it starts and stops but never ends the
@@ -27,11 +32,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::adapters::process;
+use crate::app::build::Released;
 use crate::app::schedule::lock::{self, LockError, SchedulerLock};
 use crate::app::schedule::request::{self, Request, Requests};
 use crate::app::schedule::scheduler::{self, Asked, Ended, Found, Host, Memory, Opened};
 use crate::app::spawn;
-use crate::ports::PrNumber;
+use crate::app::spawn::stop::mark;
 use semver::Version;
 
 /// The variable a tick the hub runs carries: the pid of the scheduler it runs for. A `zaf spawn
@@ -221,7 +227,7 @@ impl WatchHandle {
                 "cannot read this process's start time, so it cannot hold the lock".to_owned(),
             ));
         };
-        let (lock, _) = SchedulerLock::take(
+        let (lock, _) = SchedulerLock::take_in_hub(
             state_dir,
             &me,
             env!("CARGO_PKG_VERSION"),
@@ -354,6 +360,7 @@ fn run(host: &mut HubHost, interval: Duration) {
 }
 
 /// The loop's world in the hub: the project's state folder, the stop a handle sets and what ticks.
+/// The build's stop mark in that folder is a stop too.
 struct HubHost {
     state_dir: PathBuf,
     stop: Arc<AtomicBool>,
@@ -380,9 +387,10 @@ impl Host for HubHost {
     }
 
     fn stop(&mut self) -> Option<String> {
-        self.stop
-            .load(Ordering::SeqCst)
-            .then(|| "the hub's stop".to_owned())
+        if self.stop.load(Ordering::SeqCst) {
+            return Some("the hub's stop".to_owned());
+        }
+        mark::stopped(&self.state_dir).map(|_| "the build's stop".to_owned())
     }
 
     // A hub's watch never restarts as a new binary: the hub is the process.
@@ -431,8 +439,8 @@ impl Host for HubHost {
         self.tick.open_release()
     }
 
-    fn built(&mut self, version: &Version, number: PrNumber, link: Option<&str>) {
-        self.say(&scheduler::built_line(version, number, link));
+    fn built(&mut self, version: &Version, released: &Released) {
+        self.say(&scheduler::built_line(version, released));
     }
 
     fn next_tick(&mut self, _interval: Duration) {}
@@ -443,7 +451,7 @@ impl Host for HubHost {
 
     fn pause(&mut self) {
         let until = Instant::now() + PAUSE;
-        while Instant::now() < until && !self.stop.load(Ordering::SeqCst) {
+        while Instant::now() < until && self.stop().is_none() {
             thread::sleep(PAUSE_STEP);
         }
     }

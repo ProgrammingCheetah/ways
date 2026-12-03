@@ -29,6 +29,15 @@
 //!   of the action's log. Absent in a folder from before it was kept.
 //! - `questions`: the issue numbers of the questions raised during the run, one per line, in the
 //!   order they were raised ([`record_question`]). Absent when the run raised none.
+//! - `groups`: the process groups zaf made for the run, one id per line, appended to as each is
+//!   made ([`record_group`], read by [`groups`]): the launcher's, and the group of each action
+//!   body that runs in one of its own. `zaf spawn stop <task>` signals each of them. Absent until
+//!   the first is recorded. The interface is `run.groups`; this working behaviour of it is
+//!   `groups.recorded` (#1560), which the build stop waits for. A group recorded with its leader
+//!   ([`record_led_group`]) is followed, in the same write, by the leader as a [`Holder`] line
+//!   (its pid, which is the group's id, a space and the start the OS gave it), so a stop can tell
+//!   the group from a later one that took the same id ([`recorded_groups`]); a reader of ids alone
+//!   skips that line, as it is no id, and a group with no such line reads as before.
 //! - `head-end`: the pull request's head when the run ended, read after its process exited
 //!   ([`head_now`]). Empty when the task had no pull request, or one with no head
 //!   ([`HeadEnd::Left`] of none). Absent when the head could not be read, and in a folder from
@@ -37,6 +46,9 @@
 //! - `exit`: the process's exit code as a decimal number and a newline, written last of all, once
 //!   the process has ended (the ruling on #451); its modified time is when the run ended. Absent
 //!   while the run goes.
+//! - `stopped`: the build stop ended the run (`run.stopped`, design 0.6.1 D14). Its one owner is
+//!   `app::spawn::stop` (ruling #1457), and it is read here only through
+//!   [`run_stopped`]: a stopped run reads as no run at all ([`read_run`]), so its phase runs again.
 //! - `post-phase.log`: what went wrong once the phase had ended, when something did: what a failed
 //!   `post-phase` hook said, and a running scheduler that could not be asked for a tick.
 //!
@@ -56,8 +68,9 @@ use std::time::SystemTime;
 
 use crate::app::actions::SliceRecords;
 use crate::app::spawn::slug;
+use crate::app::spawn::stop::run_stopped;
 use crate::domain::schedule::{ActionName, ExitCode, HeadEnd, OutputLine, RunExit, RunRecord};
-use crate::domain::{CommitId, Instance, TaskSize, TicketId};
+use crate::domain::{CommitId, Instance, Pid, TaskSize, TicketId};
 use crate::ports::{Forge, Holder};
 
 /// The folder, under the state folder, that holds the phase run folders.
@@ -87,6 +100,8 @@ pub const INLINE_BODY_FILE: &str = "inline-body";
 pub const OUTPUT_FILE: &str = "output";
 /// The file of a phase run folder that holds the questions raised during the run, one per line.
 pub const QUESTIONS_FILE: &str = "questions";
+/// The file of a phase run folder that lists the process groups zaf made for the run, one per line.
+pub const GROUPS_FILE: &str = "groups";
 /// The file of a phase run folder that holds the pull request's head when the run ended.
 pub const HEAD_END_FILE: &str = "head-end";
 /// The file of a phase run folder that holds the process's exit code, written once it has ended.
@@ -253,10 +268,11 @@ pub fn end(run_dir: &Path, code: i32, head_end: &HeadEnd, after: &dyn Fn()) -> R
 }
 
 /// The head of `task`'s pull request as it is now, for a run that just ended: [`HeadEnd::Left`] of
-/// none when `root` records no pull request for the task, or the forge reports none, and
-/// [`HeadEnd::Unknown`] when the forge could not say or the record cannot be read. Never a guess.
-pub fn head_now(forge: Option<&dyn Forge>, root: &Path, task: TicketId) -> HeadEnd {
-    let pr = match SliceRecords::new(root).pr(task) {
+/// none when the state folder `state_dir` records no pull request for the task, or the forge
+/// reports none, and [`HeadEnd::Unknown`] when the forge could not say or the record cannot be
+/// read. Never a guess.
+pub fn head_now(forge: Option<&dyn Forge>, state_dir: &Path, task: TicketId) -> HeadEnd {
+    let pr = match SliceRecords::in_state_dir(state_dir).pr(task) {
         Ok(Some(pr)) => pr,
         Ok(None) => return HeadEnd::Left(None),
         Err(_) => return HeadEnd::Unknown,
@@ -286,6 +302,88 @@ pub fn record_question(run_dir: &Path, on: TicketId, question: TicketId) -> Resu
         .and_then(|mut file| file.write_all(format!("{}\n", question.get()).as_bytes()))
         .map_err(|source| format!("cannot write {}: {source}", path.display()))?;
     Ok(true)
+}
+
+/// Records `group`, a process group zaf made for the run, in the run folder `run_dir`'s `groups`
+/// file, one id per line (design 0.6.1, D14 and I10). The line is appended whole in one write, so
+/// the launcher and the action runner may record at the same time. A folder that is not there is
+/// an error, and no folder is made.
+pub fn record_group(run_dir: &Path, group: Pid) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run_dir.join(GROUPS_FILE))?
+        .write_all(format!("{group}\n").as_bytes())
+}
+
+/// Records `group` as [`record_group`] does, with its `leader` (the process whose pid is the
+/// group's id, read as the group was made) on the line after it, in the same write: a stop then
+/// signals the group only while no other process leads one by that id ([`recorded_groups`]). A
+/// leader that is none, or that is not the group's, records the id alone.
+pub fn record_led_group(
+    run_dir: &Path,
+    group: Pid,
+    leader: Option<&Holder>,
+) -> std::io::Result<()> {
+    let mut lines = format!("{group}\n");
+    if let Some(leader) = leader.filter(|leader| leader.pid == group.get()) {
+        lines.push_str(&format!("{leader}\n"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run_dir.join(GROUPS_FILE))?
+        .write_all(lines.as_bytes())
+}
+
+/// A process group the run folder records, with the leader it was recorded with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedGroup {
+    /// The group's id.
+    pub group: Pid,
+    /// The process that led it when it was recorded; none in a line with no leader after it.
+    pub leader: Option<Holder>,
+}
+
+/// The process groups recorded in the run folder `run_dir`'s `groups` file, as [`groups`] reads
+/// them, each with the first leader line that names its id. A leader line whose group is not
+/// recorded before it is skipped.
+pub fn recorded_groups(run_dir: &Path) -> Vec<RecordedGroup> {
+    let Ok(text) = std::fs::read_to_string(run_dir.join(GROUPS_FILE)) else {
+        return Vec::new();
+    };
+    let mut recorded: Vec<RecordedGroup> = Vec::new();
+    for line in text.lines() {
+        if let Some(group) = Pid::parse(line) {
+            if !recorded.iter().any(|known| known.group == group) {
+                recorded.push(RecordedGroup {
+                    group,
+                    leader: None,
+                });
+            }
+        } else if let Some(leader) = Holder::parse(line)
+            && let Some(known) = recorded
+                .iter_mut()
+                .find(|known| known.group.get() == leader.pid && known.leader.is_none())
+        {
+            known.leader = Some(leader);
+        }
+    }
+    recorded
+}
+
+/// The process groups recorded in the run folder `run_dir`'s `groups` file, in the order they
+/// were recorded, each once. A missing or unreadable file is no groups, and a line that is no
+/// group id ([`Pid::parse`]) is skipped.
+pub fn groups(run_dir: &Path) -> Vec<Pid> {
+    let Ok(text) = std::fs::read_to_string(run_dir.join(GROUPS_FILE)) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    text.lines()
+        .filter_map(Pid::parse)
+        .filter(|group| seen.insert(*group))
+        .collect()
 }
 
 /// Every run folder of `task` under `dir`, oldest start first. An absent folder is no runs; a
@@ -343,7 +441,9 @@ pub fn output_of(
     Ok(None)
 }
 
-/// One run folder as its [`RunRecord`]; none when it is not `task`'s or is not a run folder.
+/// One run folder as its [`RunRecord`]; none when it is not `task`'s, is not a run folder, or is a
+/// run the build stop ended ([`run_stopped`]): such a run does not count, so its phase is open again
+/// once `zaf spawn start` lifts the mark (design 0.6.1, D14).
 ///
 /// Its process is alive when no `exit` file is there and its `pid`, its `inline` mark (the tick) or
 /// its `inline-body` (the action the tick started) names a live process, as `alive` reads the
@@ -353,6 +453,9 @@ pub fn read_run(
     task: TicketId,
     alive: &dyn Fn(&Holder) -> bool,
 ) -> Result<Option<RunRecord>, String> {
+    if run_stopped(dir) {
+        return Ok(None);
+    }
     let task_file = dir.join(TASK_FILE);
     let Some(text) = read_text(&task_file)? else {
         return Ok(None);

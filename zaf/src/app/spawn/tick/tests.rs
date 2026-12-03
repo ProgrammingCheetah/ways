@@ -733,3 +733,325 @@ mod half_filed {
         assert_eq!(board.calls("file_task"), 0);
     }
 }
+
+mod sweep {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::app::actions::Ending;
+    use crate::app::clean::{CleanPorts, GRACE, clean_with};
+    use crate::domain::Pid;
+    use crate::fakes::{FakeForge, FakeProcesses, PrRequest};
+    use crate::ports::{BaseName, Found, PrNumber, SliceName};
+
+    const EPIC: u64 = 1412;
+
+    /// A project whose workspaces folder holds a folder per slice; a drop removes the folder.
+    struct Project {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        workspaces: PathBuf,
+        forge: FakeForge,
+        processes: FakeProcesses,
+        /// Each slice a drop was asked for.
+        drops: RefCell<Vec<SliceName>>,
+        /// The slices whose drop fails.
+        failing: Vec<SliceName>,
+    }
+
+    impl Project {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = fs::canonicalize(dir.path()).expect("real path");
+            let workspaces = root.join(".zaf/workspaces");
+            fs::create_dir_all(&workspaces).expect("mkdir");
+            Self {
+                _dir: dir,
+                root,
+                workspaces,
+                forge: FakeForge::default(),
+                processes: FakeProcesses::default(),
+                drops: RefCell::default(),
+                failing: Vec::new(),
+            }
+        }
+
+        fn slice(task: u64) -> SliceName {
+            SliceName::from(format!("feature/0.6.1-{EPIC}-{task}").as_str())
+        }
+
+        /// The task's workspace folder, made.
+        fn folder(&self, task: u64) -> PathBuf {
+            let folder = self.workspaces.join(Self::slice(task).as_ref());
+            fs::create_dir_all(&folder).expect("mkdir");
+            folder
+        }
+
+        fn records(&self) -> SliceRecords {
+            SliceRecords::new(&self.root)
+        }
+
+        /// The task's open slice record, naming its workspace.
+        fn open(&self, task: u64) -> PathBuf {
+            let folder = self.folder(task);
+            let file = self.root.join(format!(".zaf/slices/{task}"));
+            fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            fs::write(file, folder.display().to_string()).expect("write");
+            folder
+        }
+
+        /// A pull request for the task's open slice, recorded; merged when asked.
+        fn pr(&self, task: u64, merged: bool) -> PrNumber {
+            let pr = self
+                .forge
+                .open_pr(&PrRequest {
+                    slice: Self::slice(task),
+                    base: BaseName::from("feature/0.6.1"),
+                    title: format!("task {task}"),
+                    body: String::new(),
+                })
+                .expect("open pr");
+            if merged {
+                self.forge.merge(pr).expect("merge");
+            }
+            let file = self.root.join(format!(".zaf/slices/{task}.pr"));
+            fs::write(file, pr.get().to_string()).expect("write");
+            pr
+        }
+
+        /// The task's slice dropped: its records ended, its workspace left behind.
+        fn dropped(&self, task: u64) -> PathBuf {
+            let folder = self.open(task);
+            self.records()
+                .end(TicketId::from(task), Ending::Dropped(SystemTime::now()))
+                .expect("end");
+            folder
+        }
+
+        /// A process in `dir` that carries no run.
+        fn run(&self, dir: &Path, pid: u32) {
+            self.processes.run(
+                dir,
+                Found {
+                    pid: Pid::from(pid),
+                    terminal: false,
+                },
+            );
+        }
+
+        /// A process `task`'s phase run started in `dir`: it carries that run as its `ZAF_RUN`.
+        fn run_of(&self, task: u64, dir: &Path, pid: u32) {
+            let run = self
+                .root
+                .join(".zaf")
+                .join(crate::app::actions::PHASES_DIR)
+                .join(format!("implement-instance-1-on-{EPIC}-task-{task}"));
+            fs::create_dir_all(&run).expect("mkdir");
+            fs::write(run.join("task"), format!("{task}\n")).expect("task");
+            self.processes.run_carrying(
+                dir,
+                &run,
+                Found {
+                    pid: Pid::from(pid),
+                    terminal: false,
+                },
+            );
+        }
+
+        /// The sweep over `done`, through the real `clean` on this project's ports.
+        fn sweep(&self, done: &[Epic]) -> Vec<Swept> {
+            let records = self.records();
+            let drop = |slice: &SliceName| {
+                self.drops.borrow_mut().push(slice.clone());
+                if self.failing.contains(slice) {
+                    return Err("FAIL workspace-drop: exit 1".to_owned());
+                }
+                fs::remove_dir_all(self.workspaces.join(slice.as_ref()))
+                    .map_err(|error| error.to_string())
+            };
+            let state_dir = self.root.join(".zaf");
+            let ports = CleanPorts {
+                records: &records,
+                workspaces: &self.workspaces,
+                state_dir: &state_dir,
+                forge: Ok(&self.forge),
+                processes: &self.processes,
+                drop: &drop,
+            };
+            sweep(done, &records, &|task| clean_with(&ports, task))
+        }
+    }
+
+    /// A done epic: signed, challenged, every task done.
+    fn done_epic(tasks: &[u64]) -> Epic {
+        let mut epic = epic_in(EPIC, true, true, tasks);
+        for task in &mut epic.tasks {
+            task.standing = Standing::Done;
+        }
+        assert_eq!(epic.stage(), EpicStage::Done);
+        epic
+    }
+
+    fn cleaned(swept: &[Swept]) -> Vec<u64> {
+        swept
+            .iter()
+            .filter(|swept| swept.outcome.is_ok())
+            .map(|swept| swept.task.get())
+            .collect()
+    }
+
+    #[test]
+    fn epic_sweep_drops_only_recorded_workspaces() {
+        let project = Project::new();
+        // 10 was dropped and its workspace left behind, with a process still in it.
+        let left_behind = project.dropped(10);
+        project.run_of(10, &left_behind, 101);
+        // 11 has a folder no record names, and so has a stray one with a process in it.
+        let unrecorded = project.folder(11);
+        let stray = project.workspaces.join("stray");
+        fs::create_dir_all(&stray).expect("mkdir");
+        project.run(&stray, 301);
+        // 12 was dropped and its workspace is gone already.
+        let gone = project.dropped(12);
+        fs::remove_dir_all(&gone).expect("rm");
+        // 13's slice is open, its pull request not merged: a fix may still work there.
+        let open = project.open(13);
+        project.pr(13, false);
+        project.run_of(13, &open, 131);
+
+        let swept = project.sweep(&[done_epic(&[10, 11, 12, 13])]);
+
+        assert_eq!(cleaned(&swept), vec![10]);
+        assert_eq!(swept.len(), 1, "nothing else is named: {swept:?}");
+        assert_eq!(
+            swept[0].line(),
+            format!("epic #{EPIC}: cleaned #10's workspace, ended 1 process(es)")
+        );
+        assert!(!left_behind.exists(), "the recorded workspace is dropped");
+        for folder in [&unrecorded, &stray, &open] {
+            assert!(folder.is_dir(), "{} is left alone", folder.display());
+        }
+        assert_eq!(*project.drops.borrow(), vec![Project::slice(10)]);
+        assert_eq!(
+            project.processes.ends(),
+            vec![(vec![Pid::from(101)], GRACE)]
+        );
+
+        // The next tick finds nothing left to sweep.
+        assert!(project.sweep(&[done_epic(&[10, 11, 12, 13])]).is_empty());
+    }
+
+    #[test]
+    fn epic_sweep_warns_on_unknown_workspace() {
+        use crate::app::spawn::digest::Block;
+        use crate::app::workspaces::{UnknownWorkspace, unknown};
+
+        let project = Project::new();
+        // 10 was dropped and its workspace left behind: the sweep cleans it.
+        project.dropped(10);
+        // 11, of another epic, merged; its ended record still names its folder.
+        let ended = project.folder(11);
+        let file = project.root.join(".zaf/slices/11");
+        fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        fs::write(&file, ended.display().to_string()).expect("write");
+        project
+            .records()
+            .end(TicketId::from(11), Ending::Merged)
+            .expect("end");
+        // 13's slice is open.
+        let open = project.open(13);
+        // 12 has a folder no record names, and so has a stray one with a process in it.
+        let unrecorded = project.folder(12);
+        let stray = project.workspaces.join("stray");
+        fs::create_dir_all(&stray).expect("mkdir");
+        project.run(&stray, 301);
+
+        // The tick as `zaf spawn tick` puts it together: the sweep, then the warnings.
+        let tick = || {
+            let swept = project.sweep(&[done_epic(&[10, 12, 13])]);
+            let mut block = Block::new(SystemTime::UNIX_EPOCH, 0);
+            block.did.extend(swept.iter().map(Swept::line));
+            block.warnings.extend(
+                unknown(&project.workspaces, &project.records())
+                    .iter()
+                    .map(UnknownWorkspace::line),
+            );
+            block.render_text()
+        };
+        let warning = |folder: &Path| {
+            format!(
+                "unknown workspace {}: no slice record names it, and zaf leaves it",
+                folder.display()
+            )
+        };
+
+        let text = tick();
+
+        let warned: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("unknown workspace "))
+            .collect();
+        assert_eq!(warned, vec![warning(&unrecorded), warning(&stray)]);
+        for folder in [&unrecorded, &stray, &ended, &open] {
+            assert!(folder.is_dir(), "{} is left alone", folder.display());
+        }
+        assert_eq!(*project.drops.borrow(), vec![Project::slice(10)]);
+        assert!(
+            project.processes.ends().is_empty(),
+            "no process in an unknown folder is ended"
+        );
+
+        // The next tick warns again, and still removes nothing.
+        let again = tick();
+        assert!(again.contains(&warning(&unrecorded)) && again.contains(&warning(&stray)));
+        assert!(unrecorded.is_dir() && stray.is_dir());
+    }
+
+    #[test]
+    fn epic_sweep_cleans_a_merged_task_workspace() {
+        let project = Project::new();
+        // 20 merged, and the clean inside its merge failed: its open record and workspace stay.
+        let workspace = project.open(20);
+        project.pr(20, true);
+        project.run_of(20, &workspace, 201);
+
+        let swept = project.sweep(&[done_epic(&[20])]);
+
+        assert_eq!(cleaned(&swept), vec![20]);
+        assert!(
+            !workspace.exists(),
+            "the merged task's workspace is dropped"
+        );
+        assert_eq!(
+            project.processes.ends(),
+            vec![(vec![Pid::from(201)], GRACE)]
+        );
+    }
+
+    #[test]
+    fn epic_sweep_names_a_failure_and_goes_on() {
+        let mut project = Project::new();
+        project.failing = vec![Project::slice(30)];
+        let failed = project.dropped(30);
+        let next = project.dropped(31);
+
+        let swept = project.sweep(&[done_epic(&[30, 31])]);
+
+        assert_eq!(swept.len(), 2);
+        assert_eq!(
+            swept[0].line(),
+            format!(
+                "epic #{EPIC}: #30's workspace not cleaned: workspace-drop failed: \
+                 FAIL workspace-drop: exit 1"
+            )
+        );
+        assert_eq!(
+            swept[1].line(),
+            format!("epic #{EPIC}: cleaned #31's workspace")
+        );
+        assert!(failed.is_dir());
+        assert!(!next.exists());
+    }
+}

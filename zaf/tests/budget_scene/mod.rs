@@ -17,7 +17,7 @@ use crate::common::{Curl, OWN_LOGIN, Project, fixtures};
 pub const URL: &str = "http://forgejo.test";
 pub const REPO: &str = "example/tracker";
 pub const API: &str = "http://forgejo.test/api/v1/repos/example/tracker";
-pub const TOKEN_VAR: &str = "ZAF_BUDGET_TOKEN";
+pub const TOKEN_VAR: &str = "BUDGET_SCENE_TOKEN";
 pub const VERSION: &str = "0.5.3";
 
 /// The open epics the board holds.
@@ -35,13 +35,13 @@ name = "example"
 kind = "forgejo-issues"
 url = "http://forgejo.test"
 repo = "example/tracker"
-token_env = "ZAF_BUDGET_TOKEN"
+token_env = "BUDGET_SCENE_TOKEN"
 
 [forge]
 kind = "forgejo"
 url = "http://forgejo.test"
 repo = "example/tracker"
-token_env = "ZAF_BUDGET_TOKEN"
+token_env = "BUDGET_SCENE_TOKEN"
 
 [branches]
 integration = "feature/{version}"

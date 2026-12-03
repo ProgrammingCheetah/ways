@@ -17,6 +17,7 @@ fn holding(pid: u32) -> Holding {
         since: "2026-11-19T03:00:00Z".to_owned(),
         zaf: "0.5.1".to_owned(),
         version: "0.5.2".to_owned(),
+        hub: false,
     }
 }
 
@@ -79,6 +80,18 @@ fn the_sigterm_goes_to_the_scheduler_the_lock_names_and_no_other() {
         signal_target(None, 4242),
         Err(Failure::Refused("no scheduler runs now".to_owned()))
     );
+}
+
+#[test]
+fn a_hubs_watch_is_never_signalled_since_its_process_is_the_hub() {
+    let watch = Holding {
+        hub: true,
+        ..holding(4242)
+    };
+    assert!(matches!(
+        signal_target(Some(&watch), 4242),
+        Err(Failure::Refused(why)) if why.starts_with("the scheduler is a hub's watch (pid 4242")
+    ));
 }
 
 #[test]

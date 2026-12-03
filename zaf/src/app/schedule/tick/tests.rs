@@ -204,8 +204,13 @@ impl Scene {
     }
 
     fn ports(&self) -> Ports<'_> {
+        self.ports_on(&self.board)
+    }
+
+    /// The scene's ports with `board` in place of its fake one.
+    fn ports_on<'a>(&'a self, board: &'a dyn Board) -> Ports<'a> {
         Ports {
-            board: &self.board,
+            board,
             forge: &self.forge,
             ci_filter: None,
             manifest: &self.manifest,
@@ -317,6 +322,8 @@ fn idle(slots: usize) -> Machine {
         launches_here: 0,
         slots,
         merge_per_tick: 1,
+        launched_now: 0,
+        owed: None,
     }
 }
 
@@ -802,6 +809,105 @@ fn phase_failed_three_times_raises_one_question() {
     assert!(later.outcome.questions.is_empty(), "{later:?}");
     assert!(calls.start.is_empty(), "{calls:?}");
     assert_eq!(scene.asked().len(), 1);
+}
+
+/// 0.6.1 D4: a project whose `[board] kind` is `local` is served the board on disk at
+/// `<state>/board` by the composition, and a tick places, labels and asks on it as on the others.
+#[test]
+fn tick_places_labels_and_asks_on_a_local_board() {
+    use crate::app::schedule::labels;
+    use crate::composition::Composition;
+    use crate::domain::{CHALLENGER_ROLE, NewEpic, NewTask, Signature, TicketType};
+    use crate::manifest::ROOT_FILE;
+
+    let mut scene = Scene::new();
+    write(
+        &scene.root.join(ROOT_FILE),
+        &format!(
+            "[project]\nname = \"bookshelf\"\n\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\n\
+             [spawn]\nslots = 2\n\n[phases]\nTask = {LIST}\n"
+        ),
+    );
+    let composition = Composition::load_with_home(&scene.root, None).expect("the project loads");
+    scene.manifest = composition.manifest().clone();
+    let board = composition.board().expect("the local board opens");
+    let board = board.as_ref();
+
+    // A signed and challenged epic (#1), a task waiting on #3 (#2) and a ready task (#3).
+    let epic_body = "Release: 0.6.1";
+    let epic = board
+        .file_epic(&NewEpic {
+            title: "Issue 1".into(),
+            body: epic_body.into(),
+        })
+        .expect("the epic is filed");
+    board
+        .sign(epic, &Signature::of(&epic_body.into(), now()))
+        .expect("the epic is signed");
+    let challenger = Instance {
+        role: CHALLENGER_ROLE.into(),
+        epic,
+        number: 1.into(),
+    };
+    board
+        .report(epic, &challenger, "pass")
+        .expect("the challenger reports");
+    let filed = |title: &str, blocked_by: &str| {
+        board
+            .file_task(&NewTask {
+                epic,
+                title: title.into(),
+                body: task_body("S", blocked_by).into(),
+                state: TicketState::Ready,
+                group: None,
+                kind: TicketType::task(),
+            })
+            .expect("the task is filed")
+    };
+    let waiting = filed("Issue 2", "#3");
+    let ready = filed("Issue 3", "—");
+    assert_eq!((epic, waiting, ready), (id(1), id(2), id(3)));
+    assert!(
+        composition.state_dir().join("board/tickets/3").is_dir(),
+        "the board lives under the state folder"
+    );
+
+    // Places: #2 waits on #3, which is in the lane at implement.
+    failed_three_times(&scene);
+    let gathered = gather(&scene.ports_on(board)).expect("the board reads");
+    assert!(gathered.unreadable.is_empty(), "{gathered:?}");
+    assert_eq!(
+        place_of(&gathered, 2),
+        Place::Waiting(BTreeSet::from([WaitingOn::Ticket(id(3))]))
+    );
+    assert!(
+        matches!(place_of(&gathered, 3), Place::InLane { ref next, .. } if next == &name("implement")),
+        "{:?}",
+        place_of(&gathered, 3)
+    );
+
+    // Labels: #2, filed ready, is labelled blocked.
+    let labelling = labels::sync(board, &gathered, now());
+    assert!(labelling.failed.is_empty(), "{labelling:?}");
+    assert_eq!(
+        board.task(waiting).expect("the task").state,
+        Some(TicketState::Blocked)
+    );
+
+    // Asks: #3 got nowhere three times, so the tick raises one question and #3 waits on it.
+    let (tick, calls) = run(board, &gathered, Ok(()));
+    assert!(calls.start.is_empty(), "{calls:?}");
+    assert_eq!(tick.outcome.questions, [id(3)]);
+    let questions = board.questions().expect("the questions");
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    assert_eq!(
+        NewQuestion::raised_on(questions[0].body.as_str()),
+        Some(id(3))
+    );
+    assert_eq!(
+        board.task(ready).expect("the task").state,
+        Some(TicketState::Question)
+    );
 }
 
 #[test]
@@ -1951,6 +2057,7 @@ mod fixing {
             reviews: Vec::new(),
             mergeable: None,
             checks_expected: true,
+            no_workflow: false,
         }
     }
 
@@ -2493,4 +2600,182 @@ mod one_merge_a_tick {
         // Neither is the epic's or a question's: the tick's block does not name it as skipped.
         assert!(held(&gathered, now()).is_empty());
     }
+}
+
+/// A machine with one slot, whose project made `launched` launches this tick and owes `owed`.
+fn one_slot(launched: usize, owed: Option<TicketId>) -> Machine {
+    Machine {
+        launches_here: launched,
+        launched_now: launched,
+        owed,
+        ..idle(1)
+    }
+}
+
+/// The trace line of a tick that did `outcome`, written under `state_dir`.
+fn trace(state_dir: &Path, outcome: &TickOutcome) {
+    use crate::app::schedule::trace::{Did, Entry, Seen};
+    let entry = Entry {
+        at: now(),
+        seen: Ok(Seen::default()),
+        did: Did::of(outcome, &[], &[], &[], &[]),
+        skipped: Vec::new(),
+    };
+    let appended = crate::app::schedule::ticks::append(state_dir, &entry, now());
+    assert_eq!(appended.failed, None, "the trace line is written");
+}
+
+/// A board snapshot with one signed epic, #20, that has no task yet: a planning launch is due on
+/// every tick.
+fn a_launch_is_due() -> crate::app::spawn::Snapshot {
+    use crate::domain::{Epic, Signature};
+    let body: crate::domain::TicketBody = "Goal: epic 20".into();
+    crate::app::spawn::Snapshot {
+        epics: vec![Epic {
+            id: id(20),
+            title: "Epic 20".into(),
+            signature: Some(Signature::of(&body, SystemTime::UNIX_EPOCH)),
+            planned_at: None,
+            records: Vec::new(),
+            body,
+            tasks: Vec::new(),
+            challengers: Vec::new(),
+        }],
+        ..crate::app::spawn::Snapshot::default()
+    }
+}
+
+/// A tick's outcome that passed `task`'s `phase` over for a launch.
+fn passed(task: u64, phase: &str) -> TickOutcome {
+    TickOutcome {
+        passed_over: vec![crate::app::spawn::PassedOver {
+            task: id(task),
+            phase: name(phase),
+            reason: crate::app::spawn::outcome::SLOT_TO_A_LAUNCH.to_owned(),
+        }],
+        ..TickOutcome::default()
+    }
+}
+
+#[test]
+fn tick_names_a_passed_over_phase() {
+    let scene = Scene::new();
+    scene.task(3, "S");
+    // One free slot, one launch due and made this tick, one ready phase.
+    let (tick, calls) = run_on(
+        &scene.board,
+        &scene.gather(),
+        &one_slot(1, None),
+        &Budget::default(),
+        &mut |_: &PlannedModel| Ok(()),
+    );
+    assert!(
+        calls.start.is_empty(),
+        "the launch took the slot: {calls:?}"
+    );
+    let line = "passed over implement #3: its slot went to a launch";
+    let named: Vec<String> = tick
+        .outcome
+        .passed_over
+        .iter()
+        .map(crate::app::spawn::PassedOver::line)
+        .collect();
+    assert_eq!(named, [line]);
+    let output = tick.outcome.render_text();
+    assert!(
+        output.lines().any(|text| text == line),
+        "the tick's output names it: {output}"
+    );
+    // `zaf status` shows the last tick's line, read back from the trace.
+    let state_dir = tempfile::tempdir().expect("tempdir");
+    trace(state_dir.path(), &tick.outcome);
+    let screen =
+        crate::app::status::status(&FakeBoard::default(), state_dir.path(), 1, &live, &[], &[])
+            .expect("the screen reads")
+            .render_text();
+    assert!(
+        screen.lines().any(|text| text == line),
+        "zaf status names it: {screen}"
+    );
+    // With no launch made, the phase starts and nothing is passed over.
+    let (tick, _) = run_on(
+        &scene.board,
+        &scene.gather(),
+        &one_slot(0, None),
+        &Budget::default(),
+        &mut |_: &PlannedModel| Ok(()),
+    );
+    assert!(tick.outcome.started.is_some());
+    assert!(tick.outcome.passed_over.is_empty(), "{tick:?}");
+}
+
+#[test]
+fn ready_implement_waits_at_most_three_ticks() {
+    use crate::app::guard::Level;
+    use crate::app::spawn::tick::plan_owing;
+    use crate::app::spawn::{EpicSkip, Settings, SpawnState};
+    let scene = Scene::new();
+    scene.task(3, "S");
+    let snapshot = a_launch_is_due();
+    let settings = Settings {
+        slots: 1,
+        merge_per_tick: 1,
+    };
+    let state_dir = tempfile::tempdir().expect("tempdir");
+    let mut placed_on = None;
+    for number in 1..=6 {
+        // Each tick derives the count from the trace's last lines, as `prepare` does.
+        let recent = crate::app::schedule::ticks::last(state_dir.path(), PASSED_OVER_LIMIT);
+        let owed = owed(&recent);
+        let plan = plan_owing(
+            &snapshot,
+            &SpawnState::default(),
+            Level::Green,
+            settings,
+            owed.is_some(),
+        );
+        let (tick, _) = run_on(
+            &scene.board,
+            &scene.gather(),
+            &one_slot(plan.launches.len(), owed),
+            &Budget::default(),
+            &mut |_: &PlannedModel| Ok(()),
+        );
+        trace(state_dir.path(), &tick.outcome);
+        if let Some(started) = tick.outcome.started {
+            assert_eq!(started.task, id(3));
+            assert!(plan.launches.is_empty(), "it goes before any launch");
+            assert_eq!(plan.epics, [(id(20), EpicSkip::PhaseOwed)]);
+            placed_on = Some(number);
+            break;
+        }
+        assert_eq!(
+            plan.launches.len(),
+            1,
+            "tick {number}: the launch took the slot"
+        );
+        assert_eq!(tick.outcome.passed_over.len(), 1, "tick {number}: {tick:?}");
+    }
+    assert_eq!(placed_on, Some(4), "placed on the fourth tick");
+}
+
+#[test]
+fn the_count_restarts_when_the_phase_is_not_passed_over() {
+    let state_dir = tempfile::tempdir().expect("tempdir");
+    let recent = || crate::app::schedule::ticks::last(state_dir.path(), PASSED_OVER_LIMIT);
+    trace(state_dir.path(), &passed(3, "implement"));
+    trace(state_dir.path(), &passed(3, "implement"));
+    assert_eq!(owed(&recent()), None, "two ticks are not three");
+    // A tick that placed it, or found it no longer ready, names it not: the run is broken.
+    trace(state_dir.path(), &TickOutcome::default());
+    trace(state_dir.path(), &passed(3, "implement"));
+    trace(state_dir.path(), &passed(3, "implement"));
+    assert_eq!(owed(&recent()), None);
+    trace(state_dir.path(), &passed(3, "implement"));
+    assert_eq!(owed(&recent()), Some(id(3)));
+    // Another phase passed over is not counted: only implement's ticks are.
+    for _ in 0..PASSED_OVER_LIMIT {
+        trace(state_dir.path(), &passed(3, "review"));
+    }
+    assert_eq!(owed(&recent()), None);
 }

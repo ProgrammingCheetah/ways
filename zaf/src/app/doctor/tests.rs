@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::fake::FakeCommands;
 use super::*;
+use crate::composition::STATE_DIR;
 
 const HEAD: &str =
     "[project]\nname = \"bookshelf\"\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n";
@@ -19,7 +20,7 @@ fn manifest(extra: &str) -> Manifest {
 /// Every generated profile is stamped current first (which makes its home), so a test gets no
 /// stale-profile failure it did not ask for; see [`doctor_unstamped`] for the profiles not made.
 fn doctor(root: &Path, manifest: &Manifest, commands: &dyn Commands) -> Report {
-    profile::write_stamps(&root.join(STATE_DIR), manifest);
+    profile::write_stamps(root, &root.join(STATE_DIR), manifest);
     doctor_unstamped(root, manifest, commands)
 }
 
@@ -39,7 +40,11 @@ fn write_good_settings(root: &Path, manifest: &Manifest) {
     for name in profile::generated(manifest) {
         let home = profile::home(&root.join(STATE_DIR), name);
         if home.is_dir() {
-            fs::write(home.join("settings.json"), good_settings().to_string()).expect("settings");
+            fs::write(
+                home.join("settings.json"),
+                hardened_settings(root).to_string(),
+            )
+            .expect("settings");
         }
     }
 }
@@ -48,12 +53,81 @@ fn write_good_settings(root: &Path, manifest: &Manifest) {
 fn good_settings() -> serde_json::Value {
     serde_json::json!({
         "permissions": {
-            "allow": ["mcp__zaf__*", "Bash(jj *)"],
+            "allow": ["mcp__zaf__*", "Bash(ls *)"],
             "deny": ["Bash(zaf)", "Bash(zaf *)"],
         },
         "disableClaudeAiConnectors": true,
         "disabledMcpjsonServers": [],
     })
+}
+
+/// [`good_settings`] with every hardened deny rule of a project at `root` (0.6.1 D11), so the
+/// profile has no gap either.
+fn hardened_settings(root: &Path) -> serde_json::Value {
+    let mut settings = good_settings();
+    let deny = settings["permissions"]["deny"]
+        .as_array_mut()
+        .expect("a deny list");
+    deny.extend(
+        profile::hardened_deny(root, &root.join(STATE_DIR))
+            .into_iter()
+            .map(serde_json::Value::from),
+    );
+    settings
+}
+
+/// Each rule a written profile lacks or still holds is a failing line of its own, naming the
+/// profile, the rule and `zaf profile init`: the hardened denies come from the profile module's
+/// one list, the read-only rules and an exact gate line are not word rules, and a profile with
+/// every rule has no line (0.6.1 D11).
+#[test]
+fn doctor_names_each_profile_gap() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let manifest = manifest("[gate]\nfull = \"just gate\"\ntests = \"pytest {name}\"\n");
+    let clean = doctor(root, &manifest, &FakeCommands::new());
+    assert!(clean.profile_gaps.is_empty(), "{:?}", clean.lines());
+    assert!(clean.passed(), "{:?}", clean.lines());
+
+    let hardened = profile::hardened_deny(root, &root.join(STATE_DIR));
+    let (dropped, kept) = hardened.split_at(2);
+    let mut settings = good_settings();
+    let mut deny = vec!["Bash(zaf)".to_owned(), "Bash(zaf *)".to_owned()];
+    deny.extend_from_slice(kept);
+    settings["permissions"]["deny"] = serde_json::json!(deny);
+    settings["permissions"]["allow"] = serde_json::json!([
+        "mcp__zaf__*",
+        "Bash(ls *)",
+        "Bash(pytest *)",
+        "Bash(cargo *)",
+        "Bash(git log *)",
+        "Bash(npm *)",
+    ]);
+    let build = profile::home(&root.join(STATE_DIR), crate::domain::Profile::Build);
+    fs::write(build.join("settings.json"), settings.to_string()).expect("settings");
+    let report = super::doctor(root, None, &manifest, &WithProfileMcp(&FakeCommands::new()));
+    let fix = " (fix: zaf profile init)";
+    let mut wanted: Vec<String> = dropped
+        .iter()
+        .map(|rule| format!("profile build: deny {rule} missing{fix}"))
+        .collect();
+    wanted.extend(
+        ["Bash(cargo *)", "Bash(npm *)"]
+            .iter()
+            .map(|rule| format!("profile build: allow {rule} still held{fix}")),
+    );
+    let lines = report.lines();
+    let named: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains(": deny ") || line.contains(": allow "))
+        .collect();
+    assert_eq!(named, wanted.iter().collect::<Vec<_>>(), "{lines:?}");
+    assert_eq!(&lines[..wanted.len()], &wanted[..], "failures come first");
+    assert!(!report.passed());
+    let json = serde_json::to_value(&report).expect("serializes");
+    assert_eq!(json["profile_gaps"][0]["kind"], "missing_deny");
+    assert_eq!(json["profile_gaps"][0]["profile"], "build");
+    assert_eq!(json["profile_gaps"][2]["kind"], "word_star");
 }
 
 /// A [`Commands`] that answers a profile's `claude mcp get zaf` with zaf's entry and hands every
@@ -75,7 +149,7 @@ impl Commands for WithProfileMcp<'_> {
 /// [`super::doctor`] with the profiles stamped and nothing else done for them: no settings, and
 /// the commands as given, so a test sets the profile's MCP row itself.
 fn raw(root: &Path, manifest: &Manifest, commands: &dyn Commands) -> Report {
-    profile::write_stamps(&root.join(STATE_DIR), manifest);
+    profile::write_stamps(root, &root.join(STATE_DIR), manifest);
     provide_slice_actions(root);
     super::doctor(root, None, manifest, commands)
 }
@@ -127,7 +201,7 @@ fn doctor_prints_one_line_for_stale_profiles() {
     let after = manifest(&format!(
         "{roles}[forbidden]\ncommands = [\"gh pr merge\"]\n"
     ));
-    profile::write_stamps(&state, &before);
+    profile::write_stamps(dir.path(), &state, &before);
     provide_slice_actions(dir.path());
 
     let report = super::doctor(dir.path(), None, &after, &logged_in());
@@ -148,6 +222,7 @@ fn doctor_names_a_stale_profile() {
     let dir = tempfile::tempdir().expect("temp dir");
     let state = dir.path().join(STATE_DIR);
     profile::write_stamps(
+        dir.path(),
         &state,
         &manifest("[forbidden]\ncommands = [\"git push\"]\n"),
     );
@@ -174,7 +249,7 @@ fn doctor_names_a_stale_profile() {
         )
     );
 
-    profile::write_stamps(&state, &edited);
+    profile::write_stamps(dir.path(), &state, &edited);
     write_good_settings(dir.path(), &edited);
     let report = super::doctor(dir.path(), None, &edited, &WithProfileMcp(&logged_in()));
     assert!(report.passed(), "{:?}", report.lines());
@@ -584,7 +659,7 @@ fn doctor_reports_a_stale_copy() {
     );
 
     provide_slice_actions(dir.path());
-    profile::write_stamps(&dir.path().join(STATE_DIR), &manifest(""));
+    profile::write_stamps(dir.path(), &dir.path().join(STATE_DIR), &manifest(""));
     write_good_settings(dir.path(), &manifest(""));
     let report = doctor_with(
         dir.path(),
@@ -1590,4 +1665,285 @@ fn reordering_keeps_every_line() {
     shown.sort();
     ran.sort();
     assert_eq!(shown, ran);
+}
+
+#[test]
+fn manifest_refuses_isolation_container_and_warns_on_process() {
+    // `container` is refused at load, naming [container], with or without its old image.
+    for section in [
+        "[isolation]\nkind = \"container\"\n",
+        "[isolation]\nkind = \"container\"\nimage = \"example/runner:1\"\n",
+    ] {
+        let message = format!("{HEAD}{section}")
+            .parse::<Manifest>()
+            .expect_err("a container kind is refused")
+            .to_string();
+        assert!(message.contains("[isolation]"), "{message}");
+        assert!(message.contains("[container]"), "{message}");
+    }
+
+    // `process` loads, and doctor warns that the section does nothing, without failing.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let warning = "[isolation]: does nothing and can be removed from the manifest \
+                   (containers are the [container] section)";
+    let with_process = manifest("[isolation]\nkind = \"process\"\n");
+    let report = doctor(dir.path(), &with_process, &FakeCommands::new());
+    assert!(report.isolation);
+    assert!(
+        report.lines().contains(&warning.to_owned()),
+        "{:?}",
+        report.lines()
+    );
+    assert!(report.passed(), "{:?}", report.lines());
+
+    // A manifest without the section gets no warning.
+    let report = doctor(dir.path(), &manifest(""), &FakeCommands::new());
+    assert!(!report.isolation);
+    assert!(
+        !report
+            .lines()
+            .iter()
+            .any(|line| line.starts_with("[isolation]"))
+    );
+}
+
+#[test]
+fn doctor_fails_local_forge_on_old_git() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // A local forge is isolated mode's, beside the board on disk.
+    let checkout = dir.path().join("checkout");
+    fs::create_dir_all(checkout.join(".git")).expect("a checkout");
+    let local: Manifest = format!(
+        "[project]\nname = \"bookshelf\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\
+         [forge]\nkind = \"local\"\n[isolated]\nsource = {}\n",
+        toml::Value::String(checkout.to_string_lossy().into_owned())
+    )
+    .parse()
+    .expect("an isolated manifest");
+    let git_line = |report: &Report| {
+        report
+            .lines()
+            .into_iter()
+            .find(|line| line.starts_with("git version:"))
+    };
+
+    // Below the floor, the report fails and its line names the command the local forge needs.
+    let old = FakeCommands::new().with("git", "git version 2.37.9\n");
+    let report = doctor(dir.path(), &local, &old);
+    assert!(!report.passed(), "{:?}", report.lines());
+    let line = git_line(&report).expect("a git version line");
+    assert!(
+        line.contains("2.37.9")
+            && line.contains("2.38.0")
+            && line.contains("`git merge-tree --write-tree`"),
+        "{line}"
+    );
+
+    // At the floor it passes.
+    let current = FakeCommands::new().with("git", "git version 2.38.0\n");
+    let report = doctor(dir.path(), &local, &current);
+    assert_eq!(
+        git_line(&report).as_deref(),
+        Some("git version: ok (2.38.0)")
+    );
+
+    // Another forge gets no git line from it.
+    let github = manifest("[forge]\nkind = \"github\"\nrepo = \"o/r\"\n");
+    let report = doctor(dir.path(), &github, &old);
+    assert!(report.git_version.is_none(), "{:?}", report.lines());
+    assert_eq!(git_line(&report), None);
+}
+
+/// A project on the board on disk, written as `zuri`, with `extra` after its board section, loaded
+/// as the composition loads it with `machine` as the machine's zaf home; its report is what `zaf
+/// doctor` asks of it without the hub and the container, which read this machine.
+fn local_project(root: &Path, extra: &str, machine: Option<&Path>) -> Report {
+    let text = format!(
+        "[project]\nname = \"bookshelf\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n{extra}"
+    );
+    fs::write(root.join(".zaf.toml"), text).expect("manifest");
+    let composition =
+        crate::composition::Composition::load_with_home(root, machine).expect("loads");
+    let mut report = doctor(root, composition.manifest(), &FakeCommands::new());
+    crate::cli::doctor::add_project_checks(&mut report, &composition);
+    report
+}
+
+/// The report's lines that start with `board`.
+fn board_lines(report: &Report) -> Vec<String> {
+    report
+        .lines()
+        .into_iter()
+        .filter(|line| line.starts_with("board"))
+        .collect()
+}
+
+#[test]
+fn doctor_passes_local_board_offline() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+
+    let report = local_project(root, "", None);
+
+    assert!(report.passed(), "{:?}", report.lines());
+    let folder = root.join(".zaf/board");
+    let lines = board_lines(&report);
+    assert!(
+        lines.contains(&format!("board folder: ok ({})", folder.display())),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"board trusted logins: ok (zuri)".to_owned()),
+        "{lines:?}"
+    );
+    let asked: Vec<&str> = report
+        .board
+        .iter()
+        .map(|check| check.what.as_str())
+        .collect();
+    assert_eq!(asked, ["trusted logins"], "no token and no network asked");
+    assert!(report.forge.is_empty(), "no forge, none asked");
+
+    // A folder under one that cannot be written fails the report and says so.
+    let read_only = root.join("read-only");
+    fs::create_dir_all(&read_only).expect("folder");
+    let mut permissions = fs::metadata(&read_only).expect("meta").permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&read_only, permissions).expect("read-only");
+    let mut failing = report.clone();
+    failing.local_board = Some(super::local_board::check(&read_only.join("board"), false));
+    assert!(!failing.passed());
+    assert!(
+        failing.lines().contains(&format!(
+            "board folder failed: {} cannot be made or written",
+            read_only.join("board").display()
+        )),
+        "{:?}",
+        failing.lines()
+    );
+}
+
+#[test]
+fn doctor_warns_local_board_trust_is_advisory_without_container() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let warning = format!(
+        "board trust: advisory (warning): without [container] an instance's tests run as your \
+         user and could write {}",
+        root.join(".zaf/board").display()
+    );
+
+    let report = local_project(root, "", None);
+
+    assert!(
+        board_lines(&report).contains(&warning),
+        "{:?}",
+        report.lines()
+    );
+    assert!(report.passed(), "a warning never fails the report");
+
+    let contained = local_project(root, "[container]\nimage = \"zaf-build\"\n", None);
+    let lines = board_lines(&contained);
+    assert!(
+        lines.iter().all(|line| !line.starts_with("board trust:")),
+        "with [container] the instances cannot reach it: {lines:?}"
+    );
+}
+
+#[test]
+fn doctor_names_pack_actions_missing_from_the_state_home() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let (_, build) = profile_homes(root);
+    write_marketplace(root);
+    write_source_pack(root, None);
+    let pack = root.join("vendor/kit/actions");
+    let machine = root.join("machine-home/actions");
+    let own = root.join("own-home/actions");
+    for folder in [&pack, &machine, &own] {
+        fs::create_dir_all(folder).expect("actions folder");
+    }
+    // The pack and the machine's home have all three; the project's own home has one.
+    for name in ["ci-wait", "merge", "slice-pr"] {
+        fs::write(pack.join(name), "#!/bin/sh\ntrue\n").expect("pack action");
+        fs::write(machine.join(name), "#!/bin/sh\ntrue\n").expect("machine action");
+    }
+    fs::write(own.join("merge"), "#!/bin/sh\ntrue\n").expect("own action");
+    let entry = serde_json::json!({
+        "scope": "user",
+        "version": "1.0.0",
+        "installPath": root.join("vendor/kit"),
+    });
+    write_installed(&build, &entry.to_string());
+    let extra = format!("{PACK}[state]\nhome = \"own-home\"\n");
+    let machine_home = root.join("machine-home");
+
+    let report = local_project(root, &extra, Some(&machine_home));
+
+    let wanted = format!(
+        "pack actions missing from {}: ci-wait, slice-pr (fix: zaf update installs them)",
+        own.display()
+    );
+    assert!(report.lines().contains(&wanted), "{:?}", report.lines());
+    assert!(!report.passed());
+    let json = serde_json::to_value(&report).expect("serializes");
+    assert_eq!(json["home_actions"]["missing"][0], "ci-wait");
+
+    for name in ["ci-wait", "slice-pr"] {
+        fs::write(own.join(name), "#!/bin/sh\ntrue\n").expect("installed");
+    }
+    let report = local_project(root, &extra, Some(&machine_home));
+    let ok = format!("pack actions: ok ({})", own.display());
+    assert!(report.lines().contains(&ok), "{:?}", report.lines());
+}
+
+/// An isolated project that sets no `[state] home` is warned (0.6.1 D8): a machine action such as
+/// `bug-report` could file a work project's details on the Engineer's own board. The warning never
+/// fails the report; a project that names its home, or one that is not isolated, gets none.
+#[test]
+fn doctor_warns_an_isolated_project_with_no_state_home() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let checkout = dir.path().join("checkout");
+    fs::create_dir_all(checkout.join(".git")).expect("a checkout");
+    let isolated = |extra: &str| -> Manifest {
+        format!(
+            "[project]\nname = \"bookshelf\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\
+             [forge]\nkind = \"local\"\n[isolated]\nsource = {}\n{extra}",
+            toml::Value::String(checkout.to_string_lossy().into_owned())
+        )
+        .parse()
+        .expect("an isolated manifest")
+    };
+    let warning = "state home: not set (warning): an isolated project should set `[state] home`, \
+                   so a machine action such as bug-report cannot file this project's details on \
+                   the machine's own board";
+    let git = FakeCommands::new().with("git", "git version 2.38.0\n");
+
+    let report = doctor(dir.path(), &isolated(""), &git);
+    assert!(report.isolated_without_home);
+    assert!(
+        report.lines().contains(&warning.to_owned()),
+        "{:?}",
+        report.lines()
+    );
+    assert!(report.passed(), "a warning only: {:?}", report.lines());
+
+    for quiet in [
+        doctor(
+            dir.path(),
+            &isolated("[state]\nhome = \"../own-home\"\n"),
+            &git,
+        ),
+        doctor(dir.path(), &manifest(""), &FakeCommands::new()),
+    ] {
+        assert!(!quiet.isolated_without_home);
+        assert!(
+            !quiet
+                .lines()
+                .iter()
+                .any(|line| line.starts_with("state home:")),
+            "{:?}",
+            quiet.lines()
+        );
+    }
 }

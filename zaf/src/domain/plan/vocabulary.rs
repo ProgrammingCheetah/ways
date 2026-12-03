@@ -20,8 +20,9 @@
 //! An entry needs `signature` or `no_signature = true`, and may have `epic` (kept in
 //! [`Vocabulary::epic`]: the epic the name is given to) or `existing`. A name
 //! with `existing` is code already: it goes to [`Vocabulary::existing`] alone, as the fixtures
-//! hold it, whatever its own kind. Any other name goes to [`Vocabulary::signature`] or
-//! [`Vocabulary::no_signature`].
+//! hold it, whatever its own kind, and its path to [`Vocabulary::paths`]. Any other name goes to
+//! [`Vocabulary::signature`] or [`Vocabulary::no_signature`]. Each area's note is kept in
+//! [`Vocabulary::notes`] (D19).
 
 use std::fmt;
 
@@ -103,7 +104,8 @@ fn well_formed(text: &str) -> bool {
         })
 }
 
-/// Reads the text of a vocabulary block into the plan's vocabulary.
+/// Reads the text of a vocabulary block into the plan's vocabulary, its notes and paths kept
+/// (`vocabulary.parsed`).
 pub fn parse(block: &str) -> Result<Vocabulary, VocabularyError> {
     let table: toml::Table = block
         .parse()
@@ -125,14 +127,17 @@ pub fn parse(block: &str) -> Result<Vocabulary, VocabularyError> {
             if !well_formed(area) {
                 return Err(VocabularyError::BadArea(area.clone()));
             }
-            if !note.is_str() {
+            let Some(note) = note.as_str() else {
                 return Err(VocabularyError::BadValue {
                     place: Place::Areas,
                     key: area.clone(),
                     wanted: "a note, a string",
                 });
-            }
+            };
             vocabulary.areas.insert(Area::from(area.as_str()));
+            vocabulary
+                .notes
+                .insert(Area::from(area.as_str()), note.to_owned());
         }
     }
     if let Some(names) = table.get("names") {
@@ -213,7 +218,8 @@ fn read_entry(
     {
         vocabulary.epic.insert(name.clone(), epic.into());
     }
-    if existing {
+    if let Some(path) = entry.get("existing").and_then(toml::Value::as_str) {
+        vocabulary.paths.insert(name.clone(), path.into());
         vocabulary.existing.insert(name);
     } else if signature {
         vocabulary.signature.insert(name);

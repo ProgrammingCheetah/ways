@@ -109,6 +109,14 @@ effort = "high"
 profile = "lean"
 turns = 1
 
+# review-epic starts the Designer as a role of its own (the ruling on #1789): the build profile,
+# at opus and xhigh, as it ran before zaf launch.
+[roles.designer]
+model = "opus"
+effort = "xhigh"
+profile = "build"
+turns = 200
+
 [check.pr]
 steps = ["ci"]
 

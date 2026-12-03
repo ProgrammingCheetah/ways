@@ -5,7 +5,16 @@
 # zaf mode: 750
 # zaf group: team, release, implement, fix, merge
 # zaf vcs: jj
+# changed: finds the workspace in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
+# changed: runs the jj `[vcs] program` names (ZAF_VCS_PROGRAM), else jj on PATH
 # changed: marked `vcs: jj`: a git project takes a `merge-base.git` and never this file
+
+# The jj the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; jj on PATH
+# when unset. Every jj call below goes through it.
+jj() {
+    command "${ZAF_VCS_PROGRAM:-jj}" "$@"
+}
+
 slice=$1
 base=$2
 
@@ -17,11 +26,11 @@ if [ "$#" -eq 3 ] && [ "$3" = "--keep" ]; then
 elif [ "$#" -eq 3 ] && [ "$3" = "--probe" ]; then
     probe=yes
 elif [ "$#" -ne 2 ]; then
-    echo "usage: merge-base <slice> <base> [--keep | --probe], with ZAF_ROOT set" >&2
+    echo "usage: merge-base <slice> <base> [--keep | --probe], with ZAF_ROOT and ZAF_WORKSPACES set" >&2
     exit 2
 fi
-if [ -z "$ZAF_ROOT" ]; then
-    echo "usage: merge-base <slice> <base> [--keep | --probe], with ZAF_ROOT set" >&2
+if [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ]; then
+    echo "usage: merge-base <slice> <base> [--keep | --probe], with ZAF_ROOT and ZAF_WORKSPACES set" >&2
     exit 2
 fi
 
@@ -46,7 +55,7 @@ case $base in
         ;;
 esac
 
-dir=$ZAF_ROOT/.zaf/workspaces/$slice
+dir=$ZAF_WORKSPACES/$slice
 
 # Run jj in the slice's workspace, which snapshots its working copy first, as jj does.
 jj_run() {

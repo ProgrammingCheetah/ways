@@ -31,19 +31,23 @@ struct Conflict {
 /// first when there is one, else the node more nodes wait on, the lower id on a tie. Two open
 /// filed tickets were settled when they were filed and are skipped.
 ///
+/// Returns each node merged away with the node of the result it went into, so what an earlier
+/// pass recorded of a node can name the node the plan now holds.
+///
 /// # Errors
 ///
 /// `duplicate-id` when a merge would be `A+B` and a node of the plan holds that id already: a
 /// filed ticket that was merged from the same keys (D29). Nothing is repaired; the planner gives
 /// the new tasks other keys.
-pub fn settle(working: &mut Working) -> Result<(), Refusal> {
+pub fn settle(working: &mut Working) -> Result<BTreeMap<NodeId, NodeId>, Refusal> {
     working.plan.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut merged = BTreeMap::new();
     loop {
         let Some(closure) = closure(working) else {
-            return Ok(());
+            return Ok(merged);
         };
         let Some(conflict) = first_conflict(&working.plan.nodes, &closure) else {
-            return Ok(());
+            return Ok(merged);
         };
         let a = &working.plan.nodes[conflict.first];
         let b = &working.plan.nodes[conflict.second];
@@ -62,6 +66,15 @@ pub fn settle(working: &mut Working) -> Result<(), Refusal> {
                         a.id, b.id
                     ),
                 ));
+            }
+            let gone = [a.id.clone(), b.id.clone()];
+            for into in merged.values_mut() {
+                if gone.contains(into) {
+                    *into = id.clone();
+                }
+            }
+            for old in gone {
+                merged.insert(old, id.clone());
             }
             merge(working, conflict.first, conflict.second);
         } else {

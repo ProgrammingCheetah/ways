@@ -4,7 +4,9 @@ use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 use super::*;
-use crate::domain::DocumentSignature;
+use crate::adapters::container::CliRuntime;
+use crate::domain::{ContainerName, ContainerSpec, DocumentSignature, ImageRef};
+use crate::fakes::FakeContainerRuntime;
 
 const VERSION: &str = "0.5.2";
 const BRANCH: &str = "feature/0.5.2";
@@ -309,10 +311,46 @@ fn build_start_a_failed_action_is_a_backend_failure() {
     );
 }
 
+/// A project whose `[state] home` holds its machine-tier actions starts its build and opens its
+/// release from there, never from the machine's zaf home (0.6.1 D8): [`start`] and
+/// [`open_release`] look where the composition says.
+#[test]
+fn build_start_and_release_take_their_actions_from_the_state_home() {
+    let project = project(true);
+    let own = project.temp.path().join("project-home");
+    for name in ["base-open", "papers-commit"] {
+        let to = own.join("actions").join(name);
+        std::fs::create_dir_all(to.parent().expect("parent")).expect("mkdir");
+        std::fs::rename(project.root.join(".zaf/actions").join(name), &to).expect("moved");
+    }
+    executable(
+        &own.join("actions/release-open"),
+        "#!/bin/sh\n# zaf description: a stub\n# zaf 1: refused\n# zaf 2: failed\n# zaf mode: 750\necho 41\necho https://forge.example/pulls/41\n",
+    );
+    let manifest = project.root.join(".zaf.toml");
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    let home = toml::Value::String(own.to_string_lossy().into_owned());
+    write(&manifest, &format!("{text}\n[state]\nhome = {home}\n"));
+    let composition = composition_of(&project);
+
+    let started = start(&composition, VERSION).expect("started from the state home's actions");
+    assert!(started.made);
+    assert_eq!(remote_ref(&project, BRANCH), started.commit);
+
+    let released = open_release(&composition, VERSION).expect("released");
+    assert!(
+        matches!(&released, Released::PullRequest(opened) if opened.number == PrNumber::from(41)),
+        "{released:?}"
+    );
+}
+
 fn open_of(project: &Project) -> Result<ReleasePullRequest, BuildError> {
     let composition =
         Composition::load_with_home(&project.root, Some(&project.home)).expect("the manifest");
-    open_release_with_home(&composition, VERSION, &project.home)
+    open_release_with_home(&composition, VERSION, &project.home).map(|released| match released {
+        Released::PullRequest(pull_request) => pull_request,
+        Released::Delivered(delivered) => panic!("a project not isolated delivered {delivered:?}"),
+    })
 }
 
 #[test]
@@ -390,4 +428,391 @@ fn open_release_without_a_number_is_a_backend_failure() {
             "{printed:?}: {error:?}"
         );
     }
+}
+
+/// A team's git checkout pushed to the team's bare remote, zaf's own place made from it by
+/// `zaf setup --isolated`, the shipped git actions and signed papers in zaf's clone, and an
+/// untracked `CLAUDE.md` in the checkout.
+struct IsolatedProject {
+    temp: tempfile::TempDir,
+    checkout: PathBuf,
+    made: crate::app::isolate::Isolated,
+    home: PathBuf,
+}
+
+impl IsolatedProject {
+    fn new() -> Self {
+        Self::on(None, |_| {})
+    }
+
+    /// [`Self::new`] with `[isolated] base` set to `base`, and `prepare` run in the checkout once
+    /// `main` is pushed and before zaf's place is made.
+    fn on(base: Option<&str>, prepare: impl FnOnce(&Path)) -> Self {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let checkout = temp.path().join("project");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let team = temp.path().join("team.git");
+        run(temp.path(), "git", &["init", "-q", "--bare", "team.git"]);
+        run(temp.path(), "git", &["init", "-q", "-b", "main", "project"]);
+        for (key, value) in [
+            ("user.name", "Test Author"),
+            ("user.email", "a@example.com"),
+        ] {
+            run(&checkout, "git", &["config", key, value]);
+        }
+        write(&checkout.join("notes.txt"), "one\n");
+        run(&checkout, "git", &["add", "notes.txt"]);
+        run(
+            &checkout,
+            "git",
+            &["commit", "-q", "-m", "Start the project"],
+        );
+        run(
+            &checkout,
+            "git",
+            &["remote", "add", "origin", &team.to_string_lossy()],
+        );
+        run(&checkout, "git", &["push", "-q", "origin", "main"]);
+        write(&checkout.join("CLAUDE.md"), "# The team's instructions\n");
+        prepare(&checkout);
+
+        let made = crate::app::isolate::isolate_with_home(&checkout, None, Some(&home))
+            .expect("zaf's place is made");
+        let project = Self {
+            temp,
+            checkout,
+            made,
+            home,
+        };
+        let bin = project.temp.path().join("bin");
+        // The local forge's default branch is the store's HEAD; this `zaf` answers it so.
+        executable(
+            &bin.join("zaf"),
+            &format!(
+                "#!/bin/sh\ngit -C '{}' symbolic-ref --short HEAD\n",
+                project.made.store.display()
+            ),
+        );
+        let search = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .expect("search path");
+        // setup's own `[isolated]`, beside the board on disk and the local forge, and a `zaf` first
+        // on the path that answers the forge's default branch.
+        let source = toml::Value::String(project.checkout.to_string_lossy().into_owned());
+        let base = base.map_or_else(String::new, |base| {
+            format!("base = {}\n", toml::Value::String(base.to_owned()))
+        });
+        write(
+            &project.made.repo.join(".zaf.toml"),
+            &format!(
+                "[project]\nname = \"example\"\n\n[board]\nkind = \"local\"\n\n[forge]\nkind = \"local\"\n\n[vcs]\nkind = \"git\"\n\n[isolated]\nsource = {source}\n{base}\n[env]\nPATH = \"{}\"\n",
+                search.to_string_lossy()
+            ),
+        );
+        for name in ["store-sync.git", "base-open.git", "papers-commit.git"] {
+            let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("the crate sits in the repository")
+                .join("plugins/teams/actions")
+                .join(name);
+            let text = std::fs::read_to_string(&file).expect("the shipped action");
+            executable(&project.made.repo.join(".zaf/actions").join(name), &text);
+        }
+        let folder = project.made.repo.join(".zaf/releases").join(VERSION);
+        write(
+            &folder.join("objectives.md"),
+            &DocumentSignature::sign("# Objectives\n", UNIX_EPOCH),
+        );
+        write(
+            &folder.join("design.md"),
+            &DocumentSignature::sign("# Design\n", UNIX_EPOCH),
+        );
+        project
+    }
+
+    fn start(&self) -> Result<Started, BuildError> {
+        let composition =
+            Composition::load_with_home(&self.made.repo, Some(&self.home)).expect("the manifest");
+        start_with_home(&composition, VERSION, &self.home)
+    }
+
+    /// Every ref of a bare repository and the commit it is at.
+    fn refs(git_dir: &Path) -> String {
+        run(
+            git_dir,
+            "git",
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        )
+    }
+}
+
+#[test]
+fn isolated_build_start_pushes_nothing_to_the_team_remote() {
+    let project = IsolatedProject::new();
+    let team = project.temp.path().join("team.git");
+    let before = IsolatedProject::refs(&team);
+    stub_in(&project.made.repo, "papers-commit.git");
+
+    let started = project.start().expect("started");
+
+    assert_eq!(started.branch, BranchName::from(BRANCH));
+    assert!(started.made);
+    assert_eq!(started.commit, None, "no papers are committed");
+    assert_eq!(
+        IsolatedProject::refs(&team),
+        before,
+        "the team's remote is as it was"
+    );
+    let store = IsolatedProject::refs(&project.made.store);
+    assert!(
+        store.contains(&format!("refs/heads/{BRANCH} ")),
+        "the integration branch is opened in the store: {store}"
+    );
+    assert!(
+        !project.made.repo.join("ran").exists(),
+        "papers-commit never ran"
+    );
+    let status = run(&project.made.repo, "git", &["status", "--porcelain"]);
+    assert!(
+        !status.contains(".zaf"),
+        "the papers stay in the excluded .zaf/: {status}"
+    );
+}
+
+/// The build opens on the base `store-sync` lands, whatever branch the checkout had out when zaf's
+/// place was made (D3: the local forge answers the base).
+#[test]
+fn isolated_start_opens_the_build_on_the_base_not_the_checkouts_branch() {
+    let commit = |checkout: &Path, file: &str| {
+        write(&checkout.join(file), "work\n");
+        run(checkout, "git", &["add", file]);
+        run(checkout, "git", &["commit", "-q", "-m", file]);
+    };
+    for base in [None, Some("develop")] {
+        let project = IsolatedProject::on(base, |checkout| {
+            run(checkout, "git", &["switch", "-q", "-c", "develop"]);
+            commit(checkout, "develop.txt");
+            // The Engineer has a feature branch out when zaf's place is made.
+            run(checkout, "git", &["switch", "-q", "-c", "feature/wip"]);
+            commit(checkout, "wip.txt");
+        });
+        stub_in(&project.made.repo, "papers-commit.git");
+
+        project.start().expect("started");
+
+        let wanted = base.unwrap_or("main");
+        let head_of = |dir: &Path, name: &str| {
+            run(dir, "git", &["rev-parse", &format!("refs/heads/{name}")])
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(
+            head_of(&project.made.store, BRANCH),
+            head_of(&project.checkout, wanted),
+            "{base:?}: the build opens on {wanted}"
+        );
+        let records = project.temp.path().join("records");
+        let forge = crate::adapters::local_forge::LocalForge::open(&project.made.store, &records)
+            .expect("the local forge opens");
+        assert_eq!(
+            crate::ports::Forge::default_branch(&forge),
+            Ok(BranchName::from(wanted)),
+            "{base:?}: the local forge answers the base"
+        );
+    }
+}
+
+#[test]
+fn isolated_start_copies_claude_md_again() {
+    let project = IsolatedProject::new();
+    let copy = project.made.repo.join("CLAUDE.md");
+    assert_eq!(
+        std::fs::read_to_string(&copy).expect("setup's copy"),
+        "# The team's instructions\n"
+    );
+    write(
+        &project.checkout.join("CLAUDE.md"),
+        "# The team's instructions, edited\n",
+    );
+    write(&project.checkout.join("CLAUDE.local.md"), "# Mine\n");
+
+    project.start().expect("started");
+
+    assert_eq!(
+        std::fs::read_to_string(&copy).expect("the copy"),
+        "# The team's instructions, edited\n",
+        "the checkout's edit reaches the build"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.made.repo.join("CLAUDE.local.md")).expect("copied"),
+        "# Mine\n"
+    );
+    let status = run(&project.made.repo, "git", &["status", "--porcelain"]);
+    assert!(
+        !status.contains("CLAUDE"),
+        "the copies are excluded: {status}"
+    );
+}
+
+/// An action `name` in `root`'s actions folder that leaves `ran` at the root when it runs.
+fn stub_in(root: &Path, name: &str) {
+    executable(
+        &root.join(".zaf/actions").join(name),
+        "#!/bin/sh\n# zaf description: a stub\n# zaf 1: refused\n# zaf 2: failed\n# zaf mode: 750\ntouch \"$ZAF_ROOT/ran\"\necho committed nothing\n",
+    );
+}
+
+/// The project's manifest with `[container]` set.
+fn with_container(project: &Project) {
+    let manifest = project.root.join(".zaf.toml");
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    write(
+        &manifest,
+        &format!("{text}\n[container]\nimage = \"alpine\"\n"),
+    );
+}
+
+/// A spec of the build's container named `name`, as a fake runtime is left running with.
+fn left(name: &str) -> ContainerSpec {
+    ContainerSpec {
+        name: ContainerName::from(name),
+        image: ImageRef::from("alpine"),
+        mounts: Vec::new(),
+        caches: Vec::new(),
+    }
+}
+
+fn composition_of(project: &Project) -> Composition {
+    Composition::load_with_home(&project.root, Some(&project.home)).expect("the manifest")
+}
+
+#[test]
+fn build_start_starts_the_container() {
+    let project = project(true);
+    with_container(&project);
+    let runtime = FakeContainerRuntime::default();
+
+    start_on(
+        &composition_of(&project),
+        VERSION,
+        &project.home,
+        Some(&runtime),
+    )
+    .expect("started");
+
+    let running = runtime.running();
+    assert_eq!(running.len(), 1, "{running:?}");
+    assert_eq!(running[0].0.name.as_str(), "zaf-example-0.5.2");
+    assert_eq!(running[0].0.image.as_str(), "alpine");
+    assert!(remote_ref(&project, BRANCH).is_some(), "the build opened");
+}
+
+#[test]
+fn build_start_again_keeps_its_container() {
+    let project = project(true);
+    with_container(&project);
+    let runtime = FakeContainerRuntime::default();
+    let composition = composition_of(&project);
+
+    start_on(&composition, VERSION, &project.home, Some(&runtime)).expect("started");
+    let first = runtime.running();
+    start_on(&composition, VERSION, &project.home, Some(&runtime)).expect("started again");
+
+    assert_eq!(runtime.running(), first, "one container per build");
+}
+
+#[test]
+fn build_start_refuses_when_the_container_does_not_start() {
+    let project = project(true);
+    with_container(&project);
+    let missing = project.temp.path().join("no-such-runtime");
+    let runtime = CliRuntime::with_program(&missing);
+
+    let error = start_on(
+        &composition_of(&project),
+        VERSION,
+        &project.home,
+        Some(&runtime),
+    )
+    .expect_err("refused");
+
+    assert!(
+        matches!(&error, BuildError::Refused(text)
+            if text.starts_with("the build's container did not start: ")
+                && text.contains("no-such-runtime")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn build_start_without_a_container_section_starts_none() {
+    let project = project(true);
+    let composition = composition_of(&project);
+
+    assert!(composition.container_runtime().is_none());
+    start_with_home(&composition, VERSION, &project.home).expect("started");
+}
+
+#[test]
+fn build_finish_ends_the_container() {
+    let project = project(true);
+    with_container(&project);
+    stub(
+        &project,
+        "release-open",
+        0,
+        "41\nhttps://forge.example/pulls/41",
+    );
+    let runtime = FakeContainerRuntime::default();
+    runtime.leave(&left("zaf-example-0.5.2"));
+
+    let opened = open_release_on(
+        &composition_of(&project),
+        VERSION,
+        &project.home,
+        Some(&runtime),
+    )
+    .expect("opened");
+
+    assert!(
+        matches!(&opened, Released::PullRequest(pull_request) if pull_request.number == PrNumber::from(41)),
+        "{opened:?}"
+    );
+    assert!(runtime.running().is_empty(), "{:?}", runtime.running());
+}
+
+#[test]
+fn build_finish_refused_keeps_the_container() {
+    let project = project(true);
+    with_container(&project);
+    stub(&project, "release-open", 1, "not yet");
+    let runtime = FakeContainerRuntime::default();
+    runtime.leave(&left("zaf-example-0.5.2"));
+
+    let refused = open_release_on(
+        &composition_of(&project),
+        VERSION,
+        &project.home,
+        Some(&runtime),
+    );
+
+    assert_eq!(refused, Err(BuildError::Refused("not yet".to_owned())));
+    assert_eq!(runtime.running().len(), 1, "the build goes on");
+    assert!(runtime.calls().is_empty());
+}
+
+#[test]
+fn a_failed_delivery_check_is_a_refusal_and_a_port_a_backend() {
+    assert_eq!(
+        refused(DeliverRefusal::Gate),
+        BuildError::Refused("nothing was delivered: the gate failed on the merged tree".to_owned())
+    );
+    assert_eq!(
+        refused(DeliverRefusal::Port(crate::ports::PortError::Backend(
+            "git broke".to_owned()
+        ))),
+        BuildError::Backend("backend failed: git broke".to_owned())
+    );
 }

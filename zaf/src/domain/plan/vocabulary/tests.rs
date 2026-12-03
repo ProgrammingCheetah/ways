@@ -39,11 +39,14 @@ fn vocabulary_parses_fixture_25() {
     let held = plan.vocabulary.expect("fixture 25 has a vocabulary");
 
     let parsed = parse(BLOCK_25).expect("the block parses");
-    // The fixture holds the four lists; the epics the block gives its names to are kept besides.
+    // The fixture holds the four lists; the epics, the notes and the paths the block gives are
+    // kept besides.
     assert_eq!(
         parsed,
         Vocabulary {
             epic: parsed.epic.clone(),
+            notes: parsed.notes.clone(),
+            paths: parsed.paths.clone(),
             ..held
         }
     );
@@ -128,4 +131,20 @@ fn vocabulary_refuses_a_wrong_typed_value() {
 #[test]
 fn an_empty_block_is_an_empty_vocabulary() {
     assert_eq!(parse("").unwrap(), Vocabulary::default());
+}
+
+#[test]
+fn vocabulary_keeps_area_notes_and_existing_paths() {
+    let parsed = parse(BLOCK_25).expect("the block parses");
+    assert_eq!(parsed.area_note("prompts"), Some("the standing briefs"));
+    assert_eq!(parsed.area_note("adapters/mcp"), Some("the MCP server"));
+    assert_eq!(
+        parsed.existing_path("cli"),
+        Some(Path::new("zaf/src/cli.rs"))
+    );
+    // An area the block does not list has no note, and a name with no `existing` has no path.
+    assert_eq!(parsed.area_note("unknown"), None);
+    assert_eq!(parsed.existing_path("mcp.catalog"), None);
+    assert_eq!(parsed.existing_path("prompt.fix"), None);
+    assert_eq!(parsed.existing_path("unknown"), None);
 }

@@ -107,7 +107,8 @@ impl Gated {
 
     /// The gate's logs, the whole output of each run of the light gate.
     fn gate_logs(&self) -> String {
-        let runs = self.workspace.join(".zaf/runs");
+        // Kept with the project's runs, in its state folder, wherever the gate ran (0.6.1 D8).
+        let runs = self.project.root.join(".zaf/runs");
         let mut logs: Vec<PathBuf> = fs::read_dir(&runs)
             .map(|entries| {
                 entries

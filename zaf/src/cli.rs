@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::app::projects::Projects;
 use crate::app::setup::ensure_homes;
+use crate::app::test::TestName;
 use crate::composition::Composition;
-use crate::domain::{CommandPath, DEFAULT_TASK_TYPE, TicketId};
+use crate::domain::{CommandPath, DEFAULT_TASK_TYPE, RoleName, TicketId};
 use crate::manifest::ProjectFiles;
 use crate::ports::PrNumber;
 
@@ -22,6 +23,7 @@ pub mod brief;
 pub mod chair;
 pub mod changes;
 pub mod check;
+pub mod clean;
 pub mod do_action;
 pub mod doctor;
 pub mod epic;
@@ -29,6 +31,7 @@ pub mod exit;
 pub mod forge;
 pub mod guard;
 pub mod hub;
+pub mod launch;
 pub mod mcp;
 pub mod plan;
 pub mod profile;
@@ -39,12 +42,14 @@ pub mod screen;
 pub mod setup;
 pub mod slice;
 pub mod spawn;
+pub mod spawn_ci_run;
 pub mod spawn_phase;
 pub mod spawn_start;
 pub mod spawn_stop;
 pub mod spawn_trace;
 pub mod status;
 pub mod steps;
+pub mod test;
 pub mod update;
 pub mod watch_view;
 
@@ -114,6 +119,29 @@ pub enum Verb {
         #[arg(long)]
         path: Option<String>,
     },
+    /// End the processes without a terminal under a merged or dropped task's recorded workspace,
+    /// then drop the workspace; a process with a terminal is named and left running.
+    Clean {
+        /// The task.
+        task: TicketId,
+    },
+    /// Start a role's model in a workspace, with no token in its environment, and wait for it.
+    Launch {
+        /// The role, whose `[roles.<role>]` gives the model, effort, turns and profile.
+        role: RoleName,
+        /// The workspace the instance works in.
+        #[arg(long)]
+        dir: PathBuf,
+        /// The prompt it starts on.
+        #[arg(long)]
+        prompt: String,
+    },
+    /// Run one named test, the `[gate] tests` line, in the current workspace with the gate's
+    /// environment (no token reaches it); exit 0 when it passes, 1 when it fails or is refused.
+    Test {
+        /// The test's name, as a task's `Tests:` field gives it.
+        name: TestName,
+    },
     /// Check a task's acceptance lines and declared interfaces.
     Verify {
         /// The task.
@@ -160,8 +188,16 @@ pub enum Verb {
     Guard,
     /// Validate the manifest and verify the required tools.
     Doctor,
-    /// Make the project's `.zaf/` and the zaf home, run doctor and print what is left to do.
-    Setup,
+    /// Make the project's `.zaf/` and the zaf home, run doctor and print what is left to do;
+    /// `--isolated <checkout>` makes zaf's own place from a team's checkout instead.
+    Setup {
+        /// The team's checkout to make zaf's own place from: a bare store and zaf's clone of it.
+        #[arg(long, value_name = "CHECKOUT")]
+        isolated: Option<std::path::PathBuf>,
+        /// Where zaf's own place goes; default `<zaf home>/isolated/<project>`.
+        #[arg(long, value_name = "DIR", requires = "isolated")]
+        root: Option<std::path::PathBuf>,
+    },
     /// Manage the context profiles.
     Profile {
         /// What to do with the profiles.
@@ -257,11 +293,17 @@ pub enum ForgeAction {
     /// Open a pull request for a branch into a base and print its number alone, or with `--link`
     /// its number and then its link; one already open for the branch is handed back instead, and
     /// nothing is opened. The arguments are `<head> [<base>] <title> <body>`: with no base the
-    /// pull request goes into the forge's default branch.
+    /// pull request goes into the forge's default branch. With `--task` the title and body are
+    /// rendered through `[forge] pr_title` and `pr_body`; with none they go as given.
     Open {
         /// Print the pull request's link on line 2, after its number.
         #[arg(long)]
         link: bool,
+        /// The task the pull request is for, `7` or `#7`: its title and body are then rendered
+        /// through `[forge] pr_title` and `pr_body`, the epic read from the board and the version
+        /// from `ZAF_VERSION`.
+        #[arg(long, value_name = "TASK")]
+        task: Option<TicketId>,
         /// `<head> [<base>] <title> <body>`: the branch the pull request carries, the branch it
         /// merges into (the forge's default branch when left out), its title and its body, which
         /// may be empty.
@@ -451,10 +493,11 @@ pub enum SpawnAction {
         version: String,
     },
     /// End the instance running a task, with every process of its group, and release the task's
-    /// claim, so a later tick can start it again.
+    /// claim, so a later tick can start it again. With no task, stop the whole build: mark it
+    /// stopped, end every live phase run and the scheduler, and release their claims.
     Stop {
-        /// The task.
-        task: TicketId,
+        /// The task; none stops the whole build.
+        task: Option<TicketId>,
     },
     /// Print where the tickets moved, tick by tick and oldest first, from the trace each real tick
     /// leaves in `.zaf/ticks.jsonl`; `--more` adds what each tick did. It only reads.
@@ -470,6 +513,13 @@ pub enum SpawnAction {
     #[command(hide = true)]
     PhaseRun {
         /// The phase run folder.
+        run_folder: PathBuf,
+    },
+    /// A local CI run the tick starts: runs `[gate] full` on a run folder's commit in its CI
+    /// checkout and writes the commit's check record.
+    #[command(hide = true)]
+    CiRun {
+        /// The CI run folder.
         run_folder: PathBuf,
     },
 }
@@ -712,7 +762,10 @@ where
             );
             // Updating the binary touches no project and makes no home.
             // The MCP server makes nothing either: the verbs it runs make their own.
-            let homeless = matches!(cli.verb, Verb::Setup | Verb::Update { .. } | Verb::Mcp);
+            let homeless = matches!(
+                cli.verb,
+                Verb::Setup { .. } | Verb::Update { .. } | Verb::Mcp
+            );
             if !cfg!(test) && !hook && !homeless {
                 first_run();
             }
@@ -815,11 +868,18 @@ fn run_verb(cli: &Cli) -> u8 {
         Verb::Brief { task, phase } => brief::run(cli, *task, phase.as_deref()),
         Verb::Check { target, status } => check::run(cli, target, *status),
         Verb::Changes { task, path } => changes::run(cli, *task, path.as_deref()),
+        Verb::Clean { task } => clean::run(cli, *task),
+        Verb::Launch { role, dir, prompt } => launch::run(cli, role, dir, prompt),
+        Verb::Test { name } => test::run(cli, name),
         Verb::Verify { task } => check::verify(cli, *task),
         Verb::Slice { action } => slice::run(cli, action),
         Verb::Asklog => asklog::run(cli),
         Verb::Doctor => doctor::run(cli),
-        Verb::Setup => setup::run(cli),
+        Verb::Setup {
+            isolated: Some(checkout),
+            root,
+        } => setup::run_isolated(checkout, root.as_deref()),
+        Verb::Setup { .. } => setup::run(cli),
         Verb::Status => status::run(cli),
         Verb::Report(args) => report::run(cli, args),
         Verb::Guard => guard::run(cli),
@@ -832,9 +892,13 @@ fn run_verb(cli: &Cli) -> u8 {
             ..
         } => spawn_start::run(cli, version),
         Verb::Spawn {
-            action: Some(SpawnAction::Stop { task }),
+            action: Some(SpawnAction::Stop { task: Some(task) }),
             ..
         } => spawn_stop::run(cli, *task),
+        Verb::Spawn {
+            action: Some(SpawnAction::Stop { task: None }),
+            ..
+        } => spawn_stop::run_build(cli),
         Verb::Spawn {
             action: Some(SpawnAction::Trace { ticket, since }),
             ..
@@ -843,6 +907,10 @@ fn run_verb(cli: &Cli) -> u8 {
             action: Some(SpawnAction::PhaseRun { run_folder }),
             ..
         } => spawn_phase::launcher(cli, run_folder),
+        Verb::Spawn {
+            action: Some(SpawnAction::CiRun { run_folder }),
+            ..
+        } => spawn_ci_run::ci_run(cli, run_folder),
         Verb::Spawn {
             action: None,
             once,

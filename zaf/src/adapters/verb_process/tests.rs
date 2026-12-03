@@ -159,6 +159,19 @@ fn mcp_child_drops_nesting_markers() {
 }
 
 #[test]
+fn a_brokered_child_starts_in_its_runs_directory_with_its_variables() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let mut run = sh("pwd -P; echo \"$ZAF_FOR_THE_TEST\"", None);
+    run.cwd = dir.path().to_path_buf();
+    let outcome = stand_in(TICK_INTERVAL)
+        .brokered(vec![("ZAF_FOR_THE_TEST".into(), "brokered".into())])
+        .run_in(&run, here(), &|_| {}, &Cancel::new());
+    assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
+    let real = dir.path().canonicalize().expect("a real path");
+    assert_eq!(outcome.stdout, format!("{}\nbrokered\n", real.display()));
+}
+
+#[test]
 fn exit_code_and_both_streams_are_captured() {
     let outcome = stand_in(TICK_INTERVAL).run_in(
         &sh("echo out; echo err >&2; exit 3", None),

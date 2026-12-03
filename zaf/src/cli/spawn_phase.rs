@@ -5,7 +5,8 @@
 //! nowhere), releases the task's claim when the instance holding it has ended (one `released #4
 //! from <instance>` line), writes the phase run folder and starts a detached `zaf spawn phase-run`
 //! on it, then returns at once: exit `0` once the launcher is started, `1` when the state refuses
-//! it, `2` when it cannot start. `phase-run` is the launcher: not in the help, it runs the action as its child through
+//! it, `2` when it cannot start. `phase-run` is the launcher: not in the help, it records the
+//! process group it leads in the run folder's `groups`, then runs the action as its child through
 //! `zaf do` from the project root with `ZAF_RUN` (the run folder), `ZAF_SIZE` (the task's size)
 //! and `ZAF_INSTANCE` (`<action> instance <n> on #<epic>`) set, records the child's process in
 //! the run folder's `pid`, waits on it, and as its first step once it has ended reads the head of
@@ -34,9 +35,10 @@ use crate::app::actions::{
 };
 use crate::app::schedule::{binary, record, request};
 use crate::app::spawn::phase::{self, PhaseError, Ports, Started};
-use crate::composition::{Composition, STATE_DIR, zaf_home};
-use crate::domain::TicketId;
+use crate::app::spawn::stop::mark;
+use crate::composition::Composition;
 use crate::domain::schedule::HeadEnd;
+use crate::domain::{Pid, TicketId};
 use crate::ports::{Holder, INSTANCE_VAR, RUN_VAR, SIZE_VAR};
 
 /// The lines of a failed hook's log that its run-folder log keeps.
@@ -59,11 +61,9 @@ pub fn run(cli: &Cli, task: TicketId, action: &str) -> u8 {
     };
     let root = composition.root();
     let state_dir = composition.state_dir();
-    // With no home there is no machine tier, so the project's actions alone are looked for.
-    let home = match zaf_home().map(std::path::absolute) {
-        Some(Ok(home)) => home,
-        _ => root.join(STATE_DIR),
-    };
+    // The project's home: `[state] home` when it names one, else the machine's (0.6.1 D8).
+    let home = composition.home_dir();
+    let home = std::path::absolute(&home).unwrap_or(home);
     let version = std::env::var(VERSION_VAR).ok();
     let vcs = composition.vcs().ok();
     // A filter that cannot be built leaves every check expected, as a failed read does.
@@ -168,11 +168,8 @@ fn post_phase(path: &str, run_dir: &Path, launch: &phase::Launch, code: i32) {
         return;
     };
     let root = composition.root();
-    let home = match zaf_home().map(std::path::absolute) {
-        Some(Ok(home)) => home,
-        // With no home there is no machine tier, so the project's hook alone is looked for.
-        _ => root.join(STATE_DIR),
-    };
+    let home = composition.home_dir();
+    let home = std::path::absolute(&home).unwrap_or(home);
     if hook(root, &home, "post-phase").is_none() {
         return;
     }
@@ -202,6 +199,7 @@ fn post_phase(path: &str, run_dir: &Path, launch: &phase::Launch, code: i32) {
             args: &[],
             cwd: root,
             project_root: Some(root),
+            places: Some(composition.action_places()),
             home: &home,
             timeout_minutes: composition.manifest().actions.timeout_minutes,
             minute: MINUTE,
@@ -210,10 +208,11 @@ fn post_phase(path: &str, run_dir: &Path, launch: &phase::Launch, code: i32) {
             only: None,
             slice: None,
             env,
+            manifest: Some(composition.manifest()),
             terminal: Terminal::Absent,
             run: None,
             phase: None,
-            vcs: composition.manifest().vcs.as_ref().map(|vcs| vcs.kind),
+            vcs: composition.manifest().vcs.clone(),
             // A hook is no action: it has no settings table.
             settings: std::collections::BTreeMap::new(),
         },
@@ -245,9 +244,20 @@ fn post_phase(path: &str, run_dir: &Path, launch: &phase::Launch, code: i32) {
 /// does). With no scheduler it runs `<zaf> spawn --once --no-wait` from the project root and waits
 /// for it: that does nothing, with exit 0, when another tick holds `spawn.lock`. The milestone is
 /// passed on as `--version` from `ZAF_VERSION`, which the tick needs. A tick that fails is on
-/// stderr and changes nothing else: the launcher's exit stays the child's.
+/// stderr and changes nothing else: the launcher's exit stays the child's. While the build is
+/// marked stopped ([`mark::stopped`]) no tick is asked for at all: the mark's line goes to the run
+/// folder's `post-phase.log` and to stderr.
 fn ask_for_tick(path: &str, exe: &Path, launch: &phase::Launch, run_dir: &Path) {
     if let Ok(composition) = Composition::discover_here() {
+        let state_dir = composition.state_dir();
+        if let Some(mark) = mark::stopped(&state_dir) {
+            let why = mark.why(&state_dir);
+            if let Err(reason) = phase::log_after_phase(run_dir, &format!("{why}\n")) {
+                crate::eprintln_zaf!("zaf {path}: {reason}");
+            }
+            crate::eprintln_zaf!("zaf {path}: {why}");
+            return;
+        }
         let who = format!("phase-end {} {}", launch.action, launch.task);
         match request::ask(
             &composition.state_dir(),
@@ -306,7 +316,7 @@ fn head_left(task: TicketId) -> HeadEnd {
         return HeadEnd::Unknown;
     };
     let forge = composition.forge().ok();
-    record::head_now(forge.as_deref(), composition.root(), task)
+    record::head_now(forge.as_deref(), &composition.state_dir(), task)
 }
 
 /// The launcher: runs the action of the phase run folder `run_dir` and waits for it.
@@ -334,6 +344,20 @@ pub fn launcher(cli: &Cli, run_dir: &Path) -> u8 {
             return BACKEND;
         }
     };
+    // The group `detach` made for this launcher, recorded before the action starts in it, so a
+    // stop reaches it (D14). A launcher in another's group records none: that group is not zaf's.
+    if let Some(group) = process::led_group()
+        && let Err(error) = record::record_led_group(
+            &run_dir,
+            Pid::from(group),
+            process::holder_of(group).as_ref(),
+        )
+    {
+        crate::eprintln_zaf!(
+            "zaf {path}: cannot record the launcher's group in {}: {error}",
+            run_dir.display()
+        );
+    }
     let mut command = Command::new(&exe);
     command
         .arg("do")

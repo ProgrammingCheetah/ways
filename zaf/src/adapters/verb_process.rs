@@ -5,7 +5,8 @@
 //! [`directory`]'s directory, gets the call's stdin, and has the server's environment less the
 //! two nesting markers ([`DEPTH_VAR`], [`CHAIN_VAR`]): a call is a new top-level run, never a step
 //! of the action that started the server. It runs in a process group of its own, so a cancel can
-//! take its descendants down with it.
+//! take its descendants down with it; a runner given [`VerbProcess::on_start`] hands that group
+//! over as soon as the child has started, for the broker to record where a stop reads it.
 //!
 //! The run is synchronous (the server runs it on a blocking task): stdout and stderr are read on
 //! threads of their own, and the calling thread polls the child, raises a [`Tick`] each interval
@@ -13,6 +14,7 @@
 //! stopped are outcomes with exit 2 and their reason on `stderr`.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -22,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::domain::{Cancel, Tick, without_deleted};
+use crate::domain::{Cancel, Pid, Tick, without_deleted};
 use crate::ports::{VerbOutcome, VerbRun, VerbRunner};
 
 /// The environment variable that holds an action's nesting depth; a call never inherits it.
@@ -60,6 +62,26 @@ enum Binary {
 pub struct VerbProcess {
     binary: Binary,
     interval: Duration,
+    /// Set for the broker's runs: each child starts in its run's own directory, with these
+    /// variables set over the environment. `None` for the MCP server's runs.
+    brokered: Option<Vec<(OsString, OsString)>>,
+    /// The variables no child inherits from the server's environment ([`VerbProcess::without`]).
+    /// Empty for the MCP server's runs.
+    removed: Vec<OsString>,
+    /// What each child's process group is handed to once the child has started
+    /// ([`VerbProcess::on_start`]). `None` for the MCP server's runs.
+    on_start: Option<OnStart>,
+}
+
+/// What a run hands its child's process group to once the child has started: it records the
+/// group, or says why it could not.
+#[derive(Clone)]
+struct OnStart(Arc<dyn Fn(Pid) -> Result<(), String> + Send + Sync>);
+
+impl fmt::Debug for OnStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OnStart(..)")
+    }
 }
 
 impl Default for VerbProcess {
@@ -74,6 +96,9 @@ impl VerbProcess {
         Self {
             binary: Binary::Running,
             interval: TICK_INTERVAL,
+            brokered: None,
+            removed: Vec::new(),
+            on_start: None,
         }
     }
 
@@ -90,7 +115,40 @@ impl VerbProcess {
         Self {
             binary: Binary::At(path.into()),
             interval,
+            brokered: None,
+            removed: Vec::new(),
+            on_start: None,
         }
+    }
+
+    /// The same runner for the broker (0.6.1 D10): each child starts in its run's own directory
+    /// ([`VerbRun::cwd`], the launch's workspace), not the server's, with `vars` set over the
+    /// environment.
+    #[must_use]
+    pub fn brokered(mut self, vars: Vec<(OsString, OsString)>) -> Self {
+        self.brokered = Some(vars);
+        self
+    }
+
+    /// The same runner with each of `names` left out of the environment a child inherits, so a
+    /// child has one of them only when [`VerbProcess::brokered`] sets it.
+    #[must_use]
+    pub fn without(mut self, names: Vec<OsString>) -> Self {
+        self.removed = names;
+        self
+    }
+
+    /// The same runner handing each child's process group to `record` as soon as the child has
+    /// started, before it is fed or read: the broker records it where a stop reads it (0.6.1
+    /// D14). A child whose group `record` cannot keep is killed, and its run fails with the
+    /// reason, since a run no stop could reach must not go on.
+    #[must_use]
+    pub fn on_start(
+        mut self,
+        record: impl Fn(Pid) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.on_start = Some(OnStart(Arc::new(record)));
+        self
     }
 
     /// The program to run now, or why there is none.
@@ -104,7 +162,7 @@ impl VerbProcess {
     }
 
     /// [`VerbRunner::run`] with the environment the child starts from given.
-    fn run_in(
+    pub(crate) fn run_in(
         &self,
         run: &VerbRun,
         environment: Vec<(OsString, OsString)>,
@@ -115,16 +173,23 @@ impl VerbProcess {
             Ok(program) => program,
             Err(reason) => return failed(reason),
         };
-        let dir = directory(
-            std::env::var_os(ROOT_VAR),
-            std::env::var_os(PROJECT_VAR),
-            || std::env::current_dir().ok(),
-        );
+        let (dir, vars) = match &self.brokered {
+            Some(vars) => (Some(run.cwd.clone()), vars.clone()),
+            None => (
+                directory(
+                    std::env::var_os(ROOT_VAR),
+                    std::env::var_os(PROJECT_VAR),
+                    || std::env::current_dir().ok(),
+                ),
+                Vec::new(),
+            ),
+        };
         let mut command = Command::new(&program);
         command
             .args(run.argv.iter().skip(1))
             .env_clear()
-            .envs(child_environment(environment))
+            .envs(child_environment(environment).filter(|(name, _)| !self.removed.contains(name)))
+            .envs(vars)
             .stdin(if run.stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -137,10 +202,19 @@ impl VerbProcess {
         if let Some(dir) = dir {
             command.current_dir(dir);
         }
-        let child = match command.spawn() {
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return failed(format!("cannot run {}: {error}", program.display())),
         };
+        if let Some(OnStart(record)) = &self.on_start
+            && let Err(reason) = record(Pid::from(child.id()))
+        {
+            kill_group(child.id());
+            let _ = child.wait();
+            return failed(format!(
+                "the verb was ended: its process group could not be recorded for a stop to reach: {reason}"
+            ));
+        }
         self.watch(child, run.stdin.clone(), tick, cancel)
     }
 

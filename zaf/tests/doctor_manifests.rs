@@ -53,6 +53,83 @@ fn doctor_passes_on_the_retired_manifest_alone() {
     assert!(stdout.contains("workspaces dir"), "{stdout}");
 }
 
+#[test]
+fn doctor_warns_without_a_design_section() {
+    let project = Project::new(MANIFEST);
+    project.provide_slice_actions();
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&["doctor"]));
+
+    assert_eq!(code, 0, "a warning alone passes: {stdout}{stderr}");
+    let warnings: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains("no [design] section"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "one warning line: {stdout}");
+    assert!(
+        warnings[0].contains("design pages"),
+        "it says what the section is for: {}",
+        warnings[0]
+    );
+
+    // A `[design]` section, even of kind `none`, says the choice was made: no warning.
+    let declared = format!("{MANIFEST}\n[design]\nkind = \"none\"\n");
+    fs::write(project.root.join(".zaf.toml"), declared).expect("manifest");
+    let (code, stdout, stderr) = outcome(&project.zaf(&["doctor"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!stdout.contains("no [design] section"), "{stdout}");
+}
+
+#[test]
+fn doctor_fails_a_token_env_the_scheduler_drops() {
+    for section in ["board", "forge"] {
+        for (name, refused) in [
+            ("ZAF_TOKEN", true),
+            ("CLAUDE_TOKEN", true),
+            ("ZAF_HOME", false),
+            ("FORGEJO_TOKEN", false),
+        ] {
+            let manifest = if section == "board" {
+                format!("{MANIFEST}token_env = \"{name}\"\n")
+            } else {
+                format!(
+                    "{MANIFEST}\n[forge]\nkind = \"github\"\nrepo = \"example/code\"\n\
+                     token_env = \"{name}\"\n"
+                )
+            };
+            let project = Project::new(&manifest);
+            project.provide_slice_actions();
+
+            let (code, stdout, stderr) = outcome(&project.zaf(&["doctor"]));
+
+            if refused {
+                assert_eq!(code, 1, "{section} {name}: {stdout}{stderr}");
+                for want in [
+                    format!("[{section}] `token_env` names `{name}`"),
+                    "the scheduler would drop".to_owned(),
+                    "every `ZAF_` variable but `ZAF_HOME`".to_owned(),
+                    "every one starting `CLAUDE`".to_owned(),
+                ] {
+                    assert!(stderr.contains(&want), "{section} {name}: {want}: {stderr}");
+                }
+                assert!(
+                    !stdout.contains("workspaces dir"),
+                    "no report for a refused manifest: {stdout}"
+                );
+            } else {
+                assert!(
+                    !format!("{stdout}{stderr}").contains("the scheduler would drop"),
+                    "{section} {name} is not refused: {stdout}{stderr}"
+                );
+                assert!(
+                    stdout.contains("workspaces dir"),
+                    "{section} {name}: {stdout}"
+                );
+            }
+        }
+    }
+}
+
 /// A manifest whose design folder is `docs` and whose index is `map/pages.md` inside it.
 const DESIGN_MANIFEST: &str = r#"[project]
 name = "example"

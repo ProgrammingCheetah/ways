@@ -52,6 +52,7 @@ fn at_merge(task: u64) -> (TicketFacts, Vec<ListedPhase>) {
         }],
         mergeable: None,
         checks_expected: true,
+        no_workflow: false,
     };
     // D1: the list has no `pr-open` phase, so implement's `exit` is keyed on the head: the run
     // left the head the review was made on.

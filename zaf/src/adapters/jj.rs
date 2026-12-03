@@ -4,6 +4,10 @@
 //! The slice's own work (open, merge the base in, commit, publish, drop) is the project's
 //! `slice-*` actions; the adapter reads the workspace the slice record names, against the base
 //! the branch pattern names. Works on a plain or a colocated jj repository.
+//!
+//! With `[container]` set, every git it runs, and any git jj starts, carries [`HOST_GIT_CONFIG`]:
+//! hooks from an empty place and no file system monitor, so nothing code in the container wrote
+//! into the repository runs on the host (0.6.1 D13, QA C5).
 
 mod command;
 
@@ -11,32 +15,50 @@ use std::path::Path;
 
 use command::{JjCommand, bookmark, commit_id_revset, is_commit_id, quoted};
 
-use crate::ports::{BaseName, CommitId, DiffStat, FileStat, PortError, TreeId, Vcs};
+use crate::ports::{
+    BaseName, CommitId, DiffStat, FileStat, HOST_GIT_CONFIG, PortError, TreeId, Vcs,
+};
 
 /// Slice workspaces read through jj.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct JjVcs;
+pub struct JjVcs {
+    /// Whether every git it runs or jj starts has hooks and the file system monitor off:
+    /// `[container]` is set.
+    hooks_off: bool,
+}
 
 impl JjVcs {
+    /// The adapter. It holds no workspace: every call names the one it reads.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The adapter for a project with `[container]`: every git it runs, and any git jj starts,
+    /// carries [`HOST_GIT_CONFIG`], so a hook or a monitor command planted in the repository from
+    /// the container never runs on the host.
+    pub fn with_hooks_off() -> Self {
+        Self { hooks_off: true }
+    }
+
     /// The runner for a workspace the caller names, or [`PortError::NotFound`] when the
     /// directory holds no jj workspace. No config key is read: the caller knows the base.
-    fn workspace_command(workspace: &Path) -> Result<JjCommand, PortError> {
+    fn workspace_command(self, workspace: &Path) -> Result<JjCommand, PortError> {
         if !workspace.join(".jj").is_dir() {
             return Err(PortError::NotFound(format!(
                 "workspace {}",
                 workspace.display()
             )));
         }
-        Ok(JjCommand::new(workspace))
+        Ok(JjCommand::new(workspace).hooks_off(self.hooks_off))
     }
 
     /// The runner for the project's root, which reads without a snapshot of the Engineer's working
     /// copy; [`PortError::NotFound`] when the directory holds no jj workspace.
-    fn root_command(root: &Path) -> Result<JjCommand, PortError> {
+    fn root_command(self, root: &Path) -> Result<JjCommand, PortError> {
         if !root.join(".jj").is_dir() {
             return Err(PortError::NotFound(format!("workspace {}", root.display())));
         }
-        Ok(JjCommand::read_only(root))
+        Ok(JjCommand::read_only(root).hooks_off(self.hooks_off))
     }
 
     /// The git folder jj keeps its commits in, where a commit names its tree.
@@ -45,16 +67,22 @@ impl JjVcs {
     }
 
     /// The tree of `id` in the git folder `store`.
-    fn tree_in(store: &str, id: &str) -> Result<TreeId, PortError> {
+    fn tree_in(self, store: &str, id: &str) -> Result<TreeId, PortError> {
         // The commit comes from the forge: only a full commit id is let in, and anything else is
         // a commit this repository does not hold.
         if !is_commit_id(id) {
             return Err(PortError::NotFound(format!("commit {id}")));
         }
         // jj itself has no template that prints a tree.
-        let output = std::process::Command::new("git")
-            .arg("--git-dir")
-            .arg(store)
+        let mut git = std::process::Command::new("git");
+        git.arg("--git-dir").arg(store);
+        if self.hooks_off {
+            // On the command line, which git reads after every other config.
+            for (key, value) in HOST_GIT_CONFIG {
+                git.arg("-c").arg(format!("{key}={value}"));
+            }
+        }
+        let output = git
             .args(["rev-parse", "--verify", "--quiet"])
             .arg(format!("{id}^{{tree}}"))
             .output()
@@ -77,11 +105,12 @@ impl Vcs for JjVcs {
         // The revision the slice's bookmark is settled on when it is published: the working
         // copy's parent. A merge in progress (`sync-base` leaves one, conflicts and all) has two
         // parents and is the work itself, past any published head, so it is the working copy.
-        Self::workspace_command(workspace)?.commit_id("(@ & merges()) | (@- ~ (@ & merges())-)")
+        self.workspace_command(workspace)?
+            .commit_id("(@ & merges()) | (@- ~ (@ & merges())-)")
     }
 
     fn holds(&self, workspace: &Path, head: &CommitId) -> Result<bool, PortError> {
-        let jj = Self::workspace_command(workspace)?;
+        let jj = self.workspace_command(workspace)?;
         let latest = self.latest_commit(workspace)?;
         // The head comes from the forge and goes into a revset: only a full commit id is let in,
         // and anything else is a head this repository does not hold.
@@ -102,30 +131,30 @@ impl Vcs for JjVcs {
     }
 
     fn tree_of(&self, root: &Path, commit: &CommitId) -> Result<TreeId, PortError> {
-        let jj = Self::root_command(root)?;
+        let jj = self.root_command(root)?;
         let id = commit.as_str();
         if !is_commit_id(id) {
             return Err(PortError::NotFound(format!("commit {id}")));
         }
-        Self::tree_in(&Self::git_store(&jj)?, id)
+        self.tree_in(&Self::git_store(&jj)?, id)
     }
 
     fn trees_of(&self, root: &Path, commits: &[&CommitId]) -> Vec<(CommitId, TreeId)> {
         // The git folder is the same for every commit: found once.
-        let Ok(store) = Self::root_command(root).and_then(|jj| Self::git_store(&jj)) else {
+        let Ok(store) = self.root_command(root).and_then(|jj| Self::git_store(&jj)) else {
             return Vec::new();
         };
         commits
             .iter()
             .filter_map(|commit| {
-                let tree = Self::tree_in(&store, commit.as_str()).ok()?;
+                let tree = self.tree_in(&store, commit.as_str()).ok()?;
                 Some(((*commit).clone(), tree))
             })
             .collect()
     }
 
     fn diff_stat(&self, workspace: &Path, base: &BaseName) -> Result<DiffStat, PortError> {
-        let jj = Self::workspace_command(workspace)?;
+        let jj = self.workspace_command(workspace)?;
         let fork_point = Self::fork_point(base);
         let diff = jj.run(&["diff", "--git", "--from", &fork_point, "--to", "@"])?;
         let files = parse_git_stat(&diff);
@@ -134,17 +163,19 @@ impl Vcs for JjVcs {
 
     fn has_tag(&self, root: &Path, tag: &str) -> Result<bool, PortError> {
         let names = format!("exact:{}", quoted(tag));
-        let listed = Self::root_command(root)?.run(&["tag", "list", &names])?;
+        let listed = self.root_command(root)?.run(&["tag", "list", &names])?;
         Ok(!listed.trim().is_empty())
     }
 
     fn has_remote(&self, root: &Path) -> Result<bool, PortError> {
-        let listed = Self::root_command(root)?.run(&["git", "remote", "list"])?;
+        let listed = self.root_command(root)?.run(&["git", "remote", "list"])?;
         Ok(!listed.trim().is_empty())
     }
 
     fn tags(&self, root: &Path) -> Result<Vec<String>, PortError> {
-        let listed = Self::root_command(root)?.run(&["tag", "list", "-T", r#"name ++ "\n""#])?;
+        let listed = self
+            .root_command(root)?
+            .run(&["tag", "list", "-T", r#"name ++ "\n""#])?;
         let mut names: Vec<String> = listed.lines().map(str::to_owned).collect();
         names.sort();
         names.dedup();
@@ -152,7 +183,7 @@ impl Vcs for JjVcs {
     }
 
     fn path_at(&self, root: &Path, revision: &str, path: &str) -> Result<bool, PortError> {
-        let jj = Self::root_command(root)?;
+        let jj = self.root_command(root)?;
         let missing = || PortError::NotFound(format!("revision {revision}"));
         // The revision goes into a revset argument: one that starts with `-` would be an option.
         if revision.is_empty() || revision.starts_with('-') {
@@ -189,7 +220,7 @@ impl Vcs for JjVcs {
         base: &BaseName,
         path: &str,
     ) -> Result<String, PortError> {
-        let jj = Self::workspace_command(workspace)?;
+        let jj = self.workspace_command(workspace)?;
         let fork_point = Self::fork_point(base);
         let fileset = format!("root-file:{}", quoted(path));
         let hunks = jj.run(&[

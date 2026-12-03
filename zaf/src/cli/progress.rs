@@ -129,9 +129,9 @@ fn role_of(given: Option<&str>, caller: Result<Caller, String>) -> Result<String
     if let Some(role) = given {
         return Ok(role.to_owned());
     }
-    match caller? {
-        Caller::Role(role) => Ok(role.as_ref().to_owned()),
-        Caller::Engineer => Err("no role: set ZAF_INSTANCE or give --role <role>".to_owned()),
+    match caller?.role() {
+        Some(role) => Ok(role.as_ref().to_owned()),
+        None => Err("no role: set ZAF_INSTANCE or give --role <role>".to_owned()),
     }
 }
 

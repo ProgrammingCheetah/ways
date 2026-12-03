@@ -43,11 +43,13 @@ Exit codes of the `do` tool:
 Actions: zaf ships none. A project supplies them in `.zaf/actions/` and a machine in
 `~/.zaf/actions/`, the project's first, and the `do` tool with no `args` lists what you may run.
 
-The environment the tools read (the spawner sets both; by hand, set them yourself):
+The environment the tools read (an instance's launch sets both, with its launch key; by hand,
+leave `ZAF_INSTANCE` unset, since a session with `ZAF_INSTANCE` and no launch key is
+refused every call):
 - `ZAF_INSTANCE`: who you are, as `<role> instance <n> on #<epic>`. The `board` tool's
   `claim` and `report` exit 2 without it; `brief` and `ask` use `local`.
 - `ZAF_VERSION`: the release your branches build toward, for `{version}` in the
-  branch patterns.
+  branch patterns; by hand, set it yourself.
 
 Each row names the tool, then its `args`.
 
@@ -75,17 +77,22 @@ Each row names the tool, then its `args`.
 | `do` `["slice-open", "<task>"]` | in phase `claim`, straight after the claim: open the task's branch and workspace and print the workspace |
 | `changes` `["<task>"]`, `"--path", "<file>"` added for one file | see the task's change: stat first, one file's hunks on request |
 | `check` `["<task>"]` | run the task's checks: the gate, its named tests, its acceptance lines and interfaces (the `verify` tool with the same `args` is the same) |
+| `test` `["<name>"]` | run one named test through the manifest's `[gate] tests` line, with no token in its environment; the way you run a test |
 | `do` `["slice-pr", "<task>"]` | in `build`, `check` or `review`: commit what is left, publish the branch, open or update its pull request and print its number |
 | `do` `["sync-base", "<task>"]` | in `build` to `land`, when a merge's base conflicts (a fix round's `Why this run` says so): fetch the base and merge it into the task's workspace; a clean merge says so, a conflicted one stays in the workspace with its paths named for you to resolve and commit; your uncommitted work rides along, and nothing is pushed |
 | `check` `["pr:<n>:<task>"]` | run the pull request's review steps, wait for them, print the findings; `"--status"` added to `args` reads the last result |
 | `do` `["slice-merge", "<task>"]` | in `land`, when the last `check` of `pr:<n>:<task>` is clean for the pull request's head: merge it, mark the task done, remove the workspace; a base that moved and merges cleanly needs no new check, and one that conflicts is exit 1 with the paths named |
 | `do` `["slice-drop", "<task>"]` | in `build`, `check` or `done`: drop the task's workspace; the branch stays |
+| `clean` `["<task>"]` | refused to instances; zaf's own, run by `slice-merge`, `slice-drop` and the epic sweep: end the processes with no terminal under a merged or dropped task's workspace, warn about the rest, then drop the workspace |
 | `progress` `["plan", "<task>", "<phase>", …]`, `"--role", "<role>"` added for a role | declare the phases you will work through, when you start |
 | `progress` `["at", "<task>", "<phase>"]`, `"--role", "<role>"` added for a role | report the phase you are in, on each change; a phase the plan did not declare is refused |
 | `report` `["--epics"]` | print one row per epic: tokens and cost per role, tasks done |
 | `status` | the board, running instances, slots, guard and open questions on one screen |
 | `spawn` `["trace", "<ticket>", "--since", "<when>"]`, the ticket and `--since` optional | see where the tickets moved, tick by tick, oldest first, from the trace every tick leaves; `--since` takes a time or a span such as `2h`; `more` adds what each tick did |
+| `spawn` `["stop"]`, no task named | refused to instances; the Engineer's: stop the whole build, the scheduler, every phase and every instance, and mark it stopped so nothing new starts |
+| `launch` `["<role>", "--dir", "<path>", "--prompt", "<text>"]` | refused to instances; zaf's own, run by the actions: start a model instance of a role in a folder, with no token in its environment |
 | `doctor` | validate the manifest and the actions, and the tools they require |
+| `setup` `["--isolated", "<checkout>", "--root", "<dir>"]`, `--root` optional | refused to instances; the Engineer's: make zaf's own folder for a checkout, a bare store and zaf's clone of it, under `<dir>` or the zaf home |
 
 Asking well:
 - Ask everything you have at once: one call of the `ask` tool carries up to five questions.

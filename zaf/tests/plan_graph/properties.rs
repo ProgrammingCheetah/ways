@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use zaf::domain::plan::graph::Dag;
-use zaf::domain::plan::measure::measure;
+use zaf::domain::plan::measure::{baseline, measure};
 use zaf::domain::plan::names::normalise;
 use zaf::domain::plan::optimise::optimise;
 use zaf::domain::plan::{
@@ -275,7 +275,7 @@ fn with_vocabulary(rng: &mut Rng, plan: &PlanInput) -> PlanInput {
         signature: pick(false, false),
         no_signature: pick(true, false),
         existing,
-        epic: Default::default(),
+        ..Vocabulary::default()
     });
     plan.new_names = Some(NewNames {
         signature: pick(false, true),
@@ -837,9 +837,14 @@ fn property_8_a_rerun_changes_nothing_ids_included() {
     for (case, second) in cases().iter().zip(again) {
         let second =
             second.unwrap_or_else(|r| panic!("{}: the rerun is refused: {r:?}", case.label()));
+        // `moved` tells what a run did, not the plan: a rerun finds the interfaces already there.
+        let plan_of = |out: &Optimised| Optimised {
+            moved: Vec::new(),
+            ..out.clone()
+        };
         assert_eq!(
-            second,
-            case.out,
+            plan_of(&second),
+            plan_of(&case.out),
             "{}: a rerun changed the plan",
             case.label()
         );
@@ -880,7 +885,10 @@ fn property_9_the_critical_path_is_a_path_of_the_critical_length() {
 
 #[test]
 fn property_10_lifting_alone_gives_a_chain_of_two_or_less() {
-    // Lifting alone: no conflicts (no writes) and no name without a signature.
+    // Lifting alone: no conflicts (no writes) and no name without a signature. D18 of 0.6.1: an
+    // interface keeps the waits of what it was lifted from, so with an interface node per name
+    // the signatures form the plan's own chain and the bodies one layer after it; with one node
+    // per epic every signature is in it, nothing waits into it, and the chain is 2.
     let mut checked = 0;
     for case in cases().iter().filter(|c| c.kind == Kind::Plain) {
         if case.options.lift != Lift::All || !case.no_signature().is_empty() {
@@ -893,7 +901,16 @@ fn property_10_lifting_alone_gives_a_chain_of_two_or_less() {
         let out = optimise(&quiet, case.options)
             .unwrap_or_else(|r| panic!("{}: refused when quiet: {r:?}", case.label()));
         let chain = measure(&out, quiet.lanes).chain;
-        assert!(chain <= 2, "{}: a chain of {chain}", case.label());
+        let most = match case.options.interfaces {
+            Interfaces::One => 2,
+            Interfaces::Each => {
+                baseline(&quiet)
+                    .unwrap_or_else(|r| panic!("{}: no baseline: {r}", case.label()))
+                    .chain
+                    + 1
+            }
+        };
+        assert!(chain <= most, "{}: a chain of {chain}", case.label());
         checked += 1;
     }
     assert!(checked > 0, "some plan lifts alone");

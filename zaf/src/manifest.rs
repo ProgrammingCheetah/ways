@@ -16,17 +16,21 @@ mod sections;
 pub use document::Manifest;
 pub use errors::ManifestError;
 pub use layers::{
-    FOLDER_FILE, HOME_FILE, LEGACY_FILE, LOCAL_FILE, ProjectFiles, ROOT_FILE, files_read,
-    workspaces_path_lenient,
+    FOLDER_FILE, HOME_FILE, LEGACY_FILE, LOCAL_FILE, PROJECT_DIR, ProjectFiles, ROOT_FILE,
+    declares_section, files_read, project_dir, workspaces_path_lenient,
 };
 pub use requirement::{Requirement, RequirementError};
 pub use sections::{
     ActionName, ActionsSection, AskSection, BoardKind, BoardSection, BranchPattern,
-    BranchesSection, CheckSection, CheckTarget, ChecksSection, CommandLine, DEFAULT_DESIGN_INDEX,
-    DEFAULT_RELEASE_FOLDER, DEFAULT_STATE_FIELD, DEFAULT_TOKEN_ENV, DesignKind, DesignSection,
-    Effort, EnvSection, EnvVarName, ForbiddenSection, ForgeKind, ForgeSection, ForgeUrl,
-    GateSection, IsolationKind, IsolationSection, MergeSection, ModelName, PackSection,
-    ProjectName, ProjectSection, ReleaseSection, RepoName, RoleSection, Rung, RunnerName,
-    RunnerSection, SizesSection, SpawnSection, StyleSection, ToolName, VcsKind, VcsSection,
-    WorkspacesSection,
+    BranchesSection, CheckSection, CheckTarget, CheckoutPath, ChecksSection, CommandLine,
+    ContainerSection, DEFAULT_CI_SLOTS, DEFAULT_DESIGN_INDEX, DEFAULT_ISOLATED_BRANCH,
+    DEFAULT_RELEASE_FOLDER, DEFAULT_STATE_FIELD, DEFAULT_STATE_ROOT, DEFAULT_TOKEN_ENV, DesignKind,
+    DesignSection, Effort, EnvSection, EnvVarName, EnvironmentSection, EnvironmentSet,
+    EnvironmentTable, ForbiddenSection, ForgeKind, ForgeSection, ForgeUrl, GateSection, HomeKind,
+    HomeLink, ISOLATED_RELEASE_FOLDER, IsolatedSection, IsolationKind, IsolationSection,
+    MergeSection, ModelName, NoCheck, PR_PLACEHOLDERS, PackSection, PermissionRule, PrPiece,
+    PrTemplate, ProfilesSection, ProjectName, ProjectSection, RefName, ReleaseSection, RepoName,
+    RoleSection, Rung, RunnerName, RunnerSection, SizesSection, SpawnSection, StateSection,
+    StyleSection, ToolName, VcsKind, VcsSection, WorkflowsFolder, WorkspacesSection,
+    scheduler_drop_rule, scheduler_drops,
 };

@@ -331,9 +331,9 @@ fn running_instance() {
 fn unreachable_board_reason() {
     const MANIFEST: &str = "[project]\nname = \"example\"\n\n[board]\nkind = \"forgejo-issues\"\n\
         repo = \"example/tracker\"\nurl = \"http://forgejo.invalid\"\n\
-        token_env = \"ZAF_TEST_HUB_STATE_TOKEN\"\n";
+        token_env = \"TEST_HUB_STATE_TOKEN\"\n";
     assert!(
-        std::env::var_os("ZAF_TEST_HUB_STATE_TOKEN").is_none(),
+        std::env::var_os("TEST_HUB_STATE_TOKEN").is_none(),
         "the test's variable is never set"
     );
     let dir = tempfile::tempdir().expect("tempdir");
@@ -342,7 +342,7 @@ fn unreachable_board_reason() {
     let state = gather_project(dir.path(), at(1_000));
 
     let reason = state.reason.expect("a reason");
-    assert!(reason.contains("ZAF_TEST_HUB_STATE_TOKEN"), "{reason}");
+    assert!(reason.contains("TEST_HUB_STATE_TOKEN"), "{reason}");
     assert!(state.epics.is_empty() && state.queue.is_empty());
     assert_eq!(state.project, "example");
     assert_eq!(state.root, dir.path());
@@ -357,7 +357,7 @@ fn unreachable_board_reason() {
 fn hub_reports_one_problem_for_all_stale_profiles() {
     const MANIFEST: &str = "[project]\nname = \"example\"\n\n[board]\nkind = \"forgejo-issues\"\n\
         repo = \"example/tracker\"\nurl = \"http://forgejo.invalid\"\n\
-        token_env = \"ZAF_TEST_HUB_STATE_TOKEN\"\n\n\
+        token_env = \"TEST_HUB_STATE_TOKEN\"\n\n\
         [runners.claude]\ncommand = \"true\"\n\n\
         [roles.team]\nmodel = \"opus\"\neffort = \"xhigh\"\nprofile = \"build\"\nturns = 5\nbatch = 2\n\n\
         [roles.programmer]\nmodel = \"sonnet\"\neffort = \"high\"\nprofile = \"lean\"\nturns = 5\nbatch = 2\n";
@@ -966,4 +966,66 @@ fn hub_read_reads_questions_once() {
     let state = read_project(&composition, Ok(&board), Vec::new(), at(10));
     assert_eq!(board.calls("questions"), 1);
     assert_eq!(state.questions.len(), 1, "{state:?}");
+}
+
+/// 0.6.1 D4: the hub reads a `[board] kind = "local"` project through the port, as it reads the
+/// other kinds: its epics, its queue and its questions, with no token and no reason.
+#[test]
+fn hub_shows_a_local_board() {
+    use crate::domain::{NewEpic, NewTask, TicketType};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join(".zaf.toml"),
+        "[project]\nname = \"demo\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n",
+    )
+    .expect("manifest");
+    let composition = Composition::load_with_home(dir.path(), None).expect("loads");
+    let board = composition.board().expect("the local board opens");
+    let epic = board
+        .file_epic(&NewEpic {
+            title: "The hub".into(),
+            body: "Release: 0.6.1".into(),
+        })
+        .expect("the epic is filed");
+    let task = board
+        .file_task(&NewTask {
+            epic,
+            title: "the task".into(),
+            body: "Goal: show it.".into(),
+            state: TicketState::Ready,
+            group: None,
+            kind: TicketType::task(),
+        })
+        .expect("the task is filed");
+    let question = board
+        .open_question(&NewQuestion {
+            on: task,
+            text: "why?".to_owned(),
+            door: false,
+        })
+        .expect("the question opens");
+
+    let state = gather_project(dir.path(), at(1_000));
+
+    assert_eq!(state.reason, None, "{state:?}");
+    assert_eq!(state.project, "demo");
+    let epics: Vec<(u64, &str)> = state
+        .epics
+        .iter()
+        .map(|shown| (shown.number, shown.title.as_str()))
+        .collect();
+    assert_eq!(epics, [(epic.get(), "The hub")], "{state:?}");
+    let queue: Vec<(u64, u64, &str)> = state
+        .queue
+        .iter()
+        .map(|shown| (shown.number, shown.epic, shown.title.as_str()))
+        .collect();
+    assert_eq!(queue, [(task.get(), epic.get(), "the task")], "{state:?}");
+    let questions: Vec<(u64, Option<u64>)> = state
+        .questions
+        .iter()
+        .map(|shown| (shown.number, shown.raised_on))
+        .collect();
+    assert_eq!(questions, [(question.get(), Some(task.get()))], "{state:?}");
 }

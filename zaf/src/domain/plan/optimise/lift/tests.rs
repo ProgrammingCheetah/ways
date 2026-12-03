@@ -56,9 +56,11 @@ fn one() -> Options {
     }
 }
 
+/// A fixture from the crate's copy (`tests/data/plan-graph/`), which moves with this optimiser; the
+/// reference's own folder can run ahead of it (#1432 changed lift there first).
 fn fixture(file: &str) -> (serde_json::Value, PlanInput) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../.teams/releases/0.6.0/plan-graph/fixtures")
+        .join("tests/data/plan-graph")
         .join(file);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let value: serde_json::Value = serde_json::from_str(&text).expect("a fixture is JSON");
@@ -98,6 +100,8 @@ fn fixture_01_lifts_the_chain_into_two_interface_nodes() {
         [
             order("I:a.api", "A", "a.api"),
             order("I:a.api", "B", "a.api"),
+            // D18: the signature of b.api keeps B's need of a.api.
+            order("I:a.api", "I:b.api", "a.api"),
             order("I:b.api", "B", "b.api"),
             order("I:b.api", "C", "b.api"),
         ]
@@ -159,6 +163,50 @@ fn fixture_27_a_replan_lifts_into_the_records_interface_never_a_filed_one() {
     ] {
         assert!(orders.contains(&expected), "missing {expected:?}");
     }
+}
+
+#[test]
+fn a_signature_keeps_the_needs_of_the_behaviour_it_was_lifted_from() {
+    // B builds b.api on a.api and the existing cli; C uses b.api. The signature of b.api waits on
+    // the signature of a.api, and keeps cli, which makes no wait.
+    let mut plan = PlanInput::of(vec![
+        node("A", &["a.api"], &[]),
+        node("B", &["b.api"], &["a.api", "cli"]),
+        node("C", &[], &["b.api"]),
+    ]);
+    plan.existing = Some(names(&["cli"]));
+    let working = lifted(plan, Options::default());
+    let signature = &node_of(&working, "I:b.api").behaviours[0];
+    assert_eq!(signature.needs, names(&["a.api", "cli"]));
+    assert!(node_of(&working, "I:a.api").behaviours[0].needs.is_empty());
+    assert!(
+        working
+            .orders
+            .contains(&order("I:a.api", "I:b.api", "a.api"))
+    );
+    assert!(working.orders.iter().all(|o| o.needs.as_str() != "cli"));
+}
+
+#[test]
+fn with_one_interface_node_a_need_that_would_close_a_cycle_is_dropped() {
+    // x has no signature. X builds it on a.api, so X waits on I; the signature of b.api, also in
+    // I, cannot wait on X: it drops x, and B keeps it (ruled on #1432).
+    let mut plan = PlanInput::of(vec![
+        node("A", &["a.api"], &[]),
+        node("B", &["b.api"], &["x"]),
+        node("C", &[], &["b.api"]),
+        node("X", &["x"], &["a.api"]),
+    ]);
+    plan.no_signature = Some(names(&["x"]));
+    let working = lifted(plan, one());
+    let interface = node_of(&working, "I");
+    assert!(interface.behaviours.iter().all(|b| b.needs.is_empty()));
+    assert_eq!(
+        node_of(&working, "B").behaviours[0].needs,
+        names(&["b.api", "x"])
+    );
+    assert!(working.orders.iter().all(|o| o.to.as_str() != "I"));
+    assert!(working.orders.contains(&order("X", "B", "x")));
 }
 
 #[test]

@@ -1,5 +1,10 @@
 //! `zaf spawn --once --version <v>`: one tick of the spawner.
 //!
+//! While the build is marked stopped (`<state>/build.stopped`, read through
+//! [`crate::app::spawn::stop::mark::stopped`]) no tick runs: `--once` and the scheduler's own tick
+//! print the mark's line, naming `zaf spawn start`, and exit `1`, before they ask a scheduler, run
+//! a hook or read the forge. The dry run, which starts nothing, still runs.
+//!
 //! With `--no-wait` it does nothing, with exit `0`, while another tick holds `spawn.lock`; a phase's
 //! launcher asks for a tick that way once the phase has ended, when no scheduler runs.
 //! `--once` never loops. While the project's scheduler runs (`zaf spawn --watch`, [`watch`] and
@@ -13,8 +18,11 @@
 //! planned launch to its exit, all in parallel (one thread each, joined before
 //! the tick returns), and exits `2` when a launch
 //! could not be recorded or its runner could not run. Each launch (planning or the challenger)
-//! runs its role through [`Composition::runner_for_role`], inside its profile; no launch builds
-//! a task, the phase steps do.
+//! starts its instance through the one launcher, `zaf launch <role> --dir <its run folder>
+//! --prompt <its prompt>` ([`Composition::launcher_for_role`], 0.6.1 D9), which gives it its key,
+//! no token and a recorded group; the tick keeps its transcript, its holder and its time bound.
+//! In 0.6.1's plan this is `tick.launched`, the tick on the one launcher, which the `zaf mcp`
+//! refusal waits for. No launch builds a task, the phase steps do.
 //! When the manifest has `[phases]`, the phase steps run first, before any launch: every open
 //! ticket whose type has a list is placed by the scheduling core from the forge and its phase run
 //! folders, and steps 3 to 6 of docs/zaf-actions.md §5.1 run on the lane through the one gate
@@ -78,12 +86,13 @@ use crate::app::schedule::trace::{self, Did, Entry, Seen};
 use crate::app::schedule::{binary, lock, request};
 use crate::app::schedule::{gather as schedule_gather, record, ticks};
 use crate::app::spawn::phase::{InlineOpened, PhaseError, Ports};
+use crate::app::spawn::stop::mark;
 use crate::app::spawn::watch::{SCHEDULED_BY_VAR, is_scheduled_by};
 use crate::app::spawn::{
     self, DryLaunch, LaunchContext, LaunchPorts, Launched, PlannedModel, Prepared, SpawnError,
     TickOutcome,
 };
-use crate::composition::{Composition, STATE_DIR, zaf_home};
+use crate::composition::Composition;
 use crate::domain::schedule::{GroupBase, Placement};
 use crate::domain::{Budget, CHALLENGER_ROLE, CommitId, Instance, RoleName, TicketId};
 use crate::ports::{Board, Holder, PortError, PrNumber, RunRequest, e_is_live, live_use};
@@ -110,7 +119,11 @@ pub fn run(cli: &Cli, once: bool, version: Option<&str>, dry_run: bool, no_wait:
         Ok(composition) => composition,
         Err(error) => return exit::fail_composition(&path, &error),
     };
-    // Before anything else: the scheduler that runs does what this tick would.
+    // Before anything else: a build marked stopped ticks nowhere, and asks no scheduler either.
+    if !dry_run && let Some(code) = refuse_if_stopped(&path, &composition) {
+        return code;
+    }
+    // Then: the scheduler that runs does what this tick would.
     if !dry_run && let Some(code) = defer_to_scheduler(cli, &path, &composition, version) {
         return code;
     }
@@ -122,6 +135,16 @@ pub fn run(cli: &Cli, once: bool, version: Option<&str>, dry_run: bool, no_wait:
         return code;
     }
     one_tick(cli, &path, &composition, version, dry_run, None)
+}
+
+/// While the build is marked stopped ([`mark::stopped`]): its line on stderr and exit `1`, with
+/// nothing run, asked or written. None while it runs. Every tick path asks here, none reads the
+/// mark itself.
+fn refuse_if_stopped(path: &str, composition: &Composition) -> Option<u8> {
+    let state_dir = composition.state_dir();
+    let mark = mark::stopped(&state_dir)?;
+    crate::eprintln_zaf!("zaf {path}: {}", mark.why(&state_dir));
+    Some(REFUSED)
 }
 
 /// A tick the scheduler runs: who asked for it, and what the scheduler keeps between ticks, which
@@ -145,8 +168,12 @@ pub fn one_tick(
     dry_run: bool,
     scheduled: Option<Scheduled<'_>>,
 ) -> u8 {
+    // First of all: a build marked stopped runs no tick, the scheduler's included.
+    if !dry_run && let Some(code) = refuse_if_stopped(path, composition) {
+        return code;
+    }
     let began = std::time::SystemTime::now();
-    // First of all, before any forge read: a hook that fails fails the tick, with nothing started.
+    // Then, before any forge read: a hook that fails fails the tick, with nothing started.
     // A dry run is no tick, starts nothing and writes nothing, so it runs no hook either.
     if !dry_run && let Some(code) = pre_tick(path, composition, version) {
         write_trace(
@@ -409,7 +436,7 @@ fn tick(
     let state_dir = composition.state_dir();
     // Before anything is planned or reserved, dry run included: a profile made from an older
     // manifest runs its instances with yesterday's deny list.
-    let stale = profile::stale(&state_dir, manifest);
+    let stale = profile::stale(composition.root(), &state_dir, manifest);
     if let Some(line) = profile::stale_line(&stale) {
         crate::eprintln_zaf!("zaf {path}: {line}");
         if !dry_run {
@@ -481,6 +508,28 @@ fn tick(
             .released
             .iter()
             .map(|released| format!("released {} from {}", released.task, released.instance)),
+    );
+    // The epic sweep (D15): each done epic's merged or dropped tasks whose recorded workspace is
+    // still there are cleaned; a failure is named and the tick goes on.
+    let records = composition.slice_records();
+    let swept = spawn::sweep(&prepared.done, &records, &|task| {
+        crate::app::clean::clean(composition, task)
+    });
+    block.did.extend(swept.iter().map(spawn::Swept::line));
+    // The local CI (D6): a gate run for each head with no record while a CI checkout is free; a
+    // failure is named and the tick goes on. Nothing on a forge that is not local.
+    match crate::app::local_ci::ci_tick_for(composition, version) {
+        Ok(started) => block
+            .did
+            .extend(started.iter().map(crate::app::local_ci::CiStarted::line)),
+        Err(error) => block.warnings.push(format!("the local CI: {error}")),
+    }
+    // Every folder under the workspaces folder no record names is warned of and left (D15).
+    let workspaces = composition.root().join(&manifest.workspaces.path);
+    block.warnings.extend(
+        crate::app::workspaces::unknown(&workspaces, &records)
+            .iter()
+            .map(crate::app::workspaces::UnknownWorkspace::line),
     );
     block.slots = prepared
         .plan
@@ -570,15 +619,8 @@ fn tick(
         print!("{}", block.head());
     }
     let jobs = jobs(composition, &prepared, version, &project_env);
-    let ports = |role: &RoleName| -> Result<LaunchPorts, PortError> {
-        let board = composition
-            .board()
-            .map_err(|error| PortError::Unavailable(error.to_string()))?;
-        let runner = composition
-            .runner_for_role(role)
-            .map_err(|error| PortError::Unavailable(error.to_string()))?;
-        Ok((board, runner))
-    };
+    let zaf = binary::path_to_start();
+    let ports = |role: &RoleName| launch_ports(composition, zaf.as_deref(), role);
     let mut launched: Vec<Launched> = Vec::new();
     for result in spawn::launch_all(&jobs, &ports) {
         match result {
@@ -753,7 +795,7 @@ impl InlineRecord<'_> {
             }
         }
         let output = record::record_output(run_dir, &text);
-        let head_end = record::head_now(Some(self.ports.forge), self.ports.root, task);
+        let head_end = record::head_now(Some(self.ports.forge), self.ports.state_dir, task);
         let ended = record::end(run_dir, i32::from(outcome.exit), &head_end, &|| {});
         output.and(ended)
     }
@@ -889,11 +931,9 @@ fn phase_tick(
     };
     let root = composition.root();
     let state_dir = composition.state_dir();
-    // With no home there is no machine tier, so the project's actions alone are looked for.
-    let home = match zaf_home().map(std::path::absolute) {
-        Some(Ok(home)) => home,
-        _ => root.join(STATE_DIR),
-    };
+    // The project's home: `[state] home` when it names one, else the machine's (0.6.1 D8).
+    let home = composition.home_dir();
+    let home = std::path::absolute(&home).unwrap_or(home);
     let manifest = composition.manifest();
     let now = std::time::SystemTime::now();
     // A project with no [vcs] counts getting nowhere by commit id, as before.
@@ -949,6 +989,8 @@ fn phase_tick(
         launches_here,
         slots: usize::try_from(manifest.spawn.slots).unwrap_or(usize::MAX),
         merge_per_tick: manifest.merge.per_tick,
+        launched_now: prepared.plan.launches.len(),
+        owed: prepared.owed,
     };
     // An inline run is a step of this process, which its run folder names while it runs.
     let this = process::this();
@@ -963,7 +1005,7 @@ fn phase_tick(
     };
     // The pull request's number, read before each merge (a landed merge forgets the record), and
     // the forge's word on whether that number merged, asked after it (D30).
-    let records = crate::app::actions::SliceRecords::new(root);
+    let records = composition.slice_records();
     let pr_of = |task: TicketId| recorded_pr(&records, task);
     let merged = |pr: PrNumber| forge_says_merged(forge.as_ref(), pr);
     // The integration branch's head, read once after each landed merge: the group's own last commit.
@@ -1117,6 +1159,25 @@ fn spawn_phase_with(mut zaf: Command, task: TicketId, action: &ActionName) -> Re
         "zaf spawn phase {} {action} ended with {code}",
         task.get()
     ))
+}
+
+/// The board and the runner a launch thread of `role` works with: the runner starts the instance
+/// through the one launcher, `zaf launch` of the binary at `zaf` ([`Composition::launcher_for_role`],
+/// 0.6.1 D9), never the role's runner line itself. A binary that cannot be found is the reason no
+/// instance starts.
+fn launch_ports(
+    composition: &Composition,
+    zaf: Result<&Path, &String>,
+    role: &RoleName,
+) -> Result<LaunchPorts, PortError> {
+    let zaf = zaf.map_err(|why| PortError::Unavailable(format!("{why}, to start the launcher")))?;
+    let board = composition
+        .board()
+        .map_err(|error| PortError::Unavailable(error.to_string()))?;
+    let runner = composition
+        .launcher_for_role(role, zaf)
+        .map_err(|error| PortError::Unavailable(error.to_string()))?;
+    Ok((board, runner))
 }
 
 /// Each planned launch with the context it runs under.
@@ -1316,11 +1377,8 @@ fn run_tick_hook(
     let root = composition.root();
     let manifest = composition.manifest();
     let name = format!("{HOOKS_DIR}/{event}");
-    let home = match zaf_home().map(std::path::absolute) {
-        Some(Ok(home)) => home,
-        // With no home there is no machine tier, so the project's hook alone is looked for.
-        _ => root.join(STATE_DIR),
-    };
+    let home = composition.home_dir();
+    let home = std::path::absolute(&home).unwrap_or(home);
     hook(root, &home, event)?;
     let failed = |reason: String| {
         crate::eprintln_zaf!("zaf {path}: NOT_RUN {name}: {reason}");
@@ -1343,6 +1401,7 @@ fn run_tick_hook(
         args: &[],
         cwd: root,
         project_root: Some(root),
+        places: Some(composition.action_places()),
         home: &home,
         timeout_minutes: manifest.actions.timeout_minutes,
         minute: MINUTE,
@@ -1351,10 +1410,11 @@ fn run_tick_hook(
         only: None,
         slice: None,
         env,
+        manifest: Some(manifest),
         terminal: Terminal::Absent,
         run: None,
         phase: None,
-        vcs: manifest.vcs.as_ref().map(|vcs| vcs.kind),
+        vcs: manifest.vcs.clone(),
         // A hook is no action: it has no settings table.
         settings: BTreeMap::new(),
     };
@@ -1563,6 +1623,8 @@ mod tests {
             launches_here: 0,
             slots: 2,
             merge_per_tick: 1,
+            launched_now: 0,
+            owed: None,
         }
     }
 
@@ -1740,7 +1802,9 @@ mod tests {
             ran.borrow_mut().push(task.get());
             let pr = records.pr(task).expect("reads").expect("a record");
             forge.merge(pr).expect("merges");
-            records.forget(task).expect("forgets");
+            records
+                .end(task, crate::app::actions::Ending::Merged)
+                .expect("ends");
             0
         };
         let zaf = || Ok(fake_zaf(dir.path(), "exit 1"));

@@ -1,12 +1,25 @@
 use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use super::{Launch, Processes, Start, dropped, start, start_with};
+use clap::CommandFactory;
+
+use super::{Launch, Processes, Start, dropped, serve_broker, start, start_with};
+use crate::app::broker::{BROKER_SOCKET, Broker, LaunchKey, LaunchRecord};
 use crate::app::chair::ReleaseVersion;
 use crate::app::hub::controls::Failure;
+use crate::app::mcp::REFUSED_EXIT;
 use crate::app::schedule::lock::Holding;
+use crate::app::spawn::stop::mark;
+use crate::cli::Cli;
+use crate::cli::mcp::Catalog;
+use crate::composition::{Composition, MANIFEST_FILE, STATE_DIR};
+use crate::domain::{Instance, TicketId};
 use crate::ports::Holder;
 
 fn holding(pid: u32) -> Holding {
@@ -16,6 +29,7 @@ fn holding(pid: u32) -> Holding {
         since: "2026-11-19T03:00:00Z".to_owned(),
         zaf: "0.5.1".to_owned(),
         version: "0.5.5".to_owned(),
+        hub: false,
     }
 }
 
@@ -125,6 +139,31 @@ fn spawn_start_says_why_it_could_not() {
 }
 
 #[test]
+fn stopped_build_starts_no_tick_from_the_chairs_b() {
+    let dir = tempfile::tempdir().expect("dir");
+    let state = dir.path().join(STATE_DIR);
+    let at = mark::Stopped {
+        version: "0.6.1".to_owned(),
+        at: SystemTime::UNIX_EPOCH,
+    };
+    mark::mark_stopped(&state, &at).expect("marked");
+    let fake = Fake::default();
+
+    let said = start(dir.path(), &version(), &fake);
+
+    let Err(Failure::Refused(why)) = &said else {
+        panic!("refused: {said:?}");
+    };
+    assert!(why.contains("build.stopped"), "{why}");
+    assert!(why.contains("zaf spawn start"), "{why}");
+    assert!(fake.launched.lock().expect("not poisoned").is_empty());
+
+    mark::clear_stopped(&state).expect("cleared");
+    assert_eq!(mark::stopped(&state), None);
+    assert!(start(dir.path(), &version(), &fake).is_ok());
+}
+
+#[test]
 fn spawn_start_drops_claude_and_zaf_variables() {
     let names: Vec<OsString> = [
         "PATH",
@@ -172,4 +211,118 @@ fn spawn_start_drops_claude_and_zaf_variables() {
 #[test]
 fn a_variable_that_only_holds_claude_in_its_name_stays() {
     assert!(dropped(["MY_CLAUDE", "claude_lower"].iter().map(OsStr::new)).is_empty());
+}
+
+/// A project with a manifest in a folder of its own, and its composition.
+fn project() -> (tempfile::TempDir, Composition) {
+    let root = tempfile::tempdir().expect("a project folder");
+    fs::write(
+        root.path().join(MANIFEST_FILE),
+        "[project]\nname = \"bookshelf\"\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n",
+    )
+    .expect("the manifest");
+    let composition = Composition::load_with_home(root.path(), None).expect("loads");
+    (root, composition)
+}
+
+/// The broker of `composition`'s scheduler, with the binary's own line checker.
+fn broker(composition: &Composition) -> Broker {
+    serve_broker(composition, Arc::new(Catalog::new(Cli::command()))).expect("the broker serves")
+}
+
+/// Sends one call under `key` on `socket` and reads the reply.
+fn call(socket: &Path, key: &str, tool: &str, args: &[&str]) -> serde_json::Value {
+    let mut stream = UnixStream::connect(socket).expect("the broker answers");
+    let request = serde_json::json!({"key": key, "tool": tool, "args": args, "stdin": null});
+    writeln!(stream, "{request}").expect("sends");
+    let mut reply = String::new();
+    BufReader::new(stream)
+        .read_line(&mut reply)
+        .expect("a reply");
+    serde_json::from_str(&reply).expect("a JSON reply")
+}
+
+/// A new key's text, which no launch has.
+fn stranger() -> String {
+    LaunchKey::generate().expect("a key").to_string()
+}
+
+#[test]
+fn scheduler_serves_the_broker_while_running() {
+    let (_root, composition) = project();
+    let state = composition.state_dir();
+    let broker = broker(&composition);
+    let socket = state.join(BROKER_SOCKET);
+    assert_eq!(broker.socket(), socket);
+    let meta = fs::symlink_metadata(&socket).expect("the socket is there");
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.mode() & 0o777, 0o600);
+
+    // An unknown key is refused.
+    let unknown = call(&socket, &stranger(), "board", &["ready"]);
+    assert_eq!(unknown["exit"], REFUSED_EXIT, "{unknown}");
+    assert!(
+        unknown["stderr"]
+            .as_str()
+            .is_some_and(|text| text.contains("unknown")),
+        "{unknown}"
+    );
+
+    // A launch recorded under the state folder after the broker started is known by its key,
+    // read from the record: the call reaches the broker's own rules, which refuse a signing.
+    let instance: Instance = "team instance 1 on #1415".parse().expect("an instance");
+    let record = LaunchRecord {
+        key: LaunchKey::generate().expect("a key"),
+        role: instance.role.clone(),
+        instance,
+        task: TicketId::from(1677),
+        workspace: state.join("workspaces").join("team-1"),
+        phase_run: None,
+    };
+    let run = state.join("runs").join("team-1");
+    fs::create_dir_all(&run).expect("a run folder");
+    record.write(&run).expect("the record writes");
+    let sign = call(&socket, &record.key.to_string(), "epic", &["sign", "1415"]);
+    assert_eq!(sign["exit"], REFUSED_EXIT, "{sign}");
+    assert!(
+        sign["stderr"]
+            .as_str()
+            .is_some_and(|text| text.contains("refused through the broker")),
+        "{sign}"
+    );
+}
+
+#[test]
+fn scheduler_removes_the_broker_socket_on_exit() {
+    let (_root, composition) = project();
+    let socket = composition.state_dir().join(BROKER_SOCKET);
+
+    // A normal end, and a stop signal's, which ends the loop and returns the same way.
+    drop(broker(&composition));
+    assert!(fs::symlink_metadata(&socket).is_err(), "the socket is gone");
+
+    // An end on an error that unwinds.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _broker = broker(&composition);
+        assert!(socket.exists());
+        panic!("the scheduler failed");
+    }));
+    assert!(unwound.is_err());
+    assert!(fs::symlink_metadata(&socket).is_err(), "the socket is gone");
+
+    // A scheduler that is gone without ending (killed, or `exec`ed) leaves its socket, and no
+    // broker answers on it: the next start removes it and serves.
+    drop(UnixListener::bind(&socket).expect("a stale socket"));
+    assert!(fs::symlink_metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()));
+    let next = broker(&composition);
+    let reply = call(&socket, &stranger(), "board", &["ready"]);
+    assert_eq!(reply["exit"], REFUSED_EXIT, "{reply}");
+
+    // A socket a broker answers on is not stale: a second scheduler's broker is refused, and the
+    // first goes on serving until it ends.
+    let second = serve_broker(&composition, Arc::new(Catalog::new(Cli::command())));
+    assert!(second.is_err());
+    assert!(socket.exists());
+    drop(next);
+    assert!(fs::symlink_metadata(&socket).is_err(), "the socket is gone");
 }

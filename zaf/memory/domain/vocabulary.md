@@ -43,6 +43,13 @@ The words of the scheduler direction, each with one meaning.
 | **Plan record** | The comment zaf posts on the epic before it files: the whole plan as written, its number k, the dropped tickets and the design's hash (D17) |
 | **Filing mark** | The comment zaf posts after it files and reads the epic back: the record's number and the graph's hash. A record with no mark is a half-filed plan (D17) |
 | **Re-plan** | Another `plan file` on a planned epic. It only adds: a filed ticket is fixed, never split, merged, lifted or rewritten, and a dropped one is closed as not planned (D29) |
+| **Isolated mode** | zaf builds in a place of its own beside the team's checkout: a bare `store.git` cloned from it and zaf's clone `repo/`, with the board and the forge on disk. Nothing reaches the team's remote; the built release is delivered into the checkout as one branch. It is the `[isolated]` section, made by `zaf setup --isolated` (0.6.1 D1, D2, D7) |
+| **Board on disk** | The board of `[board] kind = "local"`: a folder per ticket under `<state>/board/`, each change a numbered file made once, and the ticket's state those files replayed in order (0.6.1 D4) |
+| **Local forge** | The forge of `[forge] kind = "local"`: pull requests are records under `<state>/forge/` over `store.git`, and a merge squashes in the store, moving the base only if nobody moved it first (0.6.1 D5) |
+| **Local CI** | The gate runs the tick starts, with no model, at a local pull request's head and at the integration branch's head after each merge, each in a CI checkout and recorded once per commit (0.6.1 D6) |
+| **Broker** | The scheduler serving zaf's tools on `<state>/broker.sock` while it runs. An instance calls through it with its launch key and holds no token; with no broker answering, its launch is refused (0.6.1 D10) |
+| **Stopped build** | The build after `zaf spawn stop` with no task: the mark `<state>/build.stopped` is written and every run and the scheduler are ended. While the mark is there nothing starts and no tick runs; `zaf spawn start` removes it (0.6.1 D14; `tests/spawn_stop_build.rs`) |
+| **zaf clean** | Ends the processes with no terminal under a merged or dropped task's workspace, then drops the workspace; the slice record stays. The epic sweep runs it for a done epic's tasks (0.6.1 D15; `app/clean/tests.rs`) |
 
 ## Relationship words
 

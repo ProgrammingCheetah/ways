@@ -43,7 +43,75 @@ fn optimise_fixtures() {
         assert_plan(&file, &run(&file, &fixture), plan);
         checked += 1;
     }
-    assert_eq!(checked, 21, "every fixture that is no refusal is checked");
+    assert_eq!(checked, 22, "every fixture that is no refusal is checked");
+}
+
+/// Every fixture of the crate's copy holds: a refusal is refused with its code, and a plan gives
+/// its nodes, waits, kept waits and `after` measures (ruling #1472: this reads the copy, which
+/// moves with the optimiser, never the reference's folder).
+#[test]
+fn plan_graph_fixtures_all_hold() {
+    let all = fixtures();
+    assert_eq!(all.len(), 30, "the copy holds every fixture");
+    for (file, fixture) in all {
+        match fixture.expect.outcome() {
+            Outcome::Refused(code) => {
+                let refusals = optimise(&fixture.plan, fixture.options)
+                    .expect_err(&format!("{file} is refused"));
+                assert_eq!(refusals[0].code, code, "{file}: {refusals:?}");
+            }
+            Outcome::Plan { after, plan, .. } => {
+                let got = run(&file, &fixture);
+                assert_plan(&file, &got, plan);
+                assert_eq!(
+                    &measure(&got, fixture.plan.lanes),
+                    after,
+                    "{file}: the measures after"
+                );
+            }
+        }
+    }
+}
+
+/// D18: the interface `I@1005.1` lifted from A keeps A's need of `store.Record`, a name epic
+/// #1004 provides, so it waits on that epic's interface as A does, and on nothing in its own plan.
+#[test]
+fn fixture_30_lifted_interface_keeps_cross_epic_wait() {
+    let (file, fixture) = fixture("30");
+    let Outcome::Plan { plan, .. } = fixture.expect.outcome() else {
+        panic!("fixture 30 expects a plan");
+    };
+    let got = run(&file, &fixture);
+    assert_plan(&file, &got, plan);
+    let iface = got
+        .nodes
+        .iter()
+        .find(|node| node.id.as_str() == "I@1005.1")
+        .expect("the interface of epic 1005");
+    let needs: Vec<&str> = iface.behaviours[0]
+        .needs
+        .iter()
+        .map(|n| n.as_str())
+        .collect();
+    assert_eq!(needs, ["store.Record"]);
+    let kept: Vec<(&str, &str, &str)> = got
+        .kept
+        .iter()
+        .map(|k| (k.from.as_str(), k.to.as_str(), k.needs.as_str()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("I@1004.1", "A", "store.Record"),
+            ("I@1004.1", "I@1005.1", "store.Record"),
+        ]
+    );
+    assert!(
+        got.orders
+            .iter()
+            .all(|order| order.to.as_str() != "I@1005.1"),
+        "the interface waits on nothing in its own plan"
+    );
 }
 
 #[test]
@@ -69,7 +137,7 @@ fn after_measures() {
         assert_eq!(&got, after, "{file}: the measures after");
         checked += 1;
     }
-    assert_eq!(checked, 21, "every fixture that is no refusal is checked");
+    assert_eq!(checked, 22, "every fixture that is no refusal is checked");
 }
 
 #[test]

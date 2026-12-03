@@ -8,10 +8,11 @@
 //! branch's checks ([`BaseFacts`], R29) and the ticket that merges before it (R30).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::lane::Priority;
 use super::phase::{ActionName, Phase, PhaseEnd};
+use super::wait::NO_CHECK_DEADLINE;
 use crate::domain::plan::Name;
 use crate::domain::{ChangedFiles, CommitId, Standing, TaskSize, TicketId, TreeId};
 use crate::newtype::text_newtype;
@@ -249,9 +250,27 @@ pub struct PullFacts {
     /// unsure read waits as today. While false and no check sits at the head, `ci-done` holds
     /// with none ([`TicketFacts::none_expected`]); a check that turns up is waited for as any is.
     pub checks_expected: bool,
+    /// Whether the CI lookup found no workflow at its base, and it changes no workflow file
+    /// itself (D22). The gather sets it only for a pull request with no check at its head and a
+    /// lookup that read; with it, a wait on a check that never registers is asked at once
+    /// ([`Self::no_check_deadline`]). Whether such a pull request waits at all is the project's
+    /// word, settled in the gather into [`Self::checks_expected`].
+    pub no_workflow: bool,
 }
 
 impl PullFacts {
+    /// How long it may wait at a head where no check has registered before the `No check:`
+    /// question is raised: at once when no workflow was found ([`Self::no_workflow`]), since none
+    /// will come, else [`NO_CHECK_DEADLINE`].
+    #[must_use]
+    pub fn no_check_deadline(&self) -> Duration {
+        if self.no_workflow {
+            Duration::ZERO
+        } else {
+            NO_CHECK_DEADLINE
+        }
+    }
+
     /// Whether it changes at least one file.
     #[must_use]
     pub fn changes_a_file(&self) -> bool {

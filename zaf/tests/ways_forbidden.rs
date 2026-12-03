@@ -149,10 +149,13 @@ fn forbidden_leaves_slice_merge_and_release() {
             .into_iter()
             .filter(|rule| rule != "Bash(zaf)" && rule != "Bash(zaf *)")
         {
-            let pattern = rule
+            // File rules (`Read(...)`, `Edit(...)`, 0.6.1 D11) match no command line.
+            let Some(pattern) = rule
                 .strip_prefix("Bash(")
                 .and_then(|rest| rest.strip_suffix(')'))
-                .expect("a Bash rule");
+            else {
+                continue;
+            };
             for allowed in ALLOWED_MERGES {
                 let covers = match pattern.strip_suffix('*') {
                     Some(prefix) => allowed.starts_with(prefix),

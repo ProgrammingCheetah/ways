@@ -168,6 +168,7 @@ fn steps(texts: &[&str]) -> Vec<Step> {
 fn engine(ports: &Arc<FakePorts>, dir: &tempfile::TempDir, timeout: Duration) -> Engine {
     let settings = EngineSettings {
         root: dir.path().to_owned(),
+        state_dir: dir.path().join(".zaf"),
         runs_dir: dir.path().join(".zaf/runs"),
         timeout,
         poll: Duration::from_millis(5),

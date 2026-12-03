@@ -65,16 +65,16 @@ use super::board::rule_in;
 use super::hub::stty;
 use super::screen::{Screen, window_size};
 use crate::adapters::process;
+use crate::app::build::Released;
 use crate::app::hub::controls::Failure;
 use crate::app::hub::state::{ProjectState, QuestionState, gather_project};
 use crate::app::hub::{LineState, Mark};
 use crate::app::schedule::request;
 use crate::app::spawn::view::{SPINNER, frame};
-use crate::composition::{STATE_DIR, zaf_home};
+use crate::composition::{shown_under, zaf_home};
 use crate::domain::TicketId;
 use crate::domain::printable;
 use crate::domain::screen::{Line, Meaning, clean};
-use crate::ports::PrNumber;
 
 /// The log the view's process writes to, under the state folder.
 pub const LOG_FILE: &str = "logs/scheduler.log";
@@ -107,14 +107,14 @@ enum Event {
     Stop,
 }
 
-/// What the end screen says: the version that is built, the release pull request and the version
-/// the next release is.
+/// What the end screen says: the version that is built, its release (the release pull request,
+/// or in isolated mode the branch delivered) and the version the next release is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct End {
     /// The version that is built.
     pub version: Version,
-    /// The release pull request's number.
-    pub number: PrNumber,
+    /// How it was released.
+    pub released: Released,
     /// The version after it, from the one next-version function.
     pub next: Version,
 }
@@ -130,8 +130,8 @@ pub fn wanted(json: bool) -> Option<Screen> {
 }
 
 /// The path of the log, for the line that names it.
-fn log_name() -> String {
-    format!("{STATE_DIR}/{LOG_FILE}")
+fn log_name(root: &Path, state_dir: &Path) -> String {
+    shown_under(root, &state_dir.join(LOG_FILE))
 }
 
 /// What the restore path does to the terminal, so a test can stand in for it.
@@ -373,7 +373,7 @@ impl View {
                     failed = (code != 0).then(|| {
                         format!(
                             "tick {number} failed with exit {code}; the log is {}",
-                            log_name()
+                            log_name(&self.root, &self.state_dir)
                         )
                     });
                 }
@@ -777,7 +777,17 @@ pub fn end_lines(end: &End, merged: usize, minutes: u64) -> Vec<Line> {
             (Meaning::Bold, "Next:".into()),
             (
                 Meaning::Bold,
-                format!(" merge pull request {} on the forge to ship ", end.number).into(),
+                match &end.released {
+                    Released::PullRequest(pull_request) => format!(
+                        " merge pull request {} on the forge to ship ",
+                        pull_request.number
+                    ),
+                    Released::Delivered(delivered) => format!(
+                        " open the team's pull request from {} to ship ",
+                        delivered.branch
+                    ),
+                }
+                .into(),
             ),
             (Meaning::Noun, format!("{}.", end.version).into()),
         ],

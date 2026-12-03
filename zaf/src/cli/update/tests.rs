@@ -827,3 +827,73 @@ fn update_help_lists_yes() {
     assert!(Cli::try_parse_from(["zaf", "update", "--yes"]).is_ok());
     assert!(Cli::try_parse_from(["zaf", "update", "--yes", "--check"]).is_err());
 }
+
+#[test]
+fn state_home_gets_the_pack_actions() {
+    let scene = Scene::new();
+    let root = scene.dir.path();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(
+        project.join(".zaf.toml"),
+        "[project]\nname = \"bookshelf\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\
+         [state]\nhome = \"own-home\"\n",
+    )
+    .expect("manifest");
+    let machine_home = root.join("zaf-home");
+    let composition = Composition::load_with_home(&project, Some(&machine_home)).expect("loads");
+    let own = project.join("own-home");
+    // The project's home holds the old merge, as the machine's does.
+    std::fs::create_dir_all(own.join("actions")).expect("own home");
+    std::fs::write(own.join("actions/merge"), OLD_MERGE).expect("old merge");
+
+    let home = actions_home(Some(&composition), Some(machine_home.clone())).expect("a home");
+    assert_eq!(home, own, "the project's [state] home, not the machine's");
+    assert_eq!(
+        actions_home(None, Some(machine_home.clone())),
+        Some(machine_home.clone()),
+        "outside a project, the machine's"
+    );
+    let (claude, exe) = (root.join("claude"), scene.exe());
+    let machine = Machine {
+        current: Version::new(0, 5, 1),
+        exe: &exe,
+        target: Some(TARGET),
+        claude_home: Some(&claude),
+        zaf_home: Some(&home),
+        project: Some((composition.root(), composition.manifest())),
+        commands: &scene.commands,
+        shell: None,
+        interactive: true,
+        now: SystemTime::now(),
+    };
+    let plain = Screen::from_environment(Environment {
+        stdout_is_terminal: false,
+        no_color: None,
+        term: None,
+    });
+    let buffer = Buffer::default();
+
+    let code = run_plan(
+        &machine,
+        &scene.releases,
+        plain,
+        &mut "\n\n\n".as_bytes(),
+        Out::new(Box::new(buffer.clone())),
+    );
+
+    let out = buffer.text();
+    assert_eq!(code, OK, "{out}");
+    let read = |path: PathBuf| std::fs::read_to_string(path).expect("an action");
+    assert_eq!(read(own.join("actions/merge")), NEW_MERGE);
+    assert_eq!(read(own.join("actions/ci-wait")), "#!/bin/sh\necho wait\n");
+    let replaced = std::fs::read_dir(own.join("actions-replaced")).expect("the old copy");
+    assert_eq!(replaced.count(), 1, "the old copy is kept in the same home");
+    assert!(
+        out.contains(&own.join("actions-replaced").display().to_string()),
+        "{out}"
+    );
+    assert_eq!(scene.merge(), OLD_MERGE, "the machine's home is left alone");
+    assert!(!machine_home.join("actions/ci-wait").exists());
+    assert!(!machine_home.join("actions-replaced").exists());
+}

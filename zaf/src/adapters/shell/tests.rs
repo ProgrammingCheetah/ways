@@ -91,3 +91,15 @@ fn env_is_set_beside_the_inherited_environment_and_wins_over_it() {
     assert_eq!(ran.verdict, GateVerdict::Passed);
     assert_eq!(ran.output, "set /overridden\n");
 }
+
+#[test]
+fn the_environment_given_is_the_whole_environment_of_a_line() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let environment = BTreeMap::from([("FROM_ENV_TABLE".to_owned(), "set".to_owned())]);
+    let ran = shell(dir.path())
+        .with_environment(environment)
+        .run(&line("echo \"$FROM_ENV_TABLE ${HOME-none}\""))
+        .expect("runs");
+    assert_eq!(ran.verdict, GateVerdict::Passed);
+    assert_eq!(ran.output, "set none\n");
+}

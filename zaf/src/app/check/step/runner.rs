@@ -53,7 +53,7 @@ pub(super) fn run(
         holder_file: None,
     };
     let output = runner.run(&request)?;
-    let log_path = log::keep(&context.root, source, &output.transcript)?;
+    let log_path = log::keep(&context.logs, source, &output.transcript)?;
     let log_path = log_path.display();
     if output.exit_code != 0 {
         return Err(PortError::Backend(format!(

@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use zaf::app::build::open_release_with_home;
+use zaf::app::build::{ReleasePullRequest, Released, open_release_with_home};
 use zaf::composition::Composition;
 
 use common::{Project, REPO, fixtures, jj, outcome, path_with_zaf, run, write};
@@ -283,8 +283,13 @@ fn open_release_reads_the_number_past_stderr_lines() {
         Composition::load_with_home(&project.root, Some(&project.home)).expect("the manifest");
     let opened = open_release_with_home(&composition, VERSION, &project.home).expect("opened");
 
-    assert_eq!(opened.number, zaf::ports::PrNumber::from(5));
-    assert_eq!(opened.link.as_deref(), Some(url.as_str()));
+    assert_eq!(
+        opened,
+        Released::PullRequest(ReleasePullRequest {
+            number: zaf::ports::PrNumber::from(5),
+            link: Some(url),
+        })
+    );
 }
 
 /// The action as the teams pack ships its git version.

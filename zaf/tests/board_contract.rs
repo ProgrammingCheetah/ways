@@ -3,9 +3,10 @@
 //!
 //! Each check takes an [`Arrange`]: a backend's own way to put epics and tasks on its board
 //! and close them, which the port itself does not offer. The checks run on the in-memory
-//! board on every test run. They run on the GitHub issues board too when
-//! `ZAF_CONTRACT_REPO` names a scratch repository (`owner/name`) that gh can write to; each
-//! check opens its own issues there and closes them as not planned when it ends. Without the
+//! board and on the board on disk, in a new folder each, on every test run. They run on the
+//! GitHub issues board too when `ZAF_CONTRACT_REPO` names a scratch repository (`owner/name`)
+//! that gh can write to; each check opens its own issues there and closes them as not planned
+//! when it ends. Without the
 //! variable the GitHub checks pass without running. They run on the GitHub Projects board as
 //! well when `ZAF_CONTRACT_PROJECT` also names a Project (`owner/number`) linked to that
 //! repository: states then live in its `zaf state` field, created on the first write.
@@ -33,11 +34,15 @@ use zaf::adapters::forgejo::{
     ForgejoApi, ForgejoBoard, Method, NOT_PLANNED_LABEL, state_label, type_label,
 };
 use zaf::adapters::github::{GhCommand, GithubBoard, GithubProjectBoard, ProjectRef};
+use zaf::adapters::local_board::author::Authored;
+use zaf::adapters::local_board::change::{Change, ChangeKind, CloseReason, Label};
+use zaf::adapters::local_board::store::{TicketNumber, TicketStore};
+use zaf::adapters::local_board::{self, LocalBoard};
 
 use zaf::domain::schedule::Priority;
 use zaf::domain::{
-    BodyHash, Epic, EpicStage, Instance, NewTask, Signature, Standing, Ticket, TicketId,
-    TicketState, TicketType,
+    BodyHash, Epic, EpicStage, Instance, Login, NewEpic, NewTask, Signature, Standing, Ticket,
+    TicketId, TicketState, TicketType,
 };
 use zaf::fakes::FakeBoard;
 use zaf::manifest::{DEFAULT_STATE_FIELD, EnvVarName, ForgeUrl, RepoName};
@@ -712,6 +717,137 @@ impl Arrange for FakeArrange {
     }
 }
 
+/// The board on disk in a new folder, arranged as a person editing its folder would: each
+/// arrangement one change file added through the store.
+struct LocalArrange {
+    _dir: tempfile::TempDir,
+    board: LocalBoard,
+    store: TicketStore,
+}
+
+impl LocalArrange {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("a folder");
+        let board = LocalBoard::open(dir.path(), Login::from("zaf")).expect("the board opens");
+        let store = TicketStore::open(dir.path()).expect("the store opens");
+        Self {
+            _dir: dir,
+            board,
+            store,
+        }
+    }
+
+    /// A change of `kind` with `body`, by the person arranging.
+    fn change(kind: ChangeKind, body: &str) -> Change {
+        Change {
+            authored: Authored {
+                login: Login::from("arranger"),
+                instance: None,
+            },
+            at: SystemTime::now(),
+            kind,
+            body: body.to_owned(),
+        }
+    }
+
+    /// Adds a change of `kind` to `id`.
+    fn add(&self, id: TicketId, kind: ChangeKind, body: &str) {
+        self.store
+            .add(TicketNumber::from(id.get()), &Self::change(kind, body))
+            .expect("the change is added");
+    }
+
+    /// Adds the label `name` to `id`.
+    fn label(&self, id: TicketId, name: Label) {
+        let add = ChangeKind::Label {
+            add: vec![name],
+            remove: Vec::new(),
+        };
+        self.add(id, add, "");
+    }
+}
+
+impl Arrange for LocalArrange {
+    fn board(&self) -> &dyn Board {
+        &self.board
+    }
+
+    fn epic(&self, title: &str) -> TicketId {
+        self.board
+            .file_epic(&NewEpic {
+                title: title.into(),
+                body: "An epic of the contract checks.".into(),
+            })
+            .expect("the epic is filed")
+    }
+
+    /// Opens an untyped ticket labelled `task` and its state, under `epic`.
+    fn task(&self, epic: TicketId, title: &str, body: &str, state: TicketState) -> TicketId {
+        let open = ChangeKind::Open {
+            kind: None,
+            title: title.into(),
+            epic: Some(TicketNumber::from(epic.get())),
+            labels: vec![Label::from("task"), Label::from(state.to_string())],
+        };
+        let opened = self
+            .store
+            .open_ticket(&Self::change(open, body))
+            .expect("the task opens");
+        TicketId::from(opened.get())
+    }
+
+    fn close(&self, id: TicketId, completed: bool) {
+        let reason = if completed {
+            CloseReason::Done
+        } else {
+            CloseReason::NotPlanned
+        };
+        self.add(id, ChangeKind::Close { reason }, "");
+    }
+
+    fn closed(&self, id: TicketId) -> Option<bool> {
+        self.store
+            .replay(TicketNumber::from(id.get()))
+            .expect("the ticket replays")
+            .into_iter()
+            .find_map(|change| match change.kind {
+                ChangeKind::Close { reason } => Some(reason == CloseReason::Done),
+                _ => None,
+            })
+    }
+
+    /// A ticket on disk is never opened again, so only an open one may be asked to.
+    fn reopen(&self, id: TicketId) {
+        assert_eq!(
+            self.closed(id),
+            None,
+            "the board on disk opens nothing again"
+        );
+    }
+
+    fn set_type(&self, id: TicketId, kind: &str) {
+        self.label(id, local_board::type_label(&TicketType::from(kind)));
+    }
+
+    fn edit_body(&self, id: TicketId, body: &str) {
+        self.add(id, ChangeKind::Edit, body);
+    }
+
+    fn put_label(&self, id: TicketId, name: &str) {
+        self.label(id, Label::from(name));
+    }
+
+    fn adopt(&self, _: TicketId) {}
+
+    fn missing(&self) -> TicketId {
+        TicketId::from(999_999)
+    }
+
+    fn patience(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
 /// A GitHub board on the scratch repository, closing what it opened when dropped: states in
 /// labels, or in a field of the scratch Project.
 struct GithubArrange {
@@ -1234,6 +1370,15 @@ macro_rules! contract {
                 #[test]
                 fn $check() {
                     super::$check(&super::FakeArrange::new());
+                }
+            )*
+        }
+
+        mod local_board_passes_the_board_contract {
+            $(
+                #[test]
+                fn $check() {
+                    super::$check(&super::LocalArrange::new());
                 }
             )*
         }

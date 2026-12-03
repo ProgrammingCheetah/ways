@@ -31,7 +31,7 @@ use crate::app::hub::state::{gather_one, gather_project};
 use crate::app::projects::{ProjectEntry, Projects};
 use crate::app::schedule::request;
 use crate::cli::{BoardAction, Verb, board, hub};
-use crate::composition::{Composition, STATE_DIR, ZAF_HOME_VAR, zaf_home};
+use crate::composition::{Composition, ZAF_HOME_VAR, state_dir_of, zaf_home};
 use crate::domain::TicketId;
 use crate::manifest::{Manifest, ProjectName};
 use crate::ports::live_use;
@@ -94,7 +94,7 @@ pub fn gatherer(
     updates: Sender<Update>,
 ) -> std::io::Result<Gatherer> {
     let reader: Arc<Reader> = Arc::new(|root: &Path, now: SystemTime| gather_project(root, now));
-    let state_dir = entry.folder.join(STATE_DIR);
+    let state_dir = state_dir_of(&entry.folder);
     let mut mark = Mark::read(&state_dir);
     let name = format!("chair-read-{}", entry.name);
     // A GitHub board is rationed: its project is read at most every 20 s, whatever asks. A
@@ -137,7 +137,7 @@ fn budget() -> BudgetView {
 /// its own, so Live does not wait the length of a board read for them.
 pub fn look(gatherer: &Gatherer, index: usize, root: PathBuf, look: Look, updates: Sender<Update>) {
     let job = move || {
-        let looked = look::read(&root, look, &process::alive);
+        let looked = look::read(&root, &state_dir_of(&root), look, &process::alive);
         let _ = updates.send(Update::Looked(index, looked));
     };
     match look {
@@ -282,7 +282,7 @@ impl ChairActions for Writes {
             },
         };
         hub::leave_report_in(
-            &ruling.root.join(STATE_DIR),
+            &state_dir_of(&ruling.root),
             &verb,
             0,
             None,

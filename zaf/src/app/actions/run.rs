@@ -29,16 +29,17 @@ use std::time::{Duration, Instant, SystemTime};
 use super::caller::Caller;
 use super::metadata::{ActionKind, ActionMetadata, parse};
 use super::phase::{Phase, derive_phase, gather_phase_facts};
-use super::records::{SliceRecords, forget_records, keep_hand_back};
+use super::records::{SliceRecords, end_records_after, end_records_before, keep_hand_back};
 use super::resolve::{
     HOOKS_DIR, ResolveError, Resolved, Tier, can_shadow, check_name, hook_file, hook_file_in,
     list_for, resolve_for, resolve_in_for, same_file,
 };
 use super::slice_env::{SliceContext, SliceEnv, VERSION_VAR};
 use crate::adapters::process;
-use crate::composition::{STATE_DIR, ZAF_HOME_VAR};
+use crate::app::environment::{Consumer, Env, environment_for};
+use crate::composition::{ZAF_HOME_VAR, default_state_dir};
 use crate::domain::{TicketId, without_deleted};
-use crate::manifest::VcsKind;
+use crate::manifest::{Manifest, VcsKind, VcsSection};
 
 /// The exit code of a body that never ran; no action may declare it.
 pub const NOT_RUN_EXIT: u8 = 125;
@@ -56,8 +57,37 @@ pub const MAX_DEPTH: u32 = 8;
 /// The project root, unset outside a project.
 pub const ROOT_VAR: &str = "ZAF_ROOT";
 
+/// The project's state folder, from `[state] root`; unset outside a project (0.6.1 D8, I9).
+pub const STATE_VAR: &str = "ZAF_STATE";
+
+/// The project's workspaces folder, from `[workspaces] path`; unset outside a project (0.6.1 D8,
+/// I9).
+pub const WORKSPACES_VAR: &str = "ZAF_WORKSPACES";
+
+/// Where a project keeps zaf's own folders, as its actions find them: the state folder in
+/// [`STATE_VAR`] and the workspaces folder in [`WORKSPACES_VAR`], so no action names a `.zaf`
+/// path of its own. Built by [`Composition::action_places`](crate::composition::Composition::action_places).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionPlaces {
+    /// The state folder: `Composition::state_dir`.
+    pub state: PathBuf,
+    /// The workspaces folder: `[workspaces] path` under the project root.
+    pub workspaces: PathBuf,
+}
+
 /// The project's VCS: `jj` or `git`, from the manifest's `[vcs] kind`; unset without one.
 pub const VCS_VAR: &str = "ZAF_VCS";
+
+/// The `git` or `jj` the actions run: the manifest's `[vcs] program`, else the kind's own; unset
+/// without a `[vcs]`.
+pub const VCS_PROGRAM_VAR: &str = "ZAF_VCS_PROGRAM";
+
+/// How many times an action tries a refused remote command again: `[vcs] retries`, else 3; unset
+/// without a `[vcs]`.
+pub const VCS_RETRIES_VAR: &str = "ZAF_VCS_RETRIES";
+
+/// The seconds between two tries: `[vcs] retry_wait_seconds`, else 30; unset without a `[vcs]`.
+pub const VCS_RETRY_WAIT_VAR: &str = "ZAF_VCS_RETRY_WAIT";
 
 /// The action's name.
 pub const ACTION_VAR: &str = "ZAF_ACTION";
@@ -302,9 +332,7 @@ pub fn refuse_forbidden<'a>(
     caller: &Caller,
     nesting: &Nesting,
 ) -> Option<String> {
-    let Caller::Role(_) = caller else {
-        return None;
-    };
+    caller.role()?;
     if nesting.above > 0 {
         return None;
     }
@@ -326,6 +354,9 @@ pub struct RunRequest<'a> {
     pub cwd: &'a Path,
     /// The project root; `None` outside a project, where only the machine's actions exist.
     pub project_root: Option<&'a Path>,
+    /// The project's state and workspaces folders, set on the body as `ZAF_STATE` and
+    /// `ZAF_WORKSPACES`; `None` (no project) sets neither and removes those the caller held.
+    pub places: Option<ActionPlaces>,
     /// The zaf home.
     pub home: &'a Path,
     /// `[actions] timeout_minutes`, for a file that declares no `timeout`.
@@ -346,6 +377,10 @@ pub struct RunRequest<'a> {
     /// The manifest's `[env]` with its placeholders filled: set on the body on top of the
     /// inherited environment, a name here replacing an inherited one. Empty outside a project.
     pub env: BTreeMap<String, String>,
+    /// The project's manifest, whose `[environment.actions]` shapes the body's environment before
+    /// zaf's variables are added (D12 of 0.6.1); `None` outside a project, where there is no table
+    /// and the body gets the inherited environment as it is.
+    pub manifest: Option<&'a Manifest>,
     /// Whether the caller has a terminal: a `terminal: yes` action runs only when it does.
     pub terminal: Terminal,
     /// The phase run folder the run is a step of, set on the body as `ZAF_RUN` so a question it
@@ -355,10 +390,12 @@ pub struct RunRequest<'a> {
     /// The phase a `zaf begin` run carries, set on the body as the `ZAF_PHASE*` variables; `None`
     /// for every other run, which then sets none of them. Only [`RunRequest::with_phase`] sets it.
     pub phase: Option<PhaseEnv>,
-    /// The manifest's `[vcs] kind`, set on the body as `ZAF_VCS`; `None` (no `[vcs]`, or no project)
-    /// sets none and removes one the caller held. On a git project a name also resolves to its
-    /// `<name>.git` first and passes over a file marked `vcs: jj` (a hook never does).
-    pub vcs: Option<VcsKind>,
+    /// The manifest's `[vcs]`: its kind set on the body as `ZAF_VCS`, its program, retries and wait
+    /// as `ZAF_VCS_PROGRAM`, `ZAF_VCS_RETRIES` and `ZAF_VCS_RETRY_WAIT`; `None` (no `[vcs]`, or no
+    /// project) sets none of them and removes those the caller held. On a git project a name also
+    /// resolves to its `<name>.git` first and passes over a file marked `vcs: jj` (a hook never
+    /// does).
+    pub vcs: Option<VcsSection>,
     /// The settings of the action being run (`[actions.<name>]`), key and value: each reaches the
     /// body as `ZAF_SETTING_<KEY>` ([`setting_var`]), and no other `ZAF_SETTING_*` variable does,
     /// the caller's own included. Empty for an action with no table.
@@ -366,6 +403,21 @@ pub struct RunRequest<'a> {
 }
 
 impl RunRequest<'_> {
+    /// The manifest's `[vcs] kind`; none without a `[vcs]`.
+    pub fn vcs_kind(&self) -> Option<VcsKind> {
+        self.vcs.as_ref().map(|vcs| vcs.kind)
+    }
+
+    /// The project's state folder, where the run's log and the slice records go: the places'
+    /// `state`, else the default state folder of the project root; none outside a project.
+    pub fn state_dir(&self) -> Option<PathBuf> {
+        match (&self.places, self.project_root) {
+            (Some(places), _) => Some(places.state.clone()),
+            (None, Some(root)) => Some(default_state_dir(root)),
+            (None, None) => None,
+        }
+    }
+
     /// This run, carrying `phase`'s environment: `with_phase(PhaseEnv)`.
     #[must_use]
     pub fn with_phase(mut self, phase: PhaseEnv) -> Self {
@@ -627,10 +679,11 @@ pub fn read_action(
     Ok(bytes)
 }
 
-/// Runs the action, under the contract of §3, keeps what a slice name hands back and forgets the
-/// records of a slice that ended. Every way a run can end is in the outcome.
+/// Runs the action, under the contract of §3, keeps what a slice name hands back and moves the
+/// records of a slice that ended aside: a drop's before its body starts, a merge's after its body
+/// exits 0. Every way a run can end is in the outcome.
 pub fn run_action(request: &RunRequest<'_>) -> RunOutcome {
-    forget_records(
+    end_records_after(
         request,
         keep_hand_back(
             request,
@@ -688,7 +741,7 @@ fn find_hook_of(request: &RunRequest<'_>) -> Result<Option<Resolved>, ResolveErr
 /// The file of the request's action, as [`find_action`] has it.
 fn find_action_of(request: &RunRequest<'_>) -> Result<Option<Resolved>, ResolveError> {
     find_action(
-        request.vcs,
+        request.vcs_kind(),
         request.project_root,
         request.home,
         request.name,
@@ -858,6 +911,12 @@ fn start(
     // A hook's name has a slash, which no log's name may.
     let (log, log_file) = open_log(&logs_dir(request), &name.replace(['/', '\\'], "_"))
         .map_err(|error| refused(format!("cannot open a log: {error}")))?;
+    // Last before the body, once every refusal above has passed: a drop is recorded first, and
+    // records that cannot be ended start nothing and leave no log.
+    end_records_before(request).map_err(|reason| {
+        let _ = fs::remove_file(&log);
+        refused(reason)
+    })?;
     let body = Body {
         file: &found.path,
         log: &log,
@@ -901,7 +960,7 @@ fn check_phase(request: &RunRequest<'_>, metadata: &ActionMetadata) -> Result<()
     let unavailable = |what: &str, reason: &String| {
         format!("cannot read the phase of {task}: no {what}: {reason}")
     };
-    let (Some(root), Some(context)) = (request.project_root, request.slice.as_ref()) else {
+    let (Some(state), Some(context)) = (request.state_dir(), request.slice.as_ref()) else {
         return Err(format!(
             "cannot read the phase of {task}: no project to read it in"
         ));
@@ -918,7 +977,7 @@ fn check_phase(request: &RunRequest<'_>, metadata: &ActionMetadata) -> Result<()
         .vcs
         .as_ref()
         .map_err(|reason| unavailable("version control", reason))?;
-    let records = SliceRecords::new(root);
+    let records = SliceRecords::in_state_dir(&state);
     let facts = gather_phase_facts(*board, *forge, *vcs, &records, task)
         .map_err(|unreadable| unreadable.to_string())?;
     let phase = derive_phase(&facts);
@@ -960,7 +1019,7 @@ fn shadowed_metadata(
         .and_then(|rest| rest.strip_prefix('/'))
     {
         Some(file) => hook_file_in(tier, root, request.home, file),
-        None => resolve_in_for(request.vcs, tier, root, request.home, &found.name),
+        None => resolve_in_for(request.vcs_kind(), tier, root, request.home, &found.name),
     }
     .map_err(|error| error.to_string())?;
     let Some(shadowed) = shadowed.filter(|shadowed| !same_file(&found.path, &shadowed.path)) else {
@@ -1015,12 +1074,11 @@ fn chain_with(nesting: &Nesting, name: &str) -> String {
         .join(CHAIN_SEPARATOR)
 }
 
-/// `.zaf/logs` of the project, else `logs` of the zaf home.
+/// `<state>/logs` of the project, else `logs` of the zaf home.
 fn logs_dir(request: &RunRequest<'_>) -> PathBuf {
-    request.project_root.map_or_else(
-        || request.home.join(LOGS_DIR),
-        |root| root.join(STATE_DIR).join(LOGS_DIR),
-    )
+    request
+        .state_dir()
+        .map_or_else(|| request.home.join(LOGS_DIR), |state| state.join(LOGS_DIR))
 }
 
 /// Makes the run's log: `<stamp>_<name>.log`, then `.2.log`, `.3.log` for runs in the same
@@ -1117,10 +1175,12 @@ fn spawn_body(request: &RunRequest<'_>, body: Body<'_>, slice_env: &SliceEnv) ->
         plan,
         input,
     } = body;
+    // A body on the terminal stays in zaf's group; every other body leads a group zaf makes for it.
+    let own_group = plan.leads_group();
     let mut command = Command::new(file);
     command.args(request.args).current_dir(request.cwd);
-    // Before every zaf variable, so nothing in the table can stand in for one.
-    apply_manifest_env(&mut command, &request.env);
+    // Before every zaf variable, so nothing in the tables can stand in for one.
+    apply_environment(&mut command, request);
     put_running_zaf_first(&mut command, request.home);
     command
         .env(ZAF_HOME_VAR, request.home)
@@ -1174,11 +1234,13 @@ fn spawn_body(request: &RunRequest<'_>, body: Body<'_>, slice_env: &SliceEnv) ->
         Some(root) => command.env(ROOT_VAR, root),
         None => command.env_remove(ROOT_VAR),
     };
-    // The manifest's word alone: a value the caller held never stands in for it.
-    match request.vcs {
-        Some(kind) => command.env(VCS_VAR, kind.to_string()),
-        None => command.env_remove(VCS_VAR),
+    match &request.places {
+        Some(places) => command
+            .env(STATE_VAR, &places.state)
+            .env(WORKSPACES_VAR, &places.workspaces),
+        None => command.env_remove(STATE_VAR).env_remove(WORKSPACES_VAR),
     };
+    apply_vcs(&mut command, request.vcs.as_ref());
     if let Some(run) = request.run {
         command.env(crate::ports::RUN_VAR, run.dir);
         // A run of a phase says its head or has none: an inherited one is never the phase's.
@@ -1201,9 +1263,56 @@ fn spawn_body(request: &RunRequest<'_>, body: Body<'_>, slice_env: &SliceEnv) ->
                 tries += 1;
                 thread::sleep(BUSY_WAIT);
             }
-            other => return other.map(|child| told(child, input)),
+            other => {
+                return other.map(|child| {
+                    if own_group {
+                        record_body_group(&command, &child);
+                    }
+                    told(child, input)
+                });
+            }
         }
     }
+}
+
+/// Records the group a body leads, the one zaf made for it, in the phase run folder the body is a
+/// step of: the `ZAF_RUN` it was started with, set by the run or inherited (design 0.6.1, D14). A
+/// body with no run folder records nothing. A record that cannot be written leaves the body
+/// running as before: a stop then reaches it through the launcher's group alone.
+fn record_body_group(command: &Command, child: &Child) {
+    let set = command
+        .get_envs()
+        .find(|(name, _)| *name == crate::ports::RUN_VAR)
+        .map(|(_, value)| value.map(std::ffi::OsStr::to_owned));
+    let Some(run_dir) = set
+        .unwrap_or_else(|| std::env::var_os(crate::ports::RUN_VAR))
+        .filter(|dir| !dir.is_empty())
+    else {
+        return;
+    };
+    let _ = crate::app::schedule::record::record_led_group(
+        Path::new(&run_dir),
+        crate::domain::Pid::from(child.id()),
+        crate::adapters::process::holder_of(child.id()).as_ref(),
+    );
+}
+
+/// Puts the manifest's `[vcs]` on `command` as `ZAF_VCS`, `ZAF_VCS_PROGRAM`, `ZAF_VCS_RETRIES` and
+/// `ZAF_VCS_RETRY_WAIT`. The manifest's word alone: a value the caller held never stands in for
+/// one, and without a `[vcs]` all four are removed.
+fn apply_vcs(command: &mut Command, vcs: Option<&VcsSection>) {
+    match vcs {
+        Some(vcs) => command
+            .env(VCS_VAR, vcs.kind.to_string())
+            .env(VCS_PROGRAM_VAR, vcs.program().as_str())
+            .env(VCS_RETRIES_VAR, vcs.retries().to_string())
+            .env(VCS_RETRY_WAIT_VAR, vcs.retry_wait_seconds().to_string()),
+        None => command
+            .env_remove(VCS_VAR)
+            .env_remove(VCS_PROGRAM_VAR)
+            .env_remove(VCS_RETRIES_VAR)
+            .env_remove(VCS_RETRY_WAIT_VAR),
+    };
 }
 
 /// Writes `input` to the child's stdin and closes it. A child that has gone, or never reads, has
@@ -1221,7 +1330,61 @@ fn told(mut child: Child, input: Option<&str>) -> Child {
 /// other way from setting `ZAF_INSTANCE`, which would dodge the modes (docs/zaf-actions.md §3).
 fn apply_manifest_env(command: &mut Command, env: &BTreeMap<String, String>) {
     for (name, value) in env {
-        if !name.to_ascii_uppercase().starts_with(RESERVED_PREFIX) {
+        if !is_reserved(name) {
+            command.env(name, value);
+        }
+    }
+}
+
+/// Whether `name` is one of zaf's own variables, whatever its case.
+fn is_reserved(name: &str) -> bool {
+    name.to_ascii_uppercase().starts_with(RESERVED_PREFIX)
+}
+
+/// Builds the body's environment before any of zaf's variables is added (D12 of 0.6.1): the
+/// inherited environment with the manifest's `[env]` on top ([`apply_manifest_env`]), then shaped
+/// by `[environment.actions]` through [`environment_for`], so its `clean`, `keep`, `unset` and
+/// `set` take effect. Tokens stay, since an action reaches the forge with them (QA C11).
+///
+/// The table shapes only the body's own variables: an inherited `ZAF_` one (`ZAF_INSTANCE`, who
+/// calls a nested `zaf do`, above all) never reaches it, so no `clean` or `unset` can make a nested
+/// call the Engineer's. An inherited variable the table keeps as it is stays untouched, bytes and
+/// all; one that is not UTF-8 is read lossily, and goes when the table drops its name.
+fn apply_environment(command: &mut Command, request: &RunRequest<'_>) {
+    apply_manifest_env(command, &request.env);
+    let Some(manifest) = request.manifest else {
+        return;
+    };
+    let inherited: Vec<(OsString, String, String)> = std::env::vars_os()
+        .map(|(name, value)| {
+            let text = name.to_string_lossy().into_owned();
+            (name, text, value.to_string_lossy().into_owned())
+        })
+        .filter(|(_, name, _)| !is_reserved(name))
+        .collect();
+    let mut base: BTreeMap<String, String> = inherited
+        .iter()
+        .map(|(_, name, value)| (name.clone(), value.clone()))
+        .collect();
+    for (name, value) in &request.env {
+        if !is_reserved(name) {
+            base.insert(name.clone(), value.clone());
+        }
+    }
+    let made = environment_for(manifest, Consumer::Actions, &Env::from(base.clone()));
+    let made = made.vars();
+    for (name, text, _) in &inherited {
+        if !made.contains_key(text) {
+            command.env_remove(name);
+        }
+    }
+    for name in request.env.keys() {
+        if !is_reserved(name) && !made.contains_key(name) {
+            command.env_remove(name);
+        }
+    }
+    for (name, value) in made {
+        if base.get(name) != Some(value) {
             command.env(name, value);
         }
     }

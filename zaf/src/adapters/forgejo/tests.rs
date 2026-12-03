@@ -1982,3 +1982,40 @@ fn pull_facts_unchanged_with_pool() {
 
 mod forge;
 mod logins;
+
+/// Starts the fake `curl` of `tests/fixtures/forgejo/curl` on a scene whose `calls.lock` a call that
+/// died holding it left behind, takes the scene away while the call waits on that lock, and gives
+/// how the call ended; a call still waiting after five seconds is killed and fails the test.
+fn fake_curl_on_a_scene_that_goes(scene: &Path) -> std::process::ExitStatus {
+    fs::create_dir(scene.join("calls.lock")).expect("a lock left behind");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/forgejo/curl");
+    let mut waiting = std::process::Command::new(&fixture)
+        .args(["--request", "GET", "http://forgejo.test/api/v1/version"])
+        .env("FAKE_CURL_DIR", scene)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fake curl");
+    std::thread::sleep(Duration::from_millis(200));
+    fs::remove_dir_all(scene).expect("the scene goes");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = waiting.try_wait().expect("wait") {
+            return status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = waiting.kill();
+            let _ = waiting.wait();
+            panic!("the fake curl waits for ever on a scene that is gone");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn fake_curl_gives_up_once_its_scene_is_gone() {
+    let scene = tempfile::tempdir().expect("scene directory");
+    let status = fake_curl_on_a_scene_that_goes(scene.path());
+    assert_eq!(status.code(), Some(97), "{status:?}");
+}

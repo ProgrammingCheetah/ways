@@ -51,6 +51,11 @@
       "node": false
     },
     {
+      "name": "container.rs",
+      "role": "a build's container in pure shapes: its spec, mounts, image, caches, name and id, and the runtime kinds",
+      "node": false
+    },
+    {
       "name": "document_signature.rs",
       "role": "a release document's signature block (`---`, signed, hash, `---`) at its top: read it (signed, unsigned, or malformed with its line), sign a document, and cut the body below it; the hash is BodyHash::of that body",
       "node": false
@@ -87,7 +92,17 @@
     },
     {
       "name": "instance.rs",
-      "role": "a role run numbered on its epic, and its slug",
+      "role": "a role run numbered on its epic, and its slug; an instance's name as a board write records it",
+      "node": false
+    },
+    {
+      "name": "caller.rs",
+      "role": "who asks: the Engineer, a role, or an instance through the broker",
+      "node": false
+    },
+    {
+      "name": "login.rs",
+      "role": "a login on a board, equal whatever the case of its letters",
       "node": false
     },
     {

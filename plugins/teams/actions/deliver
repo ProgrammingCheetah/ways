@@ -1,0 +1,101 @@
+#!/bin/sh
+# zaf description: in isolated mode, push the integration branch (ZAF_BASE) from the store, zaf's clone's `origin`, to the checkout, the store's remote `source`, as the one branch named (`[isolated] branch`), printing the delivered commit; only to `source`, only that branch, only a forward move, never forced; a branch already there at that commit is quiet
+# zaf 1: refused: ZAF_ROOT or ZAF_BASE is unset or a branch name is not usable, zaf's clone's origin is not a bare store with a remote `source`, the store has no integration branch, or the checkout's branch holds commits the integration branch lacks (a move backward or sideways); the checkout stays as it was
+# zaf 2: a backend failed (jj or git is missing or refused, the checkout could not be read, or the push failed)
+# zaf mode: 750
+# zaf group: release
+# zaf vcs: jj
+# changed: marked `vcs: jj`: a git project takes a `deliver.git` and never this file; only finding zaf's clone's origin is jj's, since the store is a bare git repository in every mode
+branch=$1
+integration=$ZAF_BASE
+
+if [ -z "$ZAF_ROOT" ] || [ -z "$integration" ] || [ "$#" -ne 1 ]; then
+    echo "usage: deliver <branch>, with ZAF_ROOT and ZAF_BASE set" >&2
+    exit 1
+fi
+for name in "$branch" "$integration"; do
+    case $name in
+        "" | -* | *\"* | *\\*)
+            echo "$name is not a usable branch name" >&2
+            exit 1
+            ;;
+    esac
+    if ! git check-ref-format "refs/heads/$name" 2>/dev/null; then
+        echo "$name is not a usable branch name" >&2
+        exit 1
+    fi
+done
+
+# The store is zaf's clone's only remote, origin: no path to it is written here.
+if ! remotes=$(jj --no-pager --color=never --ignore-working-copy -R "$ZAF_ROOT" git remote list 2>&1); then
+    printf '%s\n' "$remotes" >&2
+    exit 2
+fi
+store=$(printf '%s\n' "$remotes" | awk '$1 == "origin" { sub(/^origin[ \t]+/, ""); print; exit }')
+if [ -z "$store" ]; then
+    echo "zaf's clone has no remote origin to be its store" >&2
+    exit 1
+fi
+
+store_run() {
+    git -C "$store" "$@"
+}
+
+if [ "$(store_run rev-parse --is-bare-repository 2>/dev/null)" != "true" ]; then
+    echo "origin ($store) is not a bare store on this machine" >&2
+    exit 1
+fi
+if ! store_run remote get-url source >/dev/null 2>&1; then
+    echo "the store $store has no remote source to deliver into" >&2
+    exit 1
+fi
+if ! head=$(store_run rev-parse --verify --quiet "refs/heads/$integration^{commit}"); then
+    echo "the store has no integration branch $integration to deliver" >&2
+    exit 1
+fi
+
+ref=refs/heads/$branch
+
+# What the checkout holds under the branch now: nothing, or a commit.
+listed=$(store_run ls-remote source "$ref") || exit 2
+there=$(printf '%s\n' "$listed" | awk -v ref="$ref" '$2 == ref { print $1; exit }')
+
+if [ -n "$there" ]; then
+    # Already there at this commit: nothing new.
+    if [ "$there" = "$head" ]; then
+        echo "$head"
+        exit 0
+    fi
+    # The commit the checkout holds must be known in the store to be told an ancestor. Fetching it
+    # by name writes only FETCH_HEAD: no branch of the store moves.
+    if ! store_run cat-file -e "$there^{commit}" 2>/dev/null; then
+        store_run fetch --quiet --no-tags source "$ref" >&2 || exit 2
+        if ! store_run cat-file -e "$there^{commit}" 2>/dev/null; then
+            echo "the checkout's $branch ($there) could not be fetched" >&2
+            exit 2
+        fi
+    fi
+    store_run merge-base --is-ancestor "$there" "$head"
+    case $? in
+        0) ;;
+        1)
+            echo "the checkout's $branch holds commits $integration lacks: delivering would move it backward or sideways" >&2
+            exit 1
+            ;;
+        *) exit 2 ;;
+    esac
+fi
+
+# A plain push of a named commit to the one branch of `source`: no `+`, no `--force`, no lease, no
+# other ref. A branch that moved in the checkout since it was read is refused by git itself.
+if ! pushed=$(store_run push --quiet source "$head:$ref" 2>&1); then
+    printf '%s\n' "$pushed" >&2
+    case $pushed in
+        *"non-fast-forward"* | *"fetch first"* | *"[rejected]"*)
+            echo "the checkout's $branch holds commits $integration lacks" >&2
+            exit 1
+            ;;
+    esac
+    exit 2
+fi
+echo "$head"

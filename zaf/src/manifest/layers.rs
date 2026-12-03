@@ -1,7 +1,8 @@
 //! The files a manifest is read from and how they combine.
 //!
 //! A project's manifest is `.zaf.toml` at its root, `.zaf/config.toml`, or both; the
-//! `config.toml` of the zaf home sits below them. Each file is read as a TOML table and the
+//! `config.toml` of a zaf home sits below them: the home the project's own files name in
+//! `[state] home`, else the machine's (0.6.1 D8). Each file is read as a TOML table and the
 //! tables merge before the typed parse: table by table, property by property, the higher
 //! layer winning a conflicting property and an array replaced whole, never merged. A root
 //! `ZAF.toml` is the retired name: it loads when it stands alone and is an error beside
@@ -16,10 +17,20 @@ use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 
-use super::{Manifest, ManifestError, WorkspacesSection};
+use super::{Manifest, ManifestError, StateSection, WorkspacesSection};
 
 /// The manifest at the project root; it wins over [`FOLDER_FILE`].
 pub const ROOT_FILE: &str = ".zaf.toml";
+
+/// The project's own zaf folder beside its manifest, committed with the project: it holds
+/// [`FOLDER_FILE`], [`LOCAL_FILE`] and the project tier's actions. Not the state folder, which
+/// `[state] root` moves (0.6.1 D8): the manifest that names that root is read from here.
+pub const PROJECT_DIR: &str = ".zaf";
+
+/// The project's own zaf folder of the project whose manifest sits in `root`.
+pub fn project_dir(root: &Path) -> PathBuf {
+    root.join(PROJECT_DIR)
+}
 
 /// The manifest inside the project's `.zaf/` folder.
 pub const FOLDER_FILE: &str = ".zaf/config.toml";
@@ -53,7 +64,7 @@ impl ProjectFiles {
     /// The manifest files in `dir`, leaving out the zaf home's own `config.toml`.
     pub fn find(dir: &Path, home: Option<&Path>) -> Self {
         let file = |name: &str| Some(dir.join(name)).filter(|path| path.is_file());
-        let folder_is_home = home.is_some_and(|home| same_dir(&dir.join(".zaf"), home));
+        let folder_is_home = home.is_some_and(|home| same_dir(&project_dir(dir), home));
         Self {
             root: file(ROOT_FILE),
             folder: file(FOLDER_FILE).filter(|_| !folder_is_home),
@@ -92,10 +103,11 @@ impl ProjectFiles {
     }
 }
 
-/// Reads and combines the manifest of the project at `root`, with the zaf home's
-/// `config.toml` below it when `home` is given and holds one.
-pub(super) fn load(root: &Path, home: Option<&Path>) -> Result<Manifest, ManifestError> {
-    let found = ProjectFiles::find(root, home);
+/// Reads and combines the manifest of the project at `root`, with a zaf home's `config.toml`
+/// below it: the home the project's own files name in `[state] home`, else the machine's
+/// `machine_home` when given (0.6.1 D8). A home without the file adds no layer.
+pub(super) fn load(root: &Path, machine_home: Option<&Path>) -> Result<Manifest, ManifestError> {
+    let found = ProjectFiles::find(root, machine_home);
     found.refuse_legacy_beside_new()?;
     if found.is_empty() {
         return Err(ManifestError::Read {
@@ -106,28 +118,71 @@ pub(super) fn load(root: &Path, home: Option<&Path>) -> Result<Manifest, Manifes
             ),
         });
     }
-    let files = files_read_in(&found, home);
-    let mut merged = Table::new();
-    for file in &files {
+    // The project's own files are read once: they name the home whose layer lies under them.
+    let mut project = Vec::new();
+    for file in found.layers() {
         let table = read_table(file)?;
-        if found.local.as_ref() == Some(file) {
-            merge(&mut merged, local_layer(table)?);
-        } else {
-            if found.layers().any(|project| project == file) {
-                refuse_machine_budget(&table, file)?;
-            }
-            merge(&mut merged, table);
-        }
+        refuse_machine_budget(&table, file)?;
+        project.push(table);
+    }
+    let home = layered_home(root, &project, machine_home);
+    let files = files_read_in(&found, home.as_deref());
+    let mut merged = Table::new();
+    if let Some(file) = home_file(home.as_deref()) {
+        merge(&mut merged, read_table(&file)?);
+    }
+    for table in project {
+        merge(&mut merged, table);
+    }
+    if let Some(local) = &found.local {
+        merge(&mut merged, local_layer(read_table(local)?)?);
     }
     // Named highest layer first, the order a reader checks them in.
     let named: Vec<&Path> = files.iter().rev().map(PathBuf::as_path).collect();
     Manifest::from_table(merged).map_err(|error| error.in_files(&named))
 }
 
+/// The zaf home whose `config.toml` lies under the project at `root`: the one its own files
+/// (`project`, lowest layer first) name in `[state] home`, else `machine_home`. A `[state]` that
+/// does not parse names none here; the typed parse refuses it, naming its file.
+fn layered_home(root: &Path, project: &[Table], machine_home: Option<&Path>) -> Option<PathBuf> {
+    let mut merged = Table::new();
+    for table in project {
+        merge(&mut merged, table.clone());
+    }
+    merged
+        .remove("state")
+        .and_then(|state| state.try_into::<StateSection>().ok())
+        .and_then(|state| state.home_in(root))
+        .or_else(|| machine_home.map(Path::to_owned))
+}
+
+/// [`layered_home`] read without loading, for the readers that must not fail: a project file
+/// that does not parse names no home.
+fn layered_home_lenient(
+    root: &Path,
+    found: &ProjectFiles,
+    machine_home: Option<&Path>,
+) -> Option<PathBuf> {
+    let project: Vec<Table> = found
+        .layers()
+        .filter_map(|file| read_table(file).ok())
+        .collect();
+    layered_home(root, &project, machine_home)
+}
+
+/// The `config.toml` of `home`, when it has one.
+fn home_file(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|home| home.join(HOME_FILE))
+        .filter(|file| file.is_file())
+}
+
 /// The manifest files of the project at `root` that a load reads, highest layer first: what
-/// `zaf doctor` names.
-pub fn files_read(root: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    let mut files = files_read_in(&ProjectFiles::find(root, home), home);
+/// `zaf doctor` names. The home's `config.toml` is the one [`load`] lays under them.
+pub fn files_read(root: &Path, machine_home: Option<&Path>) -> Vec<PathBuf> {
+    let found = ProjectFiles::find(root, machine_home);
+    let home = layered_home_lenient(root, &found, machine_home);
+    let mut files = files_read_in(&found, home.as_deref());
     files.reverse();
     files
 }
@@ -135,8 +190,7 @@ pub fn files_read(root: &Path, home: Option<&Path>) -> Vec<PathBuf> {
 /// The files a load reads, lowest layer first: the zaf home's `config.toml`, the legacy or
 /// folder file, the root file, then `.zaf/local.toml`.
 fn files_read_in(found: &ProjectFiles, home: Option<&Path>) -> Vec<PathBuf> {
-    home.map(|home| home.join(HOME_FILE))
-        .filter(|file| file.is_file())
+    home_file(home)
         .into_iter()
         .chain(found.layers().cloned())
         .chain(found.local.clone())
@@ -210,11 +264,12 @@ fn refused(name: &str, value: &Value) -> ManifestError {
 /// The `[workspaces] path` of the project at `root`, read without loading the manifest: the
 /// files that parse are merged, and a path that is missing or not a string is the default.
 /// Discovery uses it to place a root whose manifest does not load.
-pub fn workspaces_path_lenient(root: &Path, home: Option<&Path>) -> PathBuf {
-    let found = ProjectFiles::find(root, home);
+pub fn workspaces_path_lenient(root: &Path, machine_home: Option<&Path>) -> PathBuf {
+    let found = ProjectFiles::find(root, machine_home);
+    let home = layered_home_lenient(root, &found, machine_home);
     // The files of the project and the zaf home only: `.zaf/local.toml` may not move the
     // workspaces path.
-    let mut files = files_read_in(&found, home);
+    let mut files = files_read_in(&found, home.as_deref());
     files.retain(|file| found.local.as_ref() != Some(file));
     let mut merged = Table::new();
     for file in &files {
@@ -229,6 +284,15 @@ pub fn workspaces_path_lenient(root: &Path, home: Option<&Path>) -> PathBuf {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or_else(|| WorkspacesSection::default().path)
+}
+
+/// Whether any manifest file of the project at `root` (or the zaf home's) declares the table
+/// `[section]`, read without loading: a file that does not parse declares nothing. The loaded
+/// manifest cannot tell a section left out from one that holds its defaults; `zaf doctor` can.
+pub fn declares_section(root: &Path, home: Option<&Path>, section: &str) -> bool {
+    files_read(root, home).iter().any(|file| {
+        read_table(file).is_ok_and(|table| table.get(section).is_some_and(Value::is_table))
+    })
 }
 
 /// Reads one file as a TOML table; an error names the file.

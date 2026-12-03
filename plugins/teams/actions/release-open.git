@@ -4,7 +4,15 @@
 # zaf 2: a backend failed (git is missing or refused, the fetch failed, the manifest names no forge, or the forge is unreachable, refused, or gave no pull request number)
 # zaf mode: 750
 # zaf group: team, release
+# changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: the git version of `release-open`: a git project takes this file and a jj project takes `release-open`
+
+# The git the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; git on PATH
+# when unset. Every git call below goes through it.
+git() {
+    command "${ZAF_VCS_PROGRAM:-git}" "$@"
+}
+
 version=$1
 
 if [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_BASE" ] || [ "$#" -ne 1 ]; then

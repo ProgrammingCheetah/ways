@@ -52,6 +52,37 @@ impl fmt::Display for DiffStat {
     }
 }
 
+/// The settings every git zaf or its actions run on the host carries when `[container]` is set
+/// (0.6.1 D13, QA C5): hooks read from an empty place and no file system monitor, so code in the
+/// container cannot plant a hook or a monitor command that the host's git then runs. Each is a
+/// key and its value, as `git -c <key>=<value>` takes them.
+pub const HOST_GIT_CONFIG: [(&str, &str); 2] =
+    [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false")];
+
+/// The variable git reads the number of its `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` pairs
+/// from.
+pub const GIT_CONFIG_COUNT: &str = "GIT_CONFIG_COUNT";
+
+/// The variables that add [`HOST_GIT_CONFIG`] to an environment whose `GIT_CONFIG_COUNT` is
+/// `count`, appended and never replacing (ruling #1545): the settings take the next numbers and
+/// the count grows by as many, so the pairs already set keep theirs, and git reads the host's
+/// settings last, over them. A count that is absent or no number is taken as none, as git can
+/// read no pair under it anyway.
+pub fn host_git_config_env(count: Option<&str>) -> Vec<(String, String)> {
+    let first = count
+        .and_then(|count| count.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut vars = Vec::with_capacity(2 * HOST_GIT_CONFIG.len() + 1);
+    for (offset, (key, value)) in HOST_GIT_CONFIG.iter().enumerate() {
+        let number = first + offset;
+        vars.push((format!("GIT_CONFIG_KEY_{number}"), (*key).to_owned()));
+        vars.push((format!("GIT_CONFIG_VALUE_{number}"), (*value).to_owned()));
+    }
+    let total = first + HOST_GIT_CONFIG.len();
+    vars.push((GIT_CONFIG_COUNT.to_owned(), total.to_string()));
+    vars
+}
+
 /// The VCS behind every slice, read only: the slice's own work (open, merge the base in, commit,
 /// publish, drop) is the project's `slice-*` actions.
 pub trait Vcs {

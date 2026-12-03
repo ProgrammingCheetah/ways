@@ -11,6 +11,9 @@
 //! and only when no planning instance runs on it and no question is open on it ([`half_filed`],
 //! [`finish_half_filed`], D9, M14). That step reads and writes the board through `plan file`'s
 //! own finish; it comes before the launches are planned, which are pure.
+//!
+//! An epic read as done has its tasks' recorded workspaces cleaned by [`sweep`], through the
+//! `clean` it is handed (D15).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,6 +21,8 @@ use std::time::SystemTime;
 
 use super::blockers::{self, DeadBlocker, DeadReason, Graph};
 use super::state::SpawnState;
+use crate::app::actions::SliceRecords;
+use crate::app::clean::{CleanError, Cleaned};
 use crate::app::guard::Level;
 use crate::app::plan::file::FileError;
 use crate::app::plan::finish::{Finished, finish};
@@ -132,6 +137,9 @@ pub enum EpicSkip {
     BuiltByPhases,
     /// Every slot the guard allows is taken.
     NoFreeSlot,
+    /// The free slot is held for a ready `implement` phase passed over three ticks in a row,
+    /// which goes before any launch (D21).
+    PhaseOwed,
     /// The guard is red: the spawner launches nothing.
     GuardRed,
 }
@@ -333,8 +341,89 @@ pub fn finish_half_filed(
         .collect())
 }
 
+/// What the epic sweep did for one task of a done epic (D15).
+#[derive(Debug)]
+pub struct Swept {
+    /// The done epic.
+    pub epic: TicketId,
+    /// Its task whose recorded workspace was still there.
+    pub task: TicketId,
+    /// What `clean` did, or why it did not.
+    pub outcome: Result<Cleaned, CleanError>,
+}
+
+impl Swept {
+    /// The line the tick's block says of it.
+    pub fn line(&self) -> String {
+        let Self { epic, task, .. } = self;
+        match &self.outcome {
+            Ok(cleaned) => {
+                let mut line = format!("epic {epic}: cleaned {task}'s workspace");
+                if !cleaned.ended.is_empty() {
+                    line.push_str(&format!(", ended {} process(es)", cleaned.ended.len()));
+                }
+                if !cleaned.left.is_empty() {
+                    line.push_str(&format!(
+                        ", left {} with a terminal running",
+                        cleaned.left.len()
+                    ));
+                }
+                if !cleaned.unowned.is_empty() {
+                    line.push_str(&format!(
+                        ", left {} no run of {task} started running",
+                        cleaned.unowned.len()
+                    ));
+                }
+                line
+            }
+            Err(error) => format!("epic {epic}: {task}'s workspace not cleaned: {error}"),
+        }
+    }
+}
+
+/// The epic sweep (D15): for each task of the done epics whose slice record, open or ended, names
+/// a workspace still there, runs `clean` and keeps what it did. `clean` alone decides whether the
+/// task is merged or dropped, and ends and removes; this step touches no process and no folder.
+/// A folder no record names is never handed to `clean`. A task `clean` finds neither merged nor
+/// dropped is not the sweep's and is left out; any other failure is kept, and the sweep goes on.
+pub fn sweep(
+    done: &[Epic],
+    records: &SliceRecords,
+    clean: &dyn Fn(TicketId) -> Result<Cleaned, CleanError>,
+) -> Vec<Swept> {
+    let recorded = |task: TicketId| {
+        records.workspace(task).is_some()
+            || records
+                .ended_workspace(task)
+                .is_some_and(|workspace| workspace.is_dir())
+    };
+    done.iter()
+        .flat_map(|epic| epic.tasks.iter().map(move |task| (epic.id, task.number)))
+        .filter(|&(_, task)| recorded(task))
+        .map(|(epic, task)| Swept {
+            epic,
+            task,
+            outcome: clean(task),
+        })
+        .filter(|swept| !matches!(swept.outcome, Err(CleanError::Open(_))))
+        .collect()
+}
+
 /// Plans one tick: at most one launch per open epic, by its stage.
 pub fn plan(snapshot: &Snapshot, state: &SpawnState, level: Level, settings: Settings) -> Plan {
+    plan_owing(snapshot, state, level, settings, false)
+}
+
+/// [`plan`], holding one free slot back from the launches when `owed`: a ready `implement` phase
+/// passed over three ticks in a row takes it before any launch (D21). An epic the held slot
+/// leaves without one is skipped as [`EpicSkip::PhaseOwed`].
+pub fn plan_owing(
+    snapshot: &Snapshot,
+    state: &SpawnState,
+    level: Level,
+    settings: Settings,
+    owed: bool,
+) -> Plan {
     let allowed = allowed_slots(settings.slots, level);
     let running = u32::try_from(state.running()).unwrap_or(u32::MAX);
     let slots = SlotCount {
@@ -355,7 +444,8 @@ pub fn plan(snapshot: &Snapshot, state: &SpawnState, level: Level, settings: Set
         snapshot.epics.iter().map(|epic| (epic.id, epic)).collect();
 
     let running = state.running_instances();
-    let mut free = slots.free;
+    let held = u32::from(owed && slots.free > 0);
+    let mut free = slots.free - held;
     let mut next = state.next_instance;
     let mut launches = Vec::new();
     let mut skipped = Vec::new();
@@ -363,6 +453,7 @@ pub fn plan(snapshot: &Snapshot, state: &SpawnState, level: Level, settings: Set
         match next_launch(epic, snapshot, &running) {
             Err(skip) => skipped.push((id, skip)),
             Ok(_) if level == Level::Red => skipped.push((id, EpicSkip::GuardRed)),
+            Ok(_) if free == 0 && held > 0 => skipped.push((id, EpicSkip::PhaseOwed)),
             Ok(_) if free == 0 => skipped.push((id, EpicSkip::NoFreeSlot)),
             Ok(role) => {
                 launches.push(PlannedLaunch {

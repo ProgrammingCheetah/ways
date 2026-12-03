@@ -231,7 +231,9 @@
        "provides": [
         "mcp.catalog"
        ],
-       "needs": []
+       "needs": [
+        "cli"
+       ]
       }
      ]
     }

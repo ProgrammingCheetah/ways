@@ -130,10 +130,18 @@ impl Fixture {
 fn has_tag_says_whether_the_repository_holds_the_tag() {
     let fixture = Fixture::new(true);
     jj(&fixture.root, &["tag", "set", "-r", "@-", "app-v1.0.0"]);
-    assert!(JjVcs.has_tag(&fixture.root, "app-v1.0.0").expect("tag"));
-    assert!(!JjVcs.has_tag(&fixture.root, "app-v2.0.0").expect("tag"));
     assert!(
-        !JjVcs
+        JjVcs::new()
+            .has_tag(&fixture.root, "app-v1.0.0")
+            .expect("tag")
+    );
+    assert!(
+        !JjVcs::new()
+            .has_tag(&fixture.root, "app-v2.0.0")
+            .expect("tag")
+    );
+    assert!(
+        !JjVcs::new()
             .has_tag(&fixture.root, "app-v1")
             .expect("prefix is no tag")
     );
@@ -142,7 +150,7 @@ fn has_tag_says_whether_the_repository_holds_the_tag() {
 #[test]
 fn jj_has_remote_false_without_remote() {
     let fixture = Fixture::new(true);
-    assert!(!JjVcs.has_remote(&fixture.root).expect("remote"));
+    assert!(!JjVcs::new().has_remote(&fixture.root).expect("remote"));
 }
 
 #[test]
@@ -158,14 +166,14 @@ fn jj_has_remote_true_with_origin() {
             "https://example.com/repo.git",
         ],
     );
-    assert!(JjVcs.has_remote(&fixture.root).expect("remote"));
+    assert!(JjVcs::new().has_remote(&fixture.root).expect("remote"));
 }
 
 #[test]
 fn jj_has_remote_errors_outside_a_repository() {
     let temp = tempfile::tempdir().expect("temp dir");
     assert!(matches!(
-        JjVcs.has_remote(temp.path()),
+        JjVcs::new().has_remote(temp.path()),
         Err(PortError::NotFound(_))
     ));
 }
@@ -173,11 +181,11 @@ fn jj_has_remote_errors_outside_a_repository() {
 #[test]
 fn tags_lists_every_tag_of_the_repository() {
     let fixture = Fixture::new(true);
-    assert!(JjVcs.tags(&fixture.root).expect("tags").is_empty());
+    assert!(JjVcs::new().tags(&fixture.root).expect("tags").is_empty());
     jj(&fixture.root, &["tag", "set", "-r", "@-", "app-v1.0.0"]);
     jj(&fixture.root, &["tag", "set", "-r", "@-", "app-v0.9.0"]);
     assert_eq!(
-        JjVcs.tags(&fixture.root).expect("tags"),
+        JjVcs::new().tags(&fixture.root).expect("tags"),
         ["app-v0.9.0", "app-v1.0.0"]
     );
 }
@@ -193,20 +201,20 @@ fn latest_commit_reads_the_workspace() {
     let hand_made = jj(&dir, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]);
     assert_ne!(hand_made, fixture.target(BASE));
     assert_eq!(
-        JjVcs.latest_commit(&dir),
+        JjVcs::new().latest_commit(&dir),
         Ok(CommitId::from(hand_made.as_str()))
     );
     // Uncommitted work is not a commit a bookmark would move to.
     write(&dir, "wip.txt", "wip\n");
     assert_eq!(
-        JjVcs.latest_commit(&dir),
+        JjVcs::new().latest_commit(&dir),
         Ok(CommitId::from(hand_made.as_str()))
     );
     jj(&dir, &["commit", "-m", "Finished"]);
-    let latest = JjVcs.latest_commit(&dir).expect("latest commit");
+    let latest = JjVcs::new().latest_commit(&dir).expect("latest commit");
     assert_ne!(latest.to_string(), hand_made);
     assert!(matches!(
-        JjVcs.latest_commit(&dir.join("no-workspace")),
+        JjVcs::new().latest_commit(&dir.join("no-workspace")),
         Err(PortError::NotFound(_))
     ));
 }
@@ -226,7 +234,7 @@ fn a_merge_in_progress_is_the_latest_commit() {
     jj(&dir, &["new", &slice, &other]);
     let merge = jj(&dir, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
     assert_eq!(
-        JjVcs.latest_commit(&dir),
+        JjVcs::new().latest_commit(&dir),
         Ok(CommitId::from(merge.as_str())),
         "the merge, never an error for two parents"
     );
@@ -241,7 +249,7 @@ fn a_merge_in_progress_is_the_latest_commit() {
         "2"
     );
     assert_eq!(
-        JjVcs.latest_commit(&dir),
+        JjVcs::new().latest_commit(&dir),
         Ok(CommitId::from(merged.as_str()))
     );
 }
@@ -257,7 +265,7 @@ fn slice_with_work(fixture: &Fixture) -> (PathBuf, CommitId) {
     write(&dir, "work.txt", "work\n");
     jj(&dir, &["commit", "-m", "Work"]);
     let latest = id_of(&dir, "@-");
-    assert_eq!(JjVcs.latest_commit(&dir), Ok(latest.clone()));
+    assert_eq!(JjVcs::new().latest_commit(&dir), Ok(latest.clone()));
     (dir, latest)
 }
 
@@ -268,29 +276,31 @@ fn tree_of_is_one_for_an_empty_commit_and_another_for_a_change() {
         let (dir, latest) = slice_with_work(&fixture);
         let root = fixture.root.as_path();
         let base = id_of(&dir, &bookmark(BASE));
-        let work = JjVcs.tree_of(root, &latest).expect("tree of the work");
-        assert_ne!(JjVcs.tree_of(root, &base), Ok(work.clone()));
+        let work = JjVcs::new()
+            .tree_of(root, &latest)
+            .expect("tree of the work");
+        assert_ne!(JjVcs::new().tree_of(root, &base), Ok(work.clone()));
         // The working copy is empty on top of the latest commit, and so is a commit above that.
         let empty = id_of(&dir, "@");
         assert_ne!(empty, latest);
-        assert_eq!(JjVcs.tree_of(root, &empty), Ok(work.clone()));
+        assert_eq!(JjVcs::new().tree_of(root, &empty), Ok(work.clone()));
         jj(&dir, &["new", "--no-edit", empty.as_ref(), "-m", "Empty"]);
         let emptier = id_of(&dir, &format!("children(commit_id(\"{empty}\"))"));
-        assert_eq!(JjVcs.tree_of(&dir, &emptier), Ok(work));
+        assert_eq!(JjVcs::new().tree_of(&dir, &emptier), Ok(work));
         // A commit the repository does not hold, and text that is no commit id, are not found.
         let unseen = CommitId::from("0123456789abcdef0123456789abcdef01234567");
         assert!(matches!(
-            JjVcs.tree_of(root, &unseen),
+            JjVcs::new().tree_of(root, &unseen),
             Err(PortError::NotFound(_))
         ));
         assert!(matches!(
-            JjVcs.tree_of(root, &CommitId::from("main")),
+            JjVcs::new().tree_of(root, &CommitId::from("main")),
             Err(PortError::NotFound(_))
         ));
         // A directory that is no repository is not found.
         let nowhere = fixture.root.join("nowhere");
         assert!(matches!(
-            JjVcs.tree_of(&nowhere, &latest),
+            JjVcs::new().tree_of(&nowhere, &latest),
             Err(PortError::NotFound(_))
         ));
     }
@@ -323,11 +333,11 @@ fn gather_does_not_snapshot_root_working_copy() {
         write(root, "edited.txt", "not committed\n");
         let before = operations(root);
         let commits = [&latest];
-        assert_eq!(JjVcs.trees_of(root, &commits).len(), 1);
-        JjVcs.tree_of(root, &latest).expect("tree");
-        JjVcs.has_tag(root, "app-v1.0.0").expect("tag");
-        JjVcs.has_remote(root).expect("remote");
-        JjVcs.tags(root).expect("tags");
+        assert_eq!(JjVcs::new().trees_of(root, &commits).len(), 1);
+        JjVcs::new().tree_of(root, &latest).expect("tree");
+        JjVcs::new().has_tag(root, "app-v1.0.0").expect("tag");
+        JjVcs::new().has_remote(root).expect("remote");
+        JjVcs::new().tags(root).expect("tags");
         assert_eq!(
             operations(root),
             before,
@@ -344,15 +354,17 @@ fn trees_of_reads_each_commit_and_leaves_out_what_it_cannot() {
     let base = id_of(&dir, &bookmark(BASE));
     let unseen = CommitId::from("0123456789abcdef0123456789abcdef01234567");
     let asked = [&latest, &unseen, &base];
-    let trees = JjVcs.trees_of(root, &asked);
+    let trees = JjVcs::new().trees_of(root, &asked);
     let ids: Vec<&CommitId> = trees.iter().map(|(commit, _)| commit).collect();
     assert_eq!(ids, [&latest, &base]);
     assert_eq!(
         trees[0].1,
-        JjVcs.tree_of(root, &latest).expect("tree of the work")
+        JjVcs::new()
+            .tree_of(root, &latest)
+            .expect("tree of the work")
     );
     let nowhere = fixture.root.join("nowhere");
-    assert!(JjVcs.trees_of(&nowhere, &asked).is_empty());
+    assert!(JjVcs::new().trees_of(&nowhere, &asked).is_empty());
 }
 
 #[test]
@@ -360,15 +372,15 @@ fn holds_an_empty_commit_on_top() {
     let fixture = Fixture::new(false);
     let (dir, latest) = slice_with_work(&fixture);
     // The latest commit holds itself.
-    assert_eq!(JjVcs.holds(&dir, &latest), Ok(true));
+    assert_eq!(JjVcs::new().holds(&dir, &latest), Ok(true));
     // The working copy, empty on top of the latest commit, holds its work; so does an empty
     // commit on top of that.
     let empty = id_of(&dir, "@");
-    assert_eq!(JjVcs.holds(&dir, &empty), Ok(true));
+    assert_eq!(JjVcs::new().holds(&dir, &empty), Ok(true));
     jj(&dir, &["new", "--no-edit", empty.as_ref(), "-m", "Empty"]);
     let emptier = id_of(&dir, &format!("children(commit_id(\"{empty}\"))"));
     assert_ne!(emptier, empty);
-    assert_eq!(JjVcs.holds(&dir, &emptier), Ok(true));
+    assert_eq!(JjVcs::new().holds(&dir, &emptier), Ok(true));
 }
 
 #[test]
@@ -378,11 +390,11 @@ fn holds_false_for_a_different_tree() {
     write(&dir, "more.txt", "more\n");
     let changed = id_of(&dir, "@");
     assert_ne!(changed, latest);
-    assert_eq!(JjVcs.holds(&dir, &changed), Ok(false));
+    assert_eq!(JjVcs::new().holds(&dir, &changed), Ok(false));
     // An empty commit on top of the one that changed something is no better.
     jj(&dir, &["new", "--no-edit", changed.as_ref(), "-m", "Above"]);
     let above = id_of(&dir, "description(\"Above\")");
-    assert_eq!(JjVcs.holds(&dir, &above), Ok(false));
+    assert_eq!(JjVcs::new().holds(&dir, &above), Ok(false));
 }
 
 #[test]
@@ -396,13 +408,13 @@ fn holds_false_for_a_head_off_the_line() {
         &format!("description(\"Work\") ~ commit_id(\"{latest}\")"),
     );
     assert_ne!(copy, latest);
-    assert_eq!(JjVcs.holds(&dir, &copy), Ok(false));
+    assert_eq!(JjVcs::new().holds(&dir, &copy), Ok(false));
     // An ancestor, the base, is not a head that holds the work.
     let base = id_of(&dir, &bookmark(BASE));
-    assert_eq!(JjVcs.holds(&dir, &base), Ok(false));
+    assert_eq!(JjVcs::new().holds(&dir, &base), Ok(false));
     // A head the repository does not have, never an error, and nothing that is no commit id.
     let unseen = CommitId::from("0123456789abcdef0123456789abcdef01234567");
-    assert_eq!(JjVcs.holds(&dir, &unseen), Ok(false));
+    assert_eq!(JjVcs::new().holds(&dir, &unseen), Ok(false));
     for text in [
         "",
         "@",
@@ -412,13 +424,13 @@ fn holds_false_for_a_head_off_the_line() {
         &latest.to_string()[..12],
     ] {
         assert_eq!(
-            JjVcs.holds(&dir, &CommitId::from(text)),
+            JjVcs::new().holds(&dir, &CommitId::from(text)),
             Ok(false),
             "{text}"
         );
     }
     assert!(matches!(
-        JjVcs.holds(&dir.join("no-workspace"), &latest),
+        JjVcs::new().holds(&dir.join("no-workspace"), &latest),
         Err(PortError::NotFound(_))
     ));
 }
@@ -431,16 +443,18 @@ fn diffs_come_as_stat_first_and_hunks_on_request() {
     jj(&dir, &["commit", "-m", "Shout"]);
     write(&dir, "src/a b.rs", "fn a() {}\nfn b() {}\n");
     fixture.advance_base("base-1.txt", "1\n");
-    let stat = JjVcs.diff_stat(&dir, &base).expect("stat");
+    let stat = JjVcs::new().diff_stat(&dir, &base).expect("stat");
     assert_eq!(
         stat.to_string(),
         "notes.txt +1 -1\nsrc/a b.rs +2 -0\n2 files +3 -1\n"
     );
-    let hunks = JjVcs.diff_hunks(&dir, &base, "src/a b.rs").expect("hunks");
+    let hunks = JjVcs::new()
+        .diff_hunks(&dir, &base, "src/a b.rs")
+        .expect("hunks");
     assert!(hunks.contains("+fn a() {}\n+fn b() {}"), "{hunks}");
     assert!(!hunks.contains("notes.txt"), "{hunks}");
     assert!(matches!(
-        JjVcs.diff_hunks(&dir, &base, "src/c.rs"),
+        JjVcs::new().diff_hunks(&dir, &base, "src/c.rs"),
         Err(PortError::NotFound(_))
     ));
 }
@@ -451,7 +465,7 @@ fn a_directory_that_is_no_workspace_is_not_found() {
     let (_dir, base) = fixture.slice();
     let nowhere = fixture.root.join("not-a-workspace");
     assert!(matches!(
-        JjVcs.diff_stat(&nowhere, &base),
+        JjVcs::new().diff_stat(&nowhere, &base),
         Err(PortError::NotFound(_))
     ));
 }
@@ -461,10 +475,10 @@ fn a_colocated_repository_reads_too() {
     let fixture = Fixture::new(true);
     let (dir, base) = fixture.slice();
     write(&dir, "a.txt", "a\n");
-    let stat = JjVcs.diff_stat(&dir, &base).expect("stat");
+    let stat = JjVcs::new().diff_stat(&dir, &base).expect("stat");
     assert_eq!(stat.to_string(), "a.txt +1 -0\n1 files +1 -0\n");
     jj(&dir, &["commit", "-m", "Add a"]);
-    assert!(JjVcs.latest_commit(&dir).is_ok());
+    assert!(JjVcs::new().latest_commit(&dir).is_ok());
 }
 
 #[test]
@@ -526,7 +540,7 @@ fn fixture_with_a_deleted_file() -> (Fixture, String) {
 #[test]
 fn vcs_path_at_true_for_a_committed_file() {
     let (fixture, before) = fixture_with_a_deleted_file();
-    let vcs = JjVcs;
+    let vcs = JjVcs::new();
     assert_eq!(vcs.path_at(&fixture.root, "@-", "notes.txt"), Ok(true));
     assert_eq!(vcs.path_at(&fixture.root, "@-", "src/lib.rs"), Ok(true));
     assert_eq!(vcs.path_at(&fixture.root, "@-", "src"), Ok(true));
@@ -536,7 +550,7 @@ fn vcs_path_at_true_for_a_committed_file() {
 #[test]
 fn vcs_path_at_false_for_a_deleted_file() {
     let (fixture, before) = fixture_with_a_deleted_file();
-    let vcs = JjVcs;
+    let vcs = JjVcs::new();
     assert_eq!(vcs.path_at(&fixture.root, "@-", "gone.txt"), Ok(false));
     assert_eq!(vcs.path_at(&fixture.root, "@-", "never.txt"), Ok(false));
     assert_eq!(vcs.path_at(&fixture.root, &before, "gone"), Ok(false));
@@ -573,7 +587,7 @@ fn vcs_path_at_reads_a_bookmark_where_origin_has_it() {
             "feature/x",
         ],
     );
-    let vcs = JjVcs;
+    let vcs = JjVcs::new();
     assert_eq!(
         vcs.path_at(&fixture.root, "feature/x", "gone.txt"),
         Ok(true)
@@ -599,7 +613,7 @@ fn vcs_path_at_reads_a_bookmark_where_origin_has_it() {
 #[test]
 fn vcs_path_at_unknown_revision_is_an_error() {
     let (fixture, _before) = fixture_with_a_deleted_file();
-    let vcs = JjVcs;
+    let vcs = JjVcs::new();
     let unseen = "0123456789abcdef0123456789abcdef01234567";
     for revision in ["no-such-bookmark", unseen, "--all", ""] {
         let Err(error) = vcs.path_at(&fixture.root, revision, "notes.txt") else {

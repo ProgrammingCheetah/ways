@@ -1,0 +1,104 @@
+#!/bin/sh
+# zaf description: in isolated mode, fetch the base (the argument, `[isolated] base`; with none, the checkout's `origin/main` when it has one, else `main`) from the checkout, the store's remote `source`, into the store, zaf's clone's `origin`, as the store's branch of the base's name without its remote part, naming that branch the store's default (its HEAD, which the local forge answers) and printing it; a forward move only, never forced; it never fetches from the team and pushes nothing
+# zaf 1: refused: ZAF_ROOT is unset, the base is not a usable ref name, zaf's clone's origin is not a bare store with a remote `source`, the checkout has no such base, or the store's branch holds commits the checkout's base lacks (a move backward or sideways); the store stays as it was
+# zaf 2: a backend failed (jj or git is missing or refused, or the fetch failed)
+# zaf mode: 750
+# zaf group: release
+# zaf vcs: jj
+# changed: marked `vcs: jj`: a git project takes a `store-sync.git` and never this file; only finding zaf's clone's origin is jj's, since the store is a bare git repository in every mode
+base=$1
+
+if [ -z "$ZAF_ROOT" ] || [ "$#" -gt 1 ]; then
+    echo "usage: store-sync [<base>], with ZAF_ROOT set" >&2
+    exit 1
+fi
+
+# The store is zaf's clone's only remote, origin: no path to it is written here.
+if ! remotes=$(jj --no-pager --color=never --ignore-working-copy -R "$ZAF_ROOT" git remote list 2>&1); then
+    printf '%s\n' "$remotes" >&2
+    exit 2
+fi
+store=$(printf '%s\n' "$remotes" | awk '$1 == "origin" { sub(/^origin[ \t]+/, ""); print; exit }')
+if [ -z "$store" ]; then
+    echo "zaf's clone has no remote origin to be its store" >&2
+    exit 1
+fi
+
+store_run() {
+    git -C "$store" "$@"
+}
+
+if [ "$(store_run rev-parse --is-bare-repository 2>/dev/null)" != "true" ]; then
+    echo "origin ($store) is not a bare store on this machine" >&2
+    exit 1
+fi
+if ! store_run remote get-url source >/dev/null 2>&1; then
+    echo "the store $store has no remote source to fetch the base from" >&2
+    exit 1
+fi
+
+# What the checkout holds under a ref: one commit id, or nothing. Only `source` is ever asked.
+ref_at_source() {
+    listed=$(store_run ls-remote source "$1") || return 2
+    printf '%s\n' "$listed" | awk -v ref="$1" '$2 == ref { print $1; exit }'
+}
+
+# The base names a ref of the checkout: a remote-tracking one (`origin/main`) lands in the store
+# without its remote part, a branch (`main`) under its own name.
+if [ -z "$base" ]; then
+    source_ref=refs/remotes/origin/main
+    branch=main
+    there=$(ref_at_source "$source_ref") || exit 2
+    if [ -z "$there" ]; then
+        source_ref=refs/heads/main
+        there=$(ref_at_source "$source_ref") || exit 2
+    fi
+else
+    case $base in
+        -* | *\"* | *\\*)
+            echo "$base is not a usable ref name" >&2
+            exit 1
+            ;;
+    esac
+    if ! git check-ref-format "refs/remotes/$base" 2>/dev/null; then
+        echo "$base is not a usable ref name" >&2
+        exit 1
+    fi
+    there=
+    case $base in
+        */*)
+            source_ref=refs/remotes/$base
+            branch=${base#*/}
+            there=$(ref_at_source "$source_ref") || exit 2
+            ;;
+    esac
+    if [ -z "$there" ]; then
+        source_ref=refs/heads/$base
+        branch=$base
+        there=$(ref_at_source "$source_ref") || exit 2
+    fi
+fi
+if [ -z "$there" ]; then
+    echo "the checkout has no base ${base:-origin/main or main}" >&2
+    exit 1
+fi
+
+# A plain fetch into the one branch: no `+`, so git itself refuses a move that is not forward. Not
+# `--quiet`, which hides the line naming a refusal; git's words are shown only when it fails.
+if ! fetched=$(store_run fetch --no-tags source "$source_ref:refs/heads/$branch" 2>&1); then
+    printf '%s\n' "$fetched" >&2
+    case $fetched in
+        *"non-fast-forward"* | *"[rejected]"*)
+            echo "the store's $branch holds commits the checkout's base lacks; it was left as it was" >&2
+            exit 1
+            ;;
+    esac
+    exit 2
+fi
+# The store's default branch is the base, whatever the checkout had out when the store was cloned:
+# the local forge answers its HEAD as the forge's default branch, which `base-open` opens on.
+if ! named=$(store_run symbolic-ref HEAD "refs/heads/$branch" 2>&1); then
+    printf '%s\n' "$named" >&2
+    exit 2
+fi
+echo "$branch"

@@ -386,7 +386,7 @@ fn setup_writes_dot_zaf_toml() {
     fs::create_dir(&dir).expect("project dir");
     fs::create_dir(dir.join(".git")).expect("repository marker");
 
-    let answers = "bookshelf\nexample/b\n\n\n";
+    let answers = "bookshelf\n\nexample/b\n\n\n";
     let (code, stdout, stderr) = outcome(&init_in(&dir, &home, answers));
     assert_ne!(code, 2, "{stdout}{stderr}");
     assert!(stdout.contains("  ✓ Write .zaf.toml\n"), "{stdout}");
@@ -437,8 +437,12 @@ fn setup_asks_without_manifest() {
     fs::create_dir(&dir).expect("project dir");
     fs::create_dir(dir.join(".git")).expect("repository marker");
 
-    let (code, stdout, stderr) =
-        outcome(&verb_in("setup", &dir, &home, "bookshelf\nexample/b\n\n\n"));
+    let (code, stdout, stderr) = outcome(&verb_in(
+        "setup",
+        &dir,
+        &home,
+        "bookshelf\n\nexample/b\n\n\n",
+    ));
     assert_ne!(code, 2, "{stdout}{stderr}");
     assert!(stdout.contains("Project name"), "{stdout}");
     assert!(stdout.contains("  ✓ Write .zaf.toml\n"), "{stdout}");
@@ -478,7 +482,7 @@ fn setup_with_manifest_asks_nothing() {
 fn setup_closed_input_writes_nothing() {
     let temp = tempfile::tempdir().expect("temp dir");
     let home = temp.path().join("zaf-home");
-    for (index, answers) in ["", "bookshelf\nexample/b\n"].iter().enumerate() {
+    for (index, answers) in ["", "bookshelf\n\nexample/b\n"].iter().enumerate() {
         let dir = temp.path().join(format!("empty-{index}"));
         fs::create_dir(&dir).expect("project dir");
         fs::create_dir(dir.join(".git")).expect("repository marker");

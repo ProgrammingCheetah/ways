@@ -10,12 +10,18 @@
 //! `.zaf/` folder stays out, and so does what `.gitignore` says. `holds` reads only what the
 //! repository already has and fetches nothing, and so does `tree_of`: a commit's tree id, as
 //! `git rev-parse <commit>^{tree}` gives it.
+//!
+//! With `[container]` set, every git it runs carries [`HOST_GIT_CONFIG`]: hooks from an empty
+//! place and no file system monitor, so nothing code in the container wrote into the repository
+//! runs on the host (0.6.1 D13, QA C5).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ports::{BaseName, CommitId, DiffStat, FileStat, PortError, TreeId, Vcs};
+use crate::ports::{
+    BaseName, CommitId, DiffStat, FileStat, HOST_GIT_CONFIG, PortError, TreeId, Vcs,
+};
 
 /// The pathspec that keeps zaf's own folder out of a change.
 const NOT_ZAF: &str = ":(exclude,top).zaf";
@@ -54,28 +60,39 @@ impl Drop for TempIndex {
 
 /// A repository read through `git`.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GitVcs;
+pub struct GitVcs {
+    /// Whether every git it runs has hooks and the file system monitor off: `[container]` is set.
+    hooks_off: bool,
+}
 
 impl GitVcs {
-    /// The adapter. It holds no state: every call names the repository it reads.
+    /// The adapter. It holds no repository: every call names the one it reads.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// The adapter for a project with `[container]`: every git it runs carries
+    /// [`HOST_GIT_CONFIG`], so a hook or a monitor command planted in the repository from the
+    /// container never runs on the host.
+    pub fn with_hooks_off() -> Self {
+        Self { hooks_off: true }
     }
 
     /// Runs `git -C <root> <args>` in the fixed environment; its stdout, or
     /// [`PortError::NotFound`] when `root` is no repository, or [`PortError::Unavailable`] when
     /// git cannot be run, or [`PortError::Backend`] carrying its stderr when it fails.
-    fn run(root: &Path, args: &[&str]) -> Result<String, PortError> {
-        Self::run_with_index(root, args, None)
+    fn run(self, root: &Path, args: &[&str]) -> Result<String, PortError> {
+        self.run_with_index(root, args, None)
     }
 
     /// [`Self::run`] with `GIT_INDEX_FILE` set to `index` when one is given.
     fn run_with_index(
+        self,
         root: &Path,
         args: &[&str],
         index: Option<&Path>,
     ) -> Result<String, PortError> {
-        let output = Self::output(root, args, index)?;
+        let output = self.output(root, args, index)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let failure = format!("git {}: {}", args.join(" "), stderr.trim());
@@ -86,8 +103,8 @@ impl GitVcs {
 
     /// A git read whose exit code answers yes (0) or no (1); any other code is the read failing,
     /// and an error, never a `false`.
-    fn asks(root: &Path, args: &[&str]) -> Result<bool, PortError> {
-        let output = Self::output(root, args, None)?;
+    fn asks(self, root: &Path, args: &[&str]) -> Result<bool, PortError> {
+        let output = self.output(root, args, None)?;
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -102,6 +119,7 @@ impl GitVcs {
     /// Runs git in the fixed environment and hands back what it printed and its exit status
     /// whatever that is; [`PortError::NotFound`] when `root` is no repository.
     fn output(
+        self,
         root: &Path,
         args: &[&str],
         index: Option<&Path>,
@@ -116,6 +134,13 @@ impl GitVcs {
         let mut command = Command::new("git");
         command.arg("--no-pager").arg("-C").arg(root);
         command.args(["-c", "color.ui=never"]);
+        if self.hooks_off {
+            // On the command line, which git reads after every other config, so neither the
+            // repository's config nor an inherited `GIT_CONFIG_COUNT` turns them back on.
+            for (key, value) in HOST_GIT_CONFIG {
+                command.arg("-c").arg(format!("{key}={value}"));
+            }
+        }
         command.args(args);
         command.env("GIT_CONFIG_NOSYSTEM", "1");
         command.env("GIT_CONFIG_GLOBAL", "/dev/null");
@@ -139,13 +164,14 @@ impl GitVcs {
     /// committed, the uncommitted and the untracked, read through a temporary index. `extra`
     /// goes after the flags (`--numstat -z`, or none for the patch) and `path` limits it.
     fn work_diff(
+        self,
         workspace: &Path,
         base: &BaseName,
         extra: &[&str],
         path: Option<&str>,
     ) -> Result<String, PortError> {
         let index = TempIndex::new();
-        Self::run_with_index(
+        self.run_with_index(
             workspace,
             &["add", "-A", "--", ".", NOT_ZAF],
             Some(&index.0),
@@ -161,7 +187,7 @@ impl GitVcs {
             Some(literal) => args.push(literal),
             None => args.extend([".", NOT_ZAF]),
         }
-        Self::run_with_index(workspace, &args, Some(&index.0))
+        self.run_with_index(workspace, &args, Some(&index.0))
     }
 }
 
@@ -169,7 +195,7 @@ impl Vcs for GitVcs {
     fn latest_commit(&self, workspace: &Path) -> Result<CommitId, PortError> {
         // `HEAD` stays the slice's last commit while a merge is open (`MERGE_HEAD` is set), as
         // the #479 spike found: a merge makes no commit until it is resolved.
-        let head = Self::run(workspace, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let head = self.run(workspace, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         Ok(CommitId::from(head.trim()))
     }
 
@@ -177,7 +203,7 @@ impl Vcs for GitVcs {
         let latest = self.latest_commit(workspace)?;
         // A merge left open (`MERGE_HEAD` is set) makes no commit, so `HEAD` is still the slice's
         // last one while the work is already past it: no head is held until it is committed.
-        if Self::asks(
+        if self.asks(
             workspace,
             &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
         )? {
@@ -192,7 +218,7 @@ impl Vcs for GitVcs {
         // A head the repository does not have is not held, and nothing is fetched to find it:
         // `--quiet` makes a missing commit exit 1 with no output, where a failure exits higher.
         let head_commit = format!("{head}^{{commit}}");
-        if !Self::asks(
+        if !self.asks(
             workspace,
             &["rev-parse", "--verify", "--quiet", &head_commit],
         )? {
@@ -200,13 +226,13 @@ impl Vcs for GitVcs {
         }
         // Held when the latest commit is the head or one of its ancestors...
         let latest = latest.as_str();
-        if !Self::asks(workspace, &["merge-base", "--is-ancestor", latest, head])? {
+        if !self.asks(workspace, &["merge-base", "--is-ancestor", latest, head])? {
             return Ok(false);
         }
         // ...and the two commits' trees are equal.
         let tree_of = |commit: &str| {
             let tree = format!("{commit}^{{tree}}");
-            Self::run(workspace, &["rev-parse", "--verify", &tree])
+            self.run(workspace, &["rev-parse", "--verify", &tree])
         };
         Ok(tree_of(latest)?.trim() == tree_of(head)?.trim())
     }
@@ -222,7 +248,7 @@ impl Vcs for GitVcs {
         // failure exits higher. Nothing is fetched to find it.
         let tree = format!("{id}^{{tree}}");
         let args = ["rev-parse", "--verify", "--quiet", &tree];
-        let output = Self::output(root, &args, None)?;
+        let output = self.output(root, &args, None)?;
         match output.status.code() {
             Some(0) => {
                 let printed = String::from_utf8_lossy(&output.stdout);
@@ -238,7 +264,7 @@ impl Vcs for GitVcs {
     }
 
     fn diff_stat(&self, workspace: &Path, base: &BaseName) -> Result<DiffStat, PortError> {
-        let numstat = Self::work_diff(workspace, base, &["--numstat", "-z"], None)?;
+        let numstat = self.work_diff(workspace, base, &["--numstat", "-z"], None)?;
         Ok(DiffStat {
             files: parse_numstat(&numstat),
         })
@@ -248,17 +274,17 @@ impl Vcs for GitVcs {
         // Matching is on the exact ref name: `for-each-ref` takes a prefix, and exits 0 either
         // way, so a missing tag is no exit code to tell from a failure.
         let reference = format!("refs/tags/{tag}");
-        let listed = Self::run(root, &["for-each-ref", "--format=%(refname)", &reference])?;
+        let listed = self.run(root, &["for-each-ref", "--format=%(refname)", &reference])?;
         Ok(listed.lines().any(|line| line == reference))
     }
 
     fn has_remote(&self, root: &Path) -> Result<bool, PortError> {
-        let listed = Self::run(root, &["remote"])?;
+        let listed = self.run(root, &["remote"])?;
         Ok(!listed.trim().is_empty())
     }
 
     fn tags(&self, root: &Path) -> Result<Vec<String>, PortError> {
-        let listed = Self::run(root, &["tag", "--list"])?;
+        let listed = self.run(root, &["tag", "--list"])?;
         let mut names: Vec<String> = listed.lines().map(str::to_owned).collect();
         names.sort();
         names.dedup();
@@ -277,7 +303,7 @@ impl Vcs for GitVcs {
         // branch by (a commit id, `HEAD`, a tag, a local branch) is read as given.
         let on_remote = format!("refs/remotes/origin/{revision}");
         let named = if revision != "HEAD"
-            && Self::asks(root, &["show-ref", "--verify", "--quiet", &on_remote])?
+            && self.asks(root, &["show-ref", "--verify", "--quiet", &on_remote])?
         {
             on_remote.as_str()
         } else {
@@ -287,7 +313,7 @@ impl Vcs for GitVcs {
         // higher. Nothing is fetched to find it.
         let commit = format!("{named}^{{commit}}");
         let args = ["rev-parse", "--verify", "--quiet", &commit];
-        let output = Self::output(root, &args, None)?;
+        let output = self.output(root, &args, None)?;
         let id = match output.status.code() {
             Some(0) => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
             Some(1) => return Err(PortError::NotFound(format!("revision {revision}"))),
@@ -299,7 +325,7 @@ impl Vcs for GitVcs {
         };
         // `ls-tree` takes the path literally, from the root of the tree, and prints the entry
         // when it is there and nothing when it is not.
-        let listed = Self::run(
+        let listed = self.run(
             root,
             &[
                 "ls-tree",
@@ -320,7 +346,7 @@ impl Vcs for GitVcs {
         base: &BaseName,
         path: &str,
     ) -> Result<String, PortError> {
-        let hunks = Self::work_diff(workspace, base, &[], Some(path))?;
+        let hunks = self.work_diff(workspace, base, &[], Some(path))?;
         if hunks.is_empty() {
             return Err(PortError::NotFound(format!("no change to {path}")));
         }

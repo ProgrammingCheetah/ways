@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::app::doctor::fake::FakeCommands;
+use crate::composition::STATE_DIR;
 use crate::manifest::CommandLine;
 use crate::ports::{GateRun, GateVerdict, PortError};
 
@@ -149,6 +150,7 @@ fn setup(
     super::setup_with(
         root,
         home,
+        home,
         manifest,
         commands,
         &RecordingShell::new(),
@@ -167,6 +169,7 @@ fn setup_with(
 ) -> Result<SetupReport, SetupError> {
     super::setup_with(
         root,
+        home,
         home,
         manifest,
         commands,
@@ -218,7 +221,7 @@ fn provide_slice_actions(root: &Path) {
 fn ensure_homes_makes_folders_and_files_and_changes_nothing_the_second_time() {
     let (_dir, root, home) = places();
     let first = ensure_homes(Some(&root), Some(&home)).expect("makes the homes");
-    for dir in PROJECT_DIRS {
+    for dir in PROJECT_DIRS.into_iter().chain(STATE_FOLDERS) {
         assert!(root.join(".zaf").join(dir).is_dir(), "{dir}");
     }
     assert!(home.join("actions").is_dir());
@@ -320,7 +323,7 @@ fn ensure_homes_keeps_every_kind_of_old_gitignore() {
 fn setup_replaces_an_old_star_gitignore_and_keeps_another() {
     let (_dir, root, home) = places();
     provide_slice_actions(&root);
-    profile::write_stamps(&root.join(STATE_DIR), &manifest(""));
+    profile::write_stamps(&root, &root.join(STATE_DIR), &manifest(""));
     fs::write(root.join(".zaf/.gitignore"), "*\n").expect("an old file");
     let commands = FakeCommands::new().with_profile_mcp();
     let report = setup(&root, Some(&home), &manifest(""), &commands).expect("sets up");
@@ -360,7 +363,7 @@ fn setup_is_idempotent() {
     let (_dir, root, home) = places();
     provide_slice_actions(&root);
     let manifest = manifest("");
-    profile::write_stamps(&root.join(STATE_DIR), &manifest);
+    profile::write_stamps(&root, &root.join(STATE_DIR), &manifest);
     let commands = FakeCommands::new().with_profile_mcp();
     let first = setup(&root, Some(&home), &manifest, &commands).expect("sets up");
     assert!(first.is_ready());
@@ -413,7 +416,7 @@ fn a_declared_sibling_design_repo_is_cloned_when_missing() {
     let manifest = manifest(
         "[design]\nkind = \"git-sibling\"\nrepo = \"example/b-design\"\npath = \"../b-design\"\n",
     );
-    profile::write_stamps(&root.join(STATE_DIR), &manifest);
+    profile::write_stamps(&root, &root.join(STATE_DIR), &manifest);
     let commands = FakeCommands::new().with("gh", "ok");
     let report = setup(&root, Some(&home), &manifest, &commands).expect("sets up");
     assert_eq!(report.clone, Some(CloneOutcome::Cloned));
@@ -638,8 +641,17 @@ fn setup_generates_profiles() {
     let commands = FakeCommands::new();
     let shell = RecordingShell::new();
 
-    let report = super::setup_with(&root, Some(&home), &manifest, &commands, &shell, None, None)
-        .expect("sets up");
+    let report = super::setup_with(
+        &root,
+        Some(&home),
+        Some(&home),
+        &manifest,
+        &commands,
+        &shell,
+        None,
+        None,
+    )
+    .expect("sets up");
 
     for name in ["build", "lean"] {
         let profile = root.join(".zaf/profiles").join(name);
@@ -668,13 +680,32 @@ fn setup_rerun_issues_no_plugin_command() {
     let manifest = manifest(TAGGED);
     let commands = FakeCommands::new();
     let shell = RecordingShell::new();
-    super::setup_with(&root, Some(&home), &manifest, &commands, &shell, None, None).expect("first");
+    super::setup_with(
+        &root,
+        Some(&home),
+        Some(&home),
+        &manifest,
+        &commands,
+        &shell,
+        None,
+        None,
+    )
+    .expect("first");
     let issued = shell.lines().len();
     assert!(issued > 0, "the first run installed the pack");
     let before = snapshot(&root.join(".zaf/profiles"));
 
-    let second = super::setup_with(&root, Some(&home), &manifest, &commands, &shell, None, None)
-        .expect("again");
+    let second = super::setup_with(
+        &root,
+        Some(&home),
+        Some(&home),
+        &manifest,
+        &commands,
+        &shell,
+        None,
+        None,
+    )
+    .expect("again");
 
     assert_eq!(
         shell.lines().len(),
@@ -697,8 +728,17 @@ fn setup_pack_refusal_is_a_fix() {
     let commands = FakeCommands::new();
     let shell = RecordingShell::installing("2.0.3");
 
-    let report = super::setup_with(&root, Some(&home), &manifest, &commands, &shell, None, None)
-        .expect("a refusal is a fix, not an error");
+    let report = super::setup_with(
+        &root,
+        Some(&home),
+        Some(&home),
+        &manifest,
+        &commands,
+        &shell,
+        None,
+        None,
+    )
+    .expect("a refusal is a fix, not an error");
 
     assert!(report.profiles.is_none());
     assert!(!report.is_ready(), "setup exits 1");
@@ -751,6 +791,7 @@ fn setup_installs_pack_actions() {
     let report = super::setup_with(
         &root,
         Some(&home),
+        Some(&home),
         &manifest(TAGGED),
         &FakeCommands::new(),
         &shell,
@@ -801,20 +842,74 @@ fn setup_installs_pack_actions() {
 }
 
 #[test]
+fn setup_puts_the_pack_actions_in_the_actions_home() {
+    let (dir, root, home) = places();
+    let pack = pack_with_actions(dir.path());
+    let own = root.join("own-home");
+
+    let report = super::setup_with(
+        &root,
+        Some(&home),
+        Some(&own),
+        &manifest(TAGGED),
+        &FakeCommands::new(),
+        &RecordingShell::installing_at(&pack),
+        None,
+        None,
+    )
+    .expect("sets up");
+
+    assert_eq!(report.actions.installed.len(), PACK_ACTIONS);
+    assert_eq!(snapshot(&own.join("actions")).len(), PACK_ACTIONS);
+    assert!(
+        !home.join("actions/action-00").exists(),
+        "the machine's home is made, but gets none of them"
+    );
+    fs::write(root.join(".zaf.toml"), format!("{HEAD}{TAGGED}")).expect("manifest");
+    assert!(
+        !verbs(&plan(&root, Some(&home), Some(&own), false)).contains(&"Add"),
+        "the plan reads the same home"
+    );
+    assert!(
+        verbs(&plan(&root, Some(&home), Some(&home), false)).contains(&"Add"),
+        "the machine's home lacks them"
+    );
+}
+
+#[test]
 fn setup_keeps_edited_machine_action() {
     let (dir, root, home) = places();
     let pack = pack_with_actions(dir.path());
     let shell = RecordingShell::installing_at(&pack);
     let manifest = manifest(TAGGED);
     let commands = FakeCommands::new();
-    super::setup_with(&root, Some(&home), &manifest, &commands, &shell, None, None).expect("first");
+    super::setup_with(
+        &root,
+        Some(&home),
+        Some(&home),
+        &manifest,
+        &commands,
+        &shell,
+        None,
+        None,
+    )
+    .expect("first");
     let edited = home.join("actions/action-03");
     fs::write(&edited, "#!/bin/sh\n# the Engineer's own\n").expect("edit");
     fs::remove_file(home.join("actions/action-04")).expect("remove one");
     let before = snapshot(&home.join("actions"));
 
-    let second = super::setup_with(&root, Some(&home), &manifest, &commands, &shell, None, None)
-        .expect("again");
+    let second = super::setup_with(
+        &root,
+        Some(&home),
+        Some(&home),
+        &manifest,
+        &commands,
+        &shell,
+        None,
+        None,
+    )
+    .expect("again");
 
     assert_eq!(read(&edited), "#!/bin/sh\n# the Engineer's own\n");
     let after = snapshot(&home.join("actions"));
@@ -861,6 +956,7 @@ fn setup_installs_bug_report_actions() {
     let report = super::setup_with(
         &root,
         Some(&home),
+        Some(&home),
         &manifest(TAGGED),
         &FakeCommands::new(),
         &shell,
@@ -895,6 +991,7 @@ fn setup_offers_edited_bug_report() {
     let shell = RecordingShell::installing_at(&pack);
     super::setup_with(
         &root,
+        Some(&home),
         Some(&home),
         &manifest(TAGGED),
         &FakeCommands::new(),
@@ -948,6 +1045,7 @@ fn setup_installs_nothing_without_a_pack_or_its_actions() {
     let none = super::setup_with(
         &root,
         Some(&home),
+        Some(&home),
         &manifest(""),
         &commands,
         &RecordingShell::new(),
@@ -963,6 +1061,7 @@ fn setup_installs_nothing_without_a_pack_or_its_actions() {
     let shell = RecordingShell::installing_at(&bare);
     let report = super::setup_with(
         &root,
+        Some(&home),
         Some(&home),
         &manifest(TAGGED),
         &commands,
@@ -987,6 +1086,7 @@ fn project_action_shadows_installed() {
     let shell = RecordingShell::installing_at(&pack);
     super::setup_with(
         &root,
+        Some(&home),
         Some(&home),
         &manifest(TAGGED),
         &FakeCommands::new(),
@@ -1028,6 +1128,7 @@ fn setup_fails_when_a_plugin_command_fails() {
     let (_dir, root, home) = places();
     let error = super::setup_with(
         &root,
+        Some(&home),
         Some(&home),
         &manifest(TAGGED),
         &FakeCommands::new(),
@@ -1174,6 +1275,7 @@ fn setup_registering(shell: &RecordingShell, asker: Option<&mut dyn ReplaceActio
     super::setup_with(
         &root,
         Some(&home),
+        Some(&home),
         &manifest(TAGGED),
         &FakeCommands::new(),
         shell,
@@ -1298,6 +1400,7 @@ fn installed_then_edited() -> (tempfile::TempDir, PathBuf, PathBuf, RecordingShe
     super::setup_with(
         &root,
         Some(&home),
+        Some(&home),
         &manifest(TAGGED),
         &FakeCommands::new(),
         &shell,
@@ -1318,6 +1421,7 @@ fn setup_asking(
 ) -> SetupReport {
     super::setup_with(
         root,
+        Some(home),
         Some(home),
         &manifest(TAGGED),
         commands,
@@ -1408,6 +1512,7 @@ fn a_failure_after_a_replacement_still_names_what_was_replaced() {
 
     let error = super::setup_with(
         &root,
+        Some(&home),
         Some(&home),
         &manifest(TAGGED),
         &FakeCommands::new().failing("git", DIFF),
@@ -1674,6 +1779,7 @@ fn setup_install_still_reads_the_profiles_pack() {
     let report = super::setup_with(
         &root,
         Some(&home),
+        Some(&home),
         &manifest(TAGGED),
         &FakeCommands::new(),
         &shell,
@@ -1693,7 +1799,7 @@ fn verbs(rows: &[PlanRow]) -> Vec<&str> {
 #[test]
 fn an_empty_folder_plans_five_steps() {
     let (_dir, root, home) = places();
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
     let shown: Vec<(&str, &str)> = rows
         .iter()
         .map(|row| (row.verb.as_str(), row.noun.as_str()))
@@ -1701,7 +1807,7 @@ fn an_empty_folder_plans_five_steps() {
     assert_eq!(
         shown,
         [
-            ("Ask", "4 questions"),
+            ("Ask", "5 questions"),
             ("Write", ".zaf.toml"),
             ("Make", "~/.zaf and .zaf/"),
             ("Install", "the standard actions"),
@@ -1717,17 +1823,17 @@ fn a_set_up_folder_plans_only_install_and_check() {
     let (_dir, root, home) = places();
     fs::write(root.join(".zaf.toml"), HEAD).expect("manifest");
     ensure_homes(Some(&root), Some(&home)).expect("homes");
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
     assert_eq!(verbs(&rows), ["Install", "Check"]);
     assert!(!writes(&rows));
 
     // Only what is missing is made: the home alone, then the project's folder alone.
     fs::remove_dir_all(&home).expect("home gone");
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
     assert_eq!(rows[0].noun.as_str(), "~/.zaf");
     ensure_homes(None, Some(&home)).expect("home back");
     fs::remove_dir_all(root.join(".zaf/logs")).expect("logs gone");
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
     assert_eq!(rows[0].noun.as_str(), ".zaf/");
     assert_eq!(verbs(&rows), ["Make", "Install", "Check"]);
 }
@@ -1737,11 +1843,14 @@ fn a_legacy_manifest_plans_its_move_outside_an_instance_only() {
     let (_dir, root, home) = places();
     fs::write(root.join("ZAF.toml"), HEAD).expect("legacy");
     ensure_homes(Some(&root), Some(&home)).expect("homes");
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
     assert_eq!(verbs(&rows), ["Move", "Install", "Check"]);
     assert_eq!(rows[0].noun.as_str(), "ZAF.toml to .zaf.toml");
     assert!(writes(&rows));
-    assert_eq!(verbs(&plan(&root, Some(&home), true)), ["Install", "Check"]);
+    assert_eq!(
+        verbs(&plan(&root, Some(&home), Some(&home), true)),
+        ["Install", "Check"]
+    );
 }
 
 #[test]
@@ -1750,7 +1859,10 @@ fn an_old_star_gitignore_is_part_of_what_is_made() {
     fs::write(root.join(".zaf.toml"), HEAD).expect("manifest");
     ensure_homes(Some(&root), Some(&home)).expect("homes");
     fs::write(root.join(".zaf/.gitignore"), "*\n").expect("old file");
-    assert_eq!(verbs(&plan(&root, Some(&home), false))[0], "Make");
+    assert_eq!(
+        verbs(&plan(&root, Some(&home), Some(&home), false))[0],
+        "Make"
+    );
 }
 
 /// A project whose manifest is on disk and whose first setup ran, the pack carrying
@@ -1761,6 +1873,7 @@ fn set_up_project(extra: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf)
     fs::write(root.join(".zaf.toml"), format!("{HEAD}{extra}")).expect("manifest");
     super::setup_with(
         &root,
+        Some(&home),
         Some(&home),
         &manifest(extra),
         &FakeCommands::new(),
@@ -1775,7 +1888,7 @@ fn set_up_project(extra: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf)
 #[test]
 fn a_rerun_with_nothing_to_change_asks_nothing() {
     let (_dir, root, home, _pack) = set_up_project(TAGGED);
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
     assert_eq!(verbs(&rows), ["Install", "Check"]);
     assert!(!writes(&rows));
 }
@@ -1786,7 +1899,7 @@ fn a_rerun_with_a_new_action_asks_first() {
     fs::write(pack.join("actions/brand-new"), "#!/bin/sh\ntrue\n").expect("a new action");
     let before = snapshot(&home);
 
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
 
     assert_eq!(verbs(&rows), ["Add", "Install", "Check"]);
     assert_eq!(rows[0].noun.as_str(), "1 new action: brand-new");
@@ -1796,7 +1909,7 @@ fn a_rerun_with_a_new_action_asks_first() {
     // Two new ones are counted; a differing installed one is not new, and is not a row.
     fs::write(pack.join("actions/also-new"), "#!/bin/sh\ntrue\n").expect("another");
     fs::write(home.join("actions/action-03"), "mine\n").expect("edited");
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
     assert_eq!(rows[0].noun.as_str(), "2 new actions: also-new, brand-new");
 
     // Once installed it is no row.
@@ -1809,7 +1922,7 @@ fn a_rerun_with_a_new_action_asks_first() {
     )
     .expect("installed");
     assert_eq!(
-        verbs(&plan(&root, Some(&home), false)),
+        verbs(&plan(&root, Some(&home), Some(&home), false)),
         ["Install", "Check"]
     );
 }
@@ -1820,7 +1933,7 @@ fn a_rerun_with_stale_profiles_asks_first() {
     fs::write(root.join(".zaf/roles/project.md"), "a new rule\n").expect("rules");
     let before = snapshot(&root.join(".zaf/profiles"));
 
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
 
     assert_eq!(verbs(&rows), ["Refresh", "Install", "Check"]);
     assert_eq!(rows[0].noun.as_str(), "the profiles: lean, build");
@@ -1839,7 +1952,7 @@ fn the_design_clone_is_a_plan_row() {
         "repo = \"example/b-design\"\npath = \"../b-design\"\n"
     );
     let (dir, root, home, _pack) = set_up_project(&format!("{TAGGED}{design}"));
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
     assert_eq!(verbs(&rows), ["Clone", "Install", "Check"]);
     assert_eq!(rows[0].noun.as_str(), "example/b-design");
     assert!(writes(&rows));
@@ -1849,7 +1962,7 @@ fn the_design_clone_is_a_plan_row() {
     );
 
     fs::create_dir(dir.path().join("b-design")).expect("cloned");
-    assert!(!writes(&plan(&root, Some(&home), false)));
+    assert!(!writes(&plan(&root, Some(&home), Some(&home), false)));
 }
 
 // ---- the pack's standard design pages ----
@@ -1890,6 +2003,7 @@ fn run_setup(
 ) -> SetupReport {
     super::setup_with(
         root,
+        Some(home),
         Some(home),
         &manifest(&format!("{TAGGED}{design}")),
         commands,
@@ -2015,7 +2129,7 @@ fn a_page_the_project_lacks_is_a_plan_row() {
     run_setup(&root, &home, &shell, "", &FakeCommands::new(), None);
     fs::write(root.join(".zaf.toml"), format!("{HEAD}{TAGGED}{DOCS}")).expect("manifest");
 
-    let rows = plan(&root, Some(&home), false);
+    let rows = plan(&root, Some(&home), Some(&home), false);
 
     assert_eq!(verbs(&rows), ["Add", "Install", "Check"]);
     assert_eq!(rows[0].noun.as_str(), format!("1 standard page: {PAGE}"));
@@ -2027,7 +2141,7 @@ fn a_page_the_project_lacks_is_a_plan_row() {
 
     run_setup(&root, &home, &shell, DOCS, &FakeCommands::new(), None);
     assert_eq!(
-        verbs(&plan(&root, Some(&home), false)),
+        verbs(&plan(&root, Some(&home), Some(&home), false)),
         ["Install", "Check"]
     );
 }

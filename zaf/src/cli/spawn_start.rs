@@ -2,8 +2,12 @@
 //! (M13, D19, I11).
 //!
 //! The start is the app layer's ([`crate::app::spawn::scheduler::start`]), the one the chair's `b`
-//! runs; this verb only validates the version as the hub's controls do ([`valid_version`]), runs
-//! it from the project's root over this machine's processes and says what happened. A new start
+//! runs; this verb only validates the version as the hub's controls do ([`valid_version`]), lifts
+//! the build's stop mark ([`mark::clear_stopped`], design 0.6.1 D14), which the chair's `b` never
+//! does, runs it from the project's root over this machine's processes and says what happened.
+//! A run the stop ended does not count once the mark is lifted, so only its phase runs again
+//! ([`crate::app::schedule::record::read_run`]). A mark that cannot be removed exits `2` and starts
+//! nothing. A new start
 //! prints the pid and the log's path; a scheduler already holding the lock is handed back (its pid,
 //! said to be running already) and nothing is started. Both exit `0`. An invalid version exits `1`
 //! and starts nothing; a start that failed or ended at once, or a project that cannot be read,
@@ -17,7 +21,8 @@ use super::exit::{self, BACKEND, OK, REFUSED};
 use crate::app::chair::ReleaseVersion;
 use crate::app::hub::controls::{Failure, valid_version};
 use crate::app::spawn::scheduler::{Processes, Start, start};
-use crate::composition::Composition;
+use crate::app::spawn::stop::mark;
+use crate::composition::{Composition, state_dir_of};
 
 /// What the verb printed and the exit code it ends with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +73,13 @@ pub fn start_said(root: &Path, version: &str, processes: &dyn Processes, json: b
             out: None,
             err: Some(not_valid(version)),
             code: REFUSED,
+        };
+    }
+    if let Err(error) = mark::clear_stopped(&state_dir_of(root)) {
+        return Said {
+            out: None,
+            err: Some(format!("could not lift the build's stop mark: {error}")),
+            code: BACKEND,
         };
     }
     let release = ReleaseVersion::from(version);

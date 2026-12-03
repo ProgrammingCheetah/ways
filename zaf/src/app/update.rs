@@ -17,7 +17,7 @@ use crate::app::actions::ACTIONS_DIR;
 use crate::app::doctor::Commands;
 use crate::app::profile;
 use crate::app::setup::{PackActions, changed_actions, machine_edits};
-use crate::composition::{STATE_DIR, zaf_home};
+use crate::composition::{Composition, zaf_home};
 use crate::domain::screen::{PlanRow, Text, Verb};
 use crate::manifest::{FOLDER_FILE, LEGACY_FILE, Manifest, ROOT_FILE};
 use crate::ports::{PortError, Releases, Shell};
@@ -865,8 +865,8 @@ fn apply_pack_with(
     if let Err(failed) = rewrite_line(change) {
         return StepOutcome::Failed(failed);
     }
-    let manifest = match Manifest::load_layers(root, home) {
-        Ok(manifest) => manifest,
+    let composition = match Composition::load_with_home(root, home) {
+        Ok(composition) => composition,
         Err(error) => {
             return StepOutcome::Failed(format!(
                 "{} after the rewrite: {error}",
@@ -874,7 +874,13 @@ fn apply_pack_with(
             ));
         }
     };
-    match profile::init_with(root, &root.join(STATE_DIR), &manifest, shell, claude_home) {
+    match profile::init_with(
+        root,
+        &composition.state_dir(),
+        composition.manifest(),
+        shell,
+        claude_home,
+    ) {
         Ok(_) => StepOutcome::Done(format!("{}; profiles regenerated", change.new.trim())),
         Err(error) => StepOutcome::Failed(format!(
             "{} is rewritten, but the profiles were refused: {error}",

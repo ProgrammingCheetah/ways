@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use super::reports::reports_file;
 use super::{HubError, Snapshot, draw};
 use crate::app::spawn::runs;
-use crate::composition::STATE_DIR;
+use crate::composition::state_dir_of;
 use crate::ports::Holder;
 
 /// What the reports file looked like: its size and when it last changed. A report appended, or
@@ -156,11 +156,11 @@ pub struct Watched {
 }
 
 impl Watched {
-    /// The project at `folder`, its state folder the usual `.zaf` in it.
+    /// The project at `folder`, with the state folder its manifest names.
     pub fn of(folder: &Path) -> Self {
         Self {
             project: folder.to_owned(),
-            state_dir: folder.join(STATE_DIR),
+            state_dir: state_dir_of(folder),
         }
     }
 }

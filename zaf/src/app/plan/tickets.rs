@@ -458,6 +458,39 @@ fn title_of(part: &Part<'_>) -> String {
     }
 }
 
+/// The entries of a `Design pages` field, trimmed, split at each `,` or `;` that is not inside
+/// brackets: `solid; design.md (S7, M16)` is `solid` and `design.md (S7, M16)`.
+fn page_entries(field: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (at, character) in field.char_indices() {
+        match character {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' | ';' if depth == 0 => {
+                entries.push(field[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(field[start..].trim());
+    entries.retain(|entry| !entry.is_empty());
+    entries
+}
+
+/// Each entry once, in the order first seen.
+fn first_seen<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut kept: Vec<&str> = Vec::new();
+    for entry in entries {
+        if !kept.contains(&entry) {
+            kept.push(entry);
+        }
+    }
+    kept
+}
+
 /// The ticket of an interface node (D11), written from the shapes and from the tickets that
 /// implement or need its names.
 fn interface_ticket(
@@ -502,21 +535,22 @@ fn interface_ticket(
                 .any(|name| section.implements.contains(name) || section.needs.contains(name))
         })
         .collect();
-    let pages: BTreeSet<&str> = users
-        .iter()
-        .flat_map(|section| section.template.design_pages.split(','))
-        .map(str::trim)
-        .filter(|page| !page.is_empty() && *page != "none")
-        .collect();
-    let triggers: BTreeSet<&str> = bodies
-        .iter()
-        .flat_map(|ticket| &ticket.body.sections)
-        .filter(|section| names.iter().any(|name| section.implements.contains(name)))
-        .filter_map(|section| match &section.template.security_trigger {
-            SecurityTrigger::Yes(which) => Some(which.as_str()),
-            SecurityTrigger::No => None,
-        })
-        .collect();
+    let pages = first_seen(
+        users
+            .iter()
+            .flat_map(|section| page_entries(&section.template.design_pages))
+            .filter(|page| *page != "none"),
+    );
+    let triggers = first_seen(
+        bodies
+            .iter()
+            .flat_map(|ticket| &ticket.body.sections)
+            .filter(|section| names.iter().any(|name| section.implements.contains(name)))
+            .filter_map(|section| match &section.template.security_trigger {
+                SecurityTrigger::Yes(which) => Some(which.as_str()),
+                SecurityTrigger::No => None,
+            }),
+    );
     let template = TaskTemplate {
         goal: format!("the signatures of {listed}: stand-ins that build, with no behaviour"),
         owned_paths: format!("the stand-ins for {listed}"),
@@ -526,7 +560,7 @@ fn interface_ticket(
         design_pages: if pages.is_empty() {
             "none".to_owned()
         } else {
-            pages.into_iter().collect::<Vec<_>>().join(", ")
+            pages.join("; ")
         },
         architecture: String::new(),
         acceptance: vec![INTERFACE_ACCEPTANCE.to_owned()],
@@ -534,7 +568,7 @@ fn interface_ticket(
         security_trigger: if triggers.is_empty() {
             SecurityTrigger::No
         } else {
-            SecurityTrigger::Yes(triggers.into_iter().collect::<Vec<_>>().join("; "))
+            SecurityTrigger::Yes(triggers.join("; "))
         },
         model: TaskModel::Sonnet,
         size: if signatures.len() >= 3 {

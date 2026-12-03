@@ -58,7 +58,7 @@
     },
     {
       "name": "fakes/",
-      "role": "in-memory fake per port (board, design, forge, gate, releases, vcs; the runner replays recorded output)",
+      "role": "in-memory fake per port (board, container runtime, design, forge, gate, releases, vcs; the runner replays recorded output)",
       "node": false
     },
     {

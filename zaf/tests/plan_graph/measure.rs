@@ -18,7 +18,7 @@ fn before_measures() {
         assert_eq!(&got, before, "{file}: the measures before");
         checked += 1;
     }
-    assert_eq!(checked, 21, "every fixture that is no refusal is checked");
+    assert_eq!(checked, 22, "every fixture that is no refusal is checked");
 }
 
 #[test]

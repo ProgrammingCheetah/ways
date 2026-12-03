@@ -1,12 +1,21 @@
 #!/bin/sh
-# zaf description: commit a slice's work in its git worktree, on the slice's branch, and hand back the commit id; everything in the workspace is committed, nothing under .zaf/
+# zaf description: commit a slice's work in its git worktree, on the slice's branch, and hand back the commit id; everything in the workspace is committed, nothing in zaf's state folder
 # zaf 1: refused: ZAF_VCS is not git, nothing to commit, a merge open or paths unmerged while a file the merge changes still holds a conflict marker (named, nothing staged), the slice is not an open slice workspace, or the slice name leaves the workspaces directory; with --empty, the workspace holds uncommitted work or its latest commit is already empty
 # zaf 2: a backend failed (git is missing or refused)
 # zaf mode: 750
 # zaf group: team, release, implement, fix
+# changed: finds the workspace in ZAF_WORKSPACES and leaves out the state folder ZAF_STATE names, the folders zaf passes, and refuses without them
+# changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: a merge open or paths unmerged is not committed while a file it changes holds a conflict marker: those files are named and nothing is staged
 # changed: the git version of `commit`: a git project takes this file for that name
 # changed: --empty commits nothing but the message on the latest commit, refused with uncommitted work or when that commit is already empty
+
+# The git the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; git on PATH
+# when unset. Every git call below goes through it.
+git() {
+    command "${ZAF_VCS_PROGRAM:-git}" "$@"
+}
+
 slice=$1
 message=$2
 empty_commit=false
@@ -16,8 +25,8 @@ if [ "$#" -eq 3 ] && [ "$3" = "--empty" ]; then
     set -- "$1" "$2"
 fi
 
-if [ -z "$ZAF_ROOT" ] || [ "$#" -ne 2 ]; then
-    echo "usage: commit <slice> <message>, or commit <slice> <message> --empty, with ZAF_ROOT set" >&2
+if [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_STATE" ] || [ -z "$ZAF_WORKSPACES" ] || [ "$#" -ne 2 ]; then
+    echo "usage: commit <slice> <message>, or commit <slice> <message> --empty, with ZAF_ROOT, ZAF_STATE and ZAF_WORKSPACES set" >&2
     exit 1
 fi
 
@@ -40,7 +49,7 @@ case $slice in
         ;;
 esac
 
-dir=$ZAF_ROOT/.zaf/workspaces/$slice
+dir=$ZAF_WORKSPACES/$slice
 
 # Only a worktree of this repository, on the slice's branch, is an open slice.
 open=false
@@ -59,8 +68,18 @@ fi
 
 cd "$dir" || exit 2
 
-# Nothing under .zaf/ is the slice's work.
-exclude=':(exclude).zaf'
+# Nothing in zaf's state folder is the slice's work: a state folder inside the project has the
+# same place in the workspace, left out below; one outside the project has none, and `.` leaves
+# nothing out.
+case $ZAF_STATE in
+    "$ZAF_ROOT"/?*) state=${ZAF_STATE#"$ZAF_ROOT"/} ;;
+    *) state= ;;
+esac
+if [ -n "$state" ]; then
+    exclude=":(exclude,literal)$state"
+else
+    exclude=.
+fi
 
 if [ "$empty_commit" = "true" ]; then
     # An empty commit holds only the message: refused over work, and over a latest commit with none.
@@ -97,7 +116,9 @@ else
             exit 1
         fi
     fi
-    git reset --quiet -- .zaf >/dev/null 2>&1
+    if [ -n "$state" ]; then
+        git reset --quiet -- "$state" >/dev/null 2>&1
+    fi
     git add -A -- . "$exclude" || exit 2
     if git diff --cached --quiet; then
         echo "nothing to commit for $message" >&2

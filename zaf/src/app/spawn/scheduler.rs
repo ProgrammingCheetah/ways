@@ -10,27 +10,33 @@
 //! The scheduler leads a session of its own, reads nothing (stdin is `/dev/null`) and writes
 //! into its own log under `.zaf/logs/` ([`log_name`]). It is no phase's and no instance's, and no
 //! Claude session's: every `ZAF_` variable but `ZAF_HOME`, and every variable whose name starts
-//! with `CLAUDE`, is dropped from what it inherits ([`dropped`]).
+//! with `CLAUDE`, is dropped from what it inherits ([`dropped`]). The rule is the manifest's
+//! `scheduler_drops`, which also refuses a `token_env` it would drop.
+//!
+//! While it runs, the scheduler serves the broker (D10 of 0.6.1) on `<state>/broker.sock`
+//! ([`serve_broker`]): the scheduler holds the [`Broker`] from its start to its end, and dropping
+//! it removes the socket, so a normal end, a stop on SIGINT or SIGTERM and an end on an error all
+//! leave none. A socket left by a scheduler that is gone (killed, or `exec`ed into a new image) is
+//! removed by the next one's start. In 0.6.1's plan this is `broker.served`: the broker running
+//! with the scheduler.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::app::broker::{self, BROKER_SOCKET, Broker, BrokerError, Keys};
 use crate::app::chair::ReleaseVersion;
 use crate::app::hub::controls::Failure;
+use crate::app::mcp::LineChecker;
 use crate::app::schedule::lock::Holding;
-use crate::composition::STATE_DIR;
+use crate::app::spawn::stop::mark;
+use crate::composition::{Composition, state_dir_of};
+use crate::manifest::scheduler_drops;
 use crate::ports::Holder;
 
 /// The folder of the logs inside the state folder.
 const LOGS_DIR: &str = "logs";
-
-/// The one `ZAF_` variable a scheduler started here keeps: the zaf home it was given.
-const KEPT: &str = "ZAF_HOME";
-
-/// The prefix of every Claude variable (`CLAUDECODE`, `CLAUDE_CONFIG_DIR`, ...), none of which a
-/// scheduler inherits.
-const CLAUDE_PREFIX: &str = "CLAUDE";
 
 /// A process started detached: what runs, where, and the log it writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,16 +91,12 @@ impl Start {
     }
 }
 
-/// The variables of `names` a scheduler started here does not inherit: every `ZAF_` one but
-/// [`KEPT`], and every one whose name starts with `CLAUDE`.
+/// The variables of `names` a scheduler started here does not inherit: those
+/// [`scheduler_drops`] names, the rule the manifest refuses a `token_env` by.
 pub fn dropped<'a>(names: impl IntoIterator<Item = &'a OsStr>) -> Vec<OsString> {
     names
         .into_iter()
-        .filter(|name| {
-            name.to_str().is_some_and(|name| {
-                (name.starts_with("ZAF_") && name != KEPT) || name.starts_with(CLAUDE_PREFIX)
-            })
-        })
+        .filter(|name| name.to_str().is_some_and(scheduler_drops))
         .map(OsStr::to_owned)
         .collect()
 }
@@ -123,7 +125,8 @@ pub fn log_name(at: SystemTime, version: &ReleaseVersion) -> String {
 /// Starts the scheduler of the project at `root` for `version`, detached, through `processes`:
 /// the scheduler whose lock already holds (nothing started), or the one started, or why none
 /// was. A scheduler the lock holds is no refusal here; a missing binary or a start that failed
-/// is [`Failure::Failed`].
+/// is [`Failure::Failed`]. While the build is marked stopped ([`mark::stopped`]) nothing starts:
+/// [`Failure::Refused`] in the mark's words.
 pub fn start(
     root: &Path,
     version: &ReleaseVersion,
@@ -141,7 +144,10 @@ fn start_with(
     names: &[OsString],
     now: SystemTime,
 ) -> Result<Start, Failure> {
-    let state_dir = root.join(STATE_DIR);
+    let state_dir = state_dir_of(root);
+    if let Some(mark) = mark::stopped(&state_dir) {
+        return Err(Failure::Refused(mark.why(&state_dir)));
+    }
     if let Some(holding) = processes.scheduler(&state_dir) {
         return Ok(Start::Running(holding));
     }
@@ -158,6 +164,29 @@ fn start_with(
         pid,
         log: launch.log,
     })
+}
+
+/// Serves the broker of the scheduler of `composition`'s project on `<state>/broker.sock`, with
+/// the keys of the launches recorded under the state folder: each key is read from its launch's
+/// record there, none is held in memory alone (#1574). `checker` parses a call's line as the
+/// binary would.
+///
+/// The scheduler holds what this hands back for as long as it runs; dropping it stops the broker
+/// and removes the socket. A stale socket, which no broker answers on, is replaced; one a broker
+/// answers on is an error.
+pub fn serve_broker(
+    composition: &Composition,
+    checker: Arc<dyn LineChecker>,
+) -> Result<Broker, BrokerError> {
+    let state_dir = composition.state_dir();
+    std::fs::create_dir_all(&state_dir)?;
+    let keys = Keys::load(&state_dir)?;
+    broker::serve(composition, &broker_socket(composition), keys, checker)
+}
+
+/// The socket the broker of `composition`'s scheduler serves on, `<state>/broker.sock`.
+pub fn broker_socket(composition: &Composition) -> PathBuf {
+    composition.state_dir().join(BROKER_SOCKET)
 }
 
 #[cfg(test)]

@@ -11,7 +11,10 @@
 //! is invalid when `<file>` is none of the hook events (`pre-tick`, `post-tick`, `post-phase`), or
 //! when it declares `terminal: yes`, since a hook runs with no one at the terminal and is refused.
 //!
-//! A project file that shadows a machine file is listed with the file it shadows. That does not
+//! Each name is resolved as `zaf do` resolves it, with the manifest's VCS, so on a git project a
+//! `<name>.git` twin is the file checked.
+//!
+//! A project file that shadows a machine file gets a line naming both files. That does not
 //! fail the report; a shadow whose declared run bits are wider than the shadowed file's gets a note
 //! that the extra bits have no effect. A shadow of a file whose mode has no owner `w`, or whose
 //! mode cannot be read, fails it, since a run would refuse it. Needed names are not here.
@@ -28,12 +31,11 @@ use super::needed::machine_dependents;
 use super::paint::{bold, piece, with_commands};
 use crate::app::actions::{
     ActionKind, ActionMetadata, ActionMode, HOOK_EVENTS, HOOK_HAS_NO_TERMINAL, HOOKS_DIR,
-    ResolveError, Resolved, Tier, can_shadow, hook_file_in, list, list_hooks, parse, resolve,
-    resolve_in, same_file,
+    ResolveError, Resolved, Tier, can_shadow, hook_file_in, list_for, list_hooks, parse,
+    resolve_for, resolve_in_for, same_file,
 };
-use crate::composition::STATE_DIR;
 use crate::domain::screen::{Line, Meaning};
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, VcsKind, project_dir};
 
 /// Any of the three execute bits.
 const EXECUTE_BITS: u32 = 0o111;
@@ -91,7 +93,11 @@ impl ActionCheck {
         lines.extend(self.shadows.iter().map(|over| {
             vec![piece(
                 Meaning::Dim,
-                format!("  shadows the machine file {}", over.display()),
+                format!(
+                    "  {} shadows the machine file {}",
+                    self.path.display(),
+                    over.display()
+                ),
             )]
         }));
         lines.extend(self.machine_dependents.iter().map(|step| {
@@ -116,6 +122,8 @@ impl ActionCheck {
 
 /// Every action of the project's tier and the machine's, checked against the manifest's roles.
 ///
+/// Each name is resolved as `zaf do` resolves it, with the manifest's VCS: on a git project a
+/// `<name>.git` is the file checked, and the machine file it shadows is the one that tier gives.
 /// Without a zaf home only the project's tier is read. An actions folder that cannot be read is
 /// the second part of the answer, its error.
 pub(super) fn check_actions(
@@ -124,18 +132,19 @@ pub(super) fn check_actions(
     manifest: &Manifest,
 ) -> (Vec<ActionCheck>, Option<String>) {
     // With no home there is no machine tier. `list` always takes one, so it is given the project's
-    // own state folder, whose `actions` the project tier already covers.
-    let state_dir = root.join(STATE_DIR);
-    let machine_home = zaf_home.unwrap_or(&state_dir);
+    // own folder, whose `actions` the project tier already covers.
+    let project_folder = project_dir(root);
+    let machine_home = zaf_home.unwrap_or(&project_folder);
+    let vcs = manifest.vcs.as_ref().map(|vcs| vcs.kind);
     let mut dependents = machine_dependents(root, zaf_home, manifest);
-    let found = list(root, machine_home)
+    let found = list_for(vcs, root, machine_home)
         .and_then(|actions| list_hooks(root, machine_home).map(|hooks| [actions, hooks].concat()));
     match found {
         Ok(found) => (
             found
                 .iter()
                 .map(|found| {
-                    let mut check = check_action(found, manifest, root, machine_home);
+                    let mut check = check_action(found, manifest, vcs, root, machine_home);
                     check.machine_dependents = dependents.remove(&found.name).unwrap_or_default();
                     check
                 })
@@ -153,6 +162,7 @@ fn unreadable(error: &ResolveError) -> String {
 fn check_action(
     found: &Resolved,
     manifest: &Manifest,
+    vcs: Option<VcsKind>,
     root: &Path,
     machine_home: &Path,
 ) -> ActionCheck {
@@ -167,7 +177,7 @@ fn check_action(
             Ok(parsed) => {
                 mode = Some(parsed.metadata.mode.to_string());
                 problems.extend(unknown_roles(file, &parsed.metadata, manifest));
-                problems.extend(bad_on_fail(file, &parsed.metadata, root, machine_home));
+                problems.extend(bad_on_fail(file, &parsed.metadata, vcs, root, machine_home));
                 problems.extend(terminal_hook(found, &parsed.metadata));
                 own = Some(parsed.metadata);
             }
@@ -177,7 +187,7 @@ fn check_action(
         problems.push(problem);
     }
     problems.extend(unknown_event(found));
-    let shadows = shadowed_file(found, root, machine_home);
+    let shadows = shadowed_file(found, vcs, root, machine_home);
     let mut notes = Vec::new();
     if let Some(over) = &shadows {
         match shadow_verdict(file, own.as_ref(), over) {
@@ -199,12 +209,18 @@ fn check_action(
 }
 
 /// The machine file a project file shadows; none for a file that shadows nothing, which includes a
-/// project and a machine whose two tiers are one folder.
-fn shadowed_file(found: &Resolved, root: &Path, machine_home: &Path) -> Option<PathBuf> {
+/// project and a machine whose two tiers are one folder. An action's machine file is the one `zaf
+/// do` takes in that tier for `vcs`, a `.git` twin included.
+fn shadowed_file(
+    found: &Resolved,
+    vcs: Option<VcsKind>,
+    root: &Path,
+    machine_home: &Path,
+) -> Option<PathBuf> {
     found.shadows?;
     let over = match hook_name(&found.name) {
         Some(file) => hook_file_in(Tier::Machine, root, machine_home, file),
-        None => resolve_in(Tier::Machine, root, machine_home, &found.name),
+        None => resolve_in_for(vcs, Tier::Machine, root, machine_home, &found.name),
     }
     .ok()??
     .path;
@@ -318,12 +334,13 @@ fn unknown_roles(file: &Path, metadata: &ActionMetadata, manifest: &Manifest) ->
 fn bad_on_fail(
     file: &Path,
     metadata: &ActionMetadata,
+    vcs: Option<VcsKind>,
     root: &Path,
     machine_home: &Path,
 ) -> Option<String> {
     let name = metadata.on_fail.as_ref()?.as_str();
     let head = format!("{}: on-fail `{name}`", file.display());
-    let found = match resolve(root, machine_home, name) {
+    let found = match resolve_for(vcs, root, machine_home, name) {
         Ok(Some(found)) => found,
         Ok(None) => return Some(format!("{head} names no action")),
         Err(error) => return Some(format!("{head} names no action: {error}")),

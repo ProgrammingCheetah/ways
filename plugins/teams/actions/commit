@@ -5,8 +5,17 @@
 # zaf mode: 750
 # zaf group: team, release, implement, fix
 # zaf vcs: jj
+# changed: finds the workspace in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
+# changed: runs the jj `[vcs] program` names (ZAF_VCS_PROGRAM), else jj on PATH
 # changed: marked `vcs: jj`: a git project takes a `commit.git` and never this file
 # changed: --empty commits nothing but the message on the latest commit, refused with uncommitted work or when that commit is already empty
+
+# The jj the project's `[vcs] program` names, as zaf passes it in ZAF_VCS_PROGRAM; jj on PATH
+# when unset. Every jj call below goes through it.
+jj() {
+    command "${ZAF_VCS_PROGRAM:-jj}" "$@"
+}
+
 slice=$1
 message=$2
 empty_commit=false
@@ -16,8 +25,8 @@ if [ "$#" -eq 3 ] && [ "$3" = "--empty" ]; then
     set -- "$1" "$2"
 fi
 
-if [ -z "$ZAF_ROOT" ] || [ "$#" -ne 2 ]; then
-    echo "usage: commit <slice> <message>, or commit <slice> <message> --empty, with ZAF_ROOT set" >&2
+if [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ] || [ "$#" -ne 2 ]; then
+    echo "usage: commit <slice> <message>, or commit <slice> <message> --empty, with ZAF_ROOT and ZAF_WORKSPACES set" >&2
     exit 1
 fi
 
@@ -35,7 +44,7 @@ case $slice in
         ;;
 esac
 
-dir=$ZAF_ROOT/.zaf/workspaces/$slice
+dir=$ZAF_WORKSPACES/$slice
 
 # Only a workspace that `workspace-open` made records the base it was opened on.
 if [ ! -d "$dir/.jj" ] || ! (cd "$dir" && jj --no-pager --color=never config get zaf.slice-base >/dev/null 2>&1); then

@@ -655,6 +655,7 @@ fn read_project(
                 forge.url.as_ref()?.as_ref().trim_end_matches('/')
             )),
             crate::manifest::ForgeKind::Github => Some(format!("https://github.com/{repo}/pull/")),
+            crate::manifest::ForgeKind::Local => None,
         }
     });
     // The releases due, as `zaf status` works them out from the epics the board read.
@@ -671,7 +672,7 @@ fn read_project(
         board,
         forge: forge.as_deref(),
         vcs: vcs.as_deref(),
-        records: &SliceRecords::new(root),
+        records: &SliceRecords::in_state_dir(&state_dir),
         ledger: &ledger,
         prices: &prices,
         pull_base: pull_base.as_deref(),
@@ -684,7 +685,7 @@ fn read_project(
     // The faults that stopped the board's read lead; a stale profile follows.
     problems.append(&mut state.problems);
     // One problem for all of the project's stale profiles: one sentence, one fix.
-    if let Some(detail) = profile::stale_line(&profile::stale_homes(&state_dir, manifest)) {
+    if let Some(detail) = profile::stale_line(&profile::stale_homes(root, &state_dir, manifest)) {
         problems.push(Problem {
             kind: ProblemKind::Profile,
             detail,

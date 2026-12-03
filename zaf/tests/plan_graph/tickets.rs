@@ -211,6 +211,54 @@ fn tickets_interface_holds_signatures() {
 }
 
 #[test]
+fn interface_ticket_keeps_whole_design_pages_once() {
+    const DESIGN: &str = ".teams/releases/0.6.1/design.md (D18)";
+    let catalog = fixture("12");
+    let optimised = optimise(&catalog.plan, catalog.options).expect("fixture 12 optimises");
+    let mut parsed = written(&catalog.plan);
+    // C implements the catalog and D needs it: both are the interface ticket's users.
+    for section in &mut parsed.sections {
+        let pages = match section.node.as_str() {
+            "C" => format!("solid; {DESIGN}"),
+            "D" => "D3, solid; .teams/releases/0.6.1/design.md (S7, M16)".to_owned(),
+            _ => continue,
+        };
+        section.fields.insert(TaskField::DesignPages, pages);
+    }
+    let all = tickets(&parsed, &optimised, &shapes_of(&optimised)).expect("tickets");
+    let section = &ticket(&all, "I:mcp.catalog").body.sections[0];
+    assert_eq!(
+        section.template.design_pages,
+        format!("solid; {DESIGN}; D3; .teams/releases/0.6.1/design.md (S7, M16)")
+    );
+
+    // Two behaviours that implement names of one interface node, naming the same trigger.
+    let one_node = fixture("13");
+    let optimised = optimise(&one_node.plan, one_node.options).expect("fixture 13 optimises");
+    let mut parsed = written(&one_node.plan);
+    for section in &mut parsed.sections {
+        section
+            .fields
+            .insert(TaskField::SecurityTrigger, "yes the stand-ins".to_owned());
+    }
+    let all = tickets(&parsed, &optimised, &shapes_of(&optimised)).expect("tickets");
+    let interface = all
+        .iter()
+        .find(|made| made.body.kind == NodeKind::Interface)
+        .expect("an interface ticket");
+    let implementers = all
+        .iter()
+        .flat_map(|made| &made.body.sections)
+        .filter(|section| !section.implements.is_empty())
+        .count();
+    assert!(implementers >= 2, "two behaviours implement its names");
+    assert_eq!(
+        interface.body.sections[0].template.security_trigger,
+        SecurityTrigger::Yes("the stand-ins".to_owned())
+    );
+}
+
+#[test]
 fn tickets_waits_on_as_written() {
     let all = made("22");
     let d = ticket(&all, "D");

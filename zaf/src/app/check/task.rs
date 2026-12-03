@@ -162,16 +162,22 @@ fn test_status(name: &str, inputs: &TaskInputs<'_>) -> LineStatus {
 /// task's `Tests:` and for an epic's `Done when:` lines alike. Only [`LineStatus::Pass`] and
 /// [`LineStatus::Fail`] come back.
 pub fn run_named_test(template: &CommandLine, shell: &dyn Shell, name: &str) -> LineStatus {
-    let command = CommandLine::from(
-        template
-            .as_ref()
-            .replace(NAME_PLACEHOLDER, &shell_word(name)),
-    );
-    match shell.run(&command) {
+    match shell.run(&named_test_line(template, name)) {
         Ok(gate_run) if gate_run.verdict == GateVerdict::Passed => LineStatus::Pass,
         Ok(gate_run) => LineStatus::Fail(last_line(&gate_run.output)),
         Err(error) => LineStatus::Fail(error.to_string()),
     }
+}
+
+/// The line that runs the test `name` names: the `[gate] tests` template with `name` as one shell
+/// word ([`shell_word`]) in its `{name}`. The one place a named test's line is made, for
+/// `zaf check` and `zaf test` alike.
+pub fn named_test_line(template: &CommandLine, name: &str) -> CommandLine {
+    CommandLine::from(
+        template
+            .as_ref()
+            .replace(NAME_PLACEHOLDER, &shell_word(name)),
+    )
 }
 
 /// `name` as one word of a shell line. A plain name (letters, digits and `_ : . - /`) stands as it

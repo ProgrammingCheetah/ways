@@ -10,8 +10,10 @@
 //! cannot answer exits 2. Nothing is written to the board or the repository.
 //!
 //! `zaf plan file <epic>` files the plan on stdin as the epic's plan (see [`file`]): the record,
-//! each ticket once, the filing mark, then one summary line. With empty stdin it finishes the
-//! epic's last record that has no mark from the record (see [`finish`]), and says so when there
+//! each ticket once, the filing mark, then one summary line and one line for each wait the
+//! optimiser moved or dropped (see [`moved_lines`]; `--json` gives them as `moved`). With empty
+//! stdin it finishes the epic's last record that has no mark from the record (see [`finish`]),
+//! and says so when there
 //! is nothing to finish, exit 0. A refused plan, or a run while the
 //! epic's last record has no mark, prints one line per refusal, exits 1 and posts nothing; a board
 //! that fails exits 2.
@@ -23,7 +25,10 @@
 //! document (see [`render_json`]): `epic`, `nodes`, `orders`, `kept`, `layers` and `measures`.
 //! `--before` prints the graph as the epic's plan records wrote it, headed `as planned`; an epic
 //! with no plan record and no planned ticket (filed before 0.6.0) prints its one view, headed
-//! `planned before 0.6.0`, with or without it. A plan record that does not read exits 1.
+//! `planned before 0.6.0`, with or without it. A plan record that does not read exits 1. After the
+//! graph come the waits the optimiser moved or dropped, one line each, as `plan file` prints them,
+//! derived again from the plan records (`moved` in the JSON); a record that no longer optimises
+//! says so in one line on stderr, and the graph still prints, exit 0.
 //!
 //! `zaf plan verify <epic>` holds the epic's graph to O3's structural checks (see [`verify`]): a
 //! good graph prints nothing and exits 0; otherwise one line for each failure, exit 1. An epic
@@ -46,7 +51,7 @@ use crate::app::release::VocabularyLoadError;
 use crate::domain::TicketId;
 use crate::domain::plan::read::WaitTarget;
 use crate::domain::plan::text::MAX_PLAN_BYTES;
-use crate::domain::plan::{Measures, NodeId};
+use crate::domain::plan::{Measures, MovedWait, NodeId, WaitMove};
 
 /// Runs the verb.
 pub fn run(cli: &Cli, action: &PlanAction) -> u8 {
@@ -196,11 +201,13 @@ fn file(cli: &Cli, epic: TicketId) -> u8 {
                         "filed": tickets,
                         "skipped": filed.skipped,
                         "dropped": filed.dropped,
+                        "moved": moved_json(&filed.moved),
                         "summary": filed.summary(),
                     })
                 );
             } else {
                 println!("{}", filed.summary());
+                print!("{}", moved_lines(&filed.moved));
             }
             OK
         }
@@ -208,6 +215,10 @@ fn file(cli: &Cli, epic: TicketId) -> u8 {
             exit::fail(&path, &error)
         }
         Err(FileError::Check(error @ CheckError::Vocabulary(VocabularyLoadError::Vcs(_)))) => {
+            crate::eprintln_zaf!("zaf {path}: {error}");
+            BACKEND
+        }
+        Err(error @ FileError::Lock { .. }) => {
             crate::eprintln_zaf!("zaf {path}: {error}");
             BACKEND
         }
@@ -244,6 +255,7 @@ fn file_refusals(error: &FileError) -> Vec<(String, String)> {
         FileError::NotItsTask { .. } => vec![("drop".to_owned(), error.to_string())],
         FileError::NoDesign(_) => vec![("design".to_owned(), error.to_string())],
         FileError::Board(_) => vec![("board".to_owned(), error.to_string())],
+        FileError::Lock { .. } => vec![("lock".to_owned(), error.to_string())],
     }
 }
 
@@ -262,21 +274,91 @@ fn show(cli: &Cli, epic: TicketId, before: bool) -> u8 {
     } else {
         show::show(board.as_ref(), epic)
     };
-    match shown {
-        Ok(view) => {
-            if cli.json {
-                println!("{}", render_json(&view));
-            } else {
-                print!("{}", render(&view));
-            }
-            OK
-        }
-        Err(ShowError::Board(error)) => exit::fail(&path, &error),
+    let view = match shown {
+        Ok(view) => view,
+        Err(ShowError::Board(error)) => return exit::fail(&path, &error),
         Err(error) => {
             crate::eprintln_zaf!("zaf {path}: {error}");
-            REFUSED
+            return REFUSED;
         }
+    };
+    // The graph shows from the board alone; the moved waits need the vocabulary too, so a plan
+    // record that no longer optimises says so on stderr and the graph still prints.
+    let vcs = match composition.vcs() {
+        Ok(vcs) => vcs,
+        Err(error) => return exit::fail_composition(&path, &error),
+    };
+    let moved = if view.kind == ViewKind::Older {
+        Ok(Vec::new())
+    } else {
+        show::moved_waits(
+            composition.root(),
+            composition.manifest(),
+            board.as_ref(),
+            vcs.as_ref(),
+            epic,
+        )
+    };
+    let moved = match moved {
+        Ok(moved) => moved,
+        Err(CheckError::Board(error)) => return exit::fail(&path, &error),
+        Err(error) => {
+            let why = match error {
+                CheckError::Refused(refusals) => {
+                    let lines: Vec<String> = refusals.iter().map(ToString::to_string).collect();
+                    lines.join("; ")
+                }
+                other => other.to_string(),
+            };
+            crate::eprintln_zaf!("zaf {path}: the moved waits are not shown: {why}");
+            Vec::new()
+        }
+    };
+    if cli.json {
+        let mut document = render_json(&view);
+        document["moved"] = moved_json(&moved);
+        println!("{document}");
+    } else {
+        print!("{}", render(&view));
+        print!("{}", moved_lines(&moved));
     }
+    OK
+}
+
+/// One line for each wait the optimiser moved or dropped (D18), naming the node that waited, the
+/// name it waited on and why: `wait D on a.api: moved, lifted to the interface`.
+pub fn moved_lines(moved: &[MovedWait]) -> String {
+    moved
+        .iter()
+        .map(|wait| {
+            format!(
+                "wait {} on {}: {}\n",
+                wait.node,
+                wait.name,
+                match wait.why {
+                    WaitMove::Lifted => "moved, lifted to the interface",
+                    WaitMove::Implied => "dropped, implied by another path",
+                    WaitMove::Existing => "dropped, met by existing code",
+                }
+            )
+        })
+        .collect()
+}
+
+/// The moved waits as JSON: `[{"node", "name", "why"}]`, `why` one of `lifted`, `implied` and
+/// `existing`.
+fn moved_json(moved: &[MovedWait]) -> serde_json::Value {
+    moved
+        .iter()
+        .map(|wait| {
+            let why = match wait.why {
+                WaitMove::Lifted => "lifted",
+                WaitMove::Implied => "implied",
+                WaitMove::Existing => "existing",
+            };
+            json!({ "node": wait.node, "name": wait.name, "why": why })
+        })
+        .collect()
 }
 
 /// The text of `plan show`: each layer with its node ids, then the chain, the width of each
@@ -466,3 +548,6 @@ fn line(measures: &Measures, more: bool) -> String {
     }
     line
 }
+
+#[cfg(test)]
+mod tests;

@@ -31,6 +31,16 @@
       "node": false
     },
     {
+      "name": "container.rs",
+      "role": "ContainerRuntime: ensure a build's container, build a command that runs inside it, end it",
+      "node": false
+    },
+    {
+      "name": "container/",
+      "role": "tests.rs: contract against the fake",
+      "node": false
+    },
+    {
       "name": "design.rs",
       "role": "pages by id, search, index status",
       "node": false

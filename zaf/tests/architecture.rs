@@ -503,3 +503,148 @@ fn no_caller_of_ticket_template() {
         .collect();
     assert!(callers.is_empty(), "calls Ticket::template: {callers:?}");
 }
+
+/// The constants that may hold a `.zaf` path, each a decision of its own that is not the state
+/// folder: the default state folder's name and the state root's default (both owned by
+/// `[state] root`), the machine's zaf home under the user's home, the project's own committed
+/// folder and the manifest files in it, and the isolated release folder.
+const ZAF_PATH_CONSTANTS: [&str; 7] = [
+    "STATE_DIR",
+    "DEFAULT_STATE_ROOT",
+    "USER_HOME_DIR",
+    "PROJECT_DIR",
+    "FOLDER_FILE",
+    "LOCAL_FILE",
+    "ISOLATED_RELEASE_FOLDER",
+];
+
+/// The code of `text` that is built into zaf: [`code_of`], cut at the file's inline
+/// `#[cfg(test)]` module, which comes last.
+fn production_code(text: &str) -> String {
+    let mut kept = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim() == "#[cfg(test)]"
+            && lines
+                .peek()
+                .is_some_and(|next| next.trim_start().starts_with("mod "))
+        {
+            break;
+        }
+        kept.push(line);
+    }
+    code_of(&kept.join("\n"))
+}
+
+/// Whether `line` has `before` followed by a literal that is the `.zaf` folder or a path in it
+/// (`".zaf"`, `".zaf/…"`), never another name that starts so (`".zaf.toml"`, `".zaf-stamp.json"`).
+fn zaf_literal_after(line: &str, before: &str) -> bool {
+    [format!("{before}\".zaf\""), format!("{before}\".zaf/")]
+        .iter()
+        .any(|literal| line.contains(literal.as_str()))
+}
+
+/// The lines of `code` in the file `path` that build a path into the state folder by hand: one
+/// that names the default state folder's constant (only its definition may), joins or builds a
+/// path from a `.zaf` literal, or keeps a `.zaf` path in a constant that is none of
+/// [`ZAF_PATH_CONSTANTS`]. The workspaces' default, which `[workspaces] path` owns (0.6.1 D8),
+/// is the one literal path left.
+fn state_joins(path: &str, code: &str) -> Vec<String> {
+    code.lines()
+        .filter(|line| {
+            let names_state_dir = line.contains("STATE_DIR")
+                && !line.contains("DEFAULT_STATE_ROOT")
+                && !(path == "composition.rs" && line.contains("pub const STATE_DIR"));
+            let joins_literal = [".join(", "Path::new(", "PathBuf::from("]
+                .iter()
+                .any(|call| zaf_literal_after(line, call))
+                && !(path == "manifest/sections.rs"
+                    && line.contains("PathBuf::from(\".zaf/workspaces\")"));
+            let path_constant = line.contains("const ")
+                && zaf_literal_after(line, "= ")
+                && !ZAF_PATH_CONSTANTS
+                    .iter()
+                    .any(|name| line.contains(&format!("const {name}:")));
+            names_state_dir || joins_literal || path_constant
+        })
+        .map(|line| format!("{path}: {}", line.trim()))
+        .collect()
+}
+
+#[test]
+fn no_production_path_joins_the_state_folder_by_hand() {
+    // The state folder is `Composition::state_dir` (0.6.1 D8): every run, log, phase, profile and
+    // slice record is built from it, so `[state] root` moves them all.
+    let mut found = Vec::new();
+    for (path, text) in source_files() {
+        // A `tests/` folder holds the submodules of a `tests.rs`: test code too.
+        if path.split('/').any(|part| part == "tests") {
+            continue;
+        }
+        found.extend(state_joins(&path, &production_code(&text)));
+    }
+    assert!(
+        found.is_empty(),
+        "paths joined into the state folder by hand:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn a_state_join_by_hand_is_told_from_the_owner_and_from_a_test() {
+    let joins = |path: &str, code: &str| state_joins(path, code).len();
+    assert_eq!(
+        joins(
+            "app/x.rs",
+            "    let dir = root.join(STATE_DIR).join(\"logs\");"
+        ),
+        1
+    );
+    assert_eq!(joins("app/x.rs", "    root.join(\".zaf/runs\")"), 1);
+    assert_eq!(
+        joins("adapters/x.rs", "pub const RUNS_DIR: &str = \".zaf/runs\";"),
+        1
+    );
+    assert_eq!(
+        joins("app/x.rs", "    format!(\"{STATE_DIR}/{LOG_FILE}\")"),
+        1
+    );
+    assert_eq!(
+        joins(
+            "composition.rs",
+            "pub const STATE_DIR: &str = DEFAULT_STATE_ROOT;"
+        ),
+        0
+    );
+    assert_eq!(
+        joins("app/x.rs", "    composition.state_dir().join(LOGS_DIR)"),
+        0
+    );
+    assert_eq!(
+        joins(
+            "manifest/layers.rs",
+            "pub const PROJECT_DIR: &str = \".zaf\";"
+        ),
+        0
+    );
+    assert_eq!(
+        joins(
+            "app/x.rs",
+            "pub const STAMP_FILE: &str = \".zaf-stamp.json\";"
+        ),
+        0
+    );
+    assert_eq!(joins("app/x.rs", "    root.join(\".zaf.toml\")"), 0);
+    assert_eq!(joins("app/x.rs", "    let dir = root.join(\".zaf\");"), 1);
+    assert_eq!(
+        joins(
+            "manifest/sections.rs",
+            "            path: PathBuf::from(\".zaf/workspaces\"),"
+        ),
+        0
+    );
+    let code = production_code(
+        "fn f() {}\n#[cfg(test)]\nmod tests {\n    let x = root.join(STATE_DIR);\n}\n",
+    );
+    assert_eq!(joins("app/x.rs", &code), 0, "{code}");
+}

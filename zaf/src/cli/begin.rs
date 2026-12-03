@@ -18,8 +18,9 @@
 //! (the epics stage) the screen draws the four stages, each epic with its read and sign commands
 //! and the spawn line (the begin mock) instead; `--json` keeps its keys. At the built stage (every
 //! open epic of the version done) it draws the four stages done, runs the action `release-open` for
-//! the release pull request and prints it with `zaf begin --version <next>`; a `release-open` that
-//! is refused or fails prints its sentence and exits 1 or 2.
+//! the release pull request (in isolated mode, the delivery: the one `open_release`, 0.6.1 D7) and
+//! prints it with `zaf begin --version <next>`; a release that is refused or fails prints its
+//! sentence and exits 1 or 2.
 //!
 //! `zaf begin ready` is what a phase's session runs once it judges its document done: it writes the
 //! file `ZAF_READY` names (the chair watches for it and ends the session), exit 0 printing nothing;
@@ -42,7 +43,7 @@ use crate::app::actions::READY_VAR;
 use crate::app::begin::{
     self, BeginOutcome, BeginRequest, CompleteError, Completion, PhaseRun, ReadyError, phase_word,
 };
-use crate::app::build::{BuildError, ReleasePullRequest, open_release};
+use crate::app::build::{BuildError, ReleasePullRequest, Released, open_release};
 use crate::app::epic::{EpicError, SignGuard};
 use crate::app::release::{EpicToSign, Phase, ReleaseFolder, Stage, next_version, stage};
 use crate::composition::Composition;
@@ -371,15 +372,15 @@ fn built_stage<W: Write, E: Write>(
     screen: &Screen,
     version: &str,
     next: &str,
-    open: impl FnOnce() -> Result<ReleasePullRequest, BuildError>,
+    open: impl FnOnce() -> Result<Released, BuildError>,
     out: &mut W,
     err: &mut E,
 ) -> u8 {
     // A closed stream has no one to tell, so a failed write is let go.
     let _ = write!(out, "{}", stages_text(screen, version, STAGES));
     let _ = out.flush();
-    let pull_request = match open() {
-        Ok(pull_request) => pull_request,
+    let released = match open() {
+        Ok(released) => released,
         Err(error) => {
             let _ = writeln!(err, "zaf begin: {error}");
             return match error {
@@ -390,13 +391,22 @@ fn built_stage<W: Write, E: Write>(
             };
         }
     };
-    let named = match &pull_request.link {
-        Some(link) => format!("{} {link}", pull_request.number),
-        None => pull_request.number.to_string(),
+    let (what, named) = match &released {
+        Released::PullRequest(ReleasePullRequest {
+            number,
+            link: Some(link),
+        }) => ("Release pull request", format!("{number} {link}")),
+        Released::PullRequest(ReleasePullRequest { number, link: None }) => {
+            ("Release pull request", number.to_string())
+        }
+        Released::Delivered(delivered) => (
+            "Delivered",
+            format!("{} at {}", delivered.branch, delivered.head),
+        ),
     };
     let _ = writeln!(
         out,
-        "\n  Release pull request {}\n  Next release: {}",
+        "\n  {what} {}\n  Next release: {}",
         screen.paint(Meaning::Noun, &named),
         begin_again(screen, next),
     );

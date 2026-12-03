@@ -269,6 +269,38 @@ pub fn let_stop_through() -> Result<(), String> {
     mask_stop(libc::SIG_UNBLOCK)
 }
 
+/// Runs `start` with SIGINT and SIGTERM held back on this thread, then puts this thread's mask
+/// back as it was. A thread `start` spawns keeps them held for good, and so does every thread it
+/// spawns, so a stop always reaches the thread that called this: the scheduler's, which alone
+/// takes them and alone holds them across its restart ([`hold_stop`]). A child process starts with
+/// an empty mask whatever its thread's.
+pub fn with_stop_held<T>(start: impl FnOnce() -> T) -> Result<T, String> {
+    let set = stop_signals();
+    // SAFETY: an all-zero `sigset_t` is a valid value of that plain-data type; it is overwritten.
+    let mut before: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `pthread_sigmask` reads `set` and writes `before`, both of which live for the
+    // call, and changes the calling thread's mask.
+    let failed = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut before) };
+    if failed != 0 {
+        return Err(format!(
+            "cannot hold SIGINT and SIGTERM back: {}",
+            std::io::Error::from_raw_os_error(failed)
+        ));
+    }
+    let started = start();
+    // SAFETY: as above; `before` is the mask this thread had, read by the call before.
+    let failed = unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const before, std::ptr::null_mut())
+    };
+    if failed != 0 {
+        return Err(format!(
+            "cannot put the mask of SIGINT and SIGTERM back: {}",
+            std::io::Error::from_raw_os_error(failed)
+        ));
+    }
+    Ok(started)
+}
+
 /// Starts `program` in place of this process, with `args` after it (its own path is the first
 /// argument), in the same environment: the same pid, so the same start. Unlike `std`'s `exec`,
 /// which clears the signal mask first, it keeps the mask and the signals pending, so a stop held
@@ -411,15 +443,23 @@ pub fn group_of(holder: &Holder) -> Option<u32> {
         .flatten()
 }
 
+/// The process group this process leads, as one started with `process_group(0)` does; none when it
+/// is a member of another's group, which is not its own to record.
+pub fn led_group() -> Option<u32> {
+    // SAFETY: `getpgrp` and `getpid` take nothing and return plain values.
+    let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
+    (group == own && group > 1)
+        .then(|| u32::try_from(group).ok())
+        .flatten()
+}
+
 /// Sends `signal` to the holder, if it is still the process recorded (a pid the OS has since
 /// handed to another is left alone), and to every process of `group`, read earlier with
-/// [`group_of`]. A process or group already gone is not an error.
+/// [`group_of`] or recorded in a run folder. A process or group already gone is not an error. This
+/// process's own group, and init's, are never signalled as a whole.
 pub fn signal(holder: &Holder, group: Option<u32>, signal: Signal) {
-    if let Some(group) = group.and_then(|group| libc::pid_t::try_from(group).ok())
-        && group > 1
-    {
-        // SAFETY: `killpg` takes plain values; a group that is gone answers `ESRCH`, ignored.
-        unsafe { libc::killpg(group, signal.number()) };
+    if let Some(group) = group {
+        signal_group(group, signal);
     }
     if let Ok(pid) = libc::pid_t::try_from(holder.pid)
         && pid > 1
@@ -428,6 +468,37 @@ pub fn signal(holder: &Holder, group: Option<u32>, signal: Signal) {
         // SAFETY: `kill` takes plain values; a process that is gone answers `ESRCH`, ignored.
         unsafe { libc::kill(pid, signal.number()) };
     }
+}
+
+/// Sends `signal` to every process of `group`, read with [`group_of`] or recorded in a run folder.
+/// A group already gone is not an error. This process's own group, and init's, are never
+/// signalled.
+pub fn signal_group(group: u32, signal: Signal) {
+    // SAFETY: `getpgrp` takes nothing and returns a plain value.
+    let own = unsafe { libc::getpgrp() };
+    if let Ok(group) = libc::pid_t::try_from(group)
+        && group > 1
+        && group != own
+    {
+        // SAFETY: `killpg` takes plain values; a group that is gone answers `ESRCH`, ignored.
+        unsafe { libc::killpg(group, signal.number()) };
+    }
+}
+
+/// Whether the process group `group` still has a process: signal 0 reaches it, or it exists but
+/// is another user's. This process's own group, and init's, are never read as one zaf made.
+pub fn group_alive(group: u32) -> bool {
+    // SAFETY: `getpgrp` takes nothing and returns a plain value.
+    let own = unsafe { libc::getpgrp() };
+    let Ok(group) = libc::pid_t::try_from(group) else {
+        return false;
+    };
+    if group <= 1 || group == own {
+        return false;
+    }
+    // SAFETY: `killpg` with signal 0 takes plain values, sends nothing and touches no memory.
+    let answer = unsafe { libc::killpg(group, 0) };
+    answer == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// When the process started, as the OS reports it; none when there is no such process.
@@ -540,6 +611,15 @@ impl Kept {
         let value = String::from_utf8_lossy(value).trim().to_owned();
         *slot = (!value.is_empty()).then_some(value);
     }
+}
+
+/// The run folder process `pid` carries as [`RUN_VAR`], read from `/proc/<pid>/environ` and
+/// dropped with every other variable it holds; none when it carries none, when its environment
+/// cannot be read (another user's process, one gone), and on a machine with no `/proc` (macOS),
+/// where no process is told by its run.
+pub fn run_of(pid: u32) -> Option<String> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    kept_of_environ(&environ).run
 }
 
 /// The kept variables of a `/proc/<pid>/environ` file: `NAME=value` entries, each ended by a NUL.

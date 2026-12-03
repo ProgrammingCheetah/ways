@@ -17,9 +17,9 @@ fn every_verb_is_listed() {
     assert_eq!(
         verbs,
         [
-            "board", "ask", "brief", "check", "changes", "verify", "slice", "spawn", "asklog",
-            "status", "report", "guard", "doctor", "setup", "profile", "do", "hub", "progress",
-            "update", "epic", "plan", "begin", "forge", "mcp",
+            "board", "ask", "brief", "check", "changes", "clean", "launch", "test", "verify",
+            "slice", "spawn", "asklog", "status", "report", "guard", "doctor", "setup", "profile",
+            "do", "hub", "progress", "update", "epic", "plan", "begin", "forge", "mcp",
         ]
     );
     let forge = command.find_subcommand("forge").expect("forge");
@@ -68,6 +68,7 @@ const BUILT: &[&str] = &[
     "check",
     "doctor",
     "guard",
+    "launch",
     "profile init",
     "report",
     "setup",
@@ -77,6 +78,7 @@ const BUILT: &[&str] = &[
     "slice drop",
     "spawn",
     "status",
+    "test",
     "verify",
 ];
 

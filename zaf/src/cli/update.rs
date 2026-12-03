@@ -77,10 +77,10 @@ pub fn run(cli: &Cli, check: bool, yes: bool) -> u8 {
 /// The plain verb on this machine: its terminal, its homes and the project it stands in, if any.
 /// With `yes` no terminal is needed and the answers are assumed.
 fn run_on_this_machine(releases: &dyn Releases, exe: &Path, yes: bool) -> u8 {
-    let zaf_home = zaf_home();
     let claude_home = profile::claude_home();
     // A folder with no manifest, or one that does not load, is no project: only its pack is left out.
     let composition = Composition::discover_here_quiet().ok();
+    let zaf_home = actions_home(composition.as_ref(), zaf_home());
     let here = composition
         .as_ref()
         .map(|found| found.root().to_owned())
@@ -118,6 +118,12 @@ fn run_on_this_machine(releases: &dyn Releases, exe: &Path, yes: bool) -> u8 {
         &mut io::stdin().lock(),
         Out::new(Box::new(io::stdout())),
     )
+}
+
+/// The zaf home the pack's actions and their old copies go into: inside a project its own
+/// (`Composition::home_dir`, `[state] home` when set, 0.6.1 D8), else the `machine`'s.
+fn actions_home(project: Option<&Composition>, machine: Option<PathBuf>) -> Option<PathBuf> {
+    project.map(Composition::home_dir).or(machine)
 }
 
 /// Whether this run is an instance's: `ZAF_INSTANCE` set and not blank.
@@ -226,7 +232,8 @@ pub struct Machine<'a> {
     pub target: Option<&'a str>,
     /// The Engineer's Claude home.
     pub claude_home: Option<&'a Path>,
-    /// The zaf home.
+    /// The zaf home the pack's actions and their old copies go into: the project's own inside one
+    /// (see [`actions_home`]).
     pub zaf_home: Option<&'a Path>,
     /// The project's root and manifest, when the verb runs inside one.
     pub project: Option<(&'a Path, &'a Manifest)>,

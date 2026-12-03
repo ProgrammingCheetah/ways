@@ -1,6 +1,6 @@
 {
  "name": "27-replan-adds-beside-filed",
- "why": "A re-plan of epic #1004, its second plan. A, X and I@1004.1 are filed and open, so they stay as they are; B is done, so d is code by now and makes no wait. The ticket that gave y was dropped, and Y2 gives it again. New signatures (t, y) go into a new interface ticket, I@1004.2, never into I@1004.1. C and A both write cli: A is filed, so they take turns with A first and are never merged; X and Y2 likewise on hub (D29).",
+ "why": "A re-plan of epic #1004, its second plan. A, X and I@1004.1 are filed and open, so they stay as they are; B is done, so d is code by now and makes no wait. The ticket that gave y was dropped, and Y2 gives it again. New signatures (t, y) go into a new interface ticket, I@1004.2, never into I@1004.1. C and A both write cli: A is filed, so they take turns with A first and are never merged; X and Y2 likewise on hub (D29). The signature of t keeps C's needs, s and d: it waits on I@1004.1 for s, and d, code by now, makes no wait (D18 of 0.6.1).",
  "options": {
   "lift": "all",
   "interfaces": "one"
@@ -163,20 +163,23 @@
   "after": {
    "nodes": 7,
    "interfaces": 2,
-   "chain": 3,
+   "chain": 4,
    "width": [
+    1,
     2,
     3,
-    2
+    1
    ],
    "narrow_layers": [
     0,
     1,
-    2
+    2,
+    3
    ],
    "work": 8,
-   "critical": 4,
+   "critical": 5,
    "critical_path": [
+    "I@1004.1",
     "I@1004.2",
     "X",
     "Y2"
@@ -273,7 +276,10 @@
        "provides": [
         "t"
        ],
-       "needs": []
+       "needs": [
+        "d",
+        "s"
+       ]
       },
       {
        "text": "the signature of y",
@@ -336,6 +342,11 @@
     {
      "from": "I@1004.1",
      "to": "A",
+     "needs": "s"
+    },
+    {
+     "from": "I@1004.1",
+     "to": "I@1004.2",
      "needs": "s"
     },
     {
