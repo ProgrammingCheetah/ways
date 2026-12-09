@@ -35,6 +35,7 @@ const WRITES: &str = "Writes";
 const PROVIDES: &str = "Provides";
 const IMPLEMENTS: &str = "Implements";
 const NEEDS: &str = "Needs";
+const NEEDS_BEHAVIOUR: &str = "Needs behaviour";
 const BLOCKED_BY: &str = "Blocked by";
 
 /// The most the sections of a ticket zaf files may weigh together (D10).
@@ -106,6 +107,8 @@ pub struct Section {
     pub implements: BTreeSet<Name>,
     /// The names it waits for.
     pub needs: BTreeSet<Name>,
+    /// The needs whose provider's behaviour the tests call (D34); each is also in `needs`.
+    pub behaviour_needs: BTreeSet<Name>,
 }
 
 /// The body of a ticket filed from a plan (I2).
@@ -210,7 +213,9 @@ impl fmt::Display for Section {
         write_list(formatter, WRITES, &self.writes)?;
         write_list(formatter, PROVIDES, &self.provides)?;
         write_list(formatter, IMPLEMENTS, &self.implements)?;
-        write_list(formatter, NEEDS, &self.needs)
+        let needs: BTreeSet<&Name> = self.needs.iter().chain(&self.behaviour_needs).collect();
+        write_list(formatter, NEEDS, &needs)?;
+        write_list(formatter, NEEDS_BEHAVIOUR, &self.behaviour_needs)
     }
 }
 
@@ -389,18 +394,26 @@ struct SectionScan {
     provides: Option<BTreeSet<Name>>,
     implements: Option<BTreeSet<Name>>,
     needs: Option<BTreeSet<Name>>,
+    behaviour_needs: Option<BTreeSet<Name>>,
 }
 
 impl SectionScan {
     fn finish(self) -> Result<Section, TaskTemplateError> {
         let template = TaskTemplate::from_fields(self.values, self.acceptance, Blockers::Refused)?;
+        let behaviour_needs = self.behaviour_needs.unwrap_or_default();
         Ok(Section {
             key: self.key,
             template,
             writes: self.writes.unwrap_or_default(),
             provides: self.provides.unwrap_or_default(),
             implements: self.implements.unwrap_or_default(),
-            needs: self.needs.unwrap_or_default(),
+            needs: self
+                .needs
+                .unwrap_or_default()
+                .union(&behaviour_needs)
+                .cloned()
+                .collect(),
+            behaviour_needs,
         })
     }
 }
@@ -487,7 +500,9 @@ impl Scan {
         match label {
             NODE | KIND | SIGNATURES | TURN | WAITS_ON => self.ticket_line(line, label, value),
             BEHAVIOUR => self.behaviour(line, value),
-            WRITES | PROVIDES | IMPLEMENTS | NEEDS => self.list(line, label, value),
+            WRITES | PROVIDES | IMPLEMENTS | NEEDS | NEEDS_BEHAVIOUR => {
+                self.list(line, label, value)
+            }
             BLOCKED_BY => Err(TaskTemplateError::BlockedByInPlannedBody { line }),
             _ => self.field(line, label, value),
         }
@@ -585,6 +600,7 @@ impl Scan {
             WRITES => section.writes.is_some(),
             PROVIDES => section.provides.is_some(),
             IMPLEMENTS => section.implements.is_some(),
+            NEEDS_BEHAVIOUR => section.behaviour_needs.is_some(),
             _ => section.needs.is_some(),
         };
         if taken {
@@ -598,6 +614,7 @@ impl Scan {
             WRITES => section.writes = Some(areas(line, label, value)?),
             PROVIDES => section.provides = Some(names(line, label, value)?),
             IMPLEMENTS => section.implements = Some(names(line, label, value)?),
+            NEEDS_BEHAVIOUR => section.behaviour_needs = Some(names(line, label, value)?),
             _ => section.needs = Some(names(line, label, value)?),
         }
         Ok(())

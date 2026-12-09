@@ -15,23 +15,43 @@
 //! (D9), and a question two empty Bookkeeper runs took (D11); and a getting-nowhere question
 //! after a Bookkeeper ruling ([`nowhere`], D10); and first of all, an escalation comment left
 //! without its label, labelled ([`heal`], D13).
+//!
+//! The scheduler's own, after a tick: ticks that keep failing ([`ticks`]), and a run that failed
+//! on the model login ([`login`], 0.6.3 D59).
 
 mod heal;
+mod login;
 mod nowhere;
 mod on_sight;
+mod ticks;
+
+pub use ticks::{
+    FAILED_TICKS_LIMIT, FAILED_TICKS_REASON, FAILED_TICKS_RECOMMENDED, escalate_failed_ticks,
+    failed_ticks_marker, failed_ticks_question, is_failed_ticks,
+};
 
 pub use heal::heal_unlabelled_escalations;
+pub use login::{
+    LOGIN_FAILED_REASON, LOGIN_FAILED_RECOMMENDED, escalate_login_failure, is_login_failed,
+    login_failed_marker, login_failed_question, login_failed_run,
+};
 pub use nowhere::{NOWHERE_AGAIN_REASON, NOWHERE_AGAIN_RECOMMENDED, escalate_nowhere_again};
 pub use on_sight::{
     BASE_DEADLINE_REASON, BASE_DEADLINE_RECOMMENDED, DID_NOT_RUN_RECOMMENDED, NO_CHECK_REASON,
     NO_CHECK_RECOMMENDED, OnSight, RED_BASE_REASON, RED_BASE_RECOMMENDED, did_not_run_reason,
-    escalate_on_sight, gate_escalation,
+    escalate_on_sight, gate_escalation, pretty_escalation,
 };
 
-use super::tick::{PastLaunch, asks_replan_of, replan_facts};
+use std::path::Path;
+
+use super::tick::{
+    PastLaunch, asks_replan_of, failed_challenge, failed_planning, replan_capped, replan_facts,
+};
+use super::{RUNS_DIR, slug};
+use crate::app::schedule::last_message::last_message;
 use crate::domain::{
-    Epic, Escalation, EscalationReason, Escalator, Instance, ReplanState, RuledQuestion, RulingBy,
-    RulingText, TicketId,
+    CauseMarker, Epic, Escalation, EscalationReason, Escalator, Instance, ReplanState,
+    RuledQuestion, RulingBy, RulingText, TicketId,
 };
 use crate::ports::{Board, NewQuestion, PortError};
 
@@ -172,7 +192,8 @@ pub fn escalate_unfiled_replans(
             .map(|ruled| (ruled, replan_facts(epic, ruled, launched, running).state()))
             .filter(|(_, state)| matches!(state, ReplanState::NotFiled | ReplanState::NoTime))
             .collect();
-        if unfiled.is_empty() {
+        // At the re-plan cap an answer launches nothing: the cap's own question stands instead.
+        if unfiled.is_empty() || replan_capped(epic, launched, running).is_some() {
             continue;
         }
         let raised = match board.questions_on(epic.id) {
@@ -251,6 +272,331 @@ fn replan_escalation(epic: TicketId, ruled: &RuledQuestion, state: ReplanState) 
         ),
         rests_on: vec![ruled.question],
     }
+}
+
+/// Why a challenge that failed is escalated (D43).
+pub const CHALLENGE_FAILED_REASON: &str =
+    "The challenger ran twice on the epic and both runs ended with no report.";
+
+/// The recommended answer to a failed challenge.
+pub const CHALLENGE_FAILED_RECOMMENDED: &str =
+    "Look at why the challenger ends with no report; a re-plan of the epic launches it again.";
+
+/// The question a failed challenge raises on its epic, ending with its marker (D43):
+/// `Challenge failed: <run>.`, `run` being the second run that ended with no report.
+pub fn challenge_failed_question(run: &Instance) -> String {
+    format!(
+        "The challenger ended twice with no report, so the epic waits for a ruling. \
+         Challenge failed: {run}."
+    )
+}
+
+/// A failed-challenge question this tick raised and escalated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChallengeEscalated {
+    /// The epic it was raised on.
+    pub epic: TicketId,
+    /// The second run that ended with no report.
+    pub run: Instance,
+    /// The question raised.
+    pub question: TicketId,
+}
+
+impl ChallengeEscalated {
+    /// The tick's line for it.
+    pub fn line(&self) -> String {
+        format!(
+            "escalated {} on {}: the challenger ended with no report twice, last {}",
+            self.question, self.epic, self.run
+        )
+    }
+}
+
+/// What the tick's failed-challenge escalations did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChallengeEscalations {
+    /// The questions raised and escalated.
+    pub raised: Vec<ChallengeEscalated>,
+    /// What failed, one line each.
+    pub failed: Vec<String>,
+}
+
+/// Raises and escalates one question on each of `epics` whose challenger ended twice with no
+/// report ([`failed_challenge`], D43), read with `launched` and `running`. An epic that has the
+/// question already, open or ruled, raises none; an open one left unescalated is escalated.
+pub fn escalate_failed_challenges(
+    board: &dyn Board,
+    epics: &[Epic],
+    launched: &[PastLaunch],
+    running: &[Instance],
+) -> ChallengeEscalations {
+    let mut done = ChallengeEscalations::default();
+    for epic in epics {
+        let Some(second) = failed_challenge(epic, epics, launched, running) else {
+            continue;
+        };
+        let text = challenge_failed_question(&second.instance);
+        let raised = match board.questions_on(epic.id) {
+            Ok(raised) => raised,
+            Err(error) => {
+                done.failed.push(format!(
+                    "the questions on {} could not be read, so its failed challenge was not \
+                     escalated: {error}",
+                    epic.id
+                ));
+                continue;
+            }
+        };
+        let escalation = Escalation {
+            by: Escalator::Zaf,
+            reason: EscalationReason::from(CHALLENGE_FAILED_REASON),
+            recommended: RulingText::from(CHALLENGE_FAILED_RECOMMENDED),
+            rests_on: Vec::new(),
+        };
+        let existing = raised
+            .iter()
+            .find(|(ticket, _)| NewQuestion::text_of(ticket) == text);
+        let outcome = match existing {
+            Some((_, Some(_))) => continue,
+            Some((ticket, None)) => board.escalate(ticket.id, &escalation),
+            None => raise(board, epic.id, text, &escalation).map(|question| {
+                done.raised.push(ChallengeEscalated {
+                    epic: epic.id,
+                    run: second.instance.clone(),
+                    question,
+                });
+            }),
+        };
+        if let Err(error) = outcome {
+            done.failed.push(format!(
+                "the failed challenge of {} could not be escalated: {error}",
+                epic.id
+            ));
+        }
+    }
+    done
+}
+
+/// Why planning that failed is escalated (0.6.3 design D9).
+pub const PLANNING_FAILED_REASON: &str =
+    "Planning failed twice in a row on the epic and filed no task.";
+
+/// The recommended answer to failed planning: a ruling on the epic launches planning once.
+pub const PLANNING_FAILED_RECOMMENDED: &str =
+    "Fix what the last message names, then rule this question: planning runs once more.";
+
+/// The marker of the question the failure of `run` raises: its last sentence.
+fn planning_failed_marker(run: &Instance) -> String {
+    format!("Planning failed: {run}.")
+}
+
+/// The question failed planning raises on its epic: it carries the last message of `run`, the
+/// newest run that failed, and ends with its marker.
+pub fn planning_failed_question(run: &Instance, message: Option<&str>) -> String {
+    let message = message.map_or_else(
+        || "The last run left no message.".to_owned(),
+        |message| format!("The last run's last message: \"{message}\"."),
+    );
+    format!(
+        "Planning failed twice and filed no task, so the epic waits for a ruling. {message} {}",
+        planning_failed_marker(run)
+    )
+}
+
+/// A failed-planning question this tick raised and escalated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanningEscalated {
+    /// The epic it was raised on.
+    pub epic: TicketId,
+    /// The newest run that failed.
+    pub run: Instance,
+    /// The question raised.
+    pub question: TicketId,
+}
+
+impl PlanningEscalated {
+    /// The tick's line for it.
+    pub fn line(&self) -> String {
+        format!(
+            "escalated {} on {}: planning failed twice, last {}",
+            self.question, self.epic, self.run
+        )
+    }
+}
+
+/// What the tick's failed-planning escalations did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanningEscalations {
+    /// The questions raised and escalated.
+    pub raised: Vec<PlanningEscalated>,
+    /// What failed, one line each.
+    pub failed: Vec<String>,
+}
+
+/// Raises and escalates one question on each of `epics` whose planning failed
+/// ([`failed_planning`]), read with `launched` and `running`; the run's last message is read from
+/// its folder under `state_dir`. A run that has its question already, open or ruled, raises none;
+/// an open one left unescalated is escalated.
+pub fn escalate_failed_planning(
+    board: &dyn Board,
+    state_dir: &Path,
+    epics: &[Epic],
+    launched: &[PastLaunch],
+    running: &[Instance],
+) -> PlanningEscalations {
+    let mut done = PlanningEscalations::default();
+    for epic in epics {
+        let Some(last) = failed_planning(epic, launched, running) else {
+            continue;
+        };
+        let run = &last.instance;
+        let raised = match board.questions_on(epic.id) {
+            Ok(raised) => raised,
+            Err(error) => {
+                done.failed.push(format!(
+                    "the questions on {} could not be read, so its failed planning was not \
+                     escalated: {error}",
+                    epic.id
+                ));
+                continue;
+            }
+        };
+        let escalation = Escalation {
+            by: Escalator::Zaf,
+            reason: EscalationReason::from(PLANNING_FAILED_REASON),
+            recommended: RulingText::from(PLANNING_FAILED_RECOMMENDED),
+            rests_on: Vec::new(),
+        };
+        let marker = planning_failed_marker(run);
+        let existing = raised
+            .iter()
+            .find(|(ticket, _)| CauseMarker::ends_with(NewQuestion::text_of(ticket), &marker));
+        let outcome = match existing {
+            Some((_, Some(_))) => continue,
+            Some((ticket, None)) => board.escalate(ticket.id, &escalation),
+            None => {
+                let message = last_message(&state_dir.join(RUNS_DIR).join(slug(run)));
+                let text = planning_failed_question(run, message.as_deref());
+                raise(board, epic.id, text, &escalation).map(|question| {
+                    done.raised.push(PlanningEscalated {
+                        epic: epic.id,
+                        run: run.clone(),
+                        question,
+                    });
+                })
+            }
+        };
+        if let Err(error) = outcome {
+            done.failed.push(format!(
+                "the failed planning of {} could not be escalated: {error}",
+                epic.id
+            ));
+        }
+    }
+    done
+}
+
+/// Why the re-plan cap is escalated (0.6.3 design D7).
+pub const REPLAN_CAP_REASON: &str =
+    "Planning from rulings filed no task three times since the epic was signed.";
+
+/// The recommended answer at the cap: no ruling launches planning, `zaf plan again` does.
+pub const REPLAN_CAP_RECOMMENDED: &str =
+    "Fix what stops planning from filing, rule this question, then run `zaf plan again`.";
+
+/// The question the re-plan cap raises on its epic: it names `run`, the newest of the `runs`
+/// counted, and ends with its marker.
+pub fn replan_cap_question(run: &Instance, runs: u32) -> String {
+    format!(
+        "Planning from rulings filed no task, last as {run}, so no further ruling plans the \
+         epic. Replan cap: {runs}."
+    )
+}
+
+/// A re-plan cap question this tick raised and escalated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplanCapEscalated {
+    /// The epic it was raised on.
+    pub epic: TicketId,
+    /// The runs counted.
+    pub runs: u32,
+    /// The question raised.
+    pub question: TicketId,
+}
+
+impl ReplanCapEscalated {
+    /// The tick's line for it.
+    pub fn line(&self) -> String {
+        format!(
+            "escalated {} on {}: replan cap, {} runs from rulings filed no task",
+            self.question, self.epic, self.runs
+        )
+    }
+}
+
+/// What the tick's re-plan cap escalations did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplanCapEscalations {
+    /// The questions raised and escalated.
+    pub raised: Vec<ReplanCapEscalated>,
+    /// What failed, one line each.
+    pub failed: Vec<String>,
+}
+
+/// Raises and escalates one question on each of `epics` at the re-plan cap ([`replan_capped`]).
+/// A cap that has its question already, open or ruled, raises none; an open one left unescalated
+/// is escalated.
+pub fn escalate_replan_caps(
+    board: &dyn Board,
+    epics: &[Epic],
+    launched: &[PastLaunch],
+    running: &[Instance],
+) -> ReplanCapEscalations {
+    let mut done = ReplanCapEscalations::default();
+    for epic in epics {
+        let Some((last, runs)) = replan_capped(epic, launched, running) else {
+            continue;
+        };
+        let raised = match board.questions_on(epic.id) {
+            Ok(raised) => raised,
+            Err(error) => {
+                done.failed.push(format!(
+                    "the questions on {} could not be read, so its replan cap was not \
+                     escalated: {error}",
+                    epic.id
+                ));
+                continue;
+            }
+        };
+        let escalation = Escalation {
+            by: Escalator::Zaf,
+            reason: EscalationReason::from(REPLAN_CAP_REASON),
+            recommended: RulingText::from(REPLAN_CAP_RECOMMENDED),
+            rests_on: Vec::new(),
+        };
+        let text = replan_cap_question(&last.instance, runs);
+        let existing = raised
+            .iter()
+            .find(|(ticket, _)| NewQuestion::text_of(ticket) == text);
+        let outcome = match existing {
+            Some((_, Some(_))) => continue,
+            Some((ticket, None)) => board.escalate(ticket.id, &escalation),
+            None => raise(board, epic.id, text, &escalation).map(|question| {
+                done.raised.push(ReplanCapEscalated {
+                    epic: epic.id,
+                    runs,
+                    question,
+                });
+            }),
+        };
+        if let Err(error) = outcome {
+            done.failed.push(format!(
+                "the replan cap of {} could not be escalated: {error}",
+                epic.id
+            ));
+        }
+    }
+    done
 }
 
 /// `text` on one line: an escalation's texts each hold one (I3).

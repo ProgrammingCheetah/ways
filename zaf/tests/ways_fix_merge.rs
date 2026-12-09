@@ -504,6 +504,23 @@ impl Scene {
     }
 }
 
+#[test]
+fn fix_does_not_answer_a_red_base() {
+    let scene = Scene::published("one\nslice\n");
+    scene.ran("review", 3, &[]);
+    let before = scene.runs().len();
+    let asked = fs::read_to_string(scene.programmer().join("prompts")).unwrap_or_default();
+
+    let (code, text) = scene.action(&["fix", "2"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("the base is red"), "{text}");
+    // No round: no programmer ran and nothing was launched.
+    let prompts = fs::read_to_string(scene.programmer().join("prompts")).unwrap_or_default();
+    assert_eq!(prompts, asked, "a programmer was launched: {text}");
+    assert!(scene.runs_of("fix").is_empty(), "{:?}", scene.runs());
+    assert_eq!(scene.runs().len(), before);
+}
+
 fn read(dir: &Path, name: &str) -> String {
     fs::read_to_string(dir.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
 }
@@ -887,7 +904,10 @@ fn ruled(number: u64, text: &str, ruling: &str, closed: &str) -> (serde_json::Va
         "body": format!("Raised on #2.\n\n{text}"),
         "labels": [{"name": "question"}],
         "state": "CLOSED",
-        "comments": [{"body": format!("<!-- zaf:ruling -->\n{ruling}")}],
+        "comments": [{
+            "body": format!("<!-- zaf:ruling -->\n{ruling}"),
+            "author": {"login": common::OWN_LOGIN},
+        }],
     });
     let standing = serde_json::json!({
         "number": number,

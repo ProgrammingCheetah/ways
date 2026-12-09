@@ -105,6 +105,16 @@
       "node": true
     },
     {
+      "name": "login.rs",
+      "role": "`zaf login status` says when the login was saved and when it ends; `zaf login save` reads zaf's model token unechoed from a terminal and saves it through app/login.rs; exit 1 inside Claude Code or with no terminal on stdin, before anything is read",
+      "node": false
+    },
+    {
+      "name": "login/",
+      "role": "tests.rs",
+      "node": false
+    },
+    {
       "name": "mcp.rs",
       "role": "the MCP server's CLI layer: the tool catalog read from clap's verbs",
       "node": false
@@ -170,6 +180,11 @@
       "node": false
     },
     {
+      "name": "spawn_launch.rs",
+      "role": "the hidden `spawn launch-run <run-folder>`: the supervisor of a planning or challenger launch the tick started detached (D52); it runs `zaf launch` for the run folder's instance and records how it ended in the folder and on the epic",
+      "node": false
+    },
+    {
       "name": "spawn_phase.rs",
       "role": "`spawn phase` (starts a detached launcher, returns at once) and the hidden `spawn phase-run` launcher that runs the action, waits, then records the head it left (`head-end`) and its exit, then asks for a tick: a request to the running scheduler, else `spawn --once --no-wait`",
       "node": false
@@ -226,7 +241,7 @@
     }
   ],
   "notes": [
-    "Verbs: board (ready, claim, report, handoff, question, ruling), ask, brief, check, verify, changes, slice (open, pr, merge, drop), spawn (phase, stop, trace), asklog, status, report, guard, doctor, setup, profile init, do, hub (report, link, service install|remove), progress (plan, at), update, epic (list, show, sign, file), begin, forge (open, merge, checks, head, log)",
+    "Verbs: board (ready, claim, report, handoff, question, ruling), ask, brief, check, verify, changes, slice (open, pr, merge, drop), spawn (phase, stop, trace), asklog, status, report, guard, doctor, setup, profile init, do, hub (report, link, service install|remove), progress (plan, at), update, epic (list, show, sign, file), begin, forge (open, merge, checks, head, log), login (save, status)",
     "`init` is not a verb: `setup` asks the manifest questions through app/init.rs",
     "check.rs names adapters directly (SystemShell, gate RUNS_DIR), the only non-test place outside composition.rs that does"
   ]

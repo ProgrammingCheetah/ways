@@ -210,6 +210,7 @@ pub fn ways() -> ChairState {
                 total: 4,
                 in_use: 1,
             }),
+            slots_source: None,
             guard: None,
             budget: None,
         },
@@ -309,8 +310,10 @@ pub fn fixture_12_before() -> PlanView {
             narrow_layers: vec![1],
             work: 4,
             critical: 2,
+            quotient: 4.0 / 6.0,
             critical_path: ids(&["C", "D"]),
         },
+        dropped: Vec::new(),
     }
 }
 
@@ -351,7 +354,9 @@ pub fn fixture_12_after() -> PlanView {
             narrow_layers: vec![0, 1],
             work: 5,
             critical: 2,
+            quotient: 5.0 / 6.0,
             critical_path: ids(&["A+B"]),
         },
+        dropped: Vec::new(),
     }
 }

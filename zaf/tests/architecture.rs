@@ -648,3 +648,116 @@ fn a_state_join_by_hand_is_told_from_the_owner_and_from_a_test() {
     );
     assert_eq!(joins("app/x.rs", &code), 0, "{code}");
 }
+
+/// The `.rs` files under `tests/` that are not the shared module `tests/common`, with their code
+/// (comments dropped), by path under `tests/`.
+fn test_files_outside_common() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut files = Vec::new();
+    let mut folders = vec![root.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)
+            .expect("a tests folder reads")
+            .flatten()
+        {
+            let path = entry.path();
+            if path == root.join("common") {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let shown = path.strip_prefix(&root).expect("under tests");
+                let text = std::fs::read_to_string(&path).expect("a test file reads");
+                files.push((shown.display().to_string(), code_of(&text)));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The files of `files` that name the built binary's path, which only `tests/common` may.
+fn naming_the_binary(files: &[(String, String)]) -> Vec<String> {
+    // Joined, so this file does not name it itself.
+    let needle = concat!("CARGO_BIN_EXE", "_zaf");
+    files
+        .iter()
+        .filter(|(_, code)| code.contains(needle))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+#[test]
+fn a_test_file_naming_the_binary_is_told() {
+    let file = |code: &str| vec![("x.rs".to_owned(), code_of(code))];
+    // Joined, so this file does not name the binary itself.
+    let name = concat!("CARGO_BIN_EXE", "_zaf");
+    assert_eq!(
+        naming_the_binary(&file(&format!("let bin = env!(\"{name}\");"))).len(),
+        1
+    );
+    assert!(naming_the_binary(&file(&format!("// env!(\"{name}\")\nlet x = 1;"))).is_empty());
+    assert!(naming_the_binary(&file("let bin = common::zaf_binary();")).is_empty());
+}
+
+mod common;
+
+#[test]
+fn every_test_runs_zaf_with_its_own_home() {
+    // One helper owns how a test starts zaf: no test file outside `tests/common` names the
+    // binary, so none can start it without the helper's homes.
+    let found = naming_the_binary(&test_files_outside_common());
+    assert!(
+        found.is_empty(),
+        "tests that name the built binary instead of asking tests/common:\n{}",
+        found.join("\n")
+    );
+
+    // And every way the helper starts zaf sets a zaf home and a `HOME` inside the folders the
+    // test gave it, never the machine's.
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (zaf_home, user_home) = (temp.path().join("zaf-home"), temp.path().join("home"));
+    let project = common::Project::new("[project]\nname = \"example\"\n");
+    let copy = temp.path().join("zaf-copy");
+    let commands = [
+        ("zaf_command", common::zaf_command(&zaf_home, &user_home)),
+        (
+            "zaf_command_of",
+            common::zaf_command_of(&copy, &zaf_home, &user_home),
+        ),
+        (
+            "zaf_command_sealed",
+            common::zaf_command_sealed(&zaf_home, &user_home),
+        ),
+        (
+            "Project::command_in",
+            project.command_in(&project.root, &[]),
+        ),
+        (
+            "Project::command_of",
+            project.command_of(&copy, &project.root, &[]),
+        ),
+    ];
+    for (name, command) in &commands {
+        let var = |key: &str| {
+            command
+                .get_envs()
+                .find(|(set, _)| *set == key)
+                .and_then(|(_, value)| value.map(Path::new))
+        };
+        for key in ["ZAF_HOME", "HOME"] {
+            let value = var(key).unwrap_or_else(|| panic!("{name} sets no {key}"));
+            let inside = value.starts_with(temp.path()) || value.starts_with(project.temp.path());
+            assert!(
+                inside,
+                "{name} sets {key} outside the test's folders: {value:?}"
+            );
+        }
+        assert_ne!(
+            var("ZAF_HOME"),
+            var("HOME"),
+            "{name} gives both homes one folder"
+        );
+    }
+}

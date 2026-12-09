@@ -31,8 +31,8 @@ use super::metadata::{ActionKind, ActionMetadata, parse};
 use super::phase::{Phase, derive_phase, gather_phase_facts};
 use super::records::{SliceRecords, end_records_after, end_records_before, keep_hand_back};
 use super::resolve::{
-    HOOKS_DIR, ResolveError, Resolved, Tier, can_shadow, check_name, hook_file, hook_file_in,
-    list_for, resolve_for, resolve_in_for, same_file,
+    GIT_SUFFIX, HOOKS_DIR, ResolveError, Resolved, Tier, can_shadow, check_name, hook_file,
+    hook_file_in, list_for, resolve_for, resolve_in_for, same_file,
 };
 use super::slice_env::{SliceContext, SliceEnv, VERSION_VAR};
 use crate::adapters::process;
@@ -341,6 +341,20 @@ pub fn refuse_forbidden<'a>(
         .filter_map(forbidden_action)
         .any(|forbidden| forbidden == name)
         .then(|| format!("forbidden for {caller}"))
+}
+
+/// The action that holds zaf's own model login (0.6.3, D58).
+const LOGIN_ACTION: &str = "login";
+
+/// The refusal of the `login` action to an instance, brokered or not, whatever its tier or mode,
+/// nested calls included: zaf reads the token by its own locked call, which does not come through
+/// here. The git version's file name is the same action, and a file system that folds case finds
+/// it under any case. Returns the words of the `NOT_RUN` line.
+fn refuse_login(name: &str, caller: &Caller) -> Option<String> {
+    caller.role()?;
+    let name = name.to_ascii_lowercase();
+    (name.strip_suffix(GIT_SUFFIX).unwrap_or(&name) == LOGIN_ACTION)
+        .then(|| format!("not permitted for {caller}"))
 }
 
 /// One run to make.
@@ -776,7 +790,13 @@ fn run_body(
     let ended = {
         // Held while the body has the terminal, and only then: zaf outlives a Ctrl-C to report.
         let _keys = (plan == StdioPlan::OnTerminal).then(TerminalKeysIgnored::new);
-        wait(&mut child, started_at, bound, plan)
+        wait(
+            &mut child,
+            started_at,
+            bound,
+            plan,
+            request.run.map(|step| step.dir),
+        )
     };
     let (result, exit, meaning) = match ended {
         Ended::Exited(status) => judge(status, &metadata),
@@ -866,6 +886,10 @@ fn start(
             "depth {MAX_DEPTH} reached: {}",
             chain_with(nesting, name)
         )));
+    }
+    // Before any file is looked for: no tier's file and no mode lets an instance run it.
+    if let Some(reason) = refuse_login(name, &request.caller) {
+        return Err(Refused::before_the_file(reason));
     }
     let found = lookup(request)
         .map_err(|error| Refused::before_the_file(error.to_string()))?
@@ -1544,7 +1568,13 @@ enum Ended {
 
 /// Waits for the body until the bound, measured from `from`, or for as long as it runs with no
 /// bound; past it, kills all it started.
-fn wait(child: &mut Child, from: Instant, bound: Option<Duration>, plan: StdioPlan) -> Ended {
+fn wait(
+    child: &mut Child,
+    from: Instant,
+    bound: Option<Duration>,
+    plan: StdioPlan,
+    waits: Option<&Path>,
+) -> Ended {
     let deadline = bound.and_then(|bound| from.checked_add(bound));
     let ended = loop {
         match child.try_wait() {
@@ -1552,7 +1582,13 @@ fn wait(child: &mut Child, from: Instant, bound: Option<Duration>, plan: StdioPl
             Ok(None) => {}
             Err(error) => break Ended::Lost(error),
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        // The bound is the action's own plus the gate's slot waits (D46), read when it is reached.
+        let past = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        if past
+            && deadline
+                .and_then(|deadline| deadline.checked_add(gate_waits(waits)))
+                .is_some_and(|extended| Instant::now() >= extended)
+        {
             break Ended::TimedOut;
         }
         thread::sleep(POLL_INTERVAL);
@@ -1561,6 +1597,21 @@ fn wait(child: &mut Child, from: Instant, bound: Option<Duration>, plan: StdioPl
     let _ = child.kill();
     let _ = child.wait();
     ended
+}
+
+/// The seconds the gate's slot waits in the run folder `run` add up to, from its `gate-waits` file
+/// (D46): one line per wait with its whole seconds. No folder, no file, or a line that is no number
+/// adds nothing.
+fn gate_waits(run: Option<&Path>) -> Duration {
+    let Some(run) = run else {
+        return Duration::ZERO;
+    };
+    let text = fs::read_to_string(run.join(crate::domain::GATE_WAITS_FILE)).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| line.trim().parse::<u64>().ok())
+        .fold(Duration::ZERO, |sum, seconds| {
+            sum.saturating_add(Duration::from_secs(seconds))
+        })
 }
 
 /// While it lives, zaf ignores the terminal's interrupt and quit keys, as `system(3)` does while a

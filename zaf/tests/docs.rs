@@ -77,6 +77,18 @@ mod docs_manifest_settings {
         "[bookkeeper] timeout_minutes",
         "[bookkeeper] notes",
         "[roles.bookkeeper]",
+        // 0.6.3 (E14): strategies, Pretty, the gate's toolchain and slot, the local file.
+        "[strategies]",
+        "[phases]",
+        "[versions.",
+        "[pretty] page",
+        "[roles.pretty]",
+        "[roles.fast]",
+        "[roles.<name>] disallowed_tools",
+        "[gate] toolchain",
+        "[gate] slot",
+        ".zaf/local.toml",
+        "<state>/cache/gate-passes.jsonl",
     ];
 
     /// The page's manifest section: from its `## <n>. The manifest` heading to the next
@@ -126,23 +138,6 @@ mod docs_manifest_settings {
         "[container] image",
         "[container] caches",
     ];
-
-    /// The review of 0.6.1 moved what is left of container mode to 0.6.3 (#1848): where the page
-    /// describes `[container]`, it says the sentence doctor warns with.
-    #[test]
-    fn docs_say_container_mode_is_not_ready() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/zaf-actions.md");
-        let page = fs::read_to_string(&path).expect("the actions page is readable");
-        let section = manifest_section(&page);
-        let container = section
-            .find("`[container]` runs one container per build")
-            .expect("the manifest section describes [container]");
-        let sentence = zaf::app::doctor::container::NOT_READY;
-        assert!(
-            section[container..].contains(sentence),
-            "the [container] part of docs/zaf-actions.md does not say: {sentence}"
-        );
-    }
 
     #[test]
     fn docs_list_the_container_settings() {
@@ -222,6 +217,110 @@ mod docs_bookkeeper {
     }
 }
 
+/// The actions page describes zaf's own login (0.6.3 D56 to D58) and the scheduler's tick record,
+/// failed ticks, epic holds, detached planning and the Bookkeeper's resume (D1 to D10, D52).
+mod docs_login_and_scheduler {
+    use std::fs;
+    use std::path::Path;
+
+    /// The text under the line `heading`, to the next heading of level two or three.
+    fn section(heading: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/zaf-actions.md");
+        let page = fs::read_to_string(&path).expect("the actions page is readable");
+        let (_, body) = page
+            .split_once(&format!("\n{heading}\n"))
+            .unwrap_or_else(|| panic!("the actions page has no heading {heading}"));
+        let end = ["\n### ", "\n## "]
+            .iter()
+            .filter_map(|next| body.find(next))
+            .min()
+            .unwrap_or(body.len());
+        body[..end].to_owned()
+    }
+
+    fn assert_says(heading: &str, text: &str, needles: &[&str]) {
+        for needle in needles {
+            assert!(
+                text.contains(needle),
+                "{heading} of docs/zaf-actions.md does not say {needle:?}"
+            );
+        }
+    }
+
+    /// Whether `word` could be a token: a `claude setup-token` one, or any long run with digits.
+    fn looks_secret(word: &str) -> bool {
+        let long = word.len() >= 32 && word.chars().any(|c| c.is_ascii_digit());
+        long || word.starts_with("sk-ant")
+    }
+
+    #[test]
+    fn docs_describe_zafs_login() {
+        let heading = "### 5.6 zaf's login";
+        let text = section(heading);
+        assert_says(
+            heading,
+            &text,
+            &[
+                "`claude setup-token`",
+                "`zaf login save`",
+                "`zaf login status`",
+                "<zaf home>/login/token",
+                "`CLAUDE_CODE_OAUTH_TOKEN`",
+                "`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`",
+                "`ANTHROPIC_API_KEY`",
+                "`ANTHROPIC_AUTH_TOKEN`",
+            ],
+        );
+        let secrets: Vec<&str> = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .filter(|word| looks_secret(word))
+            .collect();
+        assert!(secrets.is_empty(), "{heading} names a secret");
+    }
+
+    #[test]
+    fn docs_describe_the_scheduler() {
+        let heading = "### 5.1 The phase scheduler";
+        assert_says(
+            heading,
+            &section(heading),
+            &[
+                "**The tick's record",
+                "**A failed tick",
+                "**A held epic",
+                "**Detached planning",
+                "**Resuming the Bookkeeper",
+                "`zaf plan again <epic> [<note>]`",
+                "`zaf bookkeeper resume`",
+            ],
+        );
+    }
+}
+
+/// zaf/BUGS.md keeps only what is not yet fixed.
+mod docs_bugs {
+    use std::fs;
+    use std::path::Path;
+
+    /// The `BUGS <n>` entries that release 0.6.3's design cites and the release has fixed
+    /// (ruling #2265). Entries 1, 4, 7, 8, 10 and 12 each still had a part unbuilt, so they
+    /// are not here.
+    const FIXED: &[u32] = &[2, 3, 5, 6, 9, 11];
+
+    #[test]
+    fn bugs_file_has_no_entry_this_release_fixed() {
+        let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("BUGS.md");
+        let text = fs::read_to_string(&page).expect("the bugs file is readable");
+        for number in FIXED {
+            let heading = format!("### {number}. ");
+            assert!(
+                !text.lines().any(|line| line.starts_with(&heading)),
+                "zaf/BUGS.md still has entry {number}, which 0.6.3 fixed"
+            );
+        }
+    }
+}
+
 /// The interface page gives a row to each of the `bookkeeper` verb's four subcommands (0.6.2
 /// I5, D19, D20), each with `json`; `file` is the Bookkeeper's alone.
 mod interface_bookkeeper {
@@ -257,6 +356,82 @@ mod interface_bookkeeper {
                     "the row {start} does not say {needle:?}"
                 );
             }
+        }
+    }
+}
+
+/// The interface page gives a row to each verb 0.6.3 adds (I3, D7, D10, D12, D23, D24, D56, D79).
+mod interface_new_verbs {
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn interface_page_lists_the_new_verbs() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/interface.md");
+        let page = fs::read_to_string(&path).expect("the interface page reads");
+        for (start, says) in [
+            ("| `plan` `[\"again\", \"<epic>\"", "past the cap"),
+            (
+                "| `bookkeeper` `[\"resume\"]`",
+                "switch the Bookkeeper back on",
+            ),
+            ("| `check` `[\"base\"]`", "passed trees"),
+            ("| `check` `[\"tree\", \"<commit>\"]", "passed at <tree>"),
+            (
+                "| `board` `[\"drop\", \"<task>\", \"<reason>\"]`",
+                "not planned",
+            ),
+            ("| `board` `[\"review\", \"<task>\", \"--phase\"", "stdin"),
+            (
+                "| `slice` `[\"drop\", \"<task>\", \"--version\"",
+                "workspace",
+            ),
+            ("| `login` `[\"save\"]`", "never from an argument"),
+            ("| `login` `[\"status\"]`", "when it ends"),
+        ] {
+            let row = page
+                .lines()
+                .find(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("the interface page has no row starting {start}"));
+            assert!(row.contains(says), "the row {start} does not say {says:?}");
+        }
+    }
+}
+
+/// The phases section of the actions page names the strategies and their four actions, Pretty's
+/// review among them (0.6.3 D60 to D67).
+mod docs_strategies {
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn docs_name_the_strategies_and_the_pretty_phase() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/zaf-actions.md");
+        let page = fs::read_to_string(&path).expect("the actions page is readable");
+        let (_, rest) = page
+            .split_once("\n**Strategies (0.6.3 D60 to D67).**")
+            .expect("the actions page has a strategies paragraph");
+        let text = rest.split("\n**Kind, ends and on-fail.**").next().unwrap();
+        for needle in [
+            "`[strategies]`",
+            "`build` runs `work`, `pretty`, `publish`, `ci`, `review` and `merge`",
+            "`build-fast` runs `work`, `pretty`, `fast`, `publish`",
+            "`work` (model",
+            "`pretty` (model",
+            "`fast` (model",
+            "`publish` (zaf",
+            "`zaf brief --phase pretty`",
+            "`zaf board review <task> --phase pretty`",
+            "`<run>/review.md`",
+            "`No finding.`",
+            "`[pretty] page`",
+            "`Pretty: #<task>.`",
+            "`[versions.\"<v>\".phases]`",
+        ] {
+            assert!(
+                text.contains(needle),
+                "the strategies paragraph of docs/zaf-actions.md does not say {needle:?}"
+            );
         }
     }
 }

@@ -709,6 +709,35 @@ fn build_start_starts_the_container() {
     assert!(remote_ref(&project, BRANCH).is_some(), "the build opened");
 }
 
+/// A build with no local forge (the case that found #1848's finding 4): the folders its mounts
+/// name are not there yet, and the start makes each before `ensure`, which the fake refuses
+/// otherwise, as podman does.
+#[test]
+fn build_starts_with_no_local_forge_in_container_mode() {
+    let project = project(true);
+    with_container(&project);
+    let runtime = FakeContainerRuntime::default();
+    let composition = composition_of(&project);
+    assert!(composition.manifest().isolated.is_none(), "no local forge");
+    assert!(!composition.workspaces_dir().exists(), "nothing made yet");
+
+    start_on(&composition, VERSION, &project.home, Some(&runtime)).expect("started");
+
+    let running = runtime.running();
+    assert_eq!(running.len(), 1, "{running:?}");
+    for mount in &running[0].0.mounts {
+        assert!(mount.host.exists(), "{mount:?}");
+    }
+    assert!(composition.workspaces_dir().is_dir());
+    assert!(
+        composition
+            .state_dir()
+            .join("container/profiles/build")
+            .is_dir(),
+        "the profile's copy is made"
+    );
+}
+
 #[test]
 fn build_start_again_keeps_its_container() {
     let project = project(true);

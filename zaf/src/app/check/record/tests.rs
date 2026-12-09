@@ -60,6 +60,8 @@ fn a_report_round_trips_through_json() {
             finding,
             also_found_by: vec![FindingSource::from("command:lint")],
         }],
+        changed_files: None,
+        base_has_the_failures: false,
     };
     let target = Target::Pr {
         pr: PrNumber::from(3),
@@ -80,6 +82,8 @@ fn empty_report() -> CheckReport {
     CheckReport {
         steps: Vec::new(),
         findings: Vec::new(),
+        changed_files: None,
+        base_has_the_failures: false,
     }
 }
 

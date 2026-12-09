@@ -76,11 +76,17 @@ fn init_writes_standard_manifest() {
         .expect("[check.pr]");
     assert_eq!(pr.steps, ["ci"]);
     let phases = ["implement", "ci", "review", "merge"];
-    for task_type in ["Task", "Bug"] {
-        let list = manifest.phases.get(task_type).expect(task_type);
-        let names: Vec<&str> = list.iter().map(|name| name.as_str()).collect();
-        assert_eq!(names, phases, "{task_type}");
-    }
+    let bug = manifest.phase_list("Bug", None).expect("Bug");
+    let names: Vec<&str> = bug.iter().map(|name| name.as_str()).collect();
+    assert_eq!(names, phases, "Bug");
+    // `zaf setup` writes `Task = "build"`, the pack's strategy (D60).
+    let task = manifest.phase_list("Task", None).expect("Task");
+    let names: Vec<&str> = task.iter().map(|name| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["work", "pretty", "publish", "ci", "review", "merge"],
+        "Task"
+    );
     let pack = manifest.pack.expect("[pack]");
     assert_eq!(pack.tag.as_deref(), Some(TAG));
     assert!(pack.path.is_none());
@@ -161,6 +167,14 @@ fn standard_manifest_passes_doctor_manifest_checks() {
         "# zaf kind: model\n# zaf ends: pr-open\n",
     );
     write_action(dir.path(), "fix", "# zaf kind: model\n# zaf ends: exit\n");
+    for name in ["work", "pretty"] {
+        write_action(dir.path(), name, "# zaf kind: model\n# zaf ends: exit\n");
+    }
+    write_action(
+        dir.path(),
+        "publish",
+        "# zaf kind: zaf\n# zaf ends: pr-open\n",
+    );
     write_action(dir.path(), "ci", "# zaf kind: wait\n# zaf ends: ci-done\n");
     write_action(
         dir.path(),
@@ -182,7 +196,7 @@ fn standard_manifest_passes_doctor_manifest_checks() {
     assert!(!text.contains("names no role"), "{text}");
     assert!(!text.contains("no runner"), "{text}");
     assert!(report.actions.iter().all(|check| check.ok), "{text}");
-    assert_eq!(report.phases.len(), 8, "{text}");
+    assert_eq!(report.phases.len(), 10, "{text}");
     assert!(report.phases.iter().all(|check| check.ok), "{text}");
 }
 

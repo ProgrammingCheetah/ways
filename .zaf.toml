@@ -50,6 +50,8 @@ full = "cd zaf && cargo fmt --check && cargo build && cargo clippy --all-targets
 light = "cd zaf && cargo fmt --check && cargo test"
 # One test by name: the crate's, or the page's (zaf/web); a name no runner knows fails.
 tests = "tools/run-test {name}"
+# A gate pass is keyed on these versions too (0.6.3, D76).
+toolchain = "cargo --version && rustc --version"
 
 # The repo has no style page yet; the README is the stand-in until one exists.
 [style]
@@ -117,6 +119,17 @@ effort = "xhigh"
 profile = "build"
 turns = 200
 
+# Pretty reviews each task's slice before it is published, at opus (0.6.3, D65, D67).
+[roles.pretty]
+model = "opus"
+effort = "high"
+profile = "lean"
+turns = 150
+
+# The page whose principles Pretty's review names (D62).
+[pretty]
+page = "solid"
+
 # The Bookkeeper rules the Engineer's questions in batches (release 0.6.2, D22): the build
 # profile, as the other judgment roles, at fable. The manifest refuses `[bookkeeper] enabled`
 # without this role, which the pack does not default.
@@ -135,13 +148,13 @@ notes = ["zaf/memory"]
 [check.pr]
 steps = ["ci"]
 
-# A task's phases, one list for each issue type: implement opens the pull request, ci and review
-# wait on it (a failure of either starts fix, a model), and merge lands it. Review is a wait with
-# no model (the ruling on #452). implement and fix start the programmer on its pack with
-# `zaf brief --phase implement` and `zaf brief --phase fix`.
+# A task's phases, by issue type: the pack's `build` strategy (0.6.3, D60, D67). work runs the
+# programmer, pretty reviews its slice, publish opens the pull request, ci and review wait on it
+# (a failure of either starts fix, a model), and merge lands it. Review is a wait with no model
+# (the ruling on #452).
 [phases]
-Task = ["implement", "ci", "review", "merge"]
-Bug = ["implement", "ci", "review", "merge"]
+Task = "build"
+Bug = "build"
 
 [ask]
 ladder = ["haiku", "sonnet"]

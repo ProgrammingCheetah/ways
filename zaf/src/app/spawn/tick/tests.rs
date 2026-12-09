@@ -22,6 +22,7 @@ fn epic_in(number: u64, signed: bool, challenged: bool, tasks: &[u64]) -> Epic {
         title: format!("Epic {number}").into(),
         signature: signed.then(|| Signature::of(&body, SystemTime::UNIX_EPOCH)),
         planned_at: None,
+        plan_again: None,
         records: Vec::new(),
         body,
         tasks: tasks
@@ -325,6 +326,8 @@ fn past(role: &str, epic: u64, number: u32, at: u64) -> PastLaunch {
             .expect("an instance"),
         reserved_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(at),
         graph: None,
+        exit: Some(crate::domain::schedule::ExitCode::from(0)),
+        from_ruling: false,
     }
 }
 
@@ -383,10 +386,86 @@ fn a_planned_epic_gets_the_challenger_once() {
     let plan = super::plan(&board, &running_state, Level::Green, settings(2));
     assert_eq!(plan.epics, [(TicketId::from(2), EpicSkip::ChallengerRuns)]);
 
+    // Two runs ended with no report: no third launch.
     let mut ended = board.clone();
-    ended.launched = vec![past(CHALLENGER_ROLE, 2, 1, 60)];
+    ended.launched = vec![
+        past(CHALLENGER_ROLE, 2, 1, 60),
+        past(CHALLENGER_ROLE, 2, 2, 120),
+    ];
     let plan = super::plan(&ended, &SpawnState::default(), Level::Green, settings(2));
     assert_eq!(plan.epics, [(TicketId::from(2), EpicSkip::ChallengerEnded)]);
+}
+
+#[test]
+fn challenger_run_with_no_report_is_launched_again_once() {
+    // The epic has no plan record: any challenger run answers it, and a report is the epic's.
+    let mut board = board_of(vec![epic_in(2, true, false, &[3])]);
+    board.launched = vec![past(CHALLENGER_ROLE, 2, 1, 60)];
+    let plan = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&plan), ["challenger instance 1 on #2"]);
+
+    // The same on a graph epic, its runs counted for the graph as it reads now.
+    let epic = graph_epic("the first goal");
+    let mut graph = board_of(vec![epic.clone()]);
+    graph.launched = vec![challenger_on(graph_hash(&epic))];
+    let plan = plan_of(&graph);
+    assert_eq!(launched(&plan), ["challenger instance 1 on #2"]);
+
+    // Launched again once: the second run ended with no report too.
+    graph.launched.push(PastLaunch {
+        reserved_at: at(120),
+        ..challenger_on(graph_hash(&epic))
+    });
+    let plan = plan_of(&graph);
+    assert!(plan.launches.is_empty());
+    assert_eq!(plan.epics, [(TicketId::from(2), EpicSkip::ChallengerEnded)]);
+
+    // A run that still runs holds the epic, and counts as a launch.
+    let state = SpawnState {
+        launches: vec![running("challenger instance 1 on #2")],
+        ..SpawnState::default()
+    };
+    let mut running_one = board_of(vec![epic.clone()]);
+    running_one.launched = vec![challenger_on(graph_hash(&epic))];
+    let plan = super::plan(&running_one, &state, Level::Green, settings(2));
+    assert_eq!(plan.epics, [(TicketId::from(2), EpicSkip::ChallengerRuns)]);
+
+    // A report a re-plan voided answers no run on the graph as it reads now: the ended run is
+    // launched again once all the same.
+    let voided = Epic {
+        challengers: vec![None],
+        ..epic.clone()
+    };
+    let mut board = board_of(vec![voided]);
+    board.launched = vec![challenger_on(graph_hash(&epic))];
+    let plan = plan_of(&board);
+    assert_eq!(launched(&plan), ["challenger instance 1 on #2"]);
+}
+
+fn plan_of(board: &Snapshot) -> Plan {
+    plan(board, &SpawnState::default(), Level::Green, settings(2))
+}
+
+#[test]
+fn a_challenge_fails_on_the_second_run_with_no_report() {
+    let epic = graph_epic("the first goal");
+    let hash = graph_hash(&epic);
+    let first = challenger_on(hash.clone());
+    let second = PastLaunch {
+        instance: "challenger instance 2 on #2".parse().expect("an instance"),
+        reserved_at: at(120),
+        ..first.clone()
+    };
+    let epics = [epic.clone()];
+    let failed = |launched: &[PastLaunch], running: &[Instance]| {
+        failed_challenge(&epic, &epics, launched, running).map(|past| past.instance.to_string())
+    };
+    assert_eq!(failed(std::slice::from_ref(&first), &[]), None);
+    assert_eq!(
+        failed(&[second.clone(), first.clone()], &[]).as_deref(),
+        Some("challenger instance 2 on #2")
+    );
+    assert_eq!(failed(&[first, second.clone()], &[second.instance]), None);
 }
 
 /// A planned graph epic (#2): one graph ticket holding `goal` and a filed plan record, with no
@@ -424,6 +503,7 @@ fn graph_epic(goal: &str) -> Epic {
             provides: Default::default(),
             implements: Default::default(),
             needs: Default::default(),
+            behaviour_needs: Default::default(),
         }],
     }
     .to_string();
@@ -477,20 +557,46 @@ fn challenger_relaunched_after_graph_changes() {
     assert_eq!(launched(&edited), ["challenger instance 1 on #2"]);
 }
 
+/// D43 after a re-plan: the report on the old plan stays on the epic, voided, yet a re-challenge
+/// on the new graph that ended with no report is launched again once, and the second is
+/// escalated.
 #[test]
-fn challenger_not_relaunched_on_same_hash() {
-    let epic = graph_epic("the first goal");
+fn rechallenge_with_no_report_after_a_replan_is_launched_again_then_fails() {
+    let replanned = graph_epic("a re-planned goal");
+    let epic = Epic {
+        challengers: vec![None],
+        ..replanned.clone()
+    };
+    let first = challenger_on(graph_hash(&replanned));
     let mut board = board_of(vec![epic.clone()]);
-    board.launched = vec![challenger_on(graph_hash(&epic))];
-    let plan = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    board.launched = vec![first.clone()];
+    let plan = plan_of(&board);
+    assert_eq!(launched(&plan), ["challenger instance 1 on #2"]);
+
+    let second = PastLaunch {
+        instance: "challenger instance 2 on #2".parse().expect("an instance"),
+        reserved_at: at(120),
+        ..first
+    };
+    board.launched.push(second);
+    let plan = plan_of(&board);
     assert!(plan.launches.is_empty());
     assert_eq!(plan.epics, [(TicketId::from(2), EpicSkip::ChallengerEnded)]);
+    assert_eq!(
+        failed_challenge(&epic, &board.epics, &board.launched, &[])
+            .map(|past| past.instance.to_string())
+            .as_deref(),
+        Some("challenger instance 2 on #2")
+    );
 }
 
 #[test]
-fn older_epic_challenger_launched_once() {
+fn older_epic_challenger_launched_twice_at_most() {
     let mut board = board_of(vec![epic_in(2, true, false, &[3])]);
-    board.launched = vec![past(CHALLENGER_ROLE, 2, 1, 60)];
+    board.launched = vec![
+        past(CHALLENGER_ROLE, 2, 1, 60),
+        past(CHALLENGER_ROLE, 2, 2, 120),
+    ];
     let plan = plan(&board, &SpawnState::default(), Level::Green, settings(2));
     assert!(plan.launches.is_empty());
     assert_eq!(plan.epics, [(TicketId::from(2), EpicSkip::ChallengerEnded)]);
@@ -1303,9 +1409,14 @@ fn replan_leaves_the_stages_own_launches_as_they_are() {
     );
 
     // Its challenger ended: the re-plan is planning's.
+    let mut reported = epic_in(2, true, false, &[3]);
+    reported.challengers = vec![None];
     let ended = Snapshot {
         launched: vec![past(CHALLENGER_ROLE, 2, 1, 600)],
-        ..planned
+        ..Snapshot {
+            rulings: planned.rulings.clone(),
+            ..board_of(vec![reported])
+        }
     };
     let ticked = plan(&ended, &SpawnState::default(), Level::Green, settings(2));
     assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
@@ -1461,6 +1572,24 @@ fn tick_plans_again_after_a_ruling_on_a_planners_question() {
 }
 
 #[test]
+fn ruling_clears_planned_nothing_with_the_bookkeeper_off() {
+    // The Engineer's ruling clears it; the tick reads it whatever the Bookkeeper's switch.
+    let board = planned_nothing(
+        vec![plain_ruling(41, 2, RulingBy::Engineer, 400)],
+        Vec::new(),
+    );
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+}
+
+#[test]
+fn ruling_clears_planned_nothing_with_the_bookkeeper_on() {
+    let board = planned_nothing(vec![plain_ruling(41, 2, bookkeeper(), 400)], Vec::new());
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+}
+
+#[test]
 fn tick_skips_an_epic_with_no_ruling_since_its_planning_run() {
     let skipped = |board: &Snapshot| {
         let ticked = plan(board, &SpawnState::default(), Level::Green, settings(2));
@@ -1605,4 +1734,140 @@ fn plans_again_wants_a_due_ruling_newer_than_the_run() {
     assert!(!plans_again(at(300), Some(at(400)), ReplanState::Launched));
     assert!(!plans_again(at(300), Some(at(400)), ReplanState::NotFiled));
     assert!(!plans_again(at(300), Some(at(400)), ReplanState::Filed));
+}
+
+/// `board`'s first epic with a plan-again mark posted at `seconds`.
+fn marked(mut board: Snapshot, seconds: u64) -> Snapshot {
+    board.epics[0].plan_again = Some(crate::domain::PlanAgain {
+        at: at(seconds),
+        note: None,
+    });
+    board
+}
+
+#[test]
+fn plan_again_launches_planning_once() {
+    // A mark newer than the run that filed nothing launches planning, waiting since the mark.
+    let mut board = marked(planned_nothing(Vec::new(), Vec::new()), 400);
+    assert_eq!(
+        epic_candidates(&board, &SpawnState::default()),
+        [EpicCandidate {
+            epic: TicketId::from(2),
+            role: RoleName::from(PLANNING_ROLE),
+            since: at(400),
+        }]
+    );
+
+    // The launch it made answers the mark: nothing more, however that run ended.
+    board.launched.push(past(PLANNING_ROLE, 2, 2, 500));
+    let ticked = plan(&board, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(
+        ticked.epics,
+        [(TicketId::from(2), EpicSkip::PlannedNothing)]
+    );
+
+    // A newer mark launches once more.
+    let ticked = plan(
+        &marked(board, 700),
+        &SpawnState::default(),
+        Level::Green,
+        settings(2),
+    );
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+
+    // A mark older than the last run launches nothing.
+    let old = marked(planned_nothing(Vec::new(), Vec::new()), 150);
+    assert!(epic_candidates(&old, &SpawnState::default()).is_empty());
+
+    // An epic built by its phases plans again for a mark too.
+    let built = marked(board_of(vec![epic_in(2, true, true, &[3])]), 400);
+    let ticked = plan(&built, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(launched(&ticked), ["planning instance 1 on #2"]);
+
+    // An open question on the epic still holds it.
+    let mut asked = marked(planned_nothing(Vec::new(), Vec::new()), 400);
+    asked.questioned.insert(TicketId::from(2));
+    let ticked = plan(&asked, &SpawnState::default(), Level::Green, settings(2));
+    assert_eq!(ticked.epics, [(TicketId::from(2), EpicSkip::Questioned)]);
+}
+
+#[test]
+fn plan_again_mark_read_only_from_a_trusted_login() {
+    use crate::ports::Board as _;
+
+    let board = crate::fakes::FakeBoard::default();
+    board.add_epic(2.into(), "release");
+    let read = || crate::app::plan::again::read_plan_again(&board, 2.into()).expect("read");
+    let mark = crate::domain::PLAN_AGAIN_MARK;
+
+    board.comment_as(2.into(), "stranger", &format!("{mark}\nPlan it again."));
+    assert_eq!(read(), None, "a stranger's mark is not read");
+
+    board
+        .comment(2.into(), &format!("{mark}\nThe scope grew."))
+        .expect("posted");
+    let note = read().expect("the board's own mark").note;
+    assert_eq!(note, Some("The scope grew.".into()));
+
+    // A later stranger's mark does not replace the trusted one.
+    board.comment_as(2.into(), "stranger", mark);
+    assert_eq!(read().expect("still read").note, note);
+}
+
+/// A selection standing in for `done_epics`: epics with a done task, none open and no question.
+fn all_done(epics: &[EpicTasks]) -> Vec<TicketId> {
+    epics
+        .iter()
+        .filter(|epic| epic.done > 0 && epic.open == 0 && !epic.questions_open)
+        .map(|epic| epic.epic)
+        .collect()
+}
+
+/// A signed, challenged epic whose one task is done.
+fn finished_epic(id: u64, task: u64) -> Epic {
+    let mut epic = epic_in(id, true, true, &[task]);
+    epic.tasks[0].standing = Standing::Done;
+    epic
+}
+
+#[test]
+fn tick_closes_an_epic_whose_tasks_are_all_done() {
+    let epics = [finished_epic(1, 10), epic_in(2, true, true, &[20])];
+    let asked = std::cell::RefCell::new(Vec::new());
+
+    let closed = close_done(&epics, &BTreeSet::new(), &all_done, &|epic| {
+        asked.borrow_mut().push(epic);
+        Ok(())
+    });
+
+    assert_eq!(*asked.borrow(), vec![TicketId::from(1)]);
+    let lines: Vec<String> = closed.iter().map(Closing::line).collect();
+    assert_eq!(lines, vec!["closed epic #1: every task done"]);
+
+    // A question open on one of its tasks reaches the selection.
+    let questioned = BTreeSet::from([TicketId::from(10)]);
+    assert!(close_done(&epics, &questioned, &all_done, &|_| Ok(())).is_empty());
+}
+
+#[test]
+fn tick_goes_on_when_close_epic_fails() {
+    let epics = [finished_epic(1, 10), finished_epic(2, 20)];
+    let refused = || PortError::Rejected("no".to_owned());
+
+    let closed = close_done(&epics, &BTreeSet::new(), &all_done, &|epic| {
+        if epic == TicketId::from(1) {
+            Err(refused())
+        } else {
+            Ok(())
+        }
+    });
+
+    let lines: Vec<String> = closed.iter().map(Closing::line).collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!("could not close epic #1: {}", refused()),
+            "closed epic #2: every task done".to_owned(),
+        ]
+    );
 }

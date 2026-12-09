@@ -16,13 +16,16 @@
 //! `--once`, the hub or a phase's end gets none, and then nothing here is read.
 
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use crate::adapters::process;
 use crate::app::bookkeeper::launch::BookkeeperLaunched;
 use crate::app::bookkeeper::rulings::read_cached;
-use crate::app::bookkeeper::runs::bookkeeper_runs_ruled;
+use crate::app::bookkeeper::runs::{bookkeeper_runs_ruled, failure_of};
 use crate::app::bookkeeper::waits::Waits;
 use crate::app::chair::ReleaseVersion;
+use crate::app::schedule::scheduler::until_batch;
+use crate::composition::Composition;
 use crate::domain::{BatchDue, BatchRule, TicketId, WaitsOn, due};
 use crate::manifest::BookkeeperSection;
 use crate::ports::{Board, Holder};
@@ -73,8 +76,47 @@ pub struct Waiting {
     pub running: bool,
 }
 
+impl Waiting {
+    /// What the batch rule says of this waiting set at `now`.
+    #[must_use]
+    pub fn due(&self, rule: &BatchRule, now: SystemTime) -> BatchDue {
+        let opened: Vec<SystemTime> = self.questions.iter().map(|&(_, opened)| opened).collect();
+        due(&opened, self.running, rule, now)
+    }
+}
+
+/// How long from now until the batch rule's next deadline in `composition`'s project, for a
+/// scheduler's host whose last tick of `version` began at `ticked_at`.
+///
+/// The rule is asked at `ticked_at`, so a deadline that passed while the tick ran wakes at once,
+/// and one already due when the tick began names no time: no host ticks over and over on a batch
+/// that does not start. None with the Bookkeeper off, which reads nothing, and none when the
+/// waiting set cannot be read: the timer is then `tick_minutes` alone.
+#[must_use]
+pub fn next_batch(
+    composition: &Composition,
+    version: &str,
+    ticked_at: SystemTime,
+) -> Option<Duration> {
+    let section = &composition.manifest().bookkeeper;
+    if !section.enabled {
+        return None;
+    }
+    let board = composition.board().ok()?;
+    let waiting = waiting(
+        board.as_ref(),
+        &composition.state_dir(),
+        &ReleaseVersion::from(version),
+        &process::alive,
+        ticked_at,
+    )
+    .ok()?;
+    until_batch(waiting.due(&section.rule(), ticked_at), SystemTime::now())
+}
+
 /// Reads the waiting set for `version` (D2): the open questions that wait on the Bookkeeper and
-/// are in no running Bookkeeper's batch.
+/// are in no running Bookkeeper's batch. While the Bookkeeper has failed none waits for it
+/// (design 0.6.3, D10), so no batch starts.
 ///
 /// # Errors
 ///
@@ -93,6 +135,12 @@ pub fn waiting(
         read_cached(board, state_dir, version)
     })?;
     let running = runs.iter().any(|read| !read.run.ended);
+    if failure_of(state_dir, &runs)?.is_some() {
+        return Ok(Waiting {
+            questions: Vec::new(),
+            running,
+        });
+    }
     let taken: Vec<TicketId> = runs
         .iter()
         .filter(|read| !read.run.ended)
@@ -156,12 +204,7 @@ pub fn launch_due(
     now: SystemTime,
 ) -> Result<Option<BatchLaunched>, String> {
     let waiting = waiting(board, state_dir, step.version, step.alive, now)?;
-    let opened: Vec<SystemTime> = waiting
-        .questions
-        .iter()
-        .map(|&(_, opened)| opened)
-        .collect();
-    if due(&opened, waiting.running, &step.rule, now) != BatchDue::Now {
+    if waiting.due(&step.rule, now) != BatchDue::Now {
         return Ok(None);
     }
     let batch: Vec<TicketId> = waiting

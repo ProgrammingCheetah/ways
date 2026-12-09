@@ -21,6 +21,7 @@ Exit codes of the tools, the same for every tool but `do`:
   a must-fix finding, a failed acceptance line, a malformed ask.
 - `2` a backend failed or is missing, a step failed or timed out, or the command
   line is malformed.
+- `3` the failure is the base's too: `check` of a pull request only.
 - `64` listed but not built yet: stop that step and say so in your report; never
   work around it.
 
@@ -54,10 +55,13 @@ Each row names the tool, then its `args`.
 | `board` `["done", "<task>"]` | mark a task done; refused unless the task is in `land` or its pull request has merged |
 | `board` `["file", "<epic>", "<title>", "--group", "<name>", "--type", "<name>", "--blocked"]`, the body in `stdin` | file a task under an epic, its body in the task template (`"--body", "<text>"` in `args` works too; `"--body-file", "<file>"` reads a file, and `stdin` stands for `--body-file -`); `--group`, `--type` and `--blocked` are optional; `--type` is its issue type, `Task` unless named; refused if the body is not a task or the repository has no such type; a title the epic already has is not filed twice; refused under an epic with a plan, whose way on is `plan file` |
 | `board` `["lint", "<issue>"]` | name every field of a task's body that does not follow the template, one line each; exit 1 when any is bad, no output when it parses |
+| `board` `["drop", "<task>", "<reason>"]` | refused to instances; the Engineer's: close a task as not planned and post the reason as a comment |
+| `board` `["review", "<task>", "--phase", "pretty\|fast"]`, the review in `stdin` | the Pretty and Fast roles' alone: post the review on the task; a finding whose principle is not one of the page's headings is refused |
 | `plan` `["check", "<epic>"]`, the plan in `stdin` | read the plan as the epic's plan: one line per refusal and exit 1, or the measures before and after the optimiser; nothing is filed |
 | `plan` `["file", "<epic>"]`, the plan in `stdin` | file the plan as the epic's plan: its record, each ticket once, then its filing mark; empty `stdin` finishes an interrupted filing from its record; a refused plan is one line per refusal, exit 1, and files nothing |
 | `plan` `["show", "<epic>"]`, `"--before"` added for the plan as written | see the epic's graph as its tickets read now: layers, chain, width and critical path; `--before` prints it as the plan records wrote it |
 | `plan` `["verify", "<epic>"]` | check the epic's graph is well formed: a pass prints nothing and exits 0; each failure is one line and exit 1 |
+| `plan` `["again", "<epic>", "<note>"]`, the note optional | refused to instances; the Engineer's: have the epic planned once more, past the cap on planning runs that file nothing; the planning brief carries the note |
 | `epic` `["show", "<epic>"]` | see one epic: its stage, then each task, closed ones too, with its state and group |
 | `brief` `["<task>"]`, `"--phase", "<action>"` added for a phase | write the task's pack (ticket, named pages, owned paths, style, this page) and print its path; `--phase` names an action of the task's type, refused with exit 1 if it is not in its list, and a task with a pull request then gets its diff, its findings at head and its hand-off |
 | `ask` `["-t", "<task>", "<kind>: <question>", …]` | ask the keeper one to five design questions in one call; kinds are `fact`, `rule`, `term`, `exists`, `where` |
@@ -73,8 +77,11 @@ Each row names the tool, then its `args`.
 | `do` `["slice-pr", "<task>"]` | in `build`, `check` or `review`: commit what is left, publish the branch, open or update its pull request and print its number |
 | `do` `["sync-base", "<task>"]` | in `build` to `land`, when a merge's base conflicts (a fix round's `Why this run` says so): fetch the base and merge it into the task's workspace; a clean merge says so, a conflicted one stays in the workspace with its paths named for you to resolve and commit; your uncommitted work rides along, and nothing is pushed |
 | `check` `["pr:<n>:<task>"]` | run the pull request's review steps, wait for them, print the findings; `"--status"` added to `args` reads the last result |
+| `check` `["base"]`, `"--version", "<v>"` added for a version | run the gate on the integration branch's head tree, through the record of passed trees: exit 0 when the base passes or there is no `[gate] full`, exit 1 with the gate's last lines when it fails |
+| `check` `["tree", "<commit>"]`, `"--kind", "gate\|forge"` added for one kind | ask the record of passed trees: print `passed at <tree>` and exit 0, or exit 1 |
 | `do` `["slice-merge", "<task>"]` | in `land`, when the last `check` of `pr:<n>:<task>` is clean for the pull request's head: merge it, mark the task done, remove the workspace; a base that moved and merges cleanly needs no new check, and one that conflicts is exit 1 with the paths named |
 | `do` `["slice-drop", "<task>"]` | in `build`, `check` or `done`: drop the task's workspace; the branch stays |
+| `slice` `["drop", "<task>", "--version", "<v>"]` | drop the task's workspace in the version named; the branch stays |
 | `clean` `["<task>"]` | refused to instances; zaf's own, run by `slice-merge`, `slice-drop` and the epic sweep: end the processes with no terminal under a merged or dropped task's workspace, warn about the rest, then drop the workspace |
 | `progress` `["plan", "<task>", "<phase>", …]`, `"--role", "<role>"` added for a role | declare the phases you will work through, when you start |
 | `progress` `["at", "<task>", "<phase>"]`, `"--role", "<role>"` added for a role | report the phase you are in, on each change; a phase the plan did not declare is refused |
@@ -85,10 +92,13 @@ Each row names the tool, then its `args`.
 | `bookkeeper` `["check", "--run", "<instance>"]`, `--run` optional, the answer set in `stdin` | run `bookkeeper file`'s checks on an answer set and file nothing, against your own run's batch or, with `--run`, that instance's; with `json` |
 | `bookkeeper` `["escalations"]` | list the open escalated questions: each one's ticket, question, reason, recommended answer, the questions that rest on it, and how to answer it; with `json` |
 | `bookkeeper` `["report", "--version", "<v>"]` | report the version's questions: ruled by the Bookkeeper, escalated, ruled by the Engineer, still open, and each Bookkeeper run against its batch; with `json` |
+| `bookkeeper` `["resume"]` | refused to instances; the Engineer's: switch the Bookkeeper back on after a run that filed nothing stopped it, which writes the resume record; no batch starts until then |
 | `spawn` `["stop"]`, no task named | refused to instances; the Engineer's: stop the whole build, the scheduler, every phase and every instance, and mark it stopped so nothing new starts |
 | `launch` `["<role>", "--dir", "<path>", "--prompt", "<text>"]` | refused to instances; zaf's own, run by the actions: start a model instance of a role in a folder, with no token in its environment |
 | `doctor` | validate the manifest and the actions, and the tools they require |
 | `setup` `["--isolated", "<checkout>", "--root", "<dir>"]`, `--root` optional | refused to instances; the Engineer's: make zaf's own folder for a checkout, a bare store and zaf's clone of it, under `<dir>` or the zaf home |
+| `login` `["save"]` | refused to instances and inside Claude Code; the Engineer's: read zaf's model token from the terminal, never from an argument, and keep it through the `login` action |
+| `login` `["status"]` | say when zaf's token was saved and when it ends, about a year after |
 
 Asking well:
 - Ask everything you have at once: one call of the `ask` tool carries up to five questions.

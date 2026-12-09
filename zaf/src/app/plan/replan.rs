@@ -87,6 +87,8 @@ fn node_of(ticket: &PlannedTicket, filed: Filed, key: &EpicKey) -> Node {
                 writes: section.writes.clone(),
                 provides: section.provides.clone(),
                 needs: section.needs.union(&section.implements).cloned().collect(),
+                behaviour_needs: BTreeSet::new(),
+                implements: section.implements.clone(),
             })
             .collect(),
     };
@@ -120,6 +122,8 @@ fn signatures(ticket: &PlannedTicket) -> Vec<Behaviour> {
             writes: BTreeSet::from([Area::from(format!("sig:{name}"))]),
             provides: BTreeSet::from([name]),
             needs: BTreeSet::new(),
+            behaviour_needs: BTreeSet::new(),
+            implements: BTreeSet::new(),
         })
         .collect()
 }

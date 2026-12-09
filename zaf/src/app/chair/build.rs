@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use super::{
     BookkeeperFacts, BookkeeperView, ChairState, EpicView, EscalationView, GuardView, InboxItem,
@@ -26,7 +27,33 @@ use crate::app::hub::state::{
 };
 use crate::app::schedule::ask::is_nowhere;
 use crate::domain::{EpicStage, TicketId, TicketState, WaitsOn, printable};
-use crate::manifest::ProjectName;
+use crate::manifest::{Manifest, ProjectName, Provenance};
+
+/// What the chair reads of the manifest to say where a setting's value comes from: the
+/// manifest's own port (release 0.6.3, D50), so the chair never reads a layer file itself.
+pub trait SettingSource {
+    /// Where the leaf `key` (a dotted path such as `spawn.slots`) got its value.
+    fn provenance(&self, key: &str) -> Provenance;
+}
+
+impl SettingSource for Manifest {
+    fn provenance(&self, key: &str) -> Provenance {
+        Manifest::provenance(self, key)
+    }
+}
+
+/// Where the slots value comes from, for the chair's line: `default`, or the layer file's path
+/// relative to the project `root` (`.zaf/local.toml`).
+pub fn slots_source(settings: &impl SettingSource, root: &Path) -> String {
+    match settings.provenance("spawn.slots") {
+        Provenance::Default => "default".to_owned(),
+        Provenance::File(file) => file
+            .strip_prefix(root)
+            .unwrap_or(&file)
+            .display()
+            .to_string(),
+    }
+}
 
 /// The chair's state of `project`, its Next for you items being `next`, with the Bookkeeper off:
 /// every question waits on the Engineer.
@@ -69,6 +96,8 @@ pub fn build_with(
         questions: Vec::new(),
         due: facts.due,
         running: facts.running,
+        enabled: facts.enabled,
+        failed: facts.failed,
     };
     for item in next {
         let built = inbox_item(item, &project.questions, &tasks);
@@ -386,6 +415,7 @@ fn now_view(project: &ProjectState) -> NowView {
             total: slots.total,
             in_use: slots.in_use,
         }),
+        slots_source: None,
         guard: project.status.guard.as_ref().map(|guard| GuardView {
             line: printable(&guard.line()),
             tight: guard.level != Level::Green,

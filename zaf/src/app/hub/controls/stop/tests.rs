@@ -123,7 +123,8 @@ fn a_name_two_projects_share_is_refused() {
 fn a_missing_project_is_refused() {
     let never: &Stopper = &|_, _| panic!("nothing is stopped");
     let (home, roots) = listed(&["gone"]);
-    std::fs::remove_dir_all(&roots[0]).expect("removed");
+    // A gone folder is dropped from the list on read (D49); a gone manifest stays, as missing.
+    std::fs::remove_file(roots[0].join(".zaf.toml")).expect("removed");
 
     let answer = run(
         Some(home.path()),

@@ -15,11 +15,13 @@ use serde_json::{Value, json};
 
 use super::do_action::{VersionFrom, print_outcome, run_named, this_terminal};
 use super::exit::{BACKEND, OK, REFUSED, code_for, fail_composition};
+use super::json::{or_say, print_json};
 use super::{Cli, SliceAction};
 use crate::app::actions::{self, NO_SUCH_ACTION, RunOutcome, RunResult, Tier, hand_back};
+use crate::app::hub::controls::valid_version;
 use crate::app::slice::{self, SliceError, SliceQuery, SliceTarget};
 use crate::composition::Composition;
-use crate::domain::TicketId;
+use crate::domain::{ReleaseVersion, TicketId};
 
 /// The environment variable that names the release a slice's branches build toward,
 /// for branch patterns that hold `{version}`.
@@ -37,10 +39,17 @@ pub fn run(cli: &Cli, action: &SliceAction) -> u8 {
         SliceAction::Open { task } => (SLICE_OPEN, *task, true),
         SliceAction::Pr { task } => ("slice-pr", *task, true),
         SliceAction::Merge { task } => ("slice-merge", *task, false),
-        SliceAction::Drop { task } => ("slice-drop", *task, false),
+        SliceAction::Drop { task, .. } => ("slice-drop", *task, false),
+    };
+    let version = match action {
+        SliceAction::Drop {
+            version: Some(version),
+            ..
+        } => VersionFrom::Given(version.as_str()),
+        _ => VersionFrom::Env,
     };
     let args = [OsString::from(task.get().to_string())];
-    let outcome = run_named(name, &args, None, this_terminal(), VersionFrom::Env);
+    let outcome = run_named(name, &args, None, this_terminal(), version);
     if is_missing(&outcome) {
         return fail_missing(cli, &cli.verb.path(), name);
     }
@@ -49,6 +58,16 @@ pub fn run(cli: &Cli, action: &SliceAction) -> u8 {
         print_hand_back(&outcome);
     }
     code
+}
+
+/// Reads a `--version` value. It forms a branch name and so a path, so it must be one the hub's
+/// controls take ([`valid_version`]) and hold no `..`.
+pub(super) fn release_version(given: &str) -> Result<ReleaseVersion, String> {
+    if valid_version(given) && !given.contains("..") {
+        Ok(ReleaseVersion::from(given))
+    } else {
+        Err("not a release version such as 0.4.0 or 1.0.0-rc.1".to_owned())
+    }
 }
 
 /// Prints the last line of the run's log, the value the action handed back.
@@ -82,7 +101,7 @@ fn missing_action(name: &str) -> String {
 fn fail_missing(cli: &Cli, path: &str, name: &str) -> u8 {
     let code = report_missing(path, name);
     if cli.json {
-        println!("{}", json!({ "error": missing_action(name) }));
+        or_say(print_json(&json!({ "error": missing_action(name) })));
     }
     code
 }
@@ -176,7 +195,9 @@ pub(super) fn fail_slice(path: &str, cli: &Cli, error: &SliceError) -> u8 {
     crate::eprintln_zaf!("zaf {path}: {error}{hint}");
     if cli.json {
         let step: Option<&'static str> = error.step().map(Into::into);
-        println!("{}", json!({ "error": error.to_string(), "step": step }));
+        or_say(print_json(
+            &json!({ "error": error.to_string(), "step": step }),
+        ));
     }
     code_for_slice(error)
 }
@@ -184,7 +205,7 @@ pub(super) fn fail_slice(path: &str, cli: &Cli, error: &SliceError) -> u8 {
 /// Prints a verb's result: the JSON for the spawner on `--json`, the terse line otherwise.
 pub(super) fn print(cli: &Cli, json: &Value, terse: impl Display) -> u8 {
     if cli.json {
-        println!("{json}");
+        or_say(print_json(json));
     } else {
         println!("{terse}");
     }

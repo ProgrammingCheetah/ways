@@ -1,6 +1,7 @@
 //! `zaf profile init`: generate the hermetic Claude profiles under `.zaf/profiles/`.
 
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::print_json_pretty;
 use super::{Cli, ProfileAction};
 
 use crate::app::profile;
@@ -18,12 +19,16 @@ pub fn run(cli: &Cli, action: &ProfileAction) -> u8 {
     };
     let ProfileAction::Init = action;
     let shell = composition.shell();
-    let report = match profile::init(
-        composition.root(),
-        &composition.state_dir(),
-        composition.manifest(),
-        shell.as_ref(),
-    ) {
+    let generated = profile::zaf_has_login(&composition).and_then(|zaf_login| {
+        profile::init(
+            composition.root(),
+            &composition.state_dir(),
+            composition.manifest(),
+            shell.as_ref(),
+            zaf_login,
+        )
+    });
+    let report = match generated {
         Ok(report) => report,
         Err(error) => {
             crate::eprintln_zaf!("zaf {path}: {error}");
@@ -31,12 +36,9 @@ pub fn run(cli: &Cli, action: &ProfileAction) -> u8 {
         }
     };
     if cli.json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(json) => println!("{json}"),
-            Err(error) => {
-                crate::eprintln_zaf!("zaf {path}: {error}");
-                return BACKEND;
-            }
+        if let Err(error) = print_json_pretty(&report) {
+            crate::eprintln_zaf!("zaf {path}: {error}");
+            return BACKEND;
         }
     } else {
         for line in report.lines() {

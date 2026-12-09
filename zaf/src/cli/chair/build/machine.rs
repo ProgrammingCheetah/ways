@@ -16,6 +16,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::num::NonZeroU32;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use crate::app::chair::ReleaseVersion;
 use crate::app::hub::controls::Failure;
 use crate::app::schedule::lock::{self, Holding};
 use crate::app::schedule::{binary, request};
+use crate::app::settings::{LocalSetting, set_local};
 pub use crate::app::spawn::scheduler::{Launch, Processes, dropped};
 use crate::app::spawn::scheduler::{Start, start};
 use crate::composition::state_dir_of;
@@ -41,7 +43,7 @@ const SETTLE: Duration = Duration::from_millis(1500);
 const LOOK: Duration = Duration::from_millis(50);
 
 /// Who asks for a tick, as the scheduler's tick block names it.
-const WHO: &str = "zaf chair (t)";
+const WHO: &str = "zaf chair";
 
 /// The process `B` sends SIGTERM to: the scheduler `holding` names, when it is still the one the
 /// Engineer was asked about (`pid`). Another, or none, is refused and nothing is sent, and so is a
@@ -88,10 +90,44 @@ impl<P: Processes> Machine<P> {
     pub fn with(home: Option<PathBuf>, processes: P) -> Self {
         Self { home, processes }
     }
+
+    /// Writes `slots` through `write`, the settings writer, then asks the running scheduler for a
+    /// tick. With none running the setting is still written; a tick that could not be asked for
+    /// is said beside it, since the change stands.
+    fn set_slots_through(
+        &self,
+        root: &Path,
+        slots: NonZeroU32,
+        write: impl FnOnce(LocalSetting) -> Result<(), Failure>,
+    ) -> Result<String, Failure> {
+        write(LocalSetting::Slots(slots))?;
+        let set = format!("slots set to {slots} for this machine");
+        Ok(match self.processes.ask_tick(&state_dir_of(root)) {
+            Ok(Some(_)) => format!("{set}; asked for a tick"),
+            Ok(None) => set,
+            Err(why) => format!("{set}; {why}"),
+        })
+    }
+}
+
+/// Writes `setting` to the local layer of the project at `root`.
+fn write_local(root: &Path, setting: LocalSetting) -> Result<(), Failure> {
+    let composition = crate::composition::Composition::load(root)
+        .map_err(|error| Failure::Failed(format!("the manifest does not read: {error}")))?;
+    set_local(&composition, setting).map_err(|error| Failure::Failed(error.to_string()))
 }
 
 impl<P: Processes> Controls for Machine<P> {
     fn start(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+        // The refusals of every start, as `spawn start` runs them (D12, D17). A project that does
+        // not read is the started scheduler's to say, as before.
+        if let Ok(composition) =
+            crate::composition::Composition::discover_with_home(root, self.home.as_deref())
+            && let Some(why) =
+                crate::cli::spawn_start::pre_start_refusal(&composition, version.as_ref())
+        {
+            return Err(Failure::Refused(why));
+        }
         match start(root, version, &self.processes)? {
             Start::Running(holding) => Err(Failure::Refused(format!(
                 "a scheduler already runs ({})",
@@ -155,6 +191,26 @@ impl<P: Processes> Controls for Machine<P> {
             Err(error @ SelectRefusal::Io(..)) => Err(Failure::Failed(error.to_string())),
             Err(refusal) => Err(Failure::Refused(refusal.to_string())),
         }
+    }
+
+    fn switch_bookkeeper(&self, root: &Path, on: bool) -> Result<String, Failure> {
+        write_local(root, LocalSetting::BookkeeperEnabled(on))?;
+        Ok(format!(
+            "the Bookkeeper is {} for this machine",
+            if on { "on" } else { "off" }
+        ))
+    }
+
+    fn set_slots(&self, root: &Path, slots: NonZeroU32) -> Result<String, Failure> {
+        self.set_slots_through(root, slots, |setting| write_local(root, setting))
+    }
+
+    fn resume_bookkeeper(&self, root: &Path) -> Result<String, Failure> {
+        let composition = crate::composition::Composition::load(root)
+            .map_err(|error| Failure::Failed(format!("the manifest does not read: {error}")))?;
+        crate::app::bookkeeper::resume::resume(&composition)
+            .map(|_| "the Bookkeeper resumes".to_owned())
+            .map_err(|error| Failure::Failed(error.to_string()))
     }
 }
 

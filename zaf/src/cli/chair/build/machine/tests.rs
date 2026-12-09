@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -7,7 +8,10 @@ use super::{Launch, Machine, Processes, detach, dropped, signal_target};
 use crate::app::chair::ReleaseVersion;
 use crate::app::hub::controls::Failure;
 use crate::app::schedule::lock::Holding;
-use crate::cli::chair::build::Controls;
+use crate::app::settings::LocalSetting;
+use crate::cli::chair::build::{Answered, Control, Controls, answer, asked};
+use crate::cli::chair::keys::Key;
+use crate::cli::chair::support::ways;
 use crate::ports::Holder;
 
 fn holding(pid: u32) -> Holding {
@@ -200,6 +204,58 @@ fn a_tick_is_asked_of_the_project_scheduler() {
 }
 
 #[test]
+fn chair_sets_slots_in_the_local_layer() {
+    let state = ways();
+    let mut ask = asked('S', &state, None)
+        .expect("S is a control key")
+        .expect("something to ask");
+    assert_eq!(answer(&ask, Key::Enter), Answered::Waiting, "nothing typed");
+    let Answered::Ask(zero) = answer(&ask, Key::Char('0')) else {
+        panic!("a digit is typed");
+    };
+    assert_eq!(answer(&zero, Key::Enter), Answered::Waiting, "no zero");
+    for key in [Key::Char('1'), Key::Char('x'), Key::Char('2')] {
+        if let Answered::Ask(next) = answer(&ask, key) {
+            ask = next;
+        }
+    }
+    let slots = NonZeroU32::new(12).expect("not zero");
+    let control = Control::SetSlots {
+        root: state.root.clone(),
+        slots,
+    };
+    assert_eq!(answer(&ask, Key::Enter), Answered::Run(control));
+
+    let machine = Machine::with(
+        None,
+        Fake {
+            running: Some(holding(4242)),
+            ..Fake::default()
+        },
+    );
+    let ticks = || machine.processes.asked.lock().expect("not poisoned").len();
+    let mut written = Vec::new();
+    let said = machine.set_slots_through(&state.root, slots, |setting| {
+        assert_eq!(ticks(), 0, "written before the tick is asked for");
+        written.push(setting);
+        Ok(())
+    });
+    assert_eq!(
+        said,
+        Ok("slots set to 12 for this machine; asked for a tick".to_owned())
+    );
+    assert_eq!(written, [LocalSetting::Slots(slots)]);
+    assert_eq!(ticks(), 1);
+
+    let refused = Failure::Failed("no".to_owned());
+    assert_eq!(
+        machine.set_slots_through(&state.root, slots, |_| Err(refused.clone())),
+        Err(refused.clone())
+    );
+    assert_eq!(ticks(), 1, "nothing written, no tick");
+}
+
+#[test]
 fn only_zaf_home_passes_to_the_scheduler() {
     let names = [
         "PATH",
@@ -282,4 +338,75 @@ fn a_detached_process_inherits_no_descriptor_beyond_its_stdio() {
             "the parent's descriptor {leaked} is not inherited:\n{log}"
         );
     }
+}
+
+/// Runs git in `dir` with no user config and a test identity, failing the test when it fails.
+fn git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=zaf test",
+            "-c",
+            "user.email=test@zaf.invalid",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The chair's `b` runs the refusals `spawn start` runs (D17): a signed design naming an
+/// `existing` path the integration branch does not hold starts nothing.
+#[test]
+fn chair_start_refuses_a_missing_existing_path() {
+    use crate::domain::DocumentSignature;
+    use std::time::UNIX_EPOCH;
+
+    let temp = tempfile::tempdir().expect("a folder");
+    let root = temp.path();
+    git(root, &["init", "-q"]);
+    std::fs::write(root.join("README.md"), "hello\n").expect("readme");
+    git(root, &["add", "README.md"]);
+    git(root, &["commit", "-q", "-m", "Start"]);
+    git(root, &["branch", "feature/0.6.0"]);
+    std::fs::write(
+        root.join(".zaf.toml"),
+        "[project]\nname = \"b\"\n\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\n\
+         [vcs]\nkind = \"git\"\n",
+    )
+    .expect("manifest");
+    let folder = root.join(".teams/releases/0.6.0");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let design = "# Design\n\n```toml vocabulary\n[names.\"cli\"]\nno_signature = true\n\
+                  existing = \"zaf/src/cli.rs\"\n```\n";
+    std::fs::write(
+        folder.join("design.md"),
+        DocumentSignature::sign(design, UNIX_EPOCH),
+    )
+    .expect("design");
+    let machine = Machine::with(None, Fake::default());
+
+    let refused = machine.start(root, &ReleaseVersion::from("0.6.0"));
+
+    assert!(
+        matches!(&refused, Err(Failure::Refused(why)) if why.contains("zaf/src/cli.rs")),
+        "{refused:?}"
+    );
+    assert!(
+        machine
+            .processes
+            .launched
+            .lock()
+            .expect("not poisoned")
+            .is_empty(),
+        "nothing started"
+    );
 }

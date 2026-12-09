@@ -37,6 +37,14 @@ fn challenger_brief_raises_findings_with_a_proposed_answer() {
 }
 
 #[test]
+fn challenger_brief_checks_acceptance_against_waits() {
+    assert!(
+        CHALLENGER_BRIEF.contains("check each task's acceptance against that task's waits"),
+        "{CHALLENGER_BRIEF}"
+    );
+}
+
+#[test]
 fn challenger_brief_names_no_filing_tool() {
     assert!(
         !CHALLENGER_BRIEF.contains("board file"),

@@ -65,6 +65,7 @@ fn run(root: &Path, board: &FakeBoard, plan: &str) -> Result<FiledPlan, FileErro
         &FakeVcs::default(),
         TicketId::from(EPIC),
         plan.as_bytes(),
+        None,
     )
 }
 
@@ -317,6 +318,7 @@ fn plan_file_refuses_a_plan_without_a_name_another_epic_waits_for() {
         &FakeVcs::default(),
         TicketId::from(5),
         section("D", "app/profile", "none", "mcp.catalog").as_bytes(),
+        None,
     )
     .expect("epic 5 files its plan");
     let waiting = board.epic(5.into()).expect("epic 5");
@@ -587,6 +589,7 @@ fn plan_file_by_hand_and_tick_file_each_node_once() {
             &FakeVcs::default(),
             TicketId::from(EPIC),
             fixture_12().as_bytes(),
+            None,
         );
         drop(overlapped);
         (by_hand, tick.join().expect("the tick ran"))

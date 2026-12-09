@@ -152,6 +152,24 @@ pub fn bookkeeper_ended(
     ask(state_dir, &bookkeeper_end(instance), now, alive)
 }
 
+/// Who a planner's or a challenger's end asks as: `planner-end <instance>`, the instance naming
+/// its role.
+pub fn planner_end(instance: &InstanceName) -> String {
+    format!("planner-end {instance}")
+}
+
+/// Asks the running scheduler for a tick once the planning or challenger run `instance` has ended
+/// (release 0.6.3, D52), as a phase's end does: one line, [`planner_end`]. With no scheduler
+/// running nothing is written. The detached launch of those runs calls it at the run's end.
+pub fn planner_ended(
+    state_dir: &Path,
+    instance: &InstanceName,
+    now: SystemTime,
+    alive: &dyn Fn(&Holder) -> bool,
+) -> Result<Option<Holding>, NotAsked> {
+    ask(state_dir, &planner_end(instance), now, alive)
+}
+
 /// Appends `request` to the request file under `state_dir`, in one write under its `flock`.
 pub fn append(state_dir: &Path, request: &Request) -> Result<(), String> {
     let path = state_dir.join(REQUEST_FILE);

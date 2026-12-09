@@ -27,7 +27,26 @@ fn section(size: TaskSize, model: TaskModel) -> Section {
         provides: BTreeSet::new(),
         implements: BTreeSet::new(),
         needs: BTreeSet::new(),
+        behaviour_needs: BTreeSet::new(),
     }
+}
+
+#[test]
+fn body_reads_needs_behaviour() {
+    let mut one = section(TaskSize::S, TaskModel::Sonnet);
+    one.needs = BTreeSet::from([Name::from("b")]);
+    one.behaviour_needs = BTreeSet::from([Name::from("a")]);
+    let text = ticket(vec![one]).to_string();
+    assert!(text.contains("Needs behaviour: a\n"), "{text}");
+    let read: PlannedTicket = text.parse().expect("parses");
+    let only = &read.sections[0];
+    assert_eq!(only.behaviour_needs, BTreeSet::from([Name::from("a")]));
+    assert_eq!(
+        only.needs,
+        BTreeSet::from([Name::from("a"), Name::from("b")])
+    );
+    let alone: PlannedTicket = text.replace("Needs: a, b\n", "").parse().expect("parses");
+    assert!(alone.sections[0].needs.contains(&Name::from("a")));
 }
 
 fn ticket(sections: Vec<Section>) -> PlannedTicket {

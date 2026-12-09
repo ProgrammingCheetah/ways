@@ -46,6 +46,7 @@ fn section(provides: &[&str], implements: &[&str], needs: &[&str]) -> Section {
         provides: names(provides),
         implements: names(implements),
         needs: names(needs),
+        behaviour_needs: BTreeSet::new(),
     }
 }
 

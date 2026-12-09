@@ -99,6 +99,28 @@ fn bookkeeper_end_asks_for_a_tick() {
 }
 
 #[test]
+fn planner_end_asks_for_a_tick() {
+    for name in ["planning instance 3 on #61", "challenger instance 4 on #61"] {
+        let instance = InstanceName::from(name);
+        let idle = tempfile::tempdir().expect("a temporary directory");
+        let asked = planner_ended(idle.path(), &instance, at(1), &|_| true).expect("no failure");
+        assert_eq!(asked, None);
+        assert!(!idle.path().join(REQUEST_FILE).exists());
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (_lock, _) =
+            SchedulerLock::take(dir.path(), &me(), "0.3.1", "0.4.0", at(1)).expect("lock");
+        let (mut requests, _) = Requests::start(dir.path()).expect("the scheduler's file");
+
+        let asked = planner_ended(dir.path(), &instance, at(2), &|_| true).expect("asked");
+
+        assert_eq!(asked.map(|holding| holding.pid), Some(4242));
+        let looked = requests.look().expect("a look");
+        assert_eq!(whos(&looked.requests), [format!("planner-end {name}")]);
+    }
+}
+
+#[test]
 fn a_look_reads_each_complete_line_once() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let (mut requests, pending) = Requests::start(dir.path()).expect("started");

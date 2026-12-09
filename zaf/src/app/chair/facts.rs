@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use super::ReleaseVersion;
 use crate::app::bookkeeper::bookkeeper_runs_ruled;
 use crate::app::bookkeeper::rulings::read_cached;
+use crate::app::bookkeeper::runs::failure_of;
 use crate::app::bookkeeper::waits::Waits;
 use crate::domain::{BatchDue, BatchRule, TicketId, WaitsOn, due};
 use crate::manifest::BookkeeperSection;
@@ -24,6 +25,10 @@ pub struct BookkeeperFacts {
     pub due: BatchDue,
     /// Whether a Bookkeeper runs now.
     pub running: bool,
+    /// Whether `[bookkeeper] enabled` is on and a version is known.
+    pub enabled: bool,
+    /// Whether the Bookkeeper's last run failed (read when its record is, later).
+    pub failed: bool,
 }
 
 impl BookkeeperFacts {
@@ -35,11 +40,14 @@ impl BookkeeperFacts {
             waits: Waits::off(),
             due: BatchDue::Nothing,
             running: false,
+            enabled: false,
+            failed: false,
         }
     }
 
     /// The facts as `board` and the run folders under `state_dir` hold them for `version`, at
-    /// `now`. With the Bookkeeper off, or no version known, nothing is read.
+    /// `now`. With the Bookkeeper off, or no version known, nothing is read; a failed Bookkeeper
+    /// reads as off (design 0.6.3, D10).
     ///
     /// # Errors
     ///
@@ -57,11 +65,13 @@ impl BookkeeperFacts {
             return Ok(Self::off());
         };
         let waits = Waits::read(board, true, version).map_err(|error| error.to_string())?;
-        let running = bookkeeper_runs_ruled(state_dir, board, alive, &|| {
+        let runs = bookkeeper_runs_ruled(state_dir, board, alive, &|| {
             read_cached(board, state_dir, version)
-        })?
-        .iter()
-        .any(|read| !read.run.ended);
+        })?;
+        if failure_of(state_dir, &runs)?.is_some() {
+            return Ok(Self::off());
+        }
+        let running = runs.iter().any(|read| !read.run.ended);
         let open: Vec<TicketId> = board
             .questions()
             .map_err(|error| error.to_string())?
@@ -89,6 +99,8 @@ impl BookkeeperFacts {
             waits,
             due: due(&waiting, running, &rule, now),
             running,
+            enabled: true,
+            failed: false,
         })
     }
 

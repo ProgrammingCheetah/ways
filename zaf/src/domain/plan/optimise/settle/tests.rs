@@ -23,6 +23,8 @@ fn node(id: &str, size: u32, writes: &[&str]) -> Node {
             writes: writes.iter().map(|w| Area::from(*w)).collect(),
             provides: BTreeSet::new(),
             needs: BTreeSet::new(),
+            behaviour_needs: BTreeSet::new(),
+            implements: BTreeSet::new(),
         }],
     }
 }

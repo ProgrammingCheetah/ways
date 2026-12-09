@@ -70,6 +70,7 @@ fn run_record(action: &str) -> RunRecord {
         exit: None,
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     }
 }
 

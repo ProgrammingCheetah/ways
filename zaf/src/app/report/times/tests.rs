@@ -94,6 +94,7 @@ mod gathering {
             tasks,
             signature: None,
             planned_at: None,
+            plan_again: None,
             records: Vec::new(),
             challengers: Vec::new(),
         }
@@ -300,6 +301,7 @@ mod planned {
             tasks,
             signature: None,
             planned_at: None,
+            plan_again: None,
             records: Vec::new(),
             challengers: Vec::new(),
         }
@@ -341,6 +343,7 @@ mod planned {
             provides: BTreeSet::new(),
             implements: BTreeSet::new(),
             needs: BTreeSet::new(),
+            behaviour_needs: BTreeSet::new(),
         };
         let ticket = PlannedTicket {
             node: NodeId::from(node),

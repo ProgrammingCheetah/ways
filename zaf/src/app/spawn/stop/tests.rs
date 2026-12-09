@@ -332,3 +332,29 @@ fn a_recorded_group_whose_id_another_process_now_leads_is_not_signalled() {
         "960 is another's now; its old members are gone, as the OS hands the id on only then"
     );
 }
+
+#[test]
+fn task_stop_ends_its_launch_keys() {
+    let state = state_with_run(TASK, 700, None);
+    let run = state
+        .path()
+        .join(PHASES_DIR)
+        .join("implement-instance-3-on-1-task-13");
+    std::fs::write(run.join("groups"), "950\n").expect("groups");
+    let launch = |name: &str, group: &str| {
+        let dir = state.path().join(crate::app::spawn::RUNS_DIR).join(name);
+        std::fs::create_dir_all(&dir).expect("launch folder");
+        std::fs::write(dir.join(crate::app::broker::LAUNCH_RECORD), "").expect("record");
+        std::fs::write(dir.join("groups"), group).expect("groups");
+        dir
+    };
+    let made = launch("made", "950\n");
+    let other = launch("other", "960\n");
+    let board = claimed_board();
+    let table = Table::with(&[700], false);
+
+    stop(TicketId::from(TASK), state.path(), &board, &table, GRACE).expect("stops");
+
+    assert!(made.join(crate::app::broker::LAUNCH_ENDED).exists());
+    assert!(!other.join(crate::app::broker::LAUNCH_ENDED).exists());
+}

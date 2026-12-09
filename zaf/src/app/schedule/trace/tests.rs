@@ -284,6 +284,7 @@ fn busy_did() -> Did {
             action: ActionName::from("review"),
             units: 2,
         }),
+        also_started: Vec::new(),
         waits: vec![Launched {
             task: id(4),
             action: ActionName::from("ci"),
@@ -501,6 +502,20 @@ fn a_line_reads_back_with_its_places_moves_and_what_the_tick_did() {
         None
     );
     assert_eq!(Recorded::parse(r#"{"tickets":[]}"#), None, "no time");
+}
+
+#[test]
+fn trace_reads_back_a_stopped_ticks_error() {
+    let stopped = Entry::stopped(time(5), "[env]: no such variable").line(None);
+    let read = Recorded::parse(stopped.text()).expect("reads back");
+    assert_eq!(read.at, time(5));
+    assert_eq!(
+        read.error,
+        Some(TickFailure::from("[env]: no such variable".to_owned()))
+    );
+
+    let ran = entry(Ok(Seen::default())).line(None);
+    assert_eq!(Recorded::parse(ran.text()).expect("reads back").error, None);
 }
 
 #[test]

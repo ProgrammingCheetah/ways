@@ -13,8 +13,12 @@ use super::epic::{CHALLENGER_ROLE, PLANNING_ROLE};
 const RELEASE_ROLE: &str = "release";
 
 /// The roles that may run `zaf test` (D11): the programmer, and the `implement` and `fix`
-/// phases, whose programmer runs under the phase's role.
-const TESTING_ROLES: &[&str] = &["programmer", "implement", "fix"];
+/// phases, whose programmer runs under the phase's role; and Pretty and Fast (0.6.3 D62, D64),
+/// whose briefs run the task's tests after their fixes.
+const TESTING_ROLES: &[&str] = &["programmer", "implement", "fix", "pretty", "fast"];
+
+/// The roles that may run `zaf board review` (0.6.3, D62): Pretty and Fast.
+const REVIEW_ROLES: &[&str] = &["pretty", "fast"];
 
 /// The role that rules a batch of questions (release 0.6.2, D4).
 const BOOKKEEPER_ROLE: &str = "bookkeeper";
@@ -351,7 +355,7 @@ struct Row {
 /// refused to it gets its one way on (0.6.2 D15); then the rows refused to every caller, so a
 /// command both of them name gets the way on that holds for the Engineer too. `do release` and
 /// `do ship` have no row (Q5); they stay under the action modes and `[forbidden]`.
-const ROWS: [Row; 17] = [
+const ROWS: [Row; 21] = [
     Row {
         names: &[Names::AllBut(BOOKKEEPER_MAY_RUN)],
         refused: Refused::Roles(&[BOOKKEEPER_ROLE]),
@@ -415,6 +419,16 @@ const ROWS: [Row; 17] = [
         way_on: "It changes the machine; the Engineer runs it.",
     },
     Row {
+        names: &[Names::Path(&["bookkeeper", "resume"])],
+        refused: Refused::Instance,
+        way_on: "Resuming the Bookkeeper is the Engineer's: raise a question on the task.",
+    },
+    Row {
+        names: &[Names::Path(&["login"])],
+        refused: Refused::Instance,
+        way_on: "zaf's login is the Engineer's: raise a question on the task.",
+    },
+    Row {
         names: &[
             Names::PathBut {
                 path: &["spawn"],
@@ -460,9 +474,19 @@ const ROWS: [Row; 17] = [
         way_on: "A plan is filed as a graph: use `plan file`.",
     },
     Row {
+        names: &[Names::Path(&["plan", "again"])],
+        refused: Refused::Instance,
+        way_on: "Planning again is the Engineer's: raise a question on the task.",
+    },
+    Row {
         names: &[Names::Path(&["test"])],
         refused: Refused::AllInstancesBut(TESTING_ROLES),
         way_on: "Only a programmer runs a named test in its workspace; read the check with `check <task> --status`.",
+    },
+    Row {
+        names: &[Names::Path(&["board", "review"])],
+        refused: Refused::AllInstancesBut(REVIEW_ROLES),
+        way_on: "Only the pretty and fast instances review a slice; report with `board report`.",
     },
 ];
 
@@ -617,6 +641,28 @@ mod tests {
     }
 
     #[test]
+    fn board_review_refused_to_roles_but_pretty_and_fast() {
+        let path = CommandPath::new(["board", "review"]);
+        for role in ["pretty", "fast"] {
+            let caller = McpCaller::Instance(RoleName::from(role));
+            assert_eq!(judge(&caller, &path), Verdict::Run, "{role}");
+        }
+        for role in [
+            "programmer",
+            "challenger",
+            "planning",
+            "release",
+            "bookkeeper",
+        ] {
+            let caller = McpCaller::Instance(RoleName::from(role));
+            assert!(
+                matches!(judge(&caller, &path), Verdict::Refuse { .. }),
+                "{role}"
+            );
+        }
+    }
+
+    #[test]
     fn policy_table_every_row_both_callers() {
         // (path, what, way on, refused to Outside too)
         let rows: Vec<(CommandPath, &str, &'static str, bool)> = vec![
@@ -661,6 +707,12 @@ mod tests {
             ),
             (CommandPath::new(["update"]), "zaf update", MACHINE, false),
             (CommandPath::new(["setup"]), "zaf setup", MACHINE, false),
+            (
+                CommandPath::new(["login", "save"]),
+                "zaf login save",
+                "zaf's login is the Engineer's: raise a question on the task.",
+                false,
+            ),
             (
                 CommandPath::new(["profile", "init"]),
                 "zaf profile init",
@@ -829,6 +881,33 @@ mod tests {
     }
 
     #[test]
+    fn plan_again_refused_to_every_instance() {
+        let path = CommandPath::new(["plan", "again"]);
+        let want = refuse(
+            "zaf plan again",
+            "Planning again is the Engineer's: raise a question on the task.",
+        );
+        for name in [
+            "programmer",
+            "team",
+            "keeper",
+            "planning",
+            "challenger",
+            "release",
+            "designer",
+        ] {
+            assert_eq!(judge(&role(name), &path), want, "{name}");
+        }
+        // The Bookkeeper has its own, earlier row.
+        assert!(matches!(
+            judge(&role("bookkeeper"), &path),
+            Verdict::Refuse { .. }
+        ));
+        // The Engineer's session, a terminal and the chair run it.
+        assert_eq!(judge(&McpCaller::Outside, &path), Verdict::Run);
+    }
+
+    #[test]
     fn policy_challenger_refused_board_file() {
         challenger_refused(["board", "file"]);
     }
@@ -868,7 +947,7 @@ mod tests {
     #[test]
     fn policy_test_runs_for_the_programming_roles_only() {
         let path = CommandPath::new(["test"]);
-        for name in ["programmer", "implement", "fix"] {
+        for name in ["programmer", "implement", "fix", "pretty", "fast"] {
             assert_eq!(judge(&role(name), &path), Verdict::Run, "{name}");
         }
         assert_eq!(judge(&McpCaller::Outside, &path), Verdict::Run);
@@ -1025,6 +1104,29 @@ mod tests {
         let check = CommandPath::new(["bookkeeper", "check"]);
         assert_eq!(judge(&McpCaller::Outside, &check), Verdict::Run);
         assert_eq!(judge(&instance(), &check), Verdict::Run);
+    }
+
+    #[test]
+    fn bookkeeper_resume_refused_to_every_instance() {
+        let path = CommandPath::new(["bookkeeper", "resume"]);
+        let roles = [
+            "programmer",
+            "team",
+            "planning",
+            "challenger",
+            "release",
+            "pretty",
+            "fast",
+            "keeper",
+            "bookkeeper",
+        ];
+        for state in BOTH_STATES {
+            for name in roles {
+                let verdict = judge_with(&role(name), &path, state);
+                assert!(matches!(verdict, Verdict::Refuse { .. }), "{name} resumes");
+            }
+            assert_eq!(judge_with(&McpCaller::Outside, &path, state), Verdict::Run);
+        }
     }
 
     #[test]

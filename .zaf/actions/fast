@@ -1,0 +1,76 @@
+#!/bin/sh
+# zaf description: phase fast (a strategy that lists it): run the Fast instance on the task's slice, its brief asking for one measure with numbers before and after and no change of behaviour, then post its review, each finding tagged `[fast]`, with `board review --phase fast`; pushes nothing
+# zaf 1: refused: the argument is not <task>, the slice has no open workspace, the review is missing or refused, or the launch was refused
+# zaf 2: a backend failed (a verb or a step failed, or the Fast instance exited non-zero)
+# zaf mode: 755
+# zaf target: task
+# zaf kind: model
+# zaf ends: exit
+
+# The task as a bare number; the launcher passes it as the one argument.
+task=${1#\#}
+# zaf sets ZAF_SLICE on a `target: task` run, and ZAF_RUN to the run's own folder.
+if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_STATE" ] || [ -z "$ZAF_WORKSPACES" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_RUN" ]; then
+    echo "usage: fast <task>, run by zaf with ZAF_ROOT, ZAF_STATE, ZAF_WORKSPACES, ZAF_SLICE and ZAF_RUN set" >&2
+    exit 1
+fi
+case $task in
+    "" | *[!0-9]*)
+        echo "task $1 is not an issue number" >&2
+        exit 1
+        ;;
+esac
+
+# A step ends this action with its own code when it is 1, a refusal; any other code, 125 (a step
+# that never ran) included, is a backend that failed.
+stop() {
+    case $1 in
+        1) exit 1 ;;
+        *) exit 2 ;;
+    esac
+}
+
+cd "$ZAF_ROOT" || exit 2
+
+# The slice is the one `work` opened and `pretty` left; Fast opens nothing and claims nothing. A
+# git worktree has a `.git` file, a jj workspace a `.jj` folder; with no ZAF_VCS it is jj's.
+workspace=$ZAF_WORKSPACES/$ZAF_SLICE
+open=
+case $ZAF_VCS in
+    git) [ -f "$workspace/.git" ] && open=1 ;;
+    *) [ -d "$workspace/.jj" ] && open=1 ;;
+esac
+if [ -z "$open" ]; then
+    echo "fast: the slice of task $task has no open workspace at $workspace" >&2
+    exit 1
+fi
+
+# The first line `zaf brief` prints is the pack's path, the second its size.
+brief=$(zaf brief "$task" --phase fast) || stop $?
+pack=$(printf '%s\n' "$brief" | awk 'NR == 1')
+
+# The Fast instance writes its review inside the workspace, the one place its role may write: this
+# run's folder lies under the state folder's `phases/`, which every profile denies. It goes in the
+# project's own zaf folder as the workspace holds it (fixed, unlike the state folder), whose
+# allow-list keeps it out of version control, so the review is never committed. A review an
+# earlier run left is removed first, so only this run's is posted.
+review=$workspace/.zaf/review.md
+rm -f "$review"
+
+# The Fast instance starts through zaf's one launcher, one round on the pack, in the workspace. It
+# runs as the `fast` role, whose `[roles.fast]` gives its profile, model, effort and turns. It
+# commits what it changed. A refused launch is a refusal; an instance that failed is a backend.
+zaf launch fast --dir "$workspace" \
+    --prompt "Task #$task, fast round. Pack: $pack. Workspace: $workspace. Write your review to: $review" || stop $?
+
+if [ ! -s "$review" ]; then
+    echo "fast: the Fast instance left no review at $review" >&2
+    exit 1
+fi
+
+# The review leaves the workspace for this run's folder, and is posted from there. Every finding
+# line is tagged `[fast]`; the verb refuses any other tag, and its refusal ends this action 1 with
+# the refused lines printed.
+kept=$ZAF_RUN/review.md
+mv -f "$review" "$kept" || exit 2
+zaf board review "$task" --phase fast < "$kept" || stop $?

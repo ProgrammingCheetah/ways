@@ -1,9 +1,9 @@
 //! The local CI (0.6.1 D6, D7 step 3, Q4): the tick's gate runs against zaf's own place, with
 //! the real zaf binary as each detached run, a bare store, the local forge's records, and a gate
 //! line that leaves what it saw in a file.
+mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -13,7 +13,7 @@ use zaf::adapters::local_forge::LocalForge;
 use zaf::adapters::local_forge::check_record::{
     CheckRecord, Timestamp, read_check, recorded, write_check,
 };
-use zaf::app::local_ci::{CiStarted, ci_tick_with, gate_tree_for};
+use zaf::app::local_ci::{CiStarted, ci_tick_with, gate_key, gate_tree_for, record_pass};
 use zaf::composition::Composition;
 use zaf::ports::{
     BranchName, CheckState, CommitId, Forge, MergeStrategy, NewPullRequest, PrNumber, TreeId,
@@ -163,7 +163,18 @@ impl Place {
 
     /// One tick of the local CI with the real zaf as each run.
     fn tick(&self) -> Vec<CiStarted> {
-        self.tick_with(Path::new(env!("CARGO_BIN_EXE_zaf")))
+        self.tick_with(&self.zaf("zaf", &[]))
+    }
+
+    /// The built zaf as a script `name` that runs with a zaf home and a `HOME` of the place's
+    /// own, and `extra` set too. Written once: an earlier tick's run may still be reading it.
+    fn zaf(&self, name: &str, extra: &[(&str, &str)]) -> PathBuf {
+        let file = self.file(name);
+        if file.exists() {
+            return file;
+        }
+        let (zaf_home, user_home) = (self.file("zaf-home"), self.file("user-home"));
+        common::zaf_wrapper(&file, &zaf_home, &user_home, extra)
     }
 
     /// One tick of the local CI with `zaf` as each run.
@@ -241,6 +252,29 @@ fn local_ci_runs_the_gate_once_per_head() {
 }
 
 #[test]
+fn local_ci_records_a_pass_at_once_for_a_passed_tree() {
+    let place = Place::new(note_head, "");
+    let head = place.push("task-1", "one");
+    place.open("task-1");
+    let composition = place.composition();
+    let key = gate_key(&composition, VERSION, &place.tree(head.as_str())).expect("a key");
+    record_pass(&composition.state_dir(), &key).expect("the pass is recorded");
+
+    let started = place.tick();
+    assert!(started.is_empty(), "no run starts: {started:?}");
+    let record = read_check(&place.records(), &head).expect("its record");
+    assert_eq!(record.state, CheckState::Passed);
+    assert!(record.ended.is_some());
+    assert!(lines(&place.file("seen")).is_empty(), "the gate never ran");
+
+    // A head whose tree has not passed still runs.
+    let next = place.push("task-1", "two");
+    assert_eq!(place.tick().len(), 1);
+    assert_eq!(place.finished(&next), CheckState::Passed);
+    assert_eq!(lines(&place.file("seen")), [next.as_str()]);
+}
+
+#[test]
 fn local_ci_records_a_failing_gate_with_its_output() {
     let place = Place::new(|_| "echo the gate broke; exit 3".to_owned(), "");
     let head = place.push("task-1", "one");
@@ -283,6 +317,9 @@ fn local_ci_gates_the_integration_head_after_a_merge() {
     place.tick();
     assert_eq!(place.finished(&head), CheckState::Passed);
 
+    // The integration branch moved on, so the merge makes a tree no run has passed: a tree that
+    // passed is recorded at once instead (D77).
+    place.push(INTEGRATION, "two");
     place
         .forge()
         .merge_pull_request(pr, MergeStrategy::Squash, Some(&head))
@@ -387,16 +424,10 @@ fn local_ci_clean_checkout_drops_untracked_files() {
 fn local_ci_env_holds_no_token() {
     let place = Place::new(|dir| format!("env > '{}'", dir.join("env").display()), "");
     // zaf runs with an action's token in its environment, as a scheduler does.
-    let zaf = place.file("zaf-with-tokens");
-    fs::write(
-        &zaf,
-        format!(
-            "#!/bin/sh\nREPORT_TOKEN=report-secret KEPT=yes exec '{}' \"$@\"\n",
-            env!("CARGO_BIN_EXE_zaf")
-        ),
-    )
-    .expect("the wrapper");
-    fs::set_permissions(&zaf, fs::Permissions::from_mode(0o755)).expect("executable");
+    let zaf = place.zaf(
+        "zaf-with-tokens",
+        &[("REPORT_TOKEN", "report-secret"), ("KEPT", "yes")],
+    );
     let head = place.push("task-1", "one");
     place.open("task-1");
 

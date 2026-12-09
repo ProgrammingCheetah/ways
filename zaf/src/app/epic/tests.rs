@@ -234,6 +234,34 @@ fn show_lists_the_epics_tasks_closed_ones_too_in_id_order() {
 }
 
 #[test]
+fn epic_count_leaves_out_dropped_tasks() {
+    let board = board();
+    for (id, state) in [
+        (11, TicketState::Ready),
+        (12, TicketState::Done),
+        (13, TicketState::Ready),
+    ] {
+        board.add_ticket(Ticket {
+            id: TicketId::from(id),
+            epic: Some(TicketId::from(EPIC)),
+            title: "a task".into(),
+            body: "Goal: g".into(),
+            state: Some(state),
+            url: "".into(),
+            kind: None,
+        });
+    }
+    board.close(TicketId::from(12));
+    board.close_not_planned(TicketId::from(13));
+
+    let listed = list(&board).expect("lists");
+    assert_eq!((listed[0].done, listed[0].total), (1, 2));
+    let shown = show(&board, TicketId::from(EPIC)).expect("shows");
+    assert_eq!((shown.epic.done, shown.epic.total), (1, 2));
+    assert_eq!(shown.tasks.len(), 3, "the dropped task is still shown");
+}
+
+#[test]
 fn show_more_adds_the_epics_body_and_the_json_does_not() {
     let board = board();
     board.set_body(

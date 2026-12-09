@@ -274,3 +274,39 @@ fn plan_show_older_epic_prints_one_view() {
         assert!(text.contains("chain 2\n"), "{text}");
     }
 }
+
+#[test]
+fn plan_show_leaves_out_dropped_tickets() {
+    let (board, epic) = board();
+    let filed = file(&board, epic, &output("20-"));
+    let all = show(&board, epic).expect("the epic shows");
+    assert!(all.dropped.is_empty());
+    assert!(!render(&all).contains("dropped:"));
+    let gone = filed[0].1;
+    board.close_not_planned(gone);
+    let view = show(&board, epic).expect("the epic shows");
+    assert_eq!(view.dropped, [gone]);
+    assert_eq!(view.nodes.len(), all.nodes.len() - 1);
+    assert!(view.nodes.iter().all(|node| node.ticket != Some(gone)));
+    let text = render(&view);
+    assert!(text.contains(&format!("dropped: #{gone}\n")), "{text}");
+}
+
+#[test]
+fn plan_show_prints_the_quotient() {
+    let (view, _) = fixture_20();
+    let m = &view.measures;
+    // D40: work / (lanes * max(critical, ceil(work / lanes))), over the default 4 lanes.
+    let best = m.critical.max(m.work.div_ceil(4));
+    let expected = f64::from(m.work) / (4.0 * f64::from(best));
+    assert!((m.quotient - expected).abs() < 1e-9, "{}", m.quotient);
+    let line = format!(
+        "quotient {expected:.2} (work {}, critical {}, 4 lanes)\n",
+        m.work, m.critical
+    );
+    let text = render(&view);
+    assert!(text.contains(&line), "{text}");
+    let json = render_json(&view);
+    let got = json["measures"]["quotient"].as_f64().expect("a number");
+    assert!((got - expected).abs() < 1e-9);
+}

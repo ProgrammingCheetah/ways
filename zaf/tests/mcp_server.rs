@@ -261,8 +261,8 @@ fn swapped_binary_adds_line() {
     let path = dir.path().join("zaf");
     // A link holds no write handle, so no forked sibling can keep it "busy" to exec; a copy is
     // the fallback where the link crosses filesystems.
-    if std::fs::hard_link(env!("CARGO_BIN_EXE_zaf"), &path).is_err() {
-        std::fs::copy(env!("CARGO_BIN_EXE_zaf"), &path).expect("copy the binary");
+    if std::fs::hard_link(common::zaf_binary(), &path).is_err() {
+        std::fs::copy(common::zaf_binary(), &path).expect("copy the binary");
         runs_when_ready(&path);
     }
     let mut client = Client::start_command(project.command_of(&path, &project.root, &["mcp"]));
@@ -297,7 +297,8 @@ fn swapped_binary_adds_line() {
 /// A manifest that forbids `zaf do pr-merge`.
 const FORBIDDING: &str = "[project]\nname = \"example\"\n\n\
     [board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n\
-    [forbidden]\ncommands = [\"zaf do pr-merge\"]\n";
+    [forbidden]\ncommands = [\"zaf do pr-merge\"]\n\n\
+    [runners.claude]\ncommand = \"true\"\n";
 
 /// A project whose homes exist, so the first-run notice never reaches a test's output.
 fn set_up_project(manifest: &str) -> Project {
@@ -358,18 +359,46 @@ fn launched_server(project: &mut Project) -> Command {
     command
 }
 
+/// The broker folder the container mounts holds the socket a restarted scheduler binds, so a
+/// running instance's calls reach it (0.6.3 D73). A bind mount keeps the file or folder it was
+/// made from, so what the container mounted must still be what is at that path after the restart.
+#[test]
+fn instance_keeps_its_tools_after_a_scheduler_restart() {
+    use std::os::unix::fs::MetadataExt;
+    let mut project = set_up_project(FORBIDDING);
+    write_action(&project, "outer", "true");
+    project.env("PATH", &common::path_zaf_first(&[]));
+    let mut client = Client::start_command(launched_server(&mut project));
+    let before = call_do(&mut client, &["outer"]);
+    assert_eq!(before["result"]["_meta"]["zaf/exit"], 0, "{before}");
+
+    let composition = zaf::composition::Composition::load_with_home(&project.root, None)
+        .expect("the project loads");
+    let socket = zaf::app::spawn::scheduler::broker_socket(&composition);
+    let mounted = zaf::app::container::container_spec(&composition, "0.6.3")
+        .mounts
+        .into_iter()
+        .find(|mount| socket.starts_with(&mount.host))
+        .expect("the container reaches the socket");
+    let held = std::fs::metadata(&mounted.host).expect("the mounted source");
+
+    // The scheduler stops, which removes its socket, and starts again.
+    project.stop_broker();
+    assert!(!socket.exists());
+    project.serve_broker();
+
+    let now = std::fs::metadata(&mounted.host).expect("the mounted source is still there");
+    assert!(now.is_dir(), "{mounted:?}");
+    assert_eq!((now.dev(), now.ino()), (held.dev(), held.ino()));
+    let after = call_do(&mut client, &["outer"]);
+    assert_eq!(after["result"]["_meta"]["zaf/exit"], 0, "{after}");
+    client.finish();
+}
+
 /// A server run as an instance that an action's body started, so the nesting markers are set on
 /// it. The manifest's `[forbidden]` stands before the child: the broker refuses a call there.
 fn nested_server(project: &mut Project) -> Client {
-    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_zaf"))
-        .parent()
-        .expect("the binary's folder");
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let search_path = std::env::join_paths(
-        std::iter::once(bin.to_owned()).chain(std::env::split_paths(&inherited)),
-    )
-    .expect("search path");
-    project.env("PATH", search_path.to_str().expect("utf-8"));
+    project.env("PATH", &common::path_zaf_first(&[]));
     let mut command = launched_server(project);
     command
         .env("ZAF_DEPTH", "1")

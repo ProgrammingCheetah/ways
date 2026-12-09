@@ -113,10 +113,10 @@ fn a_free_lock_is_taken_by_no_wait() {
     assert!(project.root.join("ticked").exists());
 }
 
-/// With the Bookkeeper off (the manifest has no `[bookkeeper]`), a tick is 0.6.1's: it lists no
-/// ruling on the board and builds no rulings cache.
+/// With the Bookkeeper off (the manifest has no `[bookkeeper]`), a tick still reads the rulings
+/// (D6): whoever rules, a ruling is a ruling. The unit tests hold that one launches planning once.
 #[test]
-fn a_tick_with_the_bookkeeper_off_reads_no_rulings() {
+fn a_tick_with_the_bookkeeper_off_reads_the_rulings_and_launches_planning_once_from_one() {
     let project = project();
 
     let (code, stdout, stderr) =
@@ -124,14 +124,12 @@ fn a_tick_with_the_bookkeeper_off_reads_no_rulings() {
 
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(project.root.join("ticked").exists(), "the tick ran");
-    let cache = project.root.join(".zaf/cache/rulings.jsonl");
-    assert!(!cache.exists(), "the rulings cache was built");
     let every_question = project
         .gh_calls()
         .into_iter()
-        .filter(|call| call.contains("question") && call.contains("--state all"))
+        .filter(|call| call.contains("label=question") && call.contains("[OPEN, CLOSED]"))
         .collect::<Vec<_>>();
-    assert!(every_question.is_empty(), "{every_question:?}");
+    assert!(!every_question.is_empty(), "the rulings were not read");
 }
 
 #[test]

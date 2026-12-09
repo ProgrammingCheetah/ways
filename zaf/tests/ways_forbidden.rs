@@ -75,7 +75,7 @@ fn generated_denies() -> Vec<(String, Vec<String>)> {
     manifest.pack = None;
     let dir = tempfile::tempdir().expect("temp dir");
     let state = dir.path().join(".zaf");
-    profile::init(dir.path(), &state, &manifest, &NoShell).expect("profiles generate");
+    profile::init(dir.path(), &state, &manifest, &NoShell, false).expect("profiles generate");
     let used: Vec<String> = profile::generated(&manifest)
         .iter()
         .map(ToString::to_string)

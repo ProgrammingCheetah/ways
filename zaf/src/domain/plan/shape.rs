@@ -428,18 +428,71 @@ fn check_waits(graph: &PlanGraph, names: &Names, out: &mut Vec<ShapeFailure>) {
             },
             WaitTarget::Epic(epic) => (Waited::Epic(*epic), false),
         };
-        let to = kept.to.clone();
-        let name = kept.name.clone();
-        let failure = if names.signature.contains(&name) {
-            // An epic that has filed no ticket yet gives nothing to judge.
-            (!through_interface && !matches!(on, Waited::Epic(_)))
-                .then_some(ShapeFailure::SignatureThroughInterface { to, on, name })
-        } else {
-            (!names.is_unsigned(&name) && !through_interface)
-                .then_some(ShapeFailure::UnsignedWait { to, on, name })
-        };
-        out.extend(failure);
+        out.extend(kept_failure(
+            names,
+            kept.to.clone(),
+            on,
+            through_interface,
+            kept.name.clone(),
+        ));
     }
+}
+
+/// The rules for one kept wait: a name with a signature goes through an interface, and any other
+/// name is known to have none.
+fn kept_failure(
+    names: &Names,
+    to: NodeId,
+    on: Waited,
+    through_interface: bool,
+    name: Name,
+) -> Option<ShapeFailure> {
+    if names.signature.contains(&name) {
+        // An epic that has filed no ticket yet gives nothing to judge.
+        (!through_interface && !matches!(on, Waited::Epic(_)))
+            .then_some(ShapeFailure::SignatureThroughInterface { to, on, name })
+    } else {
+        (!names.is_unsigned(&name) && !through_interface).then_some(ShapeFailure::UnsignedWait {
+            to,
+            on,
+            name,
+        })
+    }
+}
+
+/// The second rule for the waits a plan keeps on other epics' tasks, before anything is filed
+/// (D38): each one, not through an interface, on a name not known to have no signature.
+///
+/// `vocabulary` is the release's with what the epic's records and the plan itself add. A `from`
+/// written `#<n>` is a task that is no interface; any other is an interface node, or an epic that
+/// has filed none, which `plan verify` does not judge either.
+pub fn unsigned_kept_waits(
+    kept: &BTreeSet<KeptWait>,
+    vocabulary: &Vocabulary,
+) -> Vec<ShapeFailure> {
+    let names = Names::of(vocabulary, &[]);
+    kept.iter()
+        .filter_map(|wait| {
+            let ticket = wait
+                .from
+                .as_str()
+                .strip_prefix('#')
+                .and_then(|number| number.parse::<u64>().ok())
+                .map(TicketId::from);
+            let (on, through_interface) = match ticket {
+                Some(ticket) => (Waited::Ticket(ticket), false),
+                None => (Waited::Node(wait.from.clone()), true),
+            };
+            kept_failure(
+                &names,
+                wait.to.clone(),
+                on,
+                through_interface,
+                wait.needs.clone(),
+            )
+        })
+        .filter(|failure| failure.rule() == ShapeRule::UnsignedWait)
+        .collect()
 }
 
 /// The third rule: no open body weighs more than the limit.
@@ -611,6 +664,8 @@ fn rerun_input(graph: &PlanGraph, names: &Names) -> PlanInput {
                     } else {
                         BTreeSet::new()
                     },
+                    behaviour_needs: BTreeSet::new(),
+                    implements: BTreeSet::new(),
                 })
                 .collect();
             Node {

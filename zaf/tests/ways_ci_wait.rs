@@ -31,12 +31,21 @@ const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 /// A head the pull request had before a push.
 const OLD_HEAD: &str = "fedcba9876543210fedcba9876543210fedcba98";
 
+/// The ways repository's copy of the action, and the teams pack's, which every other project
+/// installs.
+const COPIES: [&str; 2] = [".zaf/actions/ci-wait", "plugins/teams/actions/ci-wait"];
+
 /// The action as the ways repository ships it.
 fn action_text() -> String {
+    action_text_of(COPIES[0])
+}
+
+/// The action's copy at `copy`, under the repository.
+fn action_text_of(copy: &str) -> String {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the crate sits inside the repository")
-        .join(".zaf/actions/ci-wait");
+        .join(copy);
     fs::read_to_string(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()))
 }
 
@@ -44,12 +53,21 @@ fn action_text() -> String {
 /// between two reads, and the wait's own defaults are set so a caller's environment cannot
 /// change them.
 fn project() -> Project {
-    let mut project = Project::new(MANIFEST);
+    project_of(MANIFEST)
+}
+
+fn project_of(manifest: &str) -> Project {
+    project_with(manifest, &action_text())
+}
+
+/// A project with `manifest` and `text` as its `ci-wait`.
+fn project_with(manifest: &str, text: &str) -> Project {
+    let mut project = Project::new(manifest);
     // Any verb makes the missing homes and says so; do it now so the notice stays out of a run.
     let (code, stdout, stderr) = outcome(&project.zaf(&["do"]));
     assert_eq!(code, 0, "{stdout}{stderr}");
     let actions = project.root.join(".zaf/actions");
-    write(&actions, "ci-wait", &action_text());
+    write(&actions, "ci-wait", text);
     fs::set_permissions(actions.join("ci-wait"), fs::Permissions::from_mode(0o755)).expect("mode");
     project
         .env("PATH", &path_with_zaf(&[&fixtures()]))
@@ -128,6 +146,54 @@ fn ci_wait_hands_back_the_head_when_every_check_passed() {
             [view_call("7"), checks_call("7"), view_call("7")],
             "{pr}"
         );
+    }
+}
+
+#[test]
+fn ci_wait_does_not_wait_on_a_passed_tree() {
+    let git = |dir: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=zaf test",
+                "-c",
+                "user.email=test@zaf.invalid",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    // The pack's copy as well as ways' own (D78): every project's `ci` phase waits through it.
+    for copy in COPIES {
+        let manifest = format!("{MANIFEST}\n[vcs]\nkind = \"git\"\n");
+        let mut project = project_with(&manifest, &action_text_of(copy));
+        git(&project.root, &["init", "-q"]);
+        git(&project.root, &["add", "-A"]);
+        git(&project.root, &["commit", "-q", "-m", "one"]);
+        let head = git(&project.root, &["rev-parse", "HEAD"]);
+        let tree = git(&project.root, &["rev-parse", "HEAD^{tree}"]);
+        let composition = zaf::composition::Composition::load(&project.root).expect("loads");
+        zaf::app::local_ci::record_pass(
+            &composition.state_dir(),
+            &zaf::app::local_ci::forge_key(&zaf::ports::TreeId::from(tree.as_str()), &[]),
+        )
+        .expect("recorded");
+        project
+            .on("pr view *", &format!("{head}\n"))
+            // Checks still pending: a wait would poll them to the deadline.
+            .on("pr checks *", &check("pending", "zaf / test", &link(101)));
+
+        let (code, log, said) = wait(&project, &["7", "--minutes", "0"]);
+
+        assert_eq!(code, 0, "{copy}: {log}{said}");
+        assert_eq!(handed_back(&log), head, "{copy}: {log}");
+        assert_eq!(project.gh_calls(), [view_call("7")], "{copy}");
     }
 }
 
@@ -601,6 +667,12 @@ fn ci_wait_on_a_forgejo_forge_names_a_failed_check_with_its_link() {
               "created_at": "2026-11-12T10:05:00Z" },
         ])
         .to_string(),
+    )
+    // The log's web route does not answer, so the link is what the log gives.
+    .on(
+        "GET http://forgejo.test/example/tracker/actions/runs/4/jobs/1/attempt/1/logs",
+        404,
+        "",
     );
     project
         .env(
@@ -625,7 +697,7 @@ fn ci_wait_on_a_forgejo_forge_names_a_failed_check_with_its_link() {
         )),
         "{log}"
     );
-    // The head, the checks, the head again; no gh at all.
+    // The head, the checks, the head again, the failed job's log; no gh at all.
     assert_eq!(
         curl.asked(),
         [
@@ -633,6 +705,8 @@ fn ci_wait_on_a_forgejo_forge_names_a_failed_check_with_its_link() {
             format!("GET {api}/pulls/7"),
             format!("GET {api}/commits/{HEAD}/statuses?page=1&limit=50"),
             format!("GET {api}/pulls/7"),
+            "GET http://forgejo.test/example/tracker/actions/runs/4/jobs/1/attempt/1/logs"
+                .to_owned(),
         ]
     );
     assert_eq!(project.gh_calls(), Vec::<String>::new());

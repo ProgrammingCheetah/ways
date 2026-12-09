@@ -44,6 +44,7 @@ pub fn lift(working: &mut Working) -> Vec<MovedWait> {
     let lifted: BTreeSet<Name> = working
         .orders
         .iter()
+        .filter(|order| !behaviour_wait(&working.plan.nodes, order))
         .map(|order| &order.needs)
         .chain(&working.plan.shared)
         .filter(|name| liftable(name))
@@ -61,6 +62,19 @@ pub fn lift(working: &mut Working) -> Vec<MovedWait> {
     interface_waits(working, &grown);
     working.plan.nodes.sort_by(|a, b| a.id.cmp(&b.id));
     moved
+}
+
+/// Whether a wait is a behaviour need of the node that waits: its tests call the provider's
+/// behaviour, so lift leaves the wait on its provider, never on a stand-in (D34). This is the
+/// one place that decides which waits lift may move.
+fn behaviour_wait(nodes: &[Node], order: &Order) -> bool {
+    nodes.iter().any(|node| {
+        node.id == order.to
+            && node
+                .behaviours
+                .iter()
+                .any(|b| b.behaviour_needs.contains(&order.needs))
+    })
 }
 
 /// The needs of each behaviour as written, before lifting adds the names its node now
@@ -207,6 +221,8 @@ fn lift_name(
         writes: BTreeSet::from([Area::from(format!("sig:{name}"))]),
         provides: BTreeSet::from([name.clone()]),
         needs,
+        behaviour_needs: BTreeSet::new(),
+        implements: BTreeSet::new(),
     };
     match working.plan.nodes.iter_mut().find(|node| node.id == *iface) {
         Some(node) => node.behaviours.push(signature),
@@ -234,7 +250,7 @@ fn lift_name(
     let moved: Vec<Order> = working
         .orders
         .iter()
-        .filter(|order| order.needs == *name)
+        .filter(|order| order.needs == *name && !behaviour_wait(&working.plan.nodes, order))
         .cloned()
         .collect();
     let lifted = moved

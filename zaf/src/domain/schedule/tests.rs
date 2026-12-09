@@ -130,6 +130,7 @@ pub(super) fn run(action: &str, head: Option<&str>, started: u64) -> RunRecord {
         exit: None,
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     }
 }
 

@@ -270,7 +270,7 @@ impl SliceRecords {
 
 /// Writes `dir/name` whole, or not at all. The rename replaces whatever sits at the name, so a
 /// link planted there is replaced rather than written through.
-fn write_whole(dir: &Path, name: &str, value: &str) -> io::Result<()> {
+pub(crate) fn write_whole(dir: &Path, name: &str, value: &str) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let written = OpenOptions::new()

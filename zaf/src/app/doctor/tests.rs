@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::fake::FakeCommands;
 use super::*;
+use crate::app::login::ModelLogin;
 use crate::composition::STATE_DIR;
 
 const HEAD: &str =
@@ -1083,6 +1084,37 @@ fn doctor_names_the_manifest_files_it_reads() {
 }
 
 #[test]
+fn doctor_names_guard_settings_left_in_the_old_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    put(dir.path(), ".zaf.toml", HEAD);
+    put(
+        dir.path(),
+        "state/local.toml",
+        "[budget]\nweekly_usd = 50\n",
+    );
+    let with_state = manifest("[state]\nroot = \"state\"\n");
+    let report = doctor(dir.path(), &with_state, &FakeCommands::new());
+    assert!(!report.passed());
+    let old = dir.path().join("state/local.toml");
+    let line = report
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("guard settings:"))
+        .expect("a line");
+    assert!(line.contains(&old.display().to_string()), "{line}");
+    assert!(line.contains("[budget] weekly_usd"), "{line}");
+    assert!(line.contains(".zaf/local.toml"), "{line}");
+    assert!(line.contains("delete"), "{line}");
+    // An empty old file, or the default state folder (the same file), says nothing.
+    put(dir.path(), "state/local.toml", "");
+    let report = doctor(dir.path(), &with_state, &FakeCommands::new());
+    assert!(report.old_guard_file.is_none());
+    put(dir.path(), ".zaf/local.toml", "[budget]\nweekly_usd = 50\n");
+    let report = doctor(dir.path(), &manifest(""), &FakeCommands::new());
+    assert!(report.old_guard_file.is_none());
+}
+
+#[test]
 fn doctor_warns_about_an_unread_toml() {
     let dir = tempfile::tempdir().expect("temp dir");
     put(dir.path(), ".zaf.toml", HEAD);
@@ -1496,8 +1528,41 @@ fn hub_report(home: Option<&Path>, commands: &FakeCommands) -> Report {
         std::net::IpAddr::from([192, 168, 1, 5]),
         &|_| true,
     ));
-    assert_eq!(report.passed(), before, "the hub line never moves the exit");
+    let failed = report.hub.as_ref().is_some_and(HubCheck::failed);
+    assert_eq!(
+        report.passed(),
+        before && !failed,
+        "only a failed or crash-looping hub moves the exit"
+    );
     report
+}
+
+#[test]
+fn doctor_fails_on_a_hub_crash_loop_with_the_journals_last_line() {
+    let commands = FakeCommands::new()
+        .with(
+            "systemctl",
+            "LoadState=loaded\nActiveState=activating\nNRestarts=7\n",
+        )
+        .with("journalctl", "address already in use\n");
+    let report = hub_report(None, &commands);
+    assert!(
+        report.lines().iter().any(|line| line
+            == "hub service: crash-looping (7 restarts; journal: address already in use)")
+    );
+    let failed = FakeCommands::new()
+        .with(
+            "systemctl",
+            "LoadState=loaded\nActiveState=failed\nNRestarts=0\n",
+        )
+        .with("journalctl", "exited 1\n");
+    let report = hub_report(None, &failed);
+    assert!(!report.passed());
+    assert!(
+        report
+            .lines()
+            .contains(&"hub service: failed (journal: exited 1)".into())
+    );
 }
 
 #[test]
@@ -1759,7 +1824,8 @@ fn doctor_fails_local_forge_on_old_git() {
 /// doctor` asks of it without the hub and the container, which read this machine.
 fn local_project(root: &Path, extra: &str, machine: Option<&Path>) -> Report {
     let text = format!(
-        "[project]\nname = \"bookshelf\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n{extra}"
+        "[project]\nname = \"bookshelf\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n{extra}\
+         [runners.claude]\ncommand = \"true\"\n"
     );
     fs::write(root.join(".zaf.toml"), text).expect("manifest");
     let composition =
@@ -1897,6 +1963,52 @@ fn doctor_names_pack_actions_missing_from_the_state_home() {
     assert!(report.lines().contains(&ok), "{:?}", report.lines());
 }
 
+/// A project action that shadows a pack action of the same name and differs from it is warned,
+/// naming both files and `zaf update` (0.6.3 D47); an equal copy, a project action the pack lacks
+/// and a machine action are not, and the warning never fails the report.
+#[test]
+fn doctor_names_a_project_action_older_than_the_packs() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let (_, build) = profile_homes(root);
+    write_marketplace(root);
+    write_source_pack(root, None);
+    let pack = root.join("vendor/kit/actions");
+    let project = root.join(".zaf/actions");
+    let machine = root.join("machine-home/actions");
+    for folder in [&pack, &project, &machine] {
+        fs::create_dir_all(folder).expect("actions folder");
+    }
+    for name in ["merge", "same", "ci-wait"] {
+        fs::write(pack.join(name), "#!/bin/sh\nnew\n").expect("pack action");
+        fs::write(machine.join(name), "#!/bin/sh\nold\n").expect("machine action");
+    }
+    fs::write(project.join("merge"), "#!/bin/sh\nold\n").expect("older");
+    fs::write(project.join("same"), "#!/bin/sh\nnew\n").expect("same");
+    fs::write(project.join("own"), "#!/bin/sh\nold\n").expect("project only");
+    let entry = serde_json::json!({
+        "scope": "user",
+        "version": "1.0.0",
+        "installPath": root.join("vendor/kit"),
+    });
+    write_installed(&build, &entry.to_string());
+
+    let report = local_project(root, PACK, Some(&root.join("machine-home")));
+
+    let wanted = format!(
+        "action merge (project): older than the pack's (warning): {} differs from the pack's {} (fix: zaf update brings the pack's in)",
+        project.join("merge").display(),
+        root.join("vendor/kit/actions/merge").display()
+    );
+    let lines = report.lines();
+    let warned: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("older than the pack's"))
+        .collect();
+    assert_eq!(warned, [&wanted], "{lines:?}");
+    assert_eq!(report.older_actions.len(), 1);
+}
+
 /// An isolated project that sets no `[state] home` is warned (0.6.1 D8): a machine action such as
 /// `bug-report` could file a work project's details on the Engineer's own board. The warning never
 /// fails the report; a project that names its home, or one that is not isolated, gets none.
@@ -1946,4 +2058,59 @@ fn doctor_warns_an_isolated_project_with_no_state_home() {
             quiet.lines()
         );
     }
+}
+
+/// The report's `zaf login` line for a login saved `age_days` before now, and whether the report
+/// passes as it did without it.
+fn zaf_login_saved(age_days: u64) -> (String, bool) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut report = local_project(dir.path(), "", Some(dir.path()));
+    let passed = report.passed();
+    // 2027-01-01T00:00:00Z.
+    let saved_at = UNIX_EPOCH + Duration::from_secs(1_798_761_600);
+    report.zaf_login = Some(ZafLoginCheck::judge(
+        Ok(Some(ModelLogin { saved_at })),
+        saved_at + Duration::from_secs(age_days * 24 * 60 * 60),
+    ));
+    let line = report
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("zaf login:"))
+        .expect("a zaf login line");
+    (line, report.passed() == passed)
+}
+
+#[test]
+fn doctor_shows_zafs_login_and_its_end() {
+    let (line, unchanged) = zaf_login_saved(0);
+    assert_eq!(line, "zaf login: ok, ends about 2028-01-01");
+    assert!(unchanged);
+}
+
+#[test]
+fn doctor_warns_a_month_before_the_login_ends() {
+    assert_eq!(
+        zaf_login_saved(334).0,
+        "zaf login: ok, ends about 2028-01-01"
+    );
+    for (age, state) in [(335, "ends"), (364, "ends"), (365, "ended")] {
+        let (line, unchanged) = zaf_login_saved(age);
+        assert_eq!(
+            line,
+            format!("zaf login: {state} about 2028-01-01 (warning): run zaf login save")
+        );
+        assert!(unchanged);
+    }
+}
+
+#[test]
+fn doctor_warns_with_no_login_of_zafs_own() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let report = local_project(dir.path(), "", Some(dir.path()));
+    assert_eq!(report.zaf_login, Some(ZafLoginCheck::Missing));
+    let lines = report.lines();
+    assert!(
+        lines.contains(&"zaf has no login of its own: run zaf login save".to_owned()),
+        "{lines:?}"
+    );
 }

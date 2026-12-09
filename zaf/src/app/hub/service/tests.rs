@@ -39,6 +39,24 @@ fn a_path_with_a_space_is_quoted_and_the_zaf_home_is_passed_on() {
 }
 
 #[test]
+fn hub_unit_names_its_environment_file_and_a_start_limit() {
+    let text = Unit {
+        exe: PathBuf::from("/opt/zaf/zaf"),
+        port: 7777,
+        project: PathBuf::from("/work"),
+        zaf_home: None,
+    }
+    .render();
+    let (unit, service) = text.split_once("[Service]\n").expect("a service section");
+    assert!(unit.contains("StartLimitIntervalSec=300\n"), "{text}");
+    assert!(unit.contains("StartLimitBurst=5\n"), "{text}");
+    assert!(
+        service.contains("EnvironmentFile=%h/.config/zaf/hub.env\n"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_working_directory_is_never_quoted() {
     let unit = Unit {
         exe: PathBuf::from("/opt/zaf/zaf"),

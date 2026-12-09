@@ -10,6 +10,9 @@
 //!    since the process it names is the hub: it ends on the mark after its tick, and the stop
 //!    waits the same grace for its lock and says so when it is still held;
 //! 4. reads the runs again and ends any that started in between, as in step 2;
+//!    A phase run folder of a task with no holder recorded yet, no `exit` and no `stopped` is a
+//!    phase the scheduler started at the first read: the stop has no process to end for it, so it
+//!    marks the run `stopped` and releases its task's claim ([`Done::take_unheld`]);
 //! 5. writes `stopped` in each run folder it ended ([`mark_run_stopped`]), and marks ended each
 //!    launch it ended ([`end_launch`]): one under `<state>/runs/` it ended itself, and one made
 //!    inside a phase run it ended (a group both folders record), whose `zaf launch` a signal
@@ -223,6 +226,7 @@ pub fn stop_build(
     let scheduler = stop_scheduler(state_dir, processes, graces.scheduler, &mut done.failures);
     let _held = spawn_lock(state_dir)?;
     done.end_live(state_dir, processes, graces.run)?;
+    done.take_unheld(state_dir)?;
     for (run, _) in &done.ended {
         if let Err(error) = mark_run_stopped(&run.run_dir) {
             done.failures.push(Failure::Record {
@@ -283,7 +287,8 @@ impl Done {
             .iter()
             .map(|run| (run.run_dir.as_path(), &run.holder))
             .collect();
-        let killed = end(&ending, processes, grace);
+        // No signal inside a container: the build's stop ends the container itself.
+        let killed = end(&ending, processes, grace, None);
         for (
             Live {
                 run_dir,
@@ -313,6 +318,53 @@ impl Done {
             ));
         }
         self.end_launches(state_dir, processes, grace)
+    }
+
+    /// Takes every phase run folder whose holder was not yet recorded when the scheduler ended: a
+    /// task, no `exit`, none of the [`BUILD_HOLDERS`] files and no `stopped`. It is counted ended
+    /// with pid 0, so it is marked `stopped` and its task's claim released.
+    fn take_unheld(&mut self, state_dir: &Path) -> Result<(), SpawnError> {
+        let dir = state_dir.join(PHASES_DIR);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => return Err(unreadable(&dir, &source)),
+        };
+        let mut paths = BTreeSet::new();
+        for entry in entries {
+            let path = entry.map_err(|source| unreadable(&dir, &source))?.path();
+            if path.is_dir() {
+                paths.insert(path);
+            }
+        }
+        for path in paths {
+            let Some(task) = read_text(&path.join("task"))?
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .map(TicketId::from)
+            else {
+                continue;
+            };
+            if path.join(EXIT_FILE).exists()
+                || run_stopped(&path)
+                || BUILD_HOLDERS.iter().any(|file| path.join(file).exists())
+                || !self.seen.insert(path.clone())
+            {
+                continue;
+            }
+            let instance = read_text(&path.join("instance"))?
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_default();
+            self.ended.push((
+                StoppedRun {
+                    run_dir: path,
+                    instance,
+                    pid: 0,
+                    killed: false,
+                },
+                Some(task),
+            ));
+        }
+        Ok(())
     }
 
     /// Ends every live run under `<state>/runs/` not yet dealt with ([`LiveLaunch`]): `SIGTERM` to
@@ -508,7 +560,10 @@ fn stop_scheduler(
 /// The launch folders under `<state>/runs/` of the runs the stop `ended`: each of them that is one,
 /// and each that records a group a phase run of them records, which `zaf launch` made inside it.
 /// A folder that cannot be read is none.
-fn ended_launches(state_dir: &Path, ended: &[(StoppedRun, Option<TicketId>)]) -> BTreeSet<PathBuf> {
+pub(super) fn ended_launches(
+    state_dir: &Path,
+    ended: &[(StoppedRun, Option<TicketId>)],
+) -> BTreeSet<PathBuf> {
     let runs_dir = state_dir.join(RUNS_DIR);
     let mut launches: BTreeSet<PathBuf> = ended
         .iter()

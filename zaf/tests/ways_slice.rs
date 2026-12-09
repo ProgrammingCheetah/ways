@@ -131,19 +131,8 @@ fn project_with(ticket: &str) -> Project {
         .env("ZAF_VERSION", "v1");
 
     // The built `zaf` first on PATH, then the fake gh, so a body can say `zaf do`.
-    let bin = Path::new(env!("CARGO_BIN_EXE_zaf"))
-        .parent()
-        .expect("the binary's folder")
-        .to_owned();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let search_path = std::env::join_paths(
-        [bin, fixtures]
-            .into_iter()
-            .chain(std::env::split_paths(&inherited)),
-    )
-    .expect("search path");
-    project.env("PATH", &search_path.to_string_lossy());
+    project.env("PATH", &common::path_zaf_first(&[&fixtures]));
 
     // Any verb makes the missing homes and says so; do it now so the notice stays out of a run.
     let (code, stdout, stderr) = outcome(&project.zaf(&["do"]));

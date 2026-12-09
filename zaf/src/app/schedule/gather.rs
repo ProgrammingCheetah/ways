@@ -3,7 +3,7 @@
 //!
 //! [`gather`] lists the open tickets ([`Board::open_tickets`]), the open epics and the open
 //! questions once, then reads each ticket with a phase list and an epic: its type's actions
-//! ([`phases_of`] folds adjacent model actions into one [`Phase`]), its size, its epic's signature
+//! ([`phases_of`] makes one [`Phase`] of each listed action), its size, its epic's signature
 //! and challenge, the open questions raised on it or on its epic, where each ticket its `Blocked
 //! by:` line names stands ([`Board::standing`], each asked once; a graph ticket's wait carries its
 //! name, and one that still names an epic that epic's state, [`epic_dependency`]), the forge's word on its recorded
@@ -47,6 +47,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::ask::{base_deadline_marker, marked_run, no_check_marker};
+use super::tick::{PASSED_OVER_LIMIT, passed_over_at_merge};
 use super::{lock, record};
 use crate::adapters::process;
 use crate::app::actions::{
@@ -64,8 +65,9 @@ use crate::domain::schedule::{
     TicketFacts, Trees, at_merge, order_merges,
 };
 use crate::domain::{
-    ChangedFiles, CommitId, DEFAULT_TASK_TYPE, Epic, EpicTask, OpenTicket, Standing, StandingAt,
-    TaskBody, Ticket, TicketId, WorkflowFilter, checks_expected,
+    ChangedFiles, CommitId, DEFAULT_TASK_TYPE, Epic, EpicTask, EpicTasks, OpenTicket,
+    ReleaseVersion, Standing, StandingAt, TaskBody, Ticket, TicketId, WorkflowFilter,
+    checks_expected, done_epics,
 };
 use crate::manifest::{BranchesSection, ForgeSection};
 use crate::ports::{Board, BranchName, Check, CheckState, Forge, PortError, PrNumber};
@@ -108,6 +110,9 @@ pub struct Gathered {
     /// The open epics as the board listed them: what the challenge deadline reads
     /// ([`crate::domain::schedule::unchallenged`]).
     pub epics: Vec<Epic>,
+    /// The open epics that are done, in the order listed: at least one task done, none open, and
+    /// no question open on the epic or on a task of it ([`done_epics`]).
+    pub done_epics: Vec<TicketId>,
     /// What each ticket of the open epics waits on, read from the wait source (D19).
     pub waits: Waits,
     /// What was read but ignored, in words, for the tick to print: a gathered ticket's priority
@@ -121,6 +126,10 @@ pub struct Gathered {
     /// the type's name: what a done task, which the gather holds no facts of, has ended. A type
     /// whose list could not be read is absent.
     pub phase_totals: BTreeMap<String, u32>,
+    /// A run failed on the model login and no newer one is saved, so the tick starts no model
+    /// (0.6.3 D59). [`gather`] leaves it false: the caller sets it from
+    /// [`super::tick::login_hold`].
+    pub login_held: bool,
 }
 
 /// The integration branch of a gather, and what the forge says of it.
@@ -144,10 +153,12 @@ impl Default for Gathered {
             questions: BTreeMap::new(),
             done: BTreeSet::new(),
             epics: Vec::new(),
+            done_epics: Vec::new(),
             waits: Waits::default(),
             warnings: Vec::new(),
             base: None,
             phase_totals: BTreeMap::new(),
+            login_held: false,
         }
     }
 }
@@ -233,7 +244,7 @@ pub fn gather(
                 .kind
                 .as_ref()
                 .map_or(DEFAULT_TASK_TYPE, |kind| kind.as_str());
-            ports.manifest.phase_list(kind).is_some()
+            ports.manifest.phase_list(kind, None).is_some()
         })
         .map(|task| task.number)
         .collect();
@@ -242,6 +253,7 @@ pub fn gather(
         questions: shared.questions.clone(),
         done,
         epics: shared.listed.clone(),
+        done_epics: done_epics(&epic_tasks(&shared.listed, &shared.questions)),
         waits: shared.waits.clone(),
         ..Gathered::default()
     };
@@ -277,6 +289,36 @@ pub fn gather(
     Ok(gathered)
 }
 
+/// The tasks of each of `epics`, counted by where they stand, and whether one of `questions`
+/// (by the issue it was raised on) is on the epic or on any task of it, closed or not.
+fn epic_tasks(
+    epics: &[Epic],
+    questions: &BTreeMap<TicketId, BTreeSet<TicketId>>,
+) -> Vec<EpicTasks> {
+    epics
+        .iter()
+        .map(|epic| {
+            let mut counted = EpicTasks {
+                epic: epic.id,
+                done: 0,
+                dropped: 0,
+                open: 0,
+                questions_open: questions.contains_key(&epic.id),
+            };
+            for task in &epic.tasks {
+                match task.standing {
+                    Standing::Done => counted.done += 1,
+                    Standing::ClosedNotPlanned => counted.dropped += 1,
+                    // An epic lists only issues that exist; one that did not would hold it open.
+                    Standing::Open | Standing::Missing => counted.open += 1,
+                }
+                counted.questions_open |= questions.contains_key(&task.number);
+            }
+            counted
+        })
+        .collect()
+}
+
 /// The phase count of each type among `tasks` that has a phase list, folded as the core reads it
 /// ([`phases_of`]); a type whose actions cannot be listed is left out.
 fn phase_totals(ports: &Ports<'_>, tasks: &[EpicTask]) -> BTreeMap<String, u32> {
@@ -291,8 +333,8 @@ fn phase_totals(ports: &Ports<'_>, tasks: &[EpicTask]) -> BTreeMap<String, u32> 
     kinds
         .into_iter()
         .filter_map(|kind| {
-            let names = ports.manifest.phase_list(kind)?;
-            let list = listed(ports.root, ports.home, names).ok()?;
+            let names = ports.manifest.phase_list(kind, None)?;
+            let list = listed(ports.root, ports.home, &names).ok()?;
             let total = u32::try_from(phases_of(&list).len()).ok()?;
             Some((kind.to_owned(), total))
         })
@@ -333,6 +375,10 @@ fn merging(
     tickets: &mut [TicketFacts],
     group: Option<&GroupBase>,
 ) -> (Option<Base>, Vec<String>) {
+    let recent = super::ticks::last(ports.state_dir, PASSED_OVER_LIMIT);
+    for ticket in tickets.iter_mut() {
+        ticket.merging.passed_over = passed_over_at_merge(&recent, ticket.ticket);
+    }
     order_by_branch(&ports.manifest.branches, tickets);
     if tickets.is_empty() {
         return (None, Vec::new());
@@ -687,12 +733,32 @@ fn epic_dependency(
     }
     let at = standing_of(ports, shared, standings, epic)?;
     let closed = matches!(at.standing, Standing::Done | Standing::ClosedNotPlanned);
+    let mut standing = at.standing;
+    if standing == Standing::Done && provider_dropped(ports, epic, name.as_ref())? {
+        standing = Standing::ClosedNotPlanned;
+    }
     let dependency = Dependency {
         name,
         epic: closed.then_some(EpicState::Closed),
-        ..Dependency::blocked_by(epic, at.standing)
+        ..Dependency::blocked_by(epic, standing)
     };
     Ok((dependency, at.closed_at))
+}
+
+/// Whether the closed epic's ticket that holds `name` was closed as not planned: the epic closed
+/// as completed, yet the name was never built, so a wait on it can never end. A board that cannot
+/// read a closed epic, or an epic with no ticket that holds the name, leaves the epic taken to
+/// have provided it.
+fn provider_dropped(ports: &Ports<'_>, epic: TicketId, name: Option<&Name>) -> Result<bool, Skip> {
+    let Some(name) = name else {
+        return Ok(false);
+    };
+    match ports.board.closed_epic(epic) {
+        Ok(closed) => Ok(crate::domain::plan::read::holder(&closed, name)
+            .is_some_and(|(task, _, _)| task.standing == Standing::ClosedNotPlanned)),
+        Err(PortError::NotFound(_) | PortError::Rejected(_)) => Ok(false),
+        Err(error) => Err(Skip::Unread(format!("the closed epic {epic}: {error}"))),
+    }
 }
 
 /// The reads every ticket shares, from the open epics and the open questions given, the waits read
@@ -815,6 +881,14 @@ pub fn open_on(
         .collect()
 }
 
+/// The version `ticket` builds toward: the `Release:` line of its epic among `epics`, none for a
+/// ticket of no listed epic or an epic of no release. The phase runner reads a task's phase list by
+/// this version ([`Manifest::phase_list`](crate::manifest::Manifest::phase_list)).
+pub(crate) fn version_of(epics: &[Epic], ticket: &Ticket) -> Option<ReleaseVersion> {
+    let epic = epics.iter().find(|epic| Some(epic.id) == ticket.epic)?;
+    epic.release().map(ReleaseVersion::from)
+}
+
 /// One ticket's facts and what is read beside them: none when its type has no phase list, the
 /// [`Skip`] that names why otherwise: [`NOT_OF_AN_EPIC`] for one that names no epic, or what could
 /// not be read. `standings` keeps each dependency's standing, and when it closed, once it is
@@ -833,14 +907,15 @@ fn read_ticket(
         .kind
         .as_ref()
         .map_or(DEFAULT_TASK_TYPE, |kind| kind.as_str());
-    let Some(names) = ports.manifest.phase_list(task_type) else {
+    let version = version_of(&shared.listed, ticket);
+    let Some(names) = ports.manifest.phase_list(task_type, version.as_ref()) else {
         return Ok(None);
     };
     let Some(epic_id) = ticket.epic else {
         return Err(Skip::CannotRun(NOT_OF_AN_EPIC.to_owned()));
     };
     let list =
-        listed(ports.root, ports.home, names).map_err(|error| Skip::Unread(error.to_string()))?;
+        listed(ports.root, ports.home, &names).map_err(|error| Skip::Unread(error.to_string()))?;
     let size = ticket
         .task_body()
         .and_then(|body| body.size())
@@ -999,25 +1074,16 @@ fn read_trees(
     trees
 }
 
-/// A type's phase list as the core reads it: adjacent `model` actions folded into one [`Phase`]
-/// (one process runs them), named by the first, ending at each folded action's end and failing
-/// to the first's `on-fail`; every other action a phase of its own.
+/// A type's phase list as the core reads it: one [`Phase`] for every listed action, named by it,
+/// with its one end and its own `on-fail`.
 pub fn phases_of(list: &[ListedPhase]) -> Vec<Phase> {
-    let mut phases: Vec<Phase> = Vec::new();
-    let mut folding = false;
-    for listed in list {
-        let model = listed.kind == ActionKind::Model;
-        match phases.last_mut() {
-            Some(last) if model && folding => last.ends.push(listed.ends),
-            _ => phases.push(Phase {
-                name: listed.action.clone(),
-                ends: vec![listed.ends],
-                on_fail: listed.on_fail.clone(),
-            }),
-        }
-        folding = model;
-    }
-    phases
+    list.iter()
+        .map(|listed| Phase {
+            name: listed.action.clone(),
+            ends: vec![listed.ends],
+            on_fail: listed.on_fail.clone(),
+        })
+        .collect()
 }
 
 /// The forge's facts about one pull request, as the core reads them. A merged pull request with

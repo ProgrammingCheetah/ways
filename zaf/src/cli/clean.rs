@@ -9,6 +9,7 @@ use serde_json::json;
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use crate::app::clean::{self, CleanError};
 use crate::composition::Composition;
 use crate::domain::TicketId;
@@ -35,16 +36,13 @@ pub fn run(cli: &Cli, task: TicketId) -> u8 {
             let pids =
                 |pids: &[crate::domain::Pid]| pids.iter().map(|pid| pid.get()).collect::<Vec<_>>();
             if cli.json {
-                println!(
-                    "{}",
-                    json!({
-                        "task": task.get(),
-                        "ended": pids(&cleaned.ended),
-                        "left": pids(&cleaned.left),
-                        "unowned": pids(&cleaned.unowned),
-                        "dropped": cleaned.dropped,
-                    })
-                );
+                or_say(print_json(&json!({
+                    "task": task.get(),
+                    "ended": pids(&cleaned.ended),
+                    "left": pids(&cleaned.left),
+                    "unowned": pids(&cleaned.unowned),
+                    "dropped": cleaned.dropped,
+                })));
             } else if cli.more {
                 for pid in &cleaned.ended {
                     println!("ended {pid}");

@@ -190,7 +190,10 @@ fn wrapper(project: &Project) -> PathBuf {
             None => script.push_str(&format!("unset {}\n", name.to_string_lossy())),
         }
     }
-    script.push_str(&format!("exec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_zaf")));
+    script.push_str(&format!(
+        "exec '{}' \"$@\"\n",
+        common::zaf_binary().display()
+    ));
     let file = project.temp.path().join("zaf-as-the-project-runs-it");
     fs::write(&file, script).expect("wrapper");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("mode");

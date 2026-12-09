@@ -57,7 +57,8 @@ case $1 in
     done
     echo "Error: no container with name or ID \"$3\" found: no such container" >&2; exit 1 ;;
   exec)
-    shift 3; dir=$1; shift 2
+    shift 3; dir=$1; shift
+    while [ "$1" = --env ]; do shift 2; done; shift
     cd "$dir" && exec "$@" ;;
 esac
 echo "unknown call: $*" >&2; exit 2
@@ -131,10 +132,12 @@ fn spec() -> ContainerSpec {
             Mount {
                 host: PathBuf::from("/work/.zaf/workspaces"),
                 read_only: false,
+                at: None,
             },
             Mount {
                 host: PathBuf::from("/work/.git/hooks"),
                 read_only: true,
+                at: None,
             },
         ],
         caches: vec![VolumeName::from("cargo")],
@@ -172,6 +175,7 @@ fn container_ensure_replaces_a_mismatched_container() {
     wider.mounts.push(Mount {
         host: PathBuf::from("/work/.zaf"),
         read_only: false,
+        at: None,
     });
     wider.mounts[1].read_only = false;
     let left = runtime.ensure(&wider).expect("the wider container");
@@ -189,6 +193,41 @@ fn container_ensure_replaces_a_mismatched_container() {
     other.image = ImageRef::from("example/build:2");
     let newer = runtime.ensure(&other).expect("another image");
     assert_ne!(newer, replaced);
+}
+
+#[test]
+fn a_profile_copy_is_bound_at_the_profiles_path_and_nothing_else_serves_there() {
+    let scene = Scene::new();
+    let runtime = scene.runtime();
+    let mut with_copy = spec();
+    with_copy.mounts.push(Mount {
+        host: PathBuf::from("/work/.zaf/container/profiles/build"),
+        read_only: false,
+        at: Some(PathBuf::from("/work/.zaf/profiles/build")),
+    });
+    let first = runtime.ensure(&with_copy).expect("ensure");
+    let run = &scene.calls_of("run")[0];
+    assert!(
+        run.contains(
+            "type=bind,src=/work/.zaf/container/profiles/build,dst=/work/.zaf/profiles/build "
+        ),
+        "{run}"
+    );
+    assert_eq!(runtime.ensure(&with_copy).expect("kept"), first);
+
+    // A container an older build left binds the real profile folder at the same place: where it
+    // sits matches, what it mounts does not, so it is replaced.
+    scene.leave(
+        "zaf-ways-0.6.1",
+        r#"[{"Id":"real","State":{"Running":true},"Config":{"Labels":{"zaf.image":"example/build:1"}},"Mounts":[
+            {"Type":"bind","Source":"/work/.zaf/workspaces","Destination":"/work/.zaf/workspaces","RW":true},
+            {"Type":"bind","Source":"/work/.git/hooks","Destination":"/work/.git/hooks","RW":false},
+            {"Type":"bind","Source":"/work/.zaf/profiles/build","Destination":"/work/.zaf/profiles/build","RW":true},
+            {"Type":"volume","Name":"cargo","Destination":"/caches/cargo","RW":true}]}]"#,
+    );
+    let replaced = runtime.ensure(&with_copy).expect("ensure replaces it");
+    assert_ne!(replaced.as_str(), "real");
+    assert_eq!(scene.calls_of("rm"), ["rm --force real"]);
 }
 
 #[test]
@@ -289,9 +328,112 @@ fn container_exec_passes_only_the_given_env() {
         )),
         "{exec}"
     );
-    assert!(exec.contains(&format!(
-        " {id} env -i ZAF_ROLE=programmer PATH=/usr/bin:/bin sh"
-    )));
+    assert!(
+        exec.contains(&format!(" --env ZAF_ROLE --env PATH {id} /bin/sh -c ")),
+        "{exec}"
+    );
+}
+
+/// The words of `command`'s command line, its program first.
+fn words(command: &Command) -> Vec<String> {
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn exec_passes_secrets_by_name_only() {
+    let env = [
+        ("API_KEY".to_owned(), "s3cret-value".to_owned()),
+        ("EMPTY".to_owned(), String::new()),
+        ("WILD*".to_owned(), "never".to_owned()),
+    ];
+    let command = CliRuntime::with_program(Path::new("/usr/bin/podman")).exec(
+        &ContainerId::from("c1"),
+        Path::new("/work"),
+        &env,
+        &["true".to_owned()],
+    );
+    let words = words(&command);
+    assert!(
+        words.iter().all(|word| !word.contains("s3cret-value")),
+        "{words:?}"
+    );
+    assert_eq!(
+        words[..10],
+        [
+            "/usr/bin/podman",
+            "exec",
+            "--interactive",
+            "--workdir",
+            "/work",
+            "--env",
+            "API_KEY",
+            "--env",
+            "EMPTY",
+            "c1",
+        ]
+    );
+    let set: BTreeMap<_, _> = command.get_envs().collect();
+    assert_eq!(
+        set,
+        BTreeMap::from([
+            ("API_KEY".as_ref(), Some("s3cret-value".as_ref())),
+            ("EMPTY".as_ref(), Some("".as_ref())),
+        ])
+    );
+}
+
+#[test]
+fn cli_runtime_signal_builds_a_kill_of_the_group() {
+    let runtime = CliRuntime::with_program(Path::new("/usr/bin/podman"));
+    let id = ContainerId::from("c1");
+    for (sig, name) in [(StopSignal::Term, "TERM"), (StopSignal::Kill, "KILL")] {
+        let words = words(&runtime.kill_command(&id, ProcessGroup(42), sig));
+        assert_eq!(
+            words[..6],
+            [
+                "/usr/bin/podman",
+                "exec",
+                "--interactive",
+                "--workdir",
+                "/",
+                "c1"
+            ]
+        );
+        let kill = format!("kill -s {name} -- -42");
+        assert_eq!(words[words.len() - 3..], ["/bin/sh", "-c", kill.as_str()]);
+    }
+}
+
+#[test]
+fn cli_runtime_signal_is_quiet_when_gone_and_refuses_a_wide_group() {
+    let folder = tempfile::tempdir().expect("folder");
+    let program = folder.path().join("podman");
+    let runtime = CliRuntime::with_program(&program);
+    let signal = |group| {
+        runtime.signal(
+            &ContainerId::from("c1"),
+            ProcessGroup(group),
+            StopSignal::Term,
+        )
+    };
+    for group in [-5, 0, 1] {
+        assert!(matches!(signal(group), Err(PortError::Rejected(_))));
+    }
+    let answers = |stderr: &str| {
+        let script = format!("#!/bin/sh\necho '{stderr}' >&2\nexit 1\n");
+        fs::write(&program, script).expect("program");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("executable");
+        signal(42)
+    };
+    assert_eq!(answers("sh: 1: kill: No such process"), Ok(()));
+    assert_eq!(answers("Error: no such container c1"), Ok(()));
+    assert!(matches!(
+        answers("cannot connect"),
+        Err(PortError::Backend(_))
+    ));
 }
 
 #[test]

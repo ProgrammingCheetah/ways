@@ -29,6 +29,9 @@ const TARGET: &str = "x86_64-unknown-linux-musl";
 const MANIFEST: &str = r#"[project]
 name = "example"
 
+[runners.claude]
+command = "true"
+
 [board]
 kind = "github-issues"
 repo = "example/tracker"

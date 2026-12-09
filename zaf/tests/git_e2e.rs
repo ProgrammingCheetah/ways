@@ -180,19 +180,15 @@ impl Scene {
             &std::env::var_os("PATH").unwrap_or_default(),
         )))
         .expect("search path");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zaf"));
+        let mut command = common::zaf_command(&self.home, &self.temp.path().join("user-home"));
         command
             .args(args)
             .current_dir(dir)
             .env("PATH", search)
-            .env("ZAF_HOME", &self.home)
-            .env("HOME", self.temp.path().join("user-home"))
             .env("FAKE_CURL_DIR", &self.curl.dir)
             .env("FAKE_PACK_VERSION", pack_version())
             .env("FAKE_PACK_PATH", ways_root().join("plugins/teams"))
             .env("FORGEJO_TOKEN", "secret")
-            .env_remove("ZAF_INSTANCE")
-            .env_remove("ZAF_VERSION")
             .env_remove("ZAF_VCS")
             .envs(env.iter().copied())
             .stdin(if stdin.is_some() {
@@ -246,6 +242,17 @@ fn plain_git_ticket_ready_to_merged() {
     assert!(manifest.contains("[vcs]\nkind = \"git\""), "{manifest}");
     let (code, stdout, stderr) = outcome(&scene.zaf(&["doctor"], None));
     assert_eq!(code, 0, "doctor:\n{stdout}{stderr}");
+    // This test is of the plain git flow, so it writes its own phase list and does not change
+    // with the default strategy `setup` writes.
+    let plain = manifest.replace(
+        "Task = \"build\"",
+        "Task = [\"implement\", \"ci\", \"review\", \"merge\"]",
+    );
+    assert_ne!(
+        plain, manifest,
+        "setup writes Task = \"build\":\n{manifest}"
+    );
+    fs::write(scene.root.join(".zaf.toml"), plain).expect("manifest");
 
     // The project's first commit goes to origin's main.
     scene.write_gitconfig(true);

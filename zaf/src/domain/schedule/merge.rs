@@ -17,6 +17,10 @@
 //! everything that places a ticket then reads the same answer. The tickets handed in are those of
 //! one integration branch, as one tick gathers them.
 //!
+//! A ticket passed over at its merge [`PASSED_OVER_LIMIT`] times in a row would starve behind a
+//! stream of fresh ones, so it goes first, before any fresh from a fix (D42): the count is
+//! [`MergeFacts::passed_over`](super::MergeFacts::passed_over).
+//!
 //! The hold of a ticket fresh from a fix cannot last: it ends when the ticket merges, when its
 //! current phase fails at the head the fix left (a red check, a new conflict), when a question
 //! opens on it or its epic, when it comes to wait on a ticket, and when its head moves by
@@ -29,6 +33,11 @@ use super::facts::TicketFacts;
 use super::outcome::is_machinery;
 use super::phase::{PhaseEnd, PhaseStatus, current_phase};
 use crate::domain::{Standing, TicketId};
+
+/// How many ticks in a row a ready phase may be passed over: a ready `implement` phase for a
+/// launch (D21), a ticket at its merge for the ticket that merges first (D42). A fixed rule, not a
+/// setting.
+pub const PASSED_OVER_LIMIT: usize = 3;
 
 /// Whether the ticket stands at its merge: its next run is the own action of a phase one of
 /// whose end facts is `merged`, not that phase's `on_fail`. False when every phase ended.
@@ -63,15 +72,7 @@ pub fn fresh_from_fix(facts: &TicketFacts) -> Option<SystemTime> {
     if matches!(current.status, PhaseStatus::Failed(_)) {
         return None;
     }
-    let with_the_engineer = !facts.open_questions.is_empty()
-        || facts
-            .epic
-            .is_some_and(|epic| !epic.signed || !epic.challenged);
-    let waits_on_a_ticket = facts
-        .dependencies
-        .iter()
-        .any(|dependency| dependency.standing != Standing::Done);
-    if with_the_engineer || waits_on_a_ticket {
+    if with_the_engineer(facts) || waits_on_a_ticket(facts) {
         return None;
     }
     let brought = facts
@@ -88,16 +89,57 @@ pub fn fresh_from_fix(facts: &TicketFacts) -> Option<SystemTime> {
     (a_fix && exit.code.is_zero() && brought.questions.is_empty()).then_some(exit.at)
 }
 
-/// The ticket of `tickets` that merges before every other: the one fresh from a fix
+/// Whether a question is open on the ticket or its epic, or its epic is not signed and challenged.
+fn with_the_engineer(facts: &TicketFacts) -> bool {
+    !facts.open_questions.is_empty()
+        || facts
+            .epic
+            .is_some_and(|epic| !epic.signed || !epic.challenged)
+}
+
+/// Whether a dependency of the ticket is not done.
+fn waits_on_a_ticket(facts: &TicketFacts) -> bool {
+    facts
+        .dependencies
+        .iter()
+        .any(|dependency| dependency.standing != Standing::Done)
+}
+
+/// Whether the ticket was passed over at its merge [`PASSED_OVER_LIMIT`] times in a row and would
+/// still merge now: it stands at its merge ([`at_merge`]) with a pull request not merged, its
+/// current phase not failed, and it is not with the Engineer and waits on no ticket (D42).
+#[must_use]
+pub fn starved_at_merge(facts: &TicketFacts) -> bool {
+    facts.merging.passed_over >= PASSED_OVER_LIMIT
+        && facts
+            .pull
+            .as_ref()
+            .is_some_and(|pull| pull.merged_at.is_none())
+        && at_merge(facts)
+        && current_phase(facts)
+            .is_some_and(|current| !matches!(current.status, PhaseStatus::Failed(_)))
+        && !with_the_engineer(facts)
+        && !waits_on_a_ticket(facts)
+}
+
+/// The ticket of `tickets` that merges before every other: the lowest one passed over at its
+/// merge [`PASSED_OVER_LIMIT`] times ([`starved_at_merge`], D42), else the one fresh from a fix
 /// ([`fresh_from_fix`]) whose fix ended first, the lower ticket when two ended together. None
-/// when no ticket is fresh from a fix.
+/// when no ticket is either.
 #[must_use]
 pub fn merges_first(tickets: &[TicketFacts]) -> Option<TicketId> {
-    tickets
+    let starved = tickets
         .iter()
-        .filter_map(|facts| Some((fresh_from_fix(facts)?, facts.ticket)))
-        .min()
-        .map(|(_, ticket)| ticket)
+        .filter(|facts| starved_at_merge(facts))
+        .map(|facts| facts.ticket)
+        .min();
+    starved.or_else(|| {
+        tickets
+            .iter()
+            .filter_map(|facts| Some((fresh_from_fix(facts)?, facts.ticket)))
+            .min()
+            .map(|(_, ticket)| ticket)
+    })
 }
 
 /// Writes into each of `tickets` the ticket that merges before it

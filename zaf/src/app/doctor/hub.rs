@@ -41,6 +41,18 @@ pub enum HubCheck {
         /// The unit's `ActiveState`: `inactive`, `failed`, `activating`…
         state: String,
     },
+    /// The unit restarted past [`CRASH_LOOP_RESTARTS`] times: it crash-loops. Fails the report.
+    CrashLoop {
+        /// How many times it restarted.
+        restarts: u32,
+        /// The journal's last line.
+        last_line: String,
+    },
+    /// The unit ended `failed`. Fails the report.
+    Failed {
+        /// The journal's last line.
+        last_line: String,
+    },
     /// No unit of that name.
     NotInstalled,
     /// `systemctl --user` could not answer: not installed, or no user session bus.
@@ -51,6 +63,11 @@ pub enum HubCheck {
 }
 
 impl HubCheck {
+    /// Whether the check fails the report: a unit that crash-loops or ended `failed`.
+    pub fn failed(&self) -> bool {
+        matches!(self, Self::CrashLoop { .. } | Self::Failed { .. })
+    }
+
     /// `hub service: …`, one line.
     pub fn line(&self) -> String {
         plain(&self.painted())
@@ -75,6 +92,17 @@ impl HubCheck {
                 Meaning::Dim,
                 &format!("installed, stopped ({state}; fix: systemctl --user start {HUB_UNIT})"),
             )),
+            Self::CrashLoop {
+                restarts,
+                last_line,
+            } => line.push(piece(
+                Meaning::Failed,
+                format!("crash-looping ({restarts} restarts; journal: {last_line})"),
+            )),
+            Self::Failed { last_line } => line.push(piece(
+                Meaning::Failed,
+                format!("failed (journal: {last_line})"),
+            )),
             Self::NotInstalled => line.extend(with_commands(
                 Meaning::Dim,
                 &format!("not installed (fix: {INSTALL_COMMAND})"),
@@ -86,6 +114,9 @@ impl HubCheck {
         line
     }
 }
+
+/// Restarts past which the hub's unit counts as crash-looping.
+pub const CRASH_LOOP_RESTARTS: u32 = 5;
 
 /// Asks `systemctl --user` about [`HUB_UNIT`], and the lock in `zaf_home` for the port of a unit
 /// that runs. `address` is what this machine's LAN reaches it by; `alive` says whether a
@@ -102,7 +133,7 @@ pub fn check(
             "--user",
             "show",
             HUB_UNIT,
-            "--property=LoadState,ActiveState",
+            "--property=LoadState,ActiveState,NRestarts",
         ],
     ) {
         Ok(output) => output,
@@ -128,6 +159,39 @@ pub fn check(
     if load == "not-found" {
         return HubCheck::NotInstalled;
     }
+    let journal_last = || {
+        commands
+            .run(
+                "journalctl",
+                &[
+                    "--user",
+                    "-u",
+                    HUB_UNIT,
+                    "-n",
+                    "1",
+                    "--no-pager",
+                    "-o",
+                    "cat",
+                ],
+            )
+            .ok()
+            .map(|journal| journal.text.trim().to_owned())
+            .filter(|line| !line.is_empty())
+    };
+    match hub_health(&output.text, None) {
+        HubHealth::CrashLoop { restarts, .. } => {
+            return HubCheck::CrashLoop {
+                restarts,
+                last_line: journal_last().unwrap_or_else(no_journal),
+            };
+        }
+        HubHealth::Failed { .. } => {
+            return HubCheck::Failed {
+                last_line: journal_last().unwrap_or_else(no_journal),
+            };
+        }
+        HubHealth::NotInstalled | HubHealth::Running => {}
+    }
     if active != "active" {
         return HubCheck::Stopped {
             state: active.to_owned(),
@@ -140,6 +204,62 @@ pub fn check(
             url: lan_url(address, lock.port),
         },
         None => HubCheck::NoLock,
+    }
+}
+
+/// How the hub's unit stands, as the doctor judges it (release 0.6.3, E1 D11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubHealth {
+    /// No unit is installed.
+    NotInstalled,
+    /// The unit runs.
+    Running,
+    /// The unit restarts again and again.
+    CrashLoop {
+        /// How many times it restarted.
+        restarts: u32,
+        /// The journal's last line.
+        last_line: String,
+    },
+    /// The unit ended `failed`.
+    Failed {
+        /// The journal's last line.
+        last_line: String,
+    },
+}
+
+fn no_journal() -> String {
+    "no journal line".to_owned()
+}
+
+/// The health read from `systemctl --user show` output and the journal's last line. A `failed`
+/// unit is `Failed`; one that restarted more than [`CRASH_LOOP_RESTARTS`] times is `CrashLoop`;
+/// a unit with no load is `NotInstalled`; any other unit is `Running`, since only a failure is
+/// the doctor's to fail on.
+///
+/// Interface `hub.health`: `pub fn hub_health(show: &str, journal_last: Option<&str>) ->
+/// HubHealth`.
+pub fn hub_health(show: &str, journal_last: Option<&str>) -> HubHealth {
+    let property = |name: &str| {
+        show.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    if property("LoadState") == Some("not-found") {
+        return HubHealth::NotInstalled;
+    }
+    let last_line = || journal_last.map_or_else(no_journal, |line| line.trim().to_owned());
+    if property("ActiveState") == Some("failed") {
+        return HubHealth::Failed {
+            last_line: last_line(),
+        };
+    }
+    match property("NRestarts").and_then(|count| count.parse::<u32>().ok()) {
+        Some(restarts) if restarts > CRASH_LOOP_RESTARTS => HubHealth::CrashLoop {
+            restarts,
+            last_line: last_line(),
+        },
+        _ => HubHealth::Running,
     }
 }
 

@@ -10,8 +10,8 @@
 //! - `task`: the task's number. Written last of the files a folder opens with ([`open`]); its
 //!   modified time is when the run started.
 //! - `action`: the action's name.
-//! - `head`: the pull request's head when the run started; empty when the task has no pull
-//!   request.
+//! - `head`: the pull request's head when the run started; with no pull request recorded, the
+//!   slice workspace's latest commit (0.6.3 D61, [`workspace_head`]); empty when there is neither.
 //! - `size`: the task's size, as `ZAF_SIZE` carries it.
 //! - `instance`: the instance it runs as, `<action> instance <n> on #<epic>`.
 //! - `pid`: the process, as a [`Holder`]: the pid, a space, the start the OS reported. Written once
@@ -37,12 +37,16 @@
 //!   ([`record_led_group`]) is followed, in the same write, by the leader as a [`Holder`] line
 //!   (its pid, which is the group's id, a space and the start the OS gave it), so a stop can tell
 //!   the group from a later one that took the same id ([`recorded_groups`]); a reader of ids alone
-//!   skips that line, as it is no id, and a group with no such line reads as before.
+//!   skips that line, as it is no id, and a group with no such line reads as before. A launch into
+//!   the build's container also appends `inside <container id> <group>`, the instance's process
+//!   group inside that container ([`record_inside_group`], read by [`inside_groups`]; 0.6.3 D74).
+//!   A host run has no such line, and a reader of host groups skips it.
 //! - `head-end`: the pull request's head when the run ended, read after its process exited
-//!   ([`head_now`]). Empty when the task had no pull request, or one with no head
-//!   ([`HeadEnd::Left`] of none). Absent when the head could not be read, and in a folder from
-//!   before it was kept: both read as [`HeadEnd::Unknown`], which never counts toward getting
-//!   nowhere.
+//!   ([`head_now`]); with no pull request recorded, the slice workspace's latest commit (0.6.3
+//!   D61), so runs before `publish` that left different trees are told apart. Empty when the task
+//!   had neither, or a pull request with no head ([`HeadEnd::Left`] of none). Absent when the
+//!   head could not be read, and in a folder from before it was kept: both read as
+//!   [`HeadEnd::Unknown`], which never counts toward getting nowhere.
 //! - `exit`: the process's exit code as a decimal number and a newline, written last of all, once
 //!   the process has ended (the ruling on #451); its modified time is when the run ended. Absent
 //!   while the run goes.
@@ -67,11 +71,12 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::app::actions::SliceRecords;
+use crate::app::login::run_failed_on_login;
 use crate::app::spawn::slug;
 use crate::app::spawn::stop::run_stopped;
 use crate::domain::schedule::{ActionName, ExitCode, HeadEnd, OutputLine, RunExit, RunRecord};
-use crate::domain::{CommitId, Instance, Pid, TaskSize, TicketId};
-use crate::ports::{Forge, Holder};
+use crate::domain::{CommitId, ContainerId, Instance, Pid, ProcessGroup, TaskSize, TicketId};
+use crate::ports::{Forge, Holder, Vcs};
 
 /// The folder, under the state folder, that holds the phase run folders.
 pub const PHASES_DIR: &str = "phases";
@@ -267,18 +272,38 @@ pub fn end(run_dir: &Path, code: i32, head_end: &HeadEnd, after: &dyn Fn()) -> R
     head.and(exit)
 }
 
-/// The head of `task`'s pull request as it is now, for a run that just ended: [`HeadEnd::Left`] of
-/// none when the state folder `state_dir` records no pull request for the task, or the forge
-/// reports none, and [`HeadEnd::Unknown`] when the forge could not say or the record cannot be
-/// read. Never a guess.
-pub fn head_now(forge: Option<&dyn Forge>, state_dir: &Path, task: TicketId) -> HeadEnd {
+/// The head of `task`'s pull request as it is now, for a run that just ended: the forge's word on
+/// the pull request the state folder `state_dir` records for the task, [`HeadEnd::Left`] of none
+/// when it reports none. With no pull request recorded it is the slice workspace's latest commit
+/// ([`workspace_head`], 0.6.3 D61). [`HeadEnd::Unknown`] when the forge or the VCS could not say,
+/// or the record cannot be read. Never a guess.
+pub fn head_now(
+    forge: Option<&dyn Forge>,
+    vcs: Option<&dyn Vcs>,
+    state_dir: &Path,
+    task: TicketId,
+) -> HeadEnd {
     let pr = match SliceRecords::in_state_dir(state_dir).pr(task) {
         Ok(Some(pr)) => pr,
-        Ok(None) => return HeadEnd::Left(None),
+        Ok(None) => return workspace_head(vcs, state_dir, task),
         Err(_) => return HeadEnd::Unknown,
     };
     match forge.map(|forge| forge.head(pr)) {
         Some(Ok(head)) => HeadEnd::Left(head.map(CommitId::from)),
+        Some(Err(_)) | None => HeadEnd::Unknown,
+    }
+}
+
+/// Where `task`'s slice stands before it has a pull request (0.6.3 D61): the latest commit of the
+/// workspace the state folder `state_dir` records for it, read through `vcs`. [`HeadEnd::Left`] of
+/// none when no workspace is recorded, as before the first `work`; [`HeadEnd::Unknown`] when there
+/// is no VCS to ask or it could not say. Never a guess.
+pub fn workspace_head(vcs: Option<&dyn Vcs>, state_dir: &Path, task: TicketId) -> HeadEnd {
+    let Some(workspace) = SliceRecords::in_state_dir(state_dir).workspace(task) else {
+        return HeadEnd::Left(None);
+    };
+    match vcs.map(|vcs| vcs.latest_commit(&workspace)) {
+        Some(Ok(commit)) => HeadEnd::Left(Some(commit)),
         Some(Err(_)) | None => HeadEnd::Unknown,
     }
 }
@@ -336,6 +361,62 @@ pub fn record_led_group(
         .write_all(lines.as_bytes())
 }
 
+/// The word that opens the `groups` line of an in-container group.
+const INSIDE: &str = "inside";
+
+/// An instance's process group inside a container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsideGroup {
+    /// The container it runs in.
+    pub container: ContainerId,
+    /// Its group, as the container numbers it.
+    pub group: ProcessGroup,
+}
+
+impl InsideGroup {
+    /// The group a `groups` line names; none for any other line. Group 1 and below are never an
+    /// instance's: signalling them would reach the whole container.
+    fn parse(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        let (INSIDE, container, group, None) =
+            (words.next()?, words.next()?, words.next()?, words.next())
+        else {
+            return None;
+        };
+        let group = group.parse().ok().filter(|group| *group > 1)?;
+        Some(Self {
+            container: ContainerId::from(container),
+            group: ProcessGroup(group),
+        })
+    }
+}
+
+/// Records `inside` in the run folder `run_dir`'s `groups` file, appended whole in one write as
+/// [`record_group`] does.
+pub fn record_inside_group(run_dir: &Path, inside: &InsideGroup) -> std::io::Result<()> {
+    let line = format!("{INSIDE} {} {}\n", inside.container, inside.group.0);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run_dir.join(GROUPS_FILE))?
+        .write_all(line.as_bytes())
+}
+
+/// The in-container groups recorded in the run folder `run_dir`, in the order they were recorded,
+/// each once; none for a host run.
+pub fn inside_groups(run_dir: &Path) -> Vec<InsideGroup> {
+    let Ok(text) = std::fs::read_to_string(run_dir.join(GROUPS_FILE)) else {
+        return Vec::new();
+    };
+    let mut groups: Vec<InsideGroup> = Vec::new();
+    for inside in text.lines().filter_map(InsideGroup::parse) {
+        if !groups.contains(&inside) {
+            groups.push(inside);
+        }
+    }
+    groups
+}
+
 /// A process group the run folder records, with the leader it was recorded with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedGroup {
@@ -389,7 +470,8 @@ pub fn groups(run_dir: &Path) -> Vec<Pid> {
 /// Every run folder of `task` under `dir`, oldest start first. An absent folder is no runs; a
 /// folder of another task, or one without its `task` or `action` file, is not this task's run.
 /// A file that cannot be read, or a `questions` line that is no issue number, is an error naming
-/// it, never a guess.
+/// it, never a guess. A run that failed on the model login is not counted
+/// ([`run_failed_on_login`]).
 pub fn read_runs(
     dir: &Path,
     task: TicketId,
@@ -408,7 +490,9 @@ pub fn read_runs(
         if !path.is_dir() {
             continue;
         }
-        if let Some(run) = read_run(&path, task, alive)? {
+        if let Some(run) = read_run(&path, task, alive)?
+            && !run_failed_on_login(&path)
+        {
             runs.push(run);
         }
     }
@@ -425,6 +509,35 @@ pub fn output_of(
     run: &RunRecord,
     alive: &dyn Fn(&Holder) -> bool,
 ) -> Result<Option<String>, String> {
+    match run_folder(dir, task, run, alive)? {
+        Some(folder) => read_text(&folder.join(OUTPUT_FILE)),
+        None => Ok(None),
+    }
+}
+
+/// The instance `run`, one of `task`'s runs in `dir`, ran as ([`INSTANCE_FILE`]). None when no
+/// folder of `task` reads as `run`, or the folder names none.
+pub fn instance_of(
+    dir: &Path,
+    task: TicketId,
+    run: &RunRecord,
+    alive: &dyn Fn(&Holder) -> bool,
+) -> Result<Option<String>, String> {
+    let Some(folder) = run_folder(dir, task, run, alive)? else {
+        return Ok(None);
+    };
+    Ok(read_text(&folder.join(INSTANCE_FILE))?
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty()))
+}
+
+/// The folder of `dir` that reads as `run`, one of `task`'s runs.
+fn run_folder(
+    dir: &Path,
+    task: TicketId,
+    run: &RunRecord,
+    alive: &dyn Fn(&Holder) -> bool,
+) -> Result<Option<PathBuf>, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(source) if source.kind() == ErrorKind::NotFound => return Ok(None),
@@ -435,7 +548,7 @@ pub fn output_of(
             .map_err(|source| format!("{}: {source}", dir.display()))?
             .path();
         if path.is_dir() && read_run(&path, task, alive)?.as_ref() == Some(run) {
-            return read_text(&path.join(OUTPUT_FILE));
+            return Ok(Some(path));
         }
     }
     Ok(None)
@@ -515,6 +628,7 @@ pub fn read_run(
         exit,
         questions,
         last_line,
+        last_message: super::last_message::last_message(dir),
     }))
 }
 

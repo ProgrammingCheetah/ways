@@ -18,6 +18,8 @@ fn node(id: &str) -> Node {
             writes: BTreeSet::new(),
             provides: BTreeSet::new(),
             needs: BTreeSet::new(),
+            behaviour_needs: BTreeSet::new(),
+            implements: BTreeSet::new(),
         }],
     }
 }

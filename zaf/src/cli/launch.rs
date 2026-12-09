@@ -15,6 +15,7 @@ use serde_json::json;
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use crate::app::launch::{self, LaunchError, LaunchRequest};
 use crate::composition::Composition;
 use crate::domain::{Instance, RoleName};
@@ -51,14 +52,11 @@ pub fn run(cli: &Cli, role: &RoleName, dir: &Path, prompt: &str) -> u8 {
     match launch::launch(&composition, &request) {
         Ok(launched) => {
             if cli.json {
-                println!(
-                    "{}",
-                    json!({
-                        "instance": request.instance.to_string(),
-                        "run": launched.run.display().to_string(),
-                        "exit": launched.exit,
-                    })
-                );
+                or_say(print_json(&json!({
+                    "instance": request.instance.to_string(),
+                    "run": launched.run.display().to_string(),
+                    "exit": launched.exit,
+                })));
             } else if cli.more {
                 println!("{}", launched.run.display());
             }

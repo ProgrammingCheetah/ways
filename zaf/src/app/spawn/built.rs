@@ -12,6 +12,7 @@ use std::path::Path;
 use semver::Version;
 
 use crate::app::build;
+use crate::app::deliver;
 use crate::app::schedule::scheduler::Opened;
 use crate::composition::Composition;
 use crate::domain::{Epic, EpicStage, of_version};
@@ -33,6 +34,14 @@ pub fn version_built(composition: &Composition, version: &str) -> bool {
         .ok()
         .and_then(|board| board.epics().ok())
         .is_some_and(|epics| is_built(&epics, version))
+}
+
+/// Whether a refused delivery of `version` has its question open on the board of `composition`
+/// (0.6.3 D48); a board that cannot be read says none does.
+pub fn delivery_waits(composition: &Composition, version: &str) -> bool {
+    composition
+        .board()
+        .is_ok_and(|board| deliver::waits(board.as_ref(), version))
 }
 
 /// Whether the Bookkeeper is on in the project of `composition` (`[bookkeeper] enabled`), so the

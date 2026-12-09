@@ -387,3 +387,188 @@ fn a_start_waiting_for_the_lock_is_refused_by_a_stop_that_landed_meanwhile() {
     );
     assert_eq!(phase_folders(&scene), 0, "no run folder");
 }
+
+/// Writes the action `name` into the scene, one that ends at `ends`.
+fn add_action(scene: &Inline, name: &str, ends: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let file = scene.state_dir.join("actions").join(name);
+    std::fs::write(
+        &file,
+        format!(
+            "#!/bin/sh\n# zaf description: {name}\n# zaf 1: failed\n# zaf kind: zaf\n\
+             # zaf ends: {ends}\nexit 0\n"
+        ),
+    )
+    .expect("action");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// The ports of `scene`, no process alive.
+fn idle_ports(scene: &Inline) -> Ports<'_> {
+    Ports {
+        board: &scene.board,
+        forge: &scene.forge,
+        ci_filter: None,
+        manifest: &scene.manifest,
+        root: &scene.root,
+        home: &scene.home,
+        state_dir: &scene.state_dir,
+        alive: &|_: &Holder| false,
+        version: None,
+        now: SystemTime::now(),
+        vcs: None,
+    }
+}
+
+/// A scene whose epic 2 is of `release`, and whose `[versions."0.7.0".phases]` runs `fast`.
+fn versioned_scene(release: &str) -> Inline {
+    let mut scene = Inline::new();
+    add_action(&scene, "work", "exit");
+    add_action(&scene, "fast", "exit");
+    scene
+        .board
+        .set_body(TicketId::from(2), &format!("Release: {release}\n\nGoal."));
+    scene.manifest = "[project]\nname = \"bookshelf\"\n\n\
+                      [board]\nkind = \"github-issues\"\nrepo = \"example/board\"\n\n\
+                      [strategies]\nbuild = [\"work\", \"merge\"]\n\
+                      build-fast = [\"work\", \"fast\", \"merge\"]\n\n\
+                      [phases]\nTask = \"build\"\n\n\
+                      [versions.\"0.7.0\".phases]\nTask = \"build-fast\"\n"
+        .parse()
+        .expect("manifest parses");
+    scene
+}
+
+/// The names of the phases the gather lists for task 7 of `scene`.
+fn listed_names(scene: &Inline) -> Vec<String> {
+    let ports = idle_ports(scene);
+    let (_, beside) = crate::app::schedule::gather::gather_one(&ports, TicketId::from(7))
+        .expect("reads")
+        .expect("gathered");
+    beside
+        .list
+        .iter()
+        .map(|phase| phase.action.as_str().to_owned())
+        .collect()
+}
+
+#[test]
+fn task_of_a_fast_version_runs_fast() {
+    let names = listed_names(&versioned_scene("0.7.0"));
+    assert!(names.iter().any(|name| name == "fast"), "{names:?}");
+}
+
+#[test]
+fn task_of_another_version_runs_no_fast() {
+    let names = listed_names(&versioned_scene("0.6.9"));
+    assert!(!names.iter().any(|name| name == "fast"), "{names:?}");
+    assert!(names.iter().any(|name| name == "work"), "{names:?}");
+}
+
+#[test]
+fn task_cannot_merge_before_pretty_ends() {
+    let mut scene = Inline::new();
+    add_action(&scene, "pretty", "exit");
+    scene.manifest = "[project]\nname = \"bookshelf\"\n\n\
+                      [board]\nkind = \"github-issues\"\nrepo = \"example/board\"\n\n\
+                      [phases]\nTask = [\"pretty\", \"merge\"]\n"
+        .parse()
+        .expect("manifest parses");
+
+    let refused = start(&idle_ports(&scene), TicketId::from(7), "merge", &|_| {
+        Ok(tick_process(1))
+    });
+
+    assert!(
+        matches!(refused, Err(PhaseError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(phase_folders(&scene), 0, "nothing was started");
+}
+
+/// A question a run of the pack's `pretty` raised holds the task, and once it is ruled `pretty`
+/// starts again with the ruling in its brief (0.6.3 D62). A model action declares no `on-fail`: a
+/// failed one runs itself again.
+#[test]
+fn ruled_pretty_question_runs_pretty_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let (task, question) = (TicketId::from(7), TicketId::from(45));
+    let mut scene = Inline::new();
+    let file = scene.state_dir.join("actions/pretty");
+    let packed = include_str!("../../../../../plugins/teams/actions/pretty");
+    std::fs::write(&file, packed).expect("action");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    scene.manifest = "[project]\nname = \"bookshelf\"\n\n\
+                      [board]\nkind = \"github-issues\"\nrepo = \"example/board\"\n\n\
+                      [phases]\nTask = [\"pretty\", \"merge\"]\n"
+        .parse()
+        .expect("manifest parses");
+    let pretty = ActionName::from("pretty");
+    // A run of pretty that raised a question and exited 0.
+    let head = CommitId::from("w1");
+    let instance = Instance {
+        role: RoleName::from("pretty"),
+        epic: TicketId::from(2),
+        number: InstanceNumber::from(1),
+    };
+    let run = record::open(
+        &scene.state_dir.join(PHASES_DIR),
+        &record::Opening {
+            task,
+            action: &pretty,
+            head: Some(&head),
+            size: TaskSize::S,
+            instance: &instance,
+            inline: None,
+        },
+    )
+    .expect("opened");
+    std::fs::write(run.join(record::QUESTIONS_FILE), "45\n").expect("questions");
+    end(&run, 0, &HeadEnd::Left(Some(head)), &|| {}).expect("ended");
+    let asked = crate::ports::NewQuestion {
+        on: task,
+        text: "Which way?".to_owned(),
+        door: false,
+    };
+    scene.board.add_question(crate::domain::Ticket {
+        id: question,
+        epic: None,
+        title: asked.title().into(),
+        body: asked.body().into(),
+        state: None,
+        url: "".into(),
+        kind: None,
+    });
+    let again = || {
+        start(&idle_ports(&scene), task, "pretty", &|_| {
+            Ok(tick_process(1))
+        })
+    };
+
+    let held = again();
+    assert!(matches!(held, Err(PhaseError::Refused(_))), "{held:?}");
+
+    let ruling = crate::domain::RulingRecord::engineer("That way.");
+    crate::ports::Board::record_ruling(&scene.board, question, &ruling).expect("ruled");
+    scene.board.close_at(question, SystemTime::now());
+    again().expect("pretty runs again");
+
+    let pack = crate::app::brief::brief(
+        &crate::app::brief::BriefQuery {
+            task,
+            instance: "pretty-instance-2-on-2",
+            state_dir: &scene.state_dir,
+            style: None,
+            vocabulary: None,
+            papers: &[],
+        },
+        &crate::app::brief::BriefPorts {
+            board: &scene.board,
+            design: None,
+            nodes: None,
+        },
+    )
+    .expect("a pack");
+    let text = std::fs::read_to_string(pack.path).expect("reads");
+    assert!(text.contains("ruling: That way."), "{text}");
+}

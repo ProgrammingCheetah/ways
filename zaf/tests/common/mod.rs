@@ -29,6 +29,9 @@ pub struct Project {
     /// The zaf home every run gets (`ZAF_HOME`), empty, so the machine's own
     /// `~/.zaf/config.toml` never reaches a test.
     pub home: PathBuf,
+    /// The user's `HOME` every run gets, empty, so the machine's own home (its git and jj
+    /// settings, its Claude folder) never reaches a test.
+    pub user_home: PathBuf,
     scene: PathBuf,
     responses: usize,
     env: Vec<(String, String)>,
@@ -42,7 +45,9 @@ impl Project {
         let root = temp.path().join("repo");
         let scene = temp.path().join("gh-scene");
         let home = temp.path().join("zaf-home");
+        let user_home = temp.path().join("home");
         fs::create_dir_all(&home).expect("home");
+        fs::create_dir_all(&user_home).expect("user home");
         fs::create_dir_all(&root).expect("root");
         fs::create_dir_all(&scene).expect("scene");
         // `gh` is logged in as [`OWN_LOGIN`]; the rule takes no response number, so a scene's
@@ -52,13 +57,25 @@ impl Project {
             format!(r#"{{"login":"{OWN_LOGIN}"}}"#),
         )
         .expect("response");
-        fs::write(scene.join("rules"), "api user\t0\tresponse-own-login\n").expect("rules");
+        // A paged issue list holds nothing unless a test gives its page with `on_first`.
+        fs::write(
+            scene.join("response-empty-page"),
+            r#"{"data":{"repository":{"issues":{"pageInfo":{"endCursor":null},"nodes":[]}}}}"#,
+        )
+        .expect("empty page");
+        fs::write(
+            scene.join("rules"),
+            "api user\t0\tresponse-own-login\n\
+             api graphql *-f label=*\t0\tresponse-empty-page\n",
+        )
+        .expect("rules");
         fs::write(root.join(".zaf.toml"), manifest).expect("manifest");
         Self {
             broker: None,
             temp,
             root,
             home,
+            user_home,
             scene,
             responses: 0,
             env: Vec::new(),
@@ -89,7 +106,7 @@ impl Project {
                 None => script.push_str(&format!("unset {key}\n")),
             }
         }
-        script.push_str(&format!("exec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_zaf")));
+        script.push_str(&format!("exec '{}' \"$@\"\n", zaf_binary().display()));
         let wrapper = self.temp.path().join("broker-zaf");
         fs::write(&wrapper, script).expect("the broker's zaf");
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("mode");
@@ -111,10 +128,16 @@ impl Project {
                 keys,
                 Arc::new(checker),
                 process,
+                None,
             )
             .expect("the broker serves"),
         );
         self
+    }
+
+    /// Stops the broker [`Project::serve_broker`] serves, as a scheduler that exits does.
+    pub fn stop_broker(&mut self) {
+        self.broker = None;
     }
 
     /// Answers `gh` calls whose joined argv matches the glob `pattern` with `stdout`.
@@ -171,6 +194,12 @@ impl Project {
         self
     }
 
+    /// The empty `HOME` every run of the project gets (a folder in the project's temp dir), so
+    /// the machine's own home never reaches the run.
+    pub fn own_home(&mut self) -> PathBuf {
+        self.user_home.clone()
+    }
+
     /// Runs the built `zaf` at the project root with the fake `gh` first on PATH.
     pub fn zaf(&self, args: &[&str]) -> Output {
         self.zaf_in(&self.root, args)
@@ -207,7 +236,7 @@ impl Project {
 
     /// The `zaf` command `zaf_in` runs, not yet started: for a test that must not block on it.
     pub fn command_in(&self, dir: &Path, args: &[&str]) -> Command {
-        self.command_of(Path::new(env!("CARGO_BIN_EXE_zaf")), dir, args)
+        self.command_of(zaf_binary(), dir, args)
     }
 
     /// The command `command_in` makes, of the zaf binary at `program`: a copy, for a test that
@@ -219,15 +248,12 @@ impl Project {
             std::iter::once(fixtures).chain(std::env::split_paths(&inherited)),
         )
         .expect("search path");
-        let mut command = Command::new(program);
+        let mut command = zaf_command_of(program, &self.home, &self.user_home);
         command
             .args(args)
             .current_dir(dir)
             .env("PATH", search_path)
             .env("FAKE_GH_DIR", &self.scene)
-            .env("ZAF_HOME", &self.home)
-            .env_remove("ZAF_INSTANCE")
-            .env_remove("ZAF_VERSION")
             // A suite run inside Claude Code is not a run of the Engineer's own.
             .env_remove("CLAUDECODE");
         // A suite run inside an action (the gate is one) must not hand its caller's
@@ -240,6 +266,8 @@ impl Project {
             "ZAF_ACTION_CHAIN",
             "ZAF_ACTION_LOG",
             "ZAF_RUN",
+            // A brokered caller's mark: it demands a `ZAF_INSTANCE` the suite removed.
+            "ZAF_BROKERED",
             // `zaf mcp` finds its project here when `ZAF_ROOT` is not set, so a suite run
             // inside Claude Code would read the Engineer's own project.
             "CLAUDE_PROJECT_DIR",
@@ -389,7 +417,7 @@ pub fn broker_up(root: &Path) -> zaf::app::broker::Broker {
     let composition =
         zaf::composition::Composition::load_with_home(root, None).expect("the project loads");
     let checker = zaf::cli::mcp::Catalog::new(<zaf::cli::Cli as clap::CommandFactory>::command());
-    zaf::app::spawn::scheduler::serve_broker(&composition, Arc::new(checker))
+    zaf::app::spawn::scheduler::serve_broker(&composition, Arc::new(checker), None)
         .expect("the broker serves")
 }
 
@@ -413,11 +441,23 @@ pub fn without_tick_line(stdout: &str) -> &str {
     }
 }
 
+/// The `HOME` a git or jj run in `dir` takes when `dir` is inside a [`Project`]'s folder: that
+/// project's own user home, which is where a zaf run of the project looks, so the settings jj
+/// keeps under the user's config (its per-repo config) are the ones zaf finds. Nothing for a
+/// `dir` outside any project.
+pub fn jj_home(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    dir.ancestors()
+        .find(|up| up.join("home").is_dir() && up.join("zaf-home").is_dir())
+        .map(|up| vec![("HOME", up.join("home"))])
+        .unwrap_or_default()
+}
+
 /// Runs a program in `dir` and returns its stdout; a failure fails the test.
 pub fn run(dir: &Path, program: &str, args: &[&str]) -> String {
     let output = Command::new(program)
         .args(args)
         .current_dir(dir)
+        .envs(jj_home(dir))
         .output()
         .expect("spawn");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -455,13 +495,106 @@ pub fn no_zaf_link_folder(home: &Path) {
     fs::write(home.join("state"), "").expect("block state/bin");
 }
 
+/// The built `zaf` binary. A test file never names the binary itself (the architecture test
+/// `every_test_runs_zaf_with_its_own_home` holds it to that): it asks here for the path, to copy
+/// or to put in a wrapper, and for a run it asks [`zaf_command`].
+pub fn zaf_binary() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_zaf"))
+}
+
+/// The folder that holds the built `zaf`.
+pub fn zaf_folder() -> PathBuf {
+    zaf_binary()
+        .parent()
+        .expect("the binary's folder")
+        .to_owned()
+}
+
+/// A command of the built `zaf` that runs with a zaf home and a user `HOME` of its own: the one
+/// way a test starts zaf. Both folders are the caller's (a temp dir's), so neither the machine's
+/// `~/.zaf` nor its `~` reaches the run, and the caller's instance and version are dropped.
+pub fn zaf_command(zaf_home: &Path, user_home: &Path) -> Command {
+    zaf_command_of(zaf_binary(), zaf_home, user_home)
+}
+
+/// [`zaf_command`] of the zaf binary at `program`: a copy, for a test that replaces the binary a
+/// scheduler runs.
+pub fn zaf_command_of(program: &Path, zaf_home: &Path, user_home: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("ZAF_HOME", zaf_home)
+        .env("HOME", user_home)
+        // The empty `HOME` holds no jj or git identity (a repo's jj settings live under the
+        // `HOME` of whoever set them), so the run carries one.
+        .env("JJ_USER", "Test Author")
+        .env("JJ_EMAIL", "a@example.com")
+        .env("GIT_AUTHOR_NAME", "Test Author")
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", "Test Author")
+        .env("GIT_COMMITTER_EMAIL", "a@example.com")
+        .env_remove("ZAF_INSTANCE")
+        .env_remove("ZAF_BROKERED")
+        .env_remove("ZAF_VERSION");
+    command
+}
+
+/// [`zaf_command`] with nothing else of the caller's environment: only the two homes are set, and
+/// the test adds the rest (a `PATH` among them).
+pub fn zaf_command_sealed(zaf_home: &Path, user_home: &Path) -> Command {
+    let mut command = Command::new(zaf_binary());
+    command
+        .env_clear()
+        .env("ZAF_HOME", zaf_home)
+        .env("HOME", user_home);
+    command
+}
+
+/// A script at `file` that runs the built `zaf` as [`zaf_command`] would, with `extra` variables
+/// set too: for a test that hands the binary's path to code of zaf's that starts it itself.
+pub fn zaf_wrapper(
+    file: &Path,
+    zaf_home: &Path,
+    user_home: &Path,
+    extra: &[(&str, &str)],
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
+    let mut script = String::from("#!/bin/sh\nunset ZAF_INSTANCE ZAF_VERSION\n");
+    for (key, value) in [
+        ("ZAF_HOME", &*zaf_home.to_string_lossy()),
+        ("HOME", &*user_home.to_string_lossy()),
+    ]
+    .into_iter()
+    .chain(extra.iter().copied())
+    {
+        script.push_str(&format!("export {key}={}\n", quoted(value)));
+    }
+    script.push_str(&format!(
+        "exec {} \"$@\"\n",
+        quoted(&zaf_binary().to_string_lossy())
+    ));
+    fs::write(file, script).expect("the zaf wrapper");
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).expect("executable");
+    file.to_owned()
+}
+
+/// A `PATH` of the built `zaf`'s folder, then `dirs` in order, then the one inherited: a body that
+/// says `zaf …` runs the binary under test, and the fixtures and fakes in `dirs` stay reachable.
+pub fn path_zaf_first(dirs: &[&Path]) -> String {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let all = std::iter::once(zaf_folder())
+        .chain(dirs.iter().map(|dir| dir.to_path_buf()))
+        .chain(std::env::split_paths(&inherited));
+    std::env::join_paths(all)
+        .expect("search path")
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// A `PATH` of `dirs` in order, then the built `zaf`'s folder, then the one inherited: an action
 /// that says `zaf …` runs the binary under test, never one installed on the machine.
 pub fn path_with_zaf(dirs: &[&Path]) -> String {
-    let zaf = Path::new(env!("CARGO_BIN_EXE_zaf"))
-        .parent()
-        .expect("the binary's folder")
-        .to_owned();
+    let zaf = zaf_folder();
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let all = dirs
         .iter()

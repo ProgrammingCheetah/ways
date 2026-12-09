@@ -233,3 +233,45 @@ fn plan_input_refuses_name_of_older_epic() {
         Some(&NodeId::from("I@3000.1"))
     );
 }
+
+/// The plan of `fixture` with every need it has rewritten to `need`.
+fn needing(fixture: &Fixture, need: &str) -> PlanInput {
+    let mut input = bare(fixture);
+    for behaviour in input.nodes.iter_mut().flat_map(|node| &mut node.behaviours) {
+        if !behaviour.needs.is_empty() {
+            behaviour.needs = names(&[need]);
+        }
+    }
+    input
+}
+
+/// D36: a need written `#<n>` that is a task of the plan's own epic maps to that task.
+#[test]
+fn needs_a_task_of_the_same_epic_by_number() {
+    let fixture = fixture("22");
+    let board = board(&[1005]);
+    board.add_ticket(Ticket {
+        id: TicketId::from(1006),
+        epic: Some(TicketId::from(1005)),
+        title: "a filed task".into(),
+        body: "Goal: a filed task.".into(),
+        state: Some(TicketState::Ready),
+        url: "".into(),
+        kind: None,
+    });
+    let all = epics(&board);
+
+    let mut input = needing(&fixture, "#1006");
+    fill(&mut input, &this(&all, 1005), &all, &Vocabulary::default()).expect("filled");
+    assert_eq!(
+        input.outside.get(&Name::from("#1006")),
+        Some(&NodeId::from("#1006")),
+        "{:?}",
+        input.outside
+    );
+
+    // A number no task has maps to nothing.
+    let mut input = needing(&fixture, "#404");
+    fill(&mut input, &this(&all, 1005), &all, &Vocabulary::default()).expect("filled");
+    assert!(input.outside.is_empty(), "{:?}", input.outside);
+}

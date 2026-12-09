@@ -15,6 +15,11 @@ another epic provides is kept and never optimised, a plan filed with `Blocked by
 needs, and a re-plan adds to tickets already filed without changing them. Each amendment names
 its decision in the design (D numbers).
 
+Amended by the 0.6.3 design (D35): a behaviour may carry `implements`, apart from `needs`. It
+names a signature the behaviour writes the body of: it waits on the name's provider like a need,
+but it is no need of the behaviour (a signature's own waits come from the needs alone), and a
+name has one implementer. A re-plan's new task may implement a name whose implementer was dropped.
+
 Usage: optimize.py <plan.json> [--lift all|none] [--interfaces each|one]
 """
 import copy
@@ -42,7 +47,12 @@ def size(node):
 
 
 def names(node, field):
-    return {name for b in node["behaviours"] for name in b[field]}
+    return {name for b in node["behaviours"] for name in b.get(field, ())}
+
+
+def waits(node):
+    """D35: the names a node waits on the provider of: what it needs and what it implements."""
+    return names(node, "needs") | names(node, "implements")
 
 
 def normalise(plan):
@@ -69,6 +79,7 @@ def normalise(plan):
     # is existing, and it leaves the plan. An open one stays, fixed: never split, merged or lifted.
     done = [n for n in plan["nodes"] if n.get("filed") == "done"]
     plan["done_names"] = sorted({name for n in done for b in n["behaviours"] for name in b.get("provides", [])})
+    plan["done_implemented"] = sorted({name for n in done for name in names(n, "implements")})
     plan["existing"] = sorted(set(plan["existing"]) | set(plan["done_names"]))
     plan["nodes"] = [n for n in plan["nodes"] if n.get("filed") != "done"]
     for node in plan["nodes"]:
@@ -77,6 +88,8 @@ def normalise(plan):
             b.setdefault("size", 1)
             for field in ("writes", "provides", "needs"):
                 b[field] = sorted(set(b.get(field, [])))
+            if "implements" in b:  # D35: written only where a plan says it
+                b["implements"] = sorted(set(b["implements"]))
     read_blocked_by(plan)
     plan["nodes"].sort(key=lambda n: nat(n["id"]))
     return plan
@@ -136,8 +149,8 @@ def check_names(plan):
             for name in b["writes"]:
                 if name not in areas:
                     raise Refused("unknown-name", f"{node['id']} writes {name}")
-            for field in ("provides", "needs"):
-                for name in b[field]:
+            for field in ("provides", "needs", "implements"):
+                for name in b.get(field, ()):
                     if name not in known:
                         raise Refused("unknown-name", f"{node['id']} {field} {name}")
 
@@ -161,7 +174,7 @@ def check(plan):
                 raise Refused("bad-size", node["id"])
             if node["kind"] == "body" and b["size"] > plan["limit"]:
                 raise Refused("too-large", node["id"])
-            own = set(b["provides"]) & set(b["needs"])
+            own = set(b["provides"]) & (set(b["needs"]) | set(b.get("implements", ())))
             if own:
                 raise Refused("needs-itself", f"{node['id']} {sorted(own)[0]}")
     check_names(plan)
@@ -172,9 +185,17 @@ def check(plan):
                 if name in provider or name in plan["outside"] or name in plan["done_names"]:
                     raise Refused("two-providers", name)
                 provider[name] = node["id"]
+    # D35: a name has one implementer. A re-plan's new task may implement a name whose implementer
+    # was dropped (it is no longer in the plan), but not one an open or a done ticket implements.
+    implemented = set(plan["done_implemented"])
+    for node in plan["nodes"]:
+        for name in sorted(names(node, "implements")):
+            if name in implemented:
+                raise Refused("two-implementers", name)
+            implemented.add(name)
     existing = set(plan["existing"])
     for node in plan["nodes"]:
-        for name in sorted(names(node, "needs")):
+        for name in sorted(waits(node)):
             if name not in provider and name not in existing and name not in plan["outside"]:
                 raise Refused("unprovided", f"{node['id']} needs {name}")
     # D29: a new task may not wait on an open filed task for a name with a signature that no
@@ -184,7 +205,7 @@ def check(plan):
     for node in plan["nodes"]:
         if fixed(node):
             continue
-        for name in sorted(names(node, "needs")):
+        for name in sorted(waits(node)):
             owner = by_id.get(provider.get(name))
             if owner is not None and fixed(owner) and owner["kind"] == "body" and name not in skip:
                 raise Refused("fixed-provider", f"{node['id']} needs {name} from {owner['id']}")
@@ -233,7 +254,7 @@ def derive(plan):
         for after, area in node.get("turns", []):
             if after in ids:
                 orders.add((after, node["id"], "turn:" + area))
-        for name in names(node, "needs"):
+        for name in waits(node):
             if name not in provider:  # existing code, or another epic's task (D13)
                 continue
             if provider[name] != node["id"]:
@@ -475,7 +496,7 @@ def kept(plan):
     """D13: each wait on another epic's task, kept as it is and never optimised."""
     edges = {
         (plan["outside"][name], n["id"], name)
-        for n in plan["nodes"] for name in names(n, "needs") if name in plan["outside"]
+        for n in plan["nodes"] for name in waits(n) if name in plan["outside"]
     }
     return [{"from": a, "to": b, "needs": name} for a, b, name in sorted(edges, key=edge_key)]
 

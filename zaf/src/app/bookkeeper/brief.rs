@@ -15,6 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub use crate::app::launch::{PAPERS_DIR, Paper};
 use crate::app::spawn::SpawnError;
 use crate::domain::{
     CauseMarker, Escalated, Escalator, QuestionText, RepoPath, RuledQuestion, RulingBy, TicketId,
@@ -30,21 +31,6 @@ pub const QUESTIONS_DIR: &str = "questions";
 /// The folder of the board's rulings, one file per ruled question.
 pub const RULINGS_DIR: &str = "rulings";
 
-/// The folder of the version's signed papers.
-pub const PAPERS_DIR: &str = "papers";
-
-/// One of the version's papers (`objectives.md`, `design.md`) at the integration branch's head.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Paper {
-    /// Where the paper reads from: the caller's copy of it at the integration branch's head (a
-    /// relative path reads from the current directory). It is copied to `papers/` under its file
-    /// name.
-    pub name: RepoPath,
-    /// Whether its signature verifies; one that does not is not copied, and the brief says
-    /// "not signed".
-    pub signed: bool,
-}
-
 /// What a batch's brief holds (D5).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchBrief {
@@ -55,7 +41,9 @@ pub struct BatchBrief {
     /// The open escalations, each with its reason and recommended answer; one no longer open is
     /// left out.
     pub escalated: Vec<Escalated>,
-    /// The version's papers.
+    /// The version's papers. A signed one's `name` is the file it reads from (a relative path
+    /// reads from the current directory), copied to `papers/` under its file name; an unsigned
+    /// one is not copied, and the brief says "not signed".
     pub papers: Vec<Paper>,
     /// The sources the Bookkeeper reads by path in its workspace (main): the design index and
     /// the project's design notes (`[bookkeeper] notes`), in the order given.
@@ -230,9 +218,13 @@ fn cause_name(cause: CauseMarker) -> &'static str {
         CauseMarker::DeadDependency => "dead dependency",
         CauseMarker::Cycle => "dependency cycle",
         CauseMarker::ChallengeDeadline => "challenge deadline",
+        CauseMarker::ChallengeFailed => "challenge failed",
+        CauseMarker::PlanningFailed => "planning failed",
+        CauseMarker::ReplanCap => "replan cap",
         CauseMarker::Nowhere => "last run",
         CauseMarker::FailedWait => "failed wait",
         CauseMarker::CheckDeadline => "check deadline",
+        CauseMarker::Pretty(_) => "pretty",
     }
 }
 

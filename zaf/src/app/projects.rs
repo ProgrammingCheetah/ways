@@ -2,8 +2,8 @@
 //!
 //! The list is `projects.toml` in the zaf home, one `[[project]]` table with a `folder` for each
 //! project. A project joins it the first time any verb runs from its root; a folder already on
-//! it is not added twice. Reading marks an entry whose folder or manifest is gone as missing and
-//! never fails; an entry can be dropped. Two zaf processes may write at the same time: every
+//! it is not added twice. Reading drops an entry whose folder is gone and writes the pruned list
+//! back, marks one whose manifest is gone as missing, and never fails; an entry can be dropped. Two zaf processes may write at the same time: every
 //! write holds an exclusive lock on `projects.lock` and reads the list again under it, so one
 //! never loses the entry the other added.
 
@@ -26,7 +26,7 @@ pub struct ProjectEntry {
     pub folder: PathBuf,
     /// The project's name: its folder's last component.
     pub name: String,
-    /// Whether the folder, or every manifest file in it, is gone.
+    /// Whether every manifest file in the folder is gone (a gone folder is dropped on read).
     pub missing: bool,
     /// The version the hub's tick builds for this project, once one was given to it; none until
     /// then. The Engineer names it once and the hub remembers it here.
@@ -49,14 +49,42 @@ struct Stored {
     version: Option<String>,
 }
 
+/// Drops from the list every project whose folder is gone and writes the pruned list back under
+/// the lock (release 0.6.3, D49); the folders it dropped, in list order. A list with nothing to
+/// drop is not written, and one that is not there or cannot be parsed drops nothing.
+pub fn prune(home: &Path) -> io::Result<Vec<PathBuf>> {
+    match load(home) {
+        Ok(document) if document.projects.iter().any(gone) => {}
+        _ => return Ok(Vec::new()),
+    }
+    let mut dropped = Vec::new();
+    locked(home, |document| {
+        let (kept, lost): (Vec<_>, Vec<_>) = std::mem::take(&mut document.projects)
+            .into_iter()
+            .partition(|stored| !gone(stored));
+        document.projects = kept;
+        dropped = lost.into_iter().map(|stored| stored.folder).collect();
+        !dropped.is_empty()
+    })?;
+    Ok(dropped)
+}
+
+fn gone(stored: &Stored) -> bool {
+    !stored.folder.is_dir()
+}
+
 /// The list of projects, read and written through the zaf home.
 #[derive(Debug, Clone, Copy)]
 pub struct Projects;
 
 impl Projects {
-    /// Every project on the list, in the order they joined, each marked missing when its folder
-    /// or its manifest is gone. A list that is not there, or cannot be read, is empty.
+    /// Every project on the list, in the order they joined, each marked missing when its manifest
+    /// is gone. A project whose folder is gone is dropped from the list first, and the pruned
+    /// list written back under the lock (D49). A list that is not there, or cannot be read, is
+    /// empty.
     pub fn read(home: &Path) -> Vec<ProjectEntry> {
+        // Best effort: a read never fails, and a list that cannot be written back still reads.
+        let _ = prune(home);
         load(home)
             .unwrap_or_default()
             .projects

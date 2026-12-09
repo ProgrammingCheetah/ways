@@ -201,6 +201,11 @@ pub trait Host {
     fn version_built(&mut self) -> bool {
         false
     }
+    /// Whether a refused delivery of the version has its question open, read from the board now
+    /// (0.6.3 D48): the release is then not tried until the question is answered.
+    fn delivery_waits(&mut self) -> bool {
+        false
+    }
     /// Releases the version through the one `open_release`: the pack action `release-open`, or in
     /// isolated mode the delivery, and gives the release; the error is its refusal (exit 1) or
     /// failure (exit 2) in one sentence.
@@ -340,10 +345,11 @@ pub fn until_batch(due: BatchDue, now: SystemTime) -> Option<Duration> {
 }
 
 /// Opens the release pull request when the version is built; whether it was opened. A version not
-/// built opens nothing; a refusal or a failure is one warning, and the
+/// built opens nothing, and nor does one whose refused delivery waits for its question (0.6.3 D48),
+/// which so runs neither store-sync nor the gate; a refusal or a failure is one warning, and the
 /// next call tries again.
 fn open_release_once(host: &mut dyn Host) -> bool {
-    if !host.version_built() {
+    if !host.version_built() || host.delivery_waits() {
         return false;
     }
     match host.open_release() {

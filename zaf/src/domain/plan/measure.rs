@@ -27,6 +27,18 @@ fn weight(node: &Node) -> u32 {
         .sum()
 }
 
+/// How well a plan keeps its lanes busy: `work ÷ (lanes × best)`, where `best` is the shortest
+/// length the lanes allow, `max(critical, ⌈work ÷ lanes⌉)` (D40). It is 1 when the lanes stay
+/// full; a plan with no work or no lanes answers 0.
+#[must_use]
+pub fn quotient(work: u32, critical: u32, lanes: u32) -> f64 {
+    if work == 0 || lanes == 0 {
+        return 0.0;
+    }
+    let best = critical.max(work.div_ceil(lanes));
+    f64::from(work) / (f64::from(lanes) * f64::from(best))
+}
+
 /// Measures a plan for this many lanes, over the waits inside it (a wait on another epic's task
 /// is kept and weighs nothing here).
 ///
@@ -62,6 +74,9 @@ pub fn measure(plan: &Optimised, lanes: u32) -> Measures {
     }
 
     let width: Vec<usize> = layers.iter().map(Vec::len).collect();
+    let work: u32 = plan.nodes.iter().map(weight).sum();
+    let critical = longest.values().copied().max().unwrap_or(0);
+    let quotient = quotient(work, critical, lanes);
     let lanes = usize::try_from(lanes).unwrap_or(usize::MAX);
     Measures {
         nodes: plan.nodes.len(),
@@ -78,8 +93,9 @@ pub fn measure(plan: &Optimised, lanes: u32) -> Measures {
             .map(|(at, _)| at)
             .collect(),
         width,
-        work: plan.nodes.iter().map(weight).sum(),
-        critical: longest.values().copied().max().unwrap_or(0),
+        work,
+        critical,
+        quotient,
         critical_path: critical_path(&by_id, &preds, &longest),
     }
 }

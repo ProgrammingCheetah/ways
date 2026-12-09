@@ -244,6 +244,13 @@ pub struct Behaviour {
     /// The names it waits for.
     #[serde(default)]
     pub needs: BTreeSet<Name>,
+    /// The needs, a subset of `needs`, whose provider's behaviour the tests call, not only its
+    /// signature: `lift` never moves such a wait onto a stand-in (D34).
+    #[serde(default)]
+    pub behaviour_needs: BTreeSet<Name>,
+    /// The names whose signature this behaviour builds the body of.
+    #[serde(default)]
+    pub implements: BTreeSet<Name>,
 }
 
 /// Whether a node does work or only holds signatures.
@@ -437,6 +444,10 @@ pub struct PlanInput {
     /// by `names::normalise`; a plan does not write it.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub done_names: BTreeSet<Name>,
+    /// The names the done filed tickets implemented (D35): a new task may not implement one
+    /// again. Set by `names::normalise`; a plan does not write it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub done_implements: BTreeSet<Name>,
     /// The release's vocabulary, when the design has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocabulary: Option<Vocabulary>,
@@ -466,6 +477,7 @@ impl PlanInput {
             no_signature: None,
             existing: None,
             done_names: BTreeSet::new(),
+            done_implements: BTreeSet::new(),
             vocabulary: None,
             new_names: None,
             filed_with: None,
@@ -592,6 +604,8 @@ pub enum RefusalCode {
     Unprovided,
     /// A new task waiting on an open filed ticket for a name with a signature.
     FixedProvider,
+    /// A new task implementing a name an open or done ticket implements still (D35).
+    SecondImplementer,
     /// Waits that go round.
     Cycle,
 }
@@ -631,7 +645,7 @@ pub struct Optimised {
 }
 
 /// What a plan measures (I5): the keys the fixtures' `before` and `after` carry.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measures {
     /// How many nodes.
@@ -648,6 +662,9 @@ pub struct Measures {
     pub work: u32,
     /// The weight of the heaviest chain.
     pub critical: u32,
+    /// How full the plan keeps its lanes: `work ÷ (lanes × max(critical, ⌈work ÷ lanes⌉))` (D40).
+    #[serde(default)]
+    pub quotient: f64,
     /// The heaviest chain's nodes, first to last (D15).
     pub critical_path: Vec<NodeId>,
 }

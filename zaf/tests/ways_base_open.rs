@@ -48,11 +48,31 @@ fn project() -> Project {
 
 /// The same project, its fake forge naming `default` as the repository's default branch.
 fn project_with_forge_default(default: &str) -> Project {
+    project_with_check_base(default, 0, "")
+}
+
+/// A `zaf` first on the action's `PATH` that answers `check base` with `code` and `said` (the real
+/// verb is #2053's) and hands every other verb to the built zaf.
+fn stand_in_zaf(temp: &Path, code: i32, said: &str) -> PathBuf {
+    let dir = temp.join("stand-in");
+    fs::create_dir_all(&dir).expect("stand-in folder");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1 $2\" = \"check base\" ]; then\n    cat <<'SAID'\n{said}\nSAID\n    exit {code}\nfi\nexec \"{}\" \"$@\"\n",
+        common::zaf_binary().display()
+    );
+    write(&dir, "zaf", &script);
+    fs::set_permissions(dir.join("zaf"), fs::Permissions::from_mode(0o755)).expect("mode");
+    dir
+}
+
+/// The project whose stand-in `zaf check base` exits `code` printing `said`.
+fn project_with_check_base(default: &str, code: i32, said: &str) -> Project {
     let mut project = Project::new(MANIFEST);
+    let stand_in = stand_in_zaf(project.temp.path(), code, said);
     project
         .env("ZAF_VERSION", "0.5.2")
         .env("ZAF_BASE", BRANCH)
-        .env("PATH", &path_with_zaf(&[&fixtures()]));
+        .env("PATH", &path_with_zaf(&[&stand_in, &fixtures()]));
     project.on("api *", &format!("{default}\n"));
     let temp = project.temp.path().to_owned();
     let root = project.root.clone();
@@ -93,10 +113,24 @@ fn project_with_forge_default(default: &str) -> Project {
     project
 }
 
-/// `zaf do --more base-open`: the exit code, the action's whole log (what it printed) and zaf's
-/// own stderr.
+/// The action run by `sh` with the environment zaf gives an action: the exit code, what it printed
+/// and what it said on stderr. `zaf do` puts the built zaf first on an action's `PATH`, so the
+/// stand-in `zaf check base` ([`stand_in_zaf`]) could not be reached through it.
 fn base_open(project: &Project) -> (i32, String, String) {
-    outcome(&project.zaf(&["do", "--more", "base-open"]))
+    let envs = project.command_in(&project.root, &[]);
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg(project.root.join(".zaf/actions/base-open"))
+        .current_dir(&project.root)
+        .stdin(std::process::Stdio::null());
+    for (key, value) in envs.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    command.env("ZAF_ROOT", &project.root);
+    outcome(&command.output().expect("sh"))
 }
 
 fn remote_dir(project: &Project) -> PathBuf {
@@ -348,6 +382,96 @@ fn base_open_leaves_the_working_copy() {
         fs::read_to_string(project.root.join("wip.txt")).expect("the file stays"),
         "wip\n"
     );
+}
+
+// `zaf check base` is a stand-in here (the real verb is #2053's): it exits 1 with a last line, then 0.
+#[test]
+fn base_open_refuses_a_red_base() {
+    let project = project_with_check_base(BASE, 1, "gate: 2 tests failed\nthe base is red: tests");
+
+    let (code, stdout, stderr) = base_open(&project);
+
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    let said = format!("{stdout}{stderr}");
+    assert!(
+        said.contains("the base is red: tests"),
+        "the gate's last line: {said}"
+    );
+    assert!(!said.contains(&format!("made {BRANCH}")), "{said}");
+    assert_eq!(
+        remote_ref(&project, BRANCH),
+        None,
+        "a red branch stays off the remote"
+    );
+}
+
+#[test]
+fn base_open_opens_a_green_base() {
+    let project = project_with_check_base(BASE, 0, "");
+
+    let (code, stdout, stderr) = base_open(&project);
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("made {BRANCH}"));
+    assert!(remote_ref(&project, BRANCH).is_some());
+}
+
+#[test]
+fn base_open_warns_on_uncommitted_changes() {
+    let project = project();
+    write(&project.root, "wip.txt", "wip\n");
+
+    let (code, stdout, stderr) = base_open(&project);
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains("uncommitted changes"),
+        "the warning is said: {stdout}{stderr}"
+    );
+    assert!(remote_ref(&project, BRANCH).is_some(), "the branch is made");
+}
+
+#[test]
+fn base_open_warns_when_the_previous_branch_is_not_an_ancestor() {
+    let project = project();
+    // The previous version's branch holds a commit the default branch lacks.
+    let temp = project.temp.path();
+    let other = temp.join("unrelated");
+    run(temp, "git", &["init", "-q", "unrelated"]);
+    write(&other, "alone.txt", "a\n");
+    run(&other, "git", &["add", "alone.txt"]);
+    run(
+        &other,
+        "git",
+        &[
+            "-c",
+            "user.name=Other",
+            "-c",
+            "user.email=other@example.com",
+            "commit",
+            "-qm",
+            "The previous line",
+        ],
+    );
+    let remote = remote_dir(&project);
+    run(
+        &other,
+        "git",
+        &[
+            "push",
+            "-q",
+            &remote.to_string_lossy(),
+            "HEAD:refs/heads/feature/0.5.1",
+        ],
+    );
+
+    let (code, stdout, stderr) = base_open(&project);
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let said = format!("{stdout}{stderr}");
+    assert!(said.contains("feature/0.5.1"), "names the previous: {said}");
+    assert!(said.contains("not an ancestor"), "{said}");
+    assert!(remote_ref(&project, BRANCH).is_some(), "the branch is made");
 }
 
 /// Replaces the remote's integration branch with one unrelated to the default branch.

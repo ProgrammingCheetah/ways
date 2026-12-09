@@ -6,7 +6,7 @@
 
 mod action;
 mod bot;
-mod ci;
+pub(super) mod ci;
 mod codeql;
 mod command;
 mod log;

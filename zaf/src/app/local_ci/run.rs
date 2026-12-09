@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
-use super::checkout::{At, Taken, prepare};
-use super::{checkouts_dir, gate_command};
+use super::checkout::{At, Taken, prepare, tree_in_store};
+use super::gate_key::gate_key;
+use super::passes::{passed, record_pass};
+use super::{checkouts_dir, gate_command, gate_repository};
 use crate::adapters::local_forge::check_record::{CheckRecord, Timestamp, read_check, write_check};
 use crate::app::actions::VERSION_VAR;
 use crate::app::environment::Env;
@@ -188,9 +190,32 @@ pub fn run(composition: &Composition, run_dir: &Path) -> Result<CheckState, Port
     Ok(verdict)
 }
 
+/// Answers `Passed` at once when the gate's key at the tree `at` names, for the build toward
+/// `version`, is already recorded as passed (D77), writing `passed at <tree>` to `output`; `None`
+/// for a commit or a tree with no pass, so the gate runs. Touches no checkout.
+pub(super) fn passed_at(
+    composition: &Composition,
+    version: &str,
+    at: &At<'_>,
+    output: &Path,
+) -> Result<Option<CheckState>, PortError> {
+    let At::Tree(tree) = at else {
+        return Ok(None);
+    };
+    let key = gate_key(composition, version, tree)?;
+    if !passed(&composition.state_dir(), &key) {
+        return Ok(None);
+    }
+    fs::write(output, format!("passed at {}\n", tree.as_str()))
+        .map_err(|error| failed(output, &error))?;
+    Ok(Some(CheckState::Passed))
+}
+
 /// Makes `checkout` hold `at` and runs `[gate] full` there in the foreground for the build toward
 /// `version`, its output to `output`, with no `token_env` name in its environment; passed or
-/// failed.
+/// failed. A tree whose key already passed answers `Passed` at once ([`passed_at`]), preparing
+/// nothing; a run that passes is recorded under the tree it ran on, a commit's included (D77), and
+/// a failed tree is never recorded, so it runs again.
 pub(super) fn gate_at(
     composition: &Composition,
     version: &str,
@@ -198,13 +223,16 @@ pub(super) fn gate_at(
     at: &At<'_>,
     output: &Path,
 ) -> Result<CheckState, PortError> {
+    if let Some(verdict) = passed_at(composition, version, at, output)? {
+        return Ok(verdict);
+    }
     let keep = composition
         .manifest()
         .forge
         .as_ref()
         .map(|forge| forge.keep.as_slice())
         .unwrap_or_default();
-    prepare(&composition.store_dir(), checkout, *at, keep)?;
+    prepare(&gate_repository(composition), checkout, *at, keep)?;
     let inherited = Env::from(
         std::env::vars_os()
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
@@ -226,14 +254,27 @@ pub(super) fn gate_at(
         .stderr(Stdio::from(errors))
         .status()
         .map_err(|error| PortError::Unavailable(format!("cannot start the gate: {error}")))?;
-    Ok(if status.success() {
-        CheckState::Passed
-    } else {
-        CheckState::Failed
-    })
+    if !status.success() {
+        return Ok(CheckState::Failed);
+    }
+    // A pass that cannot be recorded, a commit whose tree cannot be read or a key that cannot be
+    // made included, costs a run again, never a false answer.
+    let tree = match at {
+        At::Tree(tree) => Some((*tree).clone()),
+        At::Commit(commit) => tree_in_store(&gate_repository(composition), commit),
+    };
+    if let Some(tree) = tree
+        && let Ok(key) = gate_key(composition, version, &tree)
+    {
+        let _ = record_pass(&composition.state_dir(), &key);
+    }
+    Ok(CheckState::Passed)
 }
 
 /// A file system failure at `path`.
 fn failed(path: &Path, error: &io::Error) -> PortError {
     PortError::Backend(format!("{}: {error}", path.display()))
 }
+
+#[cfg(test)]
+mod tests;

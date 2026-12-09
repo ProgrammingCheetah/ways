@@ -64,6 +64,7 @@ fn run(root: &Path, board: &FakeBoard, plan: &str) -> Result<FiledPlan, FileErro
         &FakeVcs::default(),
         TicketId::from(EPIC),
         plan.as_bytes(),
+        None,
     )
 }
 
@@ -331,6 +332,7 @@ fn an_epic_with_no_record_has_no_fixed_nodes() {
         tasks: Vec::new(),
         signature: None,
         planned_at: None,
+        plan_again: None,
         challengers: Vec::new(),
         records: Vec::new(),
     };

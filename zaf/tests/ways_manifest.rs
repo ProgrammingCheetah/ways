@@ -4,7 +4,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+mod common;
 
 use serde_json::Value;
 use zaf::domain::{Profile, RoleName};
@@ -44,12 +45,9 @@ fn doctor_report() -> Value {
     let root = ways_root();
     fs::copy(root.join(".zaf.toml"), project.join(".zaf.toml")).expect("manifest");
     copy_dir(&root.join(".zaf/actions"), &project.join(".zaf/actions"));
-    let output = Command::new(env!("CARGO_BIN_EXE_zaf"))
+    let output = common::zaf_command(&home, &temp.path().join("user-home"))
         .args(["--json", "doctor"])
         .current_dir(&project)
-        .env("ZAF_HOME", &home)
-        .env_remove("ZAF_INSTANCE")
-        .env_remove("ZAF_VERSION")
         .output()
         .expect("run zaf doctor");
     serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
@@ -175,4 +173,39 @@ fn ways_provides_every_needed_name() {
             "a needed name the project tier does not provide: {row}"
         );
     }
+}
+
+/// ways builds its tasks with Pretty (0.6.3, D67): Task and Bug run the pack's `build` strategy,
+/// Pretty reviews against the `solid` page at opus, and a gate pass is keyed on the toolchain.
+#[test]
+fn ways_manifest_builds_tasks_with_pretty() {
+    let root = ways_root();
+    let manifest = Manifest::load_layers(&root, None).expect("the ways manifest loads");
+
+    for task_type in ["Task", "Bug"] {
+        let names: Vec<String> = manifest
+            .phase_list(task_type, None)
+            .unwrap_or_else(|| panic!("no phase list for {task_type}"))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            names,
+            ["work", "pretty", "publish", "ci", "review", "merge"],
+            "{task_type}"
+        );
+    }
+
+    assert_eq!(manifest.pretty.page, "solid");
+    let pretty = manifest
+        .roles
+        .get(&RoleName::from("pretty"))
+        .expect("[roles.pretty]");
+    assert_eq!(pretty.model.to_string(), "opus");
+
+    let toolchain = manifest.gate.as_ref().and_then(|g| g.toolchain.as_ref());
+    assert_eq!(
+        toolchain.map(ToString::to_string).as_deref(),
+        Some("cargo --version && rustc --version")
+    );
 }

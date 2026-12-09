@@ -5,6 +5,7 @@
 # zaf mode: 750
 # zaf group: fix
 # zaf target: task
+# changed: every refusal prints its one reason as its last line, a refusing step's included
 # changed: finds the workspace in ZAF_WORKSPACES, the folder zaf passes, and refuses without it
 # changed: reads the workspace with the git or jj `[vcs] program` names (ZAF_VCS_PROGRAM), else the one on PATH
 # changed: new; builds the re-run from `zaf forge`, `commit --empty` and `push`, and needs no git version
@@ -18,11 +19,19 @@ if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_WORKSPACES" ] || [ -z "$ZA
     exit 1
 fi
 
-# A step ends this action with its own code when it is 1, a refusal; any other code, 125 (a step
-# that never ran) included, is a backend that failed.
-stop() {
-    case $1 in
-        1) exit 1 ;;
+# A step ends this action with its own code when it is 1, a refusal, and the step's reason is this
+# action's last line; any other code, 125 (a step that never ran) included, is a backend that failed.
+step() {
+    out=$("$@" 2>&1)
+    code=$?
+    [ -z "$out" ] || printf '%s\n' "$out" >&2
+    case $code in
+        0) return 0 ;;
+        1)
+            reason=$(printf '%s\n' "$out" | grep . | tail -n 1)
+            echo "${reason:-$3 refused for #$task}" >&2
+            exit 1
+            ;;
         *) exit 2 ;;
     esac
 }
@@ -34,6 +43,19 @@ if [ -z "$head" ]; then
     echo "the forge reports no head commit for pull request #$ZAF_PR" >&2
     exit 2
 fi
+
+# A tree that passed on the forge is not run again (D78). zaf answers; the record file is not read.
+# `check tree` exits 0 with `passed at <tree>`, and 1 when the tree has no recorded pass.
+passed=$(zaf check tree "$head" --kind forge)
+case $? in
+    0)
+        printf '%s\n' "$passed" >&2
+        echo "nothing to re-run for #$task: the tree of pull request #$ZAF_PR has passed" >&2
+        exit 1
+        ;;
+    1) ;;
+    *) exit 2 ;;
+esac
 
 # One line per check: its bucket (pass, fail, pending, skipping or cancel), name and link.
 checks=$(zaf forge checks "$ZAF_PR") || exit 2
@@ -85,5 +107,5 @@ fi
 
 # The head is the workspace's latest, non-empty commit, so one re-run is never stacked on
 # another; `commit --empty` still guards it. The push is plain, and the new head is what the forge runs its checks on.
-zaf do commit "$ZAF_SLICE" "Re-run CI at $short" --empty || stop $?
-zaf do push "$ZAF_SLICE" || stop $?
+step zaf do commit "$ZAF_SLICE" "Re-run CI at $short" --empty
+step zaf do push "$ZAF_SLICE"

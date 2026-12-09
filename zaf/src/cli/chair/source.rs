@@ -21,7 +21,7 @@ use crate::app::chair::gatherer::{Cadence, GatherEvent, Gatherer, floor_of};
 use crate::app::chair::look::{self, Look, Looked};
 use crate::app::chair::{
     BookkeeperFacts, BudgetView, ChairAction, ChairActions, ChairState, Fix, Outcome,
-    ReleaseVersion, Ruling, Signing, build_with,
+    ReleaseVersion, Ruling, Signing, build_with, slots_source,
 };
 use crate::app::epic::{self, EpicError, SignGuard, SignOutcome};
 use crate::app::hub::Mark;
@@ -29,7 +29,7 @@ use crate::app::hub::controls::Failure;
 use crate::app::hub::next::next_for_project;
 use crate::app::hub::state::machine::{READ_BOUND, Reader, budget_of};
 use crate::app::hub::state::{ProjectState, WatchState, gather_one, gather_project};
-use crate::app::projects::{ProjectEntry, Projects};
+use crate::app::projects::{ProjectEntry, Projects, prune};
 use crate::app::schedule::request;
 use crate::cli::{BoardAction, Verb, board, hub};
 use crate::composition::{Composition, ZAF_HOME_VAR, state_dir_of, zaf_home};
@@ -50,16 +50,55 @@ pub enum Update {
     Controlled(Control, Result<String, String>),
 }
 
+/// The machine's list of projects as the chair reads it (release 0.6.3, D49): the list already
+/// pruned, so the chair draws what it is given and never touches the registry file.
+pub trait Registry {
+    /// Every project on the list, in the order they joined, a gone folder already dropped.
+    fn pruned(&self) -> Vec<ProjectEntry>;
+}
+
+/// The registry in the zaf home: pruned through [`prune`], then read.
+struct Machine<'a>(&'a Path);
+
+impl Registry for Machine<'_> {
+    fn pruned(&self) -> Vec<ProjectEntry> {
+        // A list that cannot be pruned is still read: the chair never fails on it.
+        let _ = prune(self.0);
+        Projects::read(self.0)
+    }
+}
+
 /// The projects the chair shows and the one on screen first: the machine's projects, with
 /// `project` among them (added at the end when the machine does not list it) and on screen.
 pub fn entries(project: Option<&Path>, home: Option<&Path>) -> (Vec<ProjectEntry>, usize) {
-    let mut entries = home.map(Projects::read).unwrap_or_default();
+    match home {
+        Some(home) => entries_of(project, &Machine(home)),
+        None => entries_of(project, &Nothing),
+    }
+}
+
+/// No registry: a machine with no zaf home lists no project.
+struct Nothing;
+
+impl Registry for Nothing {
+    fn pruned(&self) -> Vec<ProjectEntry> {
+        Vec::new()
+    }
+}
+
+/// [`entries`] over any registry: one entry for each project it lists, and `project` among them.
+pub fn entries_of(project: Option<&Path>, registry: &impl Registry) -> (Vec<ProjectEntry>, usize) {
+    let mut entries = registry.pruned();
     let Some(project) = project else {
         return (entries, 0);
     };
     let same = |folder: &Path| {
+        // Two folders that cannot be resolved are not the same one.
         folder == project
-            || std::fs::canonicalize(folder).ok() == std::fs::canonicalize(project).ok()
+            || std::fs::canonicalize(folder)
+                .ok()
+                .zip(std::fs::canonicalize(project).ok())
+                .is_some_and(|(a, b)| a == b)
     };
     let at = entries.iter().position(|entry| same(&entry.folder));
     let at = at.unwrap_or_else(|| {
@@ -111,6 +150,10 @@ pub fn gatherer(
             let facts = bookkeeper_facts(&entry, &project, at);
             let mut state = build_with(&project, &next_for_project(&project), &facts);
             state.now.budget = Some(budget());
+            // Read again each time: a slots change in the local layer shows on the next read.
+            state.now.slots_source = Manifest::load_layers(&entry.folder, zaf_home().as_deref())
+                .ok()
+                .map(|manifest| slots_source(&manifest, &entry.folder));
             state
         },
         move || {

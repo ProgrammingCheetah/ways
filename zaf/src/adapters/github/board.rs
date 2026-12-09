@@ -10,8 +10,9 @@ use std::time::SystemTime;
 use super::GhCommand;
 use super::command::{GraphqlValue, number_from_url};
 use super::rows::{
-    BatchData, ISSUE_FIELDS, IssueRow, NameRow, OPEN_TICKET_FIELDS, OPENED_FIELDS, OpenedRow,
-    STANDING_FIELDS, StandingRow, TICKET_LIST_FIELDS, TimedCommentRow,
+    AUTHOR_FIELDS, AuthorRow, BatchData, BatchIssue, ISSUE_FIELDS, IssueRow, NameRow,
+    OPEN_TICKET_FIELDS, OPENED_FIELDS, OpenedRow, PageData, STANDING_FIELDS, StandingRow,
+    TICKET_LIST_FIELDS, TimedCommentRow,
 };
 use super::state::{LabelState, ProjectRef, ProjectState, StateStore};
 use crate::adapters::issues::{
@@ -19,9 +20,9 @@ use crate::adapters::issues::{
     TrustedLogins, can_wait, group, keeps_state_on_release, waits_on_ruling,
 };
 use crate::adapters::notes::{
-    EpicNotes, LeaseNote, RULING_MARKER, SIGNATURE_TEXT, escalation_of, escalation_to_write,
+    EpicNotes, LeaseNote, SIGNATURE_TEXT, escalation_of, escalation_to_write, existing_report,
     held_by, live_claim, marked, recorded_escalation, recorded_ruling, recorded_ruling_record,
-    release_line, report_marker, ruling_comment, signature_marker, unmarked,
+    release_line, report_marker, ruling_comment, signature_marker, trusted_ruling,
 };
 use crate::domain::schedule::Priority;
 use crate::domain::{
@@ -33,6 +34,14 @@ use crate::ports::{Board, ClaimOutcome, ClaimRecord, IssueTypes, Login, NewQuest
 
 /// The most issues one list call reads.
 const LIST_LIMIT: &str = "1000";
+/// The states a paged list reads (see [`GithubBoard::labelled`]), in GraphQL's words.
+const OPEN_ISSUES: &str = "OPEN";
+const ALL_ISSUES: &str = "OPEN, CLOSED";
+/// What a paged list of questions asks of each issue: what its ticket is read from.
+const PAGED_QUESTION: &str = "number title body labels(first: 100) { nodes { name } }";
+/// What a paged list asks of each issue it reads escalations from.
+const PAGED_COMMENTED: &str = "number state labels(first: 100) { nodes { name } } \
+    comments(first: 100) { totalCount nodes { body url createdAt author { login } } }";
 /// The state gh prints for an open issue.
 const OPEN: &str = "OPEN";
 /// What a pull request's URL holds and an issue's does not.
@@ -170,6 +179,81 @@ impl<S: StateStore> GithubBoard<S> {
             .json(&["issue", "view", &number, "--json", ISSUE_FIELDS])
     }
 
+    /// Every issue labelled `label` in `states`, each with the `fields` named, asked a hundred
+    /// at a time until a page comes back empty. `gh issue list` takes a total and no page, so
+    /// the pages are `gh api graphql`'s, each after the cursor the last one ended at. A pull
+    /// request is no issue there, so none is listed.
+    fn labelled(
+        &self,
+        label: &str,
+        states: &str,
+        fields: &str,
+    ) -> Result<Vec<BatchIssue>, PortError> {
+        let (owner, name) = self.owner_name()?;
+        let query = format!(
+            "query($owner: String!, $name: String!, $label: String!, $after: String) {{ \
+             repository(owner: $owner, name: $name) {{ \
+             issues(first: 100, after: $after, labels: [$label], states: [{states}]) {{ \
+             pageInfo {{ endCursor }} nodes {{ {fields} }} }} }} }}"
+        );
+        let variables = [
+            ("owner", GraphqlValue::Text(owner.to_owned())),
+            ("name", GraphqlValue::Text(name.to_owned())),
+            ("label", GraphqlValue::Text(label.to_owned())),
+        ];
+        let mut listed = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut asked = variables.to_vec();
+            if let Some(cursor) = &after {
+                asked.push(("after", GraphqlValue::Text(cursor.clone())));
+            }
+            let data: PageData = self.gh.graphql(&query, &asked)?;
+            let page = data
+                .repository
+                .ok_or_else(|| PortError::NotFound(format!("no repository {owner}/{name}")))?
+                .issues;
+            if page.nodes.is_empty() {
+                return Ok(listed);
+            }
+            listed.extend(page.nodes);
+            // A page that holds issues and no new cursor would be asked for ever.
+            let next = page.page_info.end_cursor;
+            if next.is_none() || next == after {
+                return Err(PortError::Backend(format!(
+                    "the list of `{label}` issues gave no next page"
+                )));
+            }
+            after = next;
+        }
+    }
+
+    /// The paged issues labelled `label` with their comments, in number order. One whose
+    /// comments its page did not carry whole is read with `gh issue view`.
+    fn labelled_with_comments(
+        &self,
+        label: &str,
+        states: &str,
+    ) -> Result<Vec<IssueRow>, PortError> {
+        let mut rows = self
+            .labelled(label, states, PAGED_COMMENTED)?
+            .into_iter()
+            .map(|issue| {
+                let number = TicketId::from(issue.number);
+                issue.into_row().map_or_else(|| self.issue(number), Ok)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.sort_by_key(|row| row.number);
+        Ok(rows)
+    }
+
+    /// The owner and the name of the repository, as GraphQL takes them.
+    fn owner_name(&self) -> Result<(&str, &str), PortError> {
+        let repo = self.gh.repo().as_ref();
+        repo.split_once('/')
+            .ok_or_else(|| PortError::Backend(format!("`{repo}` is not owner/name")))
+    }
+
     /// The issues `numbers`, in that order, each as `issue` reads it, from one GraphQL call. An
     /// issue the answer lacks is [`PortError::NotFound`] naming its number. One whose comments or
     /// labels the call did not carry whole is read with `gh issue view`, so a row never differs
@@ -181,9 +265,7 @@ impl<S: StateStore> GithubBoard<S> {
             _ => {}
         }
         let repo = self.gh.repo().as_ref();
-        let (owner, name) = repo
-            .split_once('/')
-            .ok_or_else(|| PortError::Backend(format!("`{repo}` is not owner/name")))?;
+        let (owner, name) = self.owner_name()?;
         let aliases: String = numbers
             .iter()
             .map(|number| format!("i{number}: issue(number: {number}) {{ {BATCH_ISSUE} }} "))
@@ -240,7 +322,7 @@ impl<S: StateStore> GithubBoard<S> {
         };
         let row = self.issue(task)?;
         let states = self.states(&row)?;
-        if !waits_on_ruling(row.has_label(EPIC_LABEL), &states) {
+        if !waits_on_ruling(row.has_label(EPIC_LABEL), row.state == OPEN, &states) {
             return Ok(None);
         }
         self.change(&row, Some(TicketState::Ready), &[TicketState::Question])?;
@@ -404,6 +486,7 @@ impl<S: StateStore> Board for GithubBoard<S> {
                     planned_at: notes.planned_at,
                     challengers: notes.challengers,
                     records: notes.records,
+                    plan_again: notes.plan_again,
                 })
             })
             .collect::<Result<Vec<Epic>, PortError>>()?;
@@ -555,6 +638,20 @@ impl<S: StateStore> Board for GithubBoard<S> {
         }
     }
 
+    /// One `gh issue view` for `author`; none for an issue that is not there or whose account was
+    /// deleted.
+    fn opened_by(&self, number: TicketId) -> Result<Option<Login>, PortError> {
+        let number = number.get().to_string();
+        let viewed: Result<AuthorRow, PortError> =
+            self.gh
+                .json(&["issue", "view", &number, "--json", AUTHOR_FIELDS]);
+        match viewed {
+            Ok(row) => Ok(row.author),
+            Err(PortError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn ready(&self) -> Result<Vec<Ticket>, PortError> {
         self.open_tasks_in(TicketState::Ready)
     }
@@ -698,6 +795,21 @@ impl<S: StateStore> Board for GithubBoard<S> {
             .map(drop)
     }
 
+    /// Closes the open epic as completed; a closed one is left as it is.
+    fn close_epic(&self, epic: TicketId) -> Result<(), PortError> {
+        let row = self.issue(epic)?;
+        if !row.has_label(EPIC_LABEL) {
+            return Err(PortError::Rejected(format!("{epic} is not an epic")));
+        }
+        if row.state != OPEN {
+            return Ok(());
+        }
+        let number = epic.get().to_string();
+        self.gh
+            .text(&["issue", "close", &number, "--reason", "completed"])
+            .map(drop)
+    }
+
     fn trusted_logins(&self) -> Result<Vec<Login>, PortError> {
         self.trusted.get(|| self.gh.own_login().map(Login::from))
     }
@@ -710,10 +822,13 @@ impl<S: StateStore> Board for GithubBoard<S> {
         let marker = report_marker(instance);
         let report = marked(&marker, body);
         let row = self.issue(task)?;
-        let existing = row
-            .comments
-            .iter()
-            .find(|comment| unmarked(&marker, &comment.body).is_some());
+        let existing = existing_report(
+            &marker,
+            row.comments
+                .iter()
+                .map(|comment| (comment, comment.body.as_str(), comment.author.as_ref())),
+            || self.trusted_logins(),
+        )?;
         match existing {
             Some(comment) if comment.body == report => Ok(()),
             Some(comment) => self.edit_comment(&comment.url, &report),
@@ -770,7 +885,7 @@ impl<S: StateStore> Board for GithubBoard<S> {
     }
 
     /// Lists the `question` issues, open and closed, whose body says `Raised on #<task>`,
-    /// oldest first, each with the text of its ruling comment when it has one.
+    /// oldest first, each with the text of its trusted ruling comment when it has one.
     fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
         let mut rows: Vec<IssueRow> = self.gh.json(&[
             "issue",
@@ -789,16 +904,17 @@ impl<S: StateStore> Board for GithubBoard<S> {
         });
         rows.sort_by_key(|row| row.number);
         let tickets = self.tickets(&rows)?;
-        let raised = rows
-            .iter()
+        rows.iter()
             .zip(tickets)
             .map(|(row, ticket)| {
-                let ruling =
-                    recorded_ruling(row.comments.iter().map(|comment| comment.body.as_str()));
-                (ticket, ruling)
+                let comments = row
+                    .comments
+                    .iter()
+                    .map(|comment| (comment.body.as_str(), comment.author.as_ref()));
+                let ruling = recorded_ruling(comments, || self.trusted_logins())?;
+                Ok((ticket, ruling))
             })
-            .collect();
-        Ok(raised)
+            .collect()
     }
 
     fn open_question(&self, question: &NewQuestion) -> Result<TicketId, PortError> {
@@ -835,7 +951,11 @@ impl<S: StateStore> Board for GithubBoard<S> {
     ) -> Result<Option<TicketId>, PortError> {
         let ruling = record.text.as_str();
         let row = self.issue(question)?;
-        let recorded = recorded_ruling(row.comments.iter().map(|comment| comment.body.as_str()));
+        let comments = row
+            .comments
+            .iter()
+            .map(|comment| (comment.body.as_str(), comment.author.as_ref()));
+        let recorded = recorded_ruling(comments, || self.trusted_logins())?;
         match recorded {
             Some(existing) if existing.trim() != ruling.trim() => {
                 let different_ruling_error =
@@ -852,24 +972,17 @@ impl<S: StateStore> Board for GithubBoard<S> {
         self.return_waiting_task(&row)
     }
 
-    /// One list of the `question` issues, open and closed; then each one's comments, read in
-    /// turn (design 0.6.2, D14). The first ruling comment of an issue is its ruling, as
-    /// [`Board::record_ruling`] reads it, and its time is that comment's `updated_at`. Its `by`
-    /// and `replan` marks count only from a trusted login; any other login's ruling reads as the
-    /// Engineer's. Only those changed after `since` are listed. In question order.
+    /// The paged list of the `question` issues, open and closed; then each one's comments, read
+    /// in turn (design 0.6.2, D14). The first ruling comment of an issue by a trusted login is
+    /// its ruling, as [`Board::record_ruling`] reads it, and its time is that comment's
+    /// `updated_at`. Any other login's marked comment is a plain comment. Only those changed after `since` are listed. In question order.
     fn rulings(&self, since: Option<SystemTime>) -> Result<Vec<RuledQuestion>, PortError> {
-        let mut rows: Vec<IssueRow> = self.gh.json(&[
-            "issue",
-            "list",
-            "--label",
-            QUESTION_LABEL,
-            "--state",
-            "all",
-            "--limit",
-            LIST_LIMIT,
-            "--json",
-            TICKET_LIST_FIELDS,
-        ])?;
+        // No comments are asked for, so no row is cut short.
+        let mut rows: Vec<IssueRow> = self
+            .labelled(QUESTION_LABEL, ALL_ISSUES, PAGED_QUESTION)?
+            .into_iter()
+            .filter_map(BatchIssue::into_row)
+            .collect();
         rows.retain(|row| !row.has_label(TASK_LABEL));
         rows.sort_by_key(|row| row.number);
         let mut ruled = Vec::new();
@@ -877,10 +990,10 @@ impl<S: StateStore> Board for GithubBoard<S> {
             let comments: Vec<TimedCommentRow> = self
                 .gh
                 .api_list(&format!("issues/{}/comments", row.number))?;
-            let Some(comment) = comments
+            let authored = comments
                 .iter()
-                .find(|comment| unmarked(RULING_MARKER, comment.text()).is_some())
-            else {
+                .map(|comment| (comment, comment.text(), comment.author.as_ref()));
+            let Some(comment) = trusted_ruling(authored, || self.trusted_logins())? else {
                 continue;
             };
             let at = comment.changed();
@@ -933,23 +1046,11 @@ impl<S: StateStore> Board for GithubBoard<S> {
             .map(drop)
     }
 
-    /// One list of the issues labelled `escalated`, open and closed, with their comments; each
-    /// escalation read from a trusted login alone.
+    /// The paged list of the issues labelled `escalated`, open and closed, with their comments;
+    /// each escalation read from a trusted login alone.
     fn escalations(&self) -> Result<Vec<Escalated>, PortError> {
-        let mut rows: Vec<IssueRow> = self.gh.json(&[
-            "issue",
-            "list",
-            "--label",
-            ESCALATED_LABEL,
-            "--state",
-            "all",
-            "--limit",
-            LIST_LIMIT,
-            "--json",
-            "number,labels,state,comments",
-        ])?;
+        let mut rows = self.labelled_with_comments(ESCALATED_LABEL, ALL_ISSUES)?;
         rows.retain(|row| row.has_label(ESCALATED_LABEL));
-        rows.sort_by_key(|row| row.number);
         rows.iter()
             .map(|row| {
                 let escalation = escalation_of(
@@ -967,23 +1068,11 @@ impl<S: StateStore> Board for GithubBoard<S> {
             .collect()
     }
 
-    /// One list of the open `question` issues with their comments; those without the label
+    /// The paged list of the open `question` issues with their comments; those without the label
     /// `escalated` whose comments hold an escalation from a trusted login.
     fn unlabelled_escalations(&self) -> Result<Vec<(TicketId, Escalation)>, PortError> {
-        let mut rows: Vec<IssueRow> = self.gh.json(&[
-            "issue",
-            "list",
-            "--label",
-            QUESTION_LABEL,
-            "--state",
-            "open",
-            "--limit",
-            LIST_LIMIT,
-            "--json",
-            "number,labels,state,comments",
-        ])?;
+        let mut rows = self.labelled_with_comments(QUESTION_LABEL, OPEN_ISSUES)?;
         rows.retain(|row| !row.has_label(TASK_LABEL) && !row.has_label(ESCALATED_LABEL));
-        rows.sort_by_key(|row| row.number);
         let mut found = Vec::new();
         for row in &rows {
             let recorded = recorded_escalation(

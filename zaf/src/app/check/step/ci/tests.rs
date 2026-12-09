@@ -215,3 +215,82 @@ fn without_grace_an_empty_list_is_clean_at_once() {
     assert_eq!(outcome, Ok(Vec::new()));
     assert_eq!(polled, 1);
 }
+
+/// Scripted ports whose record of passed trees is a real one under `state`, and whose only
+/// commit, `head-1`, has the tree `tree-1`.
+struct RecordPorts {
+    inner: ScriptedPorts,
+    state: std::path::PathBuf,
+}
+
+impl Shell for RecordPorts {
+    fn run(&self, line: &CommandLine) -> Result<GateRun, PortError> {
+        self.inner.run(line)
+    }
+}
+
+impl StepPorts for RecordPorts {
+    fn forge(&self) -> Result<Box<dyn Forge>, PortError> {
+        self.inner.forge()
+    }
+
+    fn runner(&self, name: &RunnerName) -> Result<Box<dyn Runner>, PortError> {
+        self.inner.runner(name)
+    }
+
+    fn forge_passed(&self, head: &str) -> bool {
+        head == "head-1"
+            && crate::app::local_ci::passed_tree(
+                &self.state,
+                crate::app::local_ci::PassKind::Forge,
+                &crate::ports::TreeId::from("tree-1"),
+            )
+    }
+}
+
+/// A run of the step against a pending check, the head at `head-1`, and a record under `state`.
+fn with_record(state: &std::path::Path) -> (Result<Vec<Finding>, PortError>, usize) {
+    let (forge, pr) = forge_with_pr();
+    forge.set_head(pr, Some("head-1")).expect("head");
+    let polls = Arc::new(Mutex::new(0));
+    let ports = RecordPorts {
+        inner: ScriptedPorts {
+            forge,
+            script: vec![vec![check("gate", CheckState::Pending)]],
+            polls: Arc::clone(&polls),
+        },
+        state: state.to_owned(),
+    };
+    let outcome = run(&source(), &ports, &context(pr, Duration::from_millis(40)));
+    let polled = *polls.lock().expect("polls");
+    (outcome, polled)
+}
+
+#[test]
+fn check_pr_ci_step_takes_a_forge_pass_by_tree() {
+    use crate::app::local_ci::{GateKey, InputsDigest, PassKind, record_pass};
+    let state = tempfile::tempdir().expect("temp dir");
+    let forge_pass = GateKey {
+        kind: PassKind::Forge,
+        tree: crate::ports::TreeId::from("tree-1"),
+        inputs: InputsDigest::from("any"),
+    };
+
+    // A gate pass of the tree does not stand in for the forge's.
+    let gate_pass = GateKey {
+        kind: PassKind::Gate,
+        ..forge_pass.clone()
+    };
+    record_pass(state.path(), &gate_pass).expect("record");
+    let (outcome, _) = with_record(state.path());
+    assert!(
+        matches!(outcome, Err(PortError::Unavailable(_))),
+        "{outcome:?}"
+    );
+
+    // A forge pass of the tree answers clean at once, without asking for the checks.
+    record_pass(state.path(), &forge_pass).expect("record");
+    let (outcome, polled) = with_record(state.path());
+    assert_eq!(outcome, Ok(Vec::new()));
+    assert_eq!(polled, 0);
+}

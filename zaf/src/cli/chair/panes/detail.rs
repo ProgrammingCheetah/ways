@@ -167,7 +167,7 @@ fn item_page(page: &mut Page<'_, '_>, item: &InboxItem) {
         NextKind::Sign => page.button("s", "sign the epic"),
         NextKind::Unticked => page.button("b", "start the build"),
         NextKind::Broken => page.button("Enter", "see the problems"),
-        NextKind::Question | NextKind::Door | NextKind::Failed => {}
+        NextKind::Question | NextKind::Door | NextKind::Failed | NextKind::Held => {}
     }
 }
 

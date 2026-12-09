@@ -3,6 +3,11 @@
 /// The folder under the state folder that holds one record per slotted run, named by pid.
 pub const SLOTS_DIR: &str = "slots";
 
+/// The file in a run folder that holds the length of each `[gate] slot` wait, one line per wait with
+/// its whole seconds (0.6.3 D46). zaf's own, never a contract: the slot adapter appends, the phase's
+/// time bound adds the lines up, and neither calls the other.
+pub const GATE_WAITS_FILE: &str = "gate-waits";
+
 /// Who holds the slot, for which gate level, since when: the content of `.zaf/slots/<pid>`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SlotRecord {

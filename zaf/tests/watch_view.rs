@@ -794,7 +794,7 @@ fn restart_waits_while_asking() {
     fs::create_dir_all(&bin).expect("bin");
     let install = || {
         let staged = bin.join("zaf.new");
-        fs::copy(env!("CARGO_BIN_EXE_zaf"), &staged).expect("copy the binary");
+        fs::copy(common::zaf_binary(), &staged).expect("copy the binary");
         fs::rename(&staged, bin.join("zaf")).expect("into place");
     };
     install();

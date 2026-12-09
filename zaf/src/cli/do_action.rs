@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use super::Cli;
 use super::exit::{BACKEND, OK};
+use super::json::{or_say, print_json};
 use super::slice::VERSION_VAR;
 use crate::app::actions::{
     Caller, MINUTE, Nesting, PhaseEnv, Refused, RunOutcome, RunRequest, RunResult, RunStep,
@@ -402,18 +403,15 @@ fn run_named_at(
 /// Prints a run's outcome and returns its code.
 pub(super) fn print_outcome(cli: &Cli, outcome: &RunOutcome) -> u8 {
     if cli.json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "result": outcome.result.to_string(),
-                "name": outcome.name,
-                "tier": outcome.tier.map(|tier| tier.to_string()),
-                "exit": outcome.exit,
-                "meaning": outcome.meaning,
-                "seconds": outcome.seconds,
-                "log": outcome.log.as_ref().map(|log| log.display().to_string()),
-            })
-        );
+        or_say(print_json(&serde_json::json!({
+            "result": outcome.result.to_string(),
+            "name": outcome.name,
+            "tier": outcome.tier.map(|tier| tier.to_string()),
+            "exit": outcome.exit,
+            "meaning": outcome.meaning,
+            "seconds": outcome.seconds,
+            "log": outcome.log.as_ref().map(|log| log.display().to_string()),
+        })));
         return outcome.exit;
     }
     if let Some(headline) = outcome.headline() {
@@ -489,7 +487,7 @@ fn list(cli: &Cli, path: &str) -> u8 {
                 row
             })
             .collect();
-        println!("{}", serde_json::Value::Array(rows));
+        or_say(print_json(&serde_json::Value::Array(rows)));
         return OK;
     }
     let width = listed.iter().map(|a| a.name.len()).max().unwrap_or(0);

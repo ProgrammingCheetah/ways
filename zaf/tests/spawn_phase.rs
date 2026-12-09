@@ -899,7 +899,7 @@ fn a_tick_whose_binary_was_replaced_on_disk_still_starts_its_phase() {
     let zaf = bin.join("zaf");
     let install = || {
         let staged = bin.join("zaf.new");
-        fs::copy(env!("CARGO_BIN_EXE_zaf"), &staged).expect("copy the binary");
+        fs::copy(common::zaf_binary(), &staged).expect("copy the binary");
         fs::rename(&staged, &zaf).expect("into place");
     };
     install();

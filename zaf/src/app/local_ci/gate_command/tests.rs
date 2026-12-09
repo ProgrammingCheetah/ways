@@ -66,6 +66,8 @@ impl Project {
 fn local_ci_runs_inside_the_container() {
     let project = Project::new(&format!("{HEAD}{CONTAINER}"));
     let runtime = FakeContainerRuntime::default();
+    // The build's start made the bind sources, which the fake demands as podman does.
+    crate::app::container::prepared_spec(&project.composition, "0.6.1").expect("the sources");
 
     let command = gate_command(
         &project.composition,

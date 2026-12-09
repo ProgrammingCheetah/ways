@@ -1,8 +1,10 @@
 //! `plan check` (D17 step 2, I9): a plan read, its names checked against the epic's release
 //! vocabulary, optimised with production options, and measured before and after.
 //!
-//! Nothing is written: the board and the repository are only read. `plan file` of this epic
-//! runs the same entry and then files.
+//! The board and the repository are only read. `plan file` of this epic runs the same entry and
+//! then files. The one thing written is a planning caller's
+//! [`vocabulary_refused`](super::vocabulary_refused) record, in its own run folder, when the
+//! release vocabulary is refused.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,10 +13,12 @@ use super::input::{OlderEpics, fill};
 use super::replan::{
     DropBarred, NodesFiled, check_drops, filed_ids, fixed_nodes, next_record, of_record,
 };
+use super::vocabulary_refused::record_refusal;
 use crate::app::release::{VocabularyLoadError, release_vocabulary, vocabulary_shapes};
 use crate::domain::plan::measure::{baseline, measure};
 use crate::domain::plan::names::Added;
 use crate::domain::plan::optimise::optimise;
+use crate::domain::plan::shape::{ShapeFailure, unsigned_kept_waits};
 use crate::domain::plan::text::{ParsedPlan, PlanFaults, parse_plan_bytes};
 use crate::domain::plan::{
     EpicKey, Interfaces, Lift, Measures, Name, NodeId, Optimised, Options, PlanInput, Refusal,
@@ -24,7 +28,7 @@ use crate::manifest::Manifest;
 use crate::ports::{Board, PortError, Vcs};
 
 /// What the optimiser does to a good plan: its measures before any pass and after all of them.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Checked {
     /// The plan as written, its waits derived and nothing rewritten.
     pub before: Measures,
@@ -60,6 +64,10 @@ pub enum CheckError {
     /// The plan reads and the optimiser refuses it: every refusal.
     #[error("the plan is refused")]
     Refused(Vec<Refusal>),
+    /// The plan keeps a wait on another epic's task for a name that is not known to have no
+    /// signature (D38): every such wait.
+    #[error("the plan is refused")]
+    Unsigned(Vec<ShapeFailure>),
 }
 
 /// The options the verbs run the optimiser with in production (I4).
@@ -96,6 +104,18 @@ impl Prepared {
     }
 }
 
+/// How [`prepare`] reads a plan.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Reading<'a> {
+    /// The number of the half-filed record being finished: its plan is checked as it was
+    /// written, so the tickets it filed already are its own and no fixed nodes, its number is the
+    /// record number, and its `Drop:` tickets, closed or not, are not checked again.
+    pub finishing: Option<u64>,
+    /// The run folder of the planning caller, where a refusal of the release vocabulary is
+    /// recorded; none for any other caller.
+    pub planner: Option<&'a Path>,
+}
+
 /// The input the optimiser takes for `plan`, the text a planner wrote as a plan of `epic`.
 ///
 /// The plan is read, every node and the plan itself made `epic`'s, the release's vocabulary set,
@@ -112,15 +132,16 @@ pub fn plan_input(
     vcs: &dyn Vcs,
     epic: TicketId,
     plan: &[u8],
+    planner: Option<&Path>,
 ) -> Result<PlanInput, CheckError> {
-    prepare(root, manifest, board, vcs, epic, plan, None).map(|prepared| prepared.input)
+    let reading = Reading {
+        finishing: None,
+        planner,
+    };
+    prepare(root, manifest, board, vcs, epic, plan, reading).map(|prepared| prepared.input)
 }
 
 /// [`plan_input`] with the epic and the plan as written kept beside the input.
-///
-/// `finishing` is the number of the half-filed record being finished: its plan is checked as it was
-/// written, so the tickets it filed already are its own and no fixed nodes, its number is the
-/// record number, and its `Drop:` tickets, closed or not, are not checked again.
 pub fn prepare(
     root: &Path,
     manifest: &Manifest,
@@ -128,8 +149,9 @@ pub fn prepare(
     vcs: &dyn Vcs,
     epic: TicketId,
     plan: &[u8],
-    finishing: Option<u64>,
+    reading: Reading<'_>,
 ) -> Result<Prepared, CheckError> {
+    let finishing = reading.finishing;
     let found = board.epic(epic).map_err(|error| match error {
         PortError::NotFound(_) => CheckError::NotAnEpic(epic),
         other => CheckError::Board(other),
@@ -147,7 +169,12 @@ pub fn prepare(
             .map(|entry| &entry.record)
             .filter(|earlier| earlier.k < u64::from(record)),
     );
-    let vocabulary = earlier.onto(release_vocabulary(root, manifest, vcs, &found)?);
+    let vocabulary = release_vocabulary(root, manifest, vcs, &found).inspect_err(|error| {
+        if let Some(run_dir) = reading.planner {
+            record_refusal(run_dir, &found, error);
+        }
+    })?;
+    let vocabulary = earlier.onto(vocabulary);
     let parsed = parse_plan_bytes(plan)?;
     if finishing.is_none() {
         check_drops(&manifest.state.root_in(root), &found, &parsed.drop)?;
@@ -192,9 +219,30 @@ pub fn check(
     vcs: &dyn Vcs,
     epic: TicketId,
     plan: &[u8],
+    planner: Option<&Path>,
 ) -> Result<Checked, CheckError> {
-    let input = plan_input(root, manifest, board, vcs, epic, plan)?;
-    optimised(&input).map(|(_, checked)| checked)
+    let input = plan_input(root, manifest, board, vcs, epic, plan, planner)?;
+    let (plan_made, checked) = optimised(&input)?;
+    unsigned_waits(&input, &plan_made)?;
+    Ok(checked)
+}
+
+/// D38: the waits the plan keeps on other epics' tasks, held to the rule `plan verify` holds the
+/// filed graph to, so a plan is refused here for what verify would fail it for after filing.
+fn unsigned_waits(input: &PlanInput, optimised: &Optimised) -> Result<(), CheckError> {
+    let Some(vocabulary) = &input.vocabulary else {
+        return Ok(());
+    };
+    let added = Added {
+        names: input.new_names.clone().unwrap_or_default(),
+        ..Added::default()
+    };
+    let failures = unsigned_kept_waits(&optimised.kept, &added.onto(vocabulary.clone()));
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(CheckError::Unsigned(failures))
+    }
 }
 
 /// Runs the optimiser on `input` with the production options: the plan it leaves and its measures

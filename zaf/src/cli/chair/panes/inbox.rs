@@ -44,7 +44,7 @@ pub fn open(item: &InboxItem) -> Effect {
             },
             Effect::RunPhase,
         ),
-        NextKind::Unticked => Effect::Ignored,
+        NextKind::Unticked | NextKind::Held => Effect::Ignored,
         NextKind::Broken => Effect::Focus(PaneId::Problems),
     }
 }
@@ -81,6 +81,11 @@ fn row(view: &View<'_>, item: &InboxItem, selected: bool, width_left: usize) -> 
         ),
         NextKind::Phase | NextKind::Unticked => (view.paint(Meaning::Verb, "▶"), String::new()),
         NextKind::Broken => (view.paint(Meaning::Failed, "✗"), String::new()),
+        NextKind::Held => (
+            view.paint(Meaning::Waiting, "⏸"),
+            item.number
+                .map_or_else(String::new, |number| format!("held {number}")),
+        ),
     };
     let blocks = format!("{:>2}", item.blocks);
     let text = match (&item.question, item.kind) {
@@ -245,6 +250,8 @@ mod tests {
             questions: Vec::new(),
             due,
             running,
+            enabled: false,
+            failed: false,
         }
     }
 

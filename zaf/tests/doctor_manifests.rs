@@ -10,6 +10,9 @@ use common::{Project, outcome, write};
 const MANIFEST: &str = r#"[project]
 name = "example"
 
+[runners.claude]
+command = "true"
+
 [board]
 kind = "github-issues"
 repo = "example/tracker"
@@ -133,6 +136,9 @@ fn doctor_fails_a_token_env_the_scheduler_drops() {
 /// A manifest whose design folder is `docs` and whose index is `map/pages.md` inside it.
 const DESIGN_MANIFEST: &str = r#"[project]
 name = "example"
+
+[runners.claude]
+command = "true"
 
 [board]
 kind = "github-issues"

@@ -29,6 +29,7 @@ use super::brief::INSTANCE_VAR;
 use super::do_action::this_terminal;
 use super::doctor::ShellCommands;
 use super::exit::{BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use super::screen::{DefaultAnswer, Screen, ask_yes};
 use super::steps::ScreenSteps;
 use crate::adapters::github::PublicReleases;
@@ -180,7 +181,7 @@ fn report(cli: &Cli, outcome: &Outcome) -> u8 {
                 "updated": true, "path": path.display().to_string(),
             }),
         };
-        println!("{json}");
+        or_say(print_json(&json));
     }
     match outcome {
         Outcome::Current { .. } => OK,

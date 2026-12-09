@@ -1485,7 +1485,12 @@ fn a_different_ruling_is_a_conflict() {
     fake.on(
         &format!("GET {API}/issues/12/comments"),
         200,
-        &comments(&["<!-- zaf:ruling -->\nthis way".to_owned()]),
+        &comments_by("zaf-bot", &["<!-- zaf:ruling -->\nthis way".to_owned()]),
+    );
+    fake.on(
+        "GET */api/v1/user",
+        200,
+        &json!({ "id": 5, "login": "zaf-bot" }),
     );
     let changed = fake
         .board()
@@ -1503,8 +1508,12 @@ fn a_report_posts_once_then_edits_its_own_comment() {
     fake.on(
         &format!("GET {API}/issues/3/comments"),
         200,
-        &comments(&["a plain comment".to_owned(), format!("{marker}\nfirst")]),
+        &comments_by(
+            "zaf-bot",
+            &["a plain comment".to_owned(), format!("{marker}\nfirst")],
+        ),
     );
+    fake.on("GET */api/v1/user", 200, &json!({ "login": "zaf-bot" }));
     fake.on(
         &format!("PATCH {API}/issues/comments/101"),
         200,

@@ -99,6 +99,7 @@ fn epic_of(version: &str) -> Epic {
         body: body.as_str().into(),
         tasks: Vec::new(),
         planned_at: None,
+        plan_again: None,
         records: Vec::new(),
         challengers: Vec::new(),
     }
@@ -597,4 +598,51 @@ fn a_text_that_is_no_version_is_not_selected() {
             "{text:?}"
         );
     }
+}
+
+const TWO_MISSING_DESIGN: &str = "# Design
+
+```toml vocabulary
+[names.\"cli\"]
+no_signature = true
+existing = \"zaf/src/cli.rs\"
+
+[names.\"app\"]
+no_signature = true
+existing = \"zaf/src/app.rs\"
+```
+";
+
+#[test]
+fn design_sign_refuses_a_missing_existing_path() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    // Not signed yet: it is what the Engineer is about to sign.
+    write(&folder_in(temp.path(), ""), "design.md", TWO_MISSING_DESIGN);
+    // The integration branch is not cut: the default branch is read, and holds neither path.
+    let vcs = FakeVcs::default();
+    vcs.set_paths("main", &["README.md"]);
+    let why = missing_paths_refusal(
+        temp.path(),
+        &manifest(""),
+        &vcs,
+        "0.6.0",
+        Design::ToSign,
+        Some("main"),
+    )
+    .expect("refused");
+    assert!(why.contains("zaf/src/cli.rs"), "{why}");
+    assert!(why.contains("zaf/src/app.rs"), "{why}");
+    assert!(why.contains("main"), "{why}");
+    vcs.set_paths("main", &["zaf/src/cli.rs", "zaf/src/app.rs"]);
+    assert_eq!(
+        missing_paths_refusal(
+            temp.path(),
+            &manifest(""),
+            &vcs,
+            "0.6.0",
+            Design::ToSign,
+            Some("main")
+        ),
+        None
+    );
 }

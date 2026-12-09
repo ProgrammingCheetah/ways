@@ -2,11 +2,13 @@
 # zaf description: phase review, a wait with no model (#452): run `zaf check pr` on the task's pull request at its head; the phase ends when that check exits 0, and a must-fix finding fails the wait and starts `fix`
 # zaf 1: refused: the argument is not <task>, or the review found a must-fix
 # zaf 2: a backend failed (a review step failed or is missing, or timed out)
+# zaf 3: the base fails: `check pr` found every finding outside the slice's diff; passed on unchanged
 # zaf mode: 755
 # zaf target: task
 # zaf kind: wait
 # zaf ends: exit
 # zaf on-fail: fix
+# changed: exit 3 (the base fails) is passed on as 3, no longer folded into 2
 
 # The task as a bare number; zaf has already read it as one.
 task=${1#\#}
@@ -23,6 +25,6 @@ cd "$ZAF_ROOT" || exit 2
 zaf check "pr:$ZAF_PR:$task"
 status=$?
 case $status in
-    0 | 1 | 2) exit "$status" ;;
+    0 | 1 | 2 | 3) exit "$status" ;;
     *) exit 2 ;;
 esac

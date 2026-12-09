@@ -25,11 +25,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 mod bookkeeper;
+pub mod stuck;
 
 use super::epic::EpicLine;
 use super::guard::{self, GuardError, GuardState};
 use super::hub::next::{Inbox, InboxEpic, InboxTask, NextItem, NextKind, items};
-use super::hub::state::{Problem, QuestionState, ReleaseDueState, WaitState, WatchState};
+use super::hub::state::{
+    HoldState, Problem, ProblemKind, QuestionState, ReleaseDueState, WaitState, WatchState,
+};
 use super::profile::{StaleProfile, stale_line};
 use super::release::{self, DueRelease};
 use super::schedule::gather::Gathered;
@@ -40,8 +43,9 @@ use super::spawn::{self, blockers, blockers::DeadLine};
 use super::workspaces::UnknownWorkspace;
 pub use bookkeeper::{BookkeeperInstance, BookkeeperLine};
 
-use crate::domain::schedule::Place;
+use crate::domain::schedule::{Place, WaitingOn, last_ticks};
 use crate::domain::screen::{Line, Meaning, Text, clean};
+use crate::domain::spawn::hold::EpicHold;
 use crate::domain::{
     Budget, DEFAULT_RESERVE, Epic, EpicStage, Mebibytes, SLOTS_DIR, SizeTable, SlotRecord,
     TaskBody, Ticket, TicketId, TicketSummary, Units,
@@ -176,6 +180,21 @@ pub struct WaitingLine {
     pub task: u64,
     /// What it waits on, in short ([`ShortPlace`]).
     pub on: String,
+    /// It waits only on things that end by themselves: a check, a merge or the base.
+    #[serde(skip)]
+    pub moves: bool,
+}
+
+/// An epic whose planning is held, as the tick reads it ([`spawn::epic_holds`]): the screen never
+/// decides a hold.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HeldLine {
+    /// The epic.
+    pub epic: u64,
+    /// Why it is held.
+    pub reason: String,
+    /// What clears the hold.
+    pub way_out: String,
 }
 
 /// A task phase that runs now: a slot, like an instance, counted as the tick's budget counts it.
@@ -229,6 +248,11 @@ pub struct Status {
     /// The tickets in the lane, each with its next action; empty until
     /// [`Status::with_placement`].
     pub lane: Vec<LaneLine>,
+    /// The epics whose planning is held, each with its reason and way out, as the tick reads them
+    /// ([`Status::with_held`]).
+    pub held: Vec<HeldLine>,
+    /// Nothing can move ([`stuck::nothing_can_move`]); kept current by each `with_` step.
+    pub stuck: bool,
     /// The tickets that wait, each with what it waits on; none until [`Status::with_placement`]
     /// reads the placement, and then no `waiting` line is printed.
     pub waiting: Option<Vec<WaitingLine>>,
@@ -269,6 +293,9 @@ pub struct Status {
     /// Generated profiles older than the manifest or zaf, or with no stamp; `zaf spawn`
     /// refuses them. [`status`] leaves it empty, [`Status::with_stale`] fills it.
     pub stale: Vec<StaleProfile>,
+    /// The stale profiles a live run uses: launches on them wait for the tick to regenerate them
+    /// (D54). The tick decides the wait; [`Status::with_in_use`] only reports it.
+    pub in_use: Vec<String>,
     /// Blocker cycles among the open tasks reached from the ready ones, each from its
     /// lowest task: the first waits for the second, the last for the first.
     pub cycles: Vec<Vec<u64>>,
@@ -442,6 +469,9 @@ pub fn status(
     let problems: Vec<Problem> = trees
         .iter()
         .filter_map(Problem::every_task_dropped)
+        .chain(Problem::tick_failed(&last_ticks(&ticks::records(
+            state_dir, 1000,
+        ))))
         .collect();
     let ready_tickets = board.ready()?;
     let found = blockers::read(board, &ready_tickets, trees)?;
@@ -485,7 +515,7 @@ pub fn status(
     let question_details = open_questions.iter().map(QuestionDetail::of).collect();
     // A board that cannot tell the doors shows every question as a two-way one.
     let doors = board.open_doors().unwrap_or_default();
-    let inbox = Inbox {
+    let mut inbox = Inbox {
         epics: trees.iter().map(|tree| inbox_epic(board, tree)).collect(),
         questions: open_questions
             .iter()
@@ -501,6 +531,13 @@ pub fn status(
         watch: Some(WatchState::read(state_dir, alive)),
         ..Inbox::default()
     };
+    // The one reading of a hold, the tick's own, so the tick, the chair and this screen agree.
+    let holds = spawn::epic_holds(board, &runs, trees, open_questions, alive)?;
+    for epic in &mut inbox.epics {
+        epic.hold = holds
+            .get(&TicketId::from(epic.number))
+            .map(|hold| HoldState::of(hold, epic.number));
+    }
     // A batch of tasks shares one instance and one slot; the state counts them.
     let phases: Vec<PhaseLine> = spawn::live_phases(state_dir, alive)
         .map_err(spawn_error)?
@@ -521,11 +558,13 @@ pub fn status(
             instance: instance.to_string(),
         })
         .collect();
-    Ok(Status {
+    let screen = Status {
         epics,
         releases: Vec::new(),
         ready,
         lane: Vec::new(),
+        held: Vec::new(),
+        stuck: false,
         waiting: None,
         unparsed,
         claimed,
@@ -546,6 +585,7 @@ pub fn status(
         questions,
         question_details,
         stale: Vec::new(),
+        in_use: Vec::new(),
         cycles,
         dead_blockers,
         problems,
@@ -554,7 +594,8 @@ pub fn status(
         passed_over: last_passed_over(state_dir),
         unknown_workspaces: Vec::new(),
         inbox,
-    })
+    };
+    Ok(screen.with_held(holds.into_iter().collect()))
 }
 
 /// The ready phases the last tick in the trace under `state_dir` passed over, each as the tick's
@@ -589,6 +630,7 @@ fn inbox_epic(board: &dyn Board, tree: &Epic) -> InboxEpic {
             .filter(|url| !url.is_empty()),
         done: u32::try_from(done).unwrap_or(u32::MAX),
         total: u32::try_from(total).unwrap_or(u32::MAX),
+        hold: None,
         tasks: tree
             .tasks
             .iter()
@@ -729,6 +771,12 @@ impl Status {
                     waiting.push(WaitingLine {
                         task: placed.ticket.get(),
                         on: ShortPlace::of(&placed.place).to_string(),
+                        moves: waits.iter().all(|wait| {
+                            matches!(
+                                wait,
+                                WaitingOn::Check(..) | WaitingOn::Merge(_) | WaitingOn::Base(_)
+                            )
+                        }),
                     });
                     let waits: Vec<WaitState> = waits.iter().map(WaitState::from).collect();
                     for task in self
@@ -746,7 +794,57 @@ impl Status {
         }
         self.ready.sort_by_key(|summary| summary.number);
         self.waiting = Some(waiting);
+        self.refresh_stuck();
         self
+    }
+
+    /// The screen with these holds, each epic's reading already made ([`spawn::epic_holds`]);
+    /// the screen renders the reading and never decides a hold itself.
+    #[must_use]
+    pub fn with_held(mut self, held: Vec<(TicketId, EpicHold)>) -> Self {
+        self.held = held
+            .into_iter()
+            .map(|(epic, hold)| HeldLine {
+                epic: epic.get(),
+                reason: hold.reason(),
+                way_out: hold.way_out(epic),
+            })
+            .collect();
+        self.refresh_stuck();
+        self
+    }
+
+    /// Reads [`stuck::nothing_can_move`] from what the screen holds now. A waiting list not yet
+    /// read counts as no waits; the version is built when it has epics and every one is done.
+    fn refresh_stuck(&mut self) {
+        let outside = self
+            .waiting
+            .iter()
+            .flatten()
+            .filter(|wait| wait.moves)
+            .count();
+        let built =
+            !self.epics.is_empty() && self.epics.iter().all(|epic| epic.stage == EpicStage::Done);
+        self.stuck = stuck::nothing_can_move(self.running_count, self.ready.len(), outside, built);
+    }
+
+    /// `stuck: nothing can move`, then each held epic with its reason and way out.
+    fn held_lines(&self, out: &mut Vec<Line>) {
+        if self.stuck {
+            out.push(vec![piece(Meaning::Failed, stuck::LINE)]);
+        }
+        for held in &self.held {
+            out.push(vec![
+                label("held      "),
+                task_id(held.epic),
+                piece(Meaning::Dim, " "),
+                piece(Meaning::Waiting, clean(&held.reason)),
+            ]);
+            out.push(vec![
+                piece(Meaning::Dim, "  way out: "),
+                piece(Meaning::Verb, clean(&held.way_out)),
+            ]);
+        }
     }
 
     /// The screen with the `bookkeeper` line.
@@ -803,6 +901,19 @@ impl Status {
         self
     }
 
+    /// The screen with the profiles a live run uses; the stale ones among them are what
+    /// launches wait on.
+    #[must_use]
+    pub fn with_in_use(mut self, used: &[String]) -> Self {
+        self.in_use = self
+            .stale
+            .iter()
+            .map(|stale| stale.profile.to_string())
+            .filter(|name| used.contains(name))
+            .collect();
+        self
+    }
+
     /// The screen with the folders [`crate::app::workspaces::unknown`] finds.
     #[must_use]
     pub fn with_unknown_workspaces(mut self, unknown: Vec<UnknownWorkspace>) -> Self {
@@ -840,6 +951,7 @@ impl Status {
     pub fn lines(&self, more: bool) -> Vec<Line> {
         let mut out: Vec<Line> = Vec::new();
         let placed = self.needs_you_lines(more, &mut out);
+        self.held_lines(&mut out);
         self.orphaned_lines(&mut out);
         self.unparsed_lines(&mut out);
         self.trouble_lines(&mut out);
@@ -913,7 +1025,7 @@ impl Status {
                         out.extend(Self::release_lines(release));
                     }
                 }
-                NextKind::Unticked | NextKind::Broken => {}
+                NextKind::Unticked | NextKind::Broken | NextKind::Held => {}
             }
         }
         for question in &self.questions {
@@ -1163,6 +1275,15 @@ impl Status {
         if let Some(stale) = stale_line(&self.stale) {
             out.push(vec![piece(Meaning::Failed, stale)]);
         }
+        if !self.in_use.is_empty() {
+            out.push(vec![piece(
+                Meaning::Waiting,
+                format!(
+                    "launches wait: a live run uses stale {}; the tick regenerates it when the run ends",
+                    self.in_use.join(" and ")
+                ),
+            )]);
+        }
         for cycle in &self.cycles {
             let tasks: Vec<TicketId> = cycle.iter().copied().map(TicketId::from).collect();
             out.push(vec![
@@ -1181,8 +1302,14 @@ impl Status {
             ]);
         }
         for problem in &self.problems {
+            // A failed tick's line is the sentence alone, as the record words it.
+            let head = if problem.kind == ProblemKind::TickFailed {
+                ""
+            } else {
+                "problem   "
+            };
             out.push(vec![
-                piece(Meaning::Failed, "problem   "),
+                piece(Meaning::Failed, head),
                 piece(Meaning::Failed, clean(&problem.detail)),
             ]);
         }

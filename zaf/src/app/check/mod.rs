@@ -11,6 +11,7 @@
 //! The folder is `check/mod.rs` rather than `check.rs` beside it because the
 //! task that built it owned only this folder.
 
+pub mod base;
 pub mod engine;
 pub mod record;
 pub mod report;
@@ -40,15 +41,19 @@ pub enum Verdict {
     MustFix,
     /// A step failed or timed out, so the result is incomplete: exit 2.
     StepFailed,
+    /// The failure is the base's too (D13): exit 3.
+    BaseFails,
 }
 
 impl Verdict {
-    /// The exit code: 0 clean, 1 must-fix present, 2 a step failed or timed out.
+    /// The exit code: 0 clean, 1 must-fix present, 2 a step failed or timed out, 3 the failure
+    /// is the base's.
     pub fn code(self) -> u8 {
         match self {
             Self::Clean => 0,
             Self::MustFix => 1,
             Self::StepFailed => 2,
+            Self::BaseFails => 3,
         }
     }
 }

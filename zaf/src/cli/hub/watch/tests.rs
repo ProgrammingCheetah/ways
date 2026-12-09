@@ -6,7 +6,8 @@ use super::*;
 use crate::app::spawn::record::watch_running;
 use crate::app::spawn::watch::Watches;
 use crate::composition::STATE_DIR;
-use crate::domain::DocumentSignature;
+use crate::domain::{DocumentSignature, NewEpic, TicketTitle};
+use crate::ports::NewQuestion;
 
 const MANIFEST: &str = "[project]\nname = \"example\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n[vcs]\nkind = \"jj\"\n";
 const FOLDER: &str = ".teams/releases/0.4.0";
@@ -227,6 +228,62 @@ fn the_hubs_watch_ticks_the_projects_root_at_once_and_ends_with_the_hub() {
     );
 }
 
+/// A project on a board on disk whose one waiting question is due five seconds after it opens.
+const BATCH_SOON: &str = "[project]\nname = \"example\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\
+     [bookkeeper]\nenabled = true\nstart_at = 1\nquiet_seconds = 5\n\
+     [roles.bookkeeper]\nmodel = \"fable\"\neffort = \"high\"\nprofile = \"build\"\nturns = 80\n";
+
+#[test]
+fn hub_host_wakes_at_the_batch_deadline() {
+    let (bin, temp) = (
+        tempfile::tempdir().expect("bin"),
+        tempfile::tempdir().expect("project"),
+    );
+    let root = std::fs::canonicalize(temp.path()).expect("root");
+    write(&root.join(".zaf.toml"), BATCH_SOON);
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    let board = composition.board().expect("the board on disk");
+    let epic = board
+        .file_epic(&NewEpic {
+            title: TicketTitle::from("an epic"),
+            body: "Release: 0.4.0".into(),
+        })
+        .expect("the epic is filed");
+    board
+        .open_question(&NewQuestion {
+            on: epic,
+            text: "Which way?".to_owned(),
+            door: false,
+        })
+        .expect("the question");
+    let seen = bin.path().join("seen");
+    let zaf = fake_zaf(bin.path(), &format!("echo tick >> '{}'", seen.display()));
+    let ticks = || {
+        std::fs::read_to_string(&seen)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let watches = Watches::new();
+
+    // The interval is a day, and nothing asks: only the deadline can bring a second tick.
+    watches
+        .handle()
+        .start(
+            &composition.state_dir(),
+            "0.4.0",
+            Duration::from_secs(24 * 60 * 60),
+            Arc::new(process(zaf, &root)),
+        )
+        .expect("started");
+
+    let limit = Instant::now() + Duration::from_secs(30);
+    while ticks() < 2 {
+        assert!(Instant::now() < limit, "no tick at the deadline");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn hub_watch_start_refuses_unsigned_design_with_409() {
     let (bin, home, temp) = (
@@ -283,4 +340,41 @@ fn hub_watch_start_opens_the_base_then_watches() {
         held.status.success(),
         "the remote holds the integration branch"
     );
+}
+
+/// The hub's watch runs the refusals `spawn start` runs (D17), before the build start changes
+/// anything: a signed design naming an `existing` path the integration branch does not hold
+/// starts no watch.
+#[test]
+fn hub_watch_start_refuses_a_missing_existing_path() {
+    let (bin, home, temp) = (
+        tempfile::tempdir().expect("bin"),
+        tempfile::tempdir().expect("home"),
+        tempfile::tempdir().expect("project"),
+    );
+    let root = project(temp.path(), true);
+    let design = "# Design\n\n```toml vocabulary\n[names.\"cli\"]\nno_signature = true\n\
+                  existing = \"zaf/src/cli.rs\"\n```\n";
+    write(
+        &root.join(FOLDER).join("design.md"),
+        &DocumentSignature::sign(design, UNIX_EPOCH),
+    );
+    jj(
+        &root,
+        &["bookmark", "create", "feature/0.4.0", "-r", "main"],
+    );
+    let watches = Watches::new();
+    let hub = Hub::of(
+        watches.handle(),
+        Some(home.path().to_owned()),
+        fake_zaf(bin.path(), "true"),
+    );
+
+    let refused = hub.start(&root, "0.4.0").expect_err("refused");
+
+    match refused {
+        Failure::Refused(sentence) => assert!(sentence.contains("zaf/src/cli.rs"), "{sentence}"),
+        other => panic!("a refusal was expected: {other:?}"),
+    }
+    assert!(!watch_running(&root.join(STATE_DIR)), "no watch runs");
 }

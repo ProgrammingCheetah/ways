@@ -96,6 +96,11 @@
       "node": false
     },
     {
+      "name": "gate_passes.rs",
+      "role": "the contract of the record of passed trees (0.6.3 D76 to D78): the signatures of gate-key and gate-passes, a pass found by its whole key or by its tree and kind, gate and forge kept apart, a pass recorded once, and a file that fails its hash or does not read dropped whole",
+      "node": false
+    },
+    {
       "name": "local_ci.rs",
       "role": "the local CI's ticks against zaf's own place in a temporary folder, the real zaf binary as each run: once per head, the integration head after a merge, a dead pending run again, the clean checkout, no token in the gate, and the gate on a tree",
       "node": false
@@ -166,6 +171,11 @@
       "node": false
     },
     {
+      "name": "memory_decisions.rs",
+      "role": "zaf's login spike memory note holds one answered entry for each of D55's four checks, and no token",
+      "node": false
+    },
+    {
       "name": "memory_scheduler.rs",
       "role": "zaf's scheduler memory note takes a planned epic's waits from the graph and keeps Blocked by lines for an epic with no plan, and says how the tick treats a stopped build, the local CI's runs and the epic sweep",
       "node": false
@@ -177,7 +187,7 @@
     },
     {
       "name": "pack_actions.rs",
-      "role": "the teams pack's 25 standard actions: every file executable and a valid action",
+      "role": "the teams pack's 28 standard actions: every file executable and a valid action",
       "node": false
     },
     {

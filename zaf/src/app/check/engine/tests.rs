@@ -111,6 +111,7 @@ struct FakePorts {
     runner: Arc<FakeRunner>,
     shell: ShellScript,
     shell_lines: Mutex<Vec<CommandLine>>,
+    base_gate: Option<CheckState>,
 }
 
 impl FakePorts {
@@ -120,6 +121,7 @@ impl FakePorts {
             runner: Arc::new(FakeRunner::default()),
             shell,
             shell_lines: Mutex::new(Vec::new()),
+            base_gate: None,
         }
     }
 }
@@ -132,6 +134,14 @@ impl Shell for FakePorts {
 }
 
 impl StepPorts for FakePorts {
+    fn base_branch(&self) -> Option<crate::ports::BranchName> {
+        Some("feature/one".into())
+    }
+
+    fn base_gate(&self) -> Option<CheckState> {
+        self.base_gate
+    }
+
     fn forge(&self) -> Result<Box<dyn Forge>, PortError> {
         Ok(Box::new(SharedForge(Arc::clone(&self.forge))))
     }
@@ -368,6 +378,130 @@ fn wrong_reviewed_path_is_a_failed_step() {
     let clean = review_of("REVIEWED: src/z.rs\n", &["src/a.rs", "src/z.rs"]);
     assert_eq!(clean.steps[0].status, StepStatus::Ran);
     assert_eq!(clean.verdict(), Verdict::Clean);
+}
+
+#[test]
+fn check_pr_says_base_fails_when_every_finding_is_outside_the_diff() {
+    let files = &["src/export.rs", "src/z.rs"][..];
+    let outside = review_of(
+        "MUST: src/other.rs:3 broken on the base\nNOTE: docs/x.md:1 stale\nREVIEWED: src/z.rs\n",
+        files,
+    );
+    assert_eq!(outside.steps[0].status, StepStatus::Ran);
+    assert_eq!(outside.verdict(), Verdict::BaseFails);
+    assert_eq!(outside.verdict().code(), 3);
+
+    let mixed = review_of(
+        "MUST: src/other.rs:3 broken on the base\nMUST: src/export.rs:1 ours\nREVIEWED: src/z.rs\n",
+        files,
+    );
+    assert_eq!(mixed.verdict(), Verdict::MustFix);
+
+    let mut unlisted = outside.clone();
+    unlisted.changed_files = None;
+    assert_eq!(unlisted.verdict(), Verdict::MustFix);
+}
+
+#[test]
+fn a_note_outside_the_diff_alone_is_clean() {
+    let files = &["src/export.rs", "src/z.rs"][..];
+    let report = review_of("NOTE: docs/x.md:1 stale\nREVIEWED: src/z.rs\n", files);
+    assert_eq!(report.steps[0].status, StepStatus::Ran);
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    assert_eq!(report.verdict(), Verdict::Clean);
+    assert_eq!(report.verdict().code(), 0);
+}
+
+/// A failed check names no file; a note outside the diff beside it never makes it the base's.
+#[test]
+fn a_note_outside_the_diff_never_hides_a_failed_check() {
+    let mut ports = FakePorts::new(sleeping_shell(Duration::ZERO));
+    ports.base_gate = Some(CheckState::Passed);
+    let pr = open_pr(&ports.forge);
+    ports
+        .forge
+        .set_checks(pr, vec![check("test", CheckState::Failed)])
+        .expect("set");
+    ports.forge.set_branch(
+        "feature/one",
+        "base-head",
+        vec![check("test", CheckState::Passed)],
+    );
+    ports
+        .forge
+        .set_changed_files(pr, &["src/export.rs"])
+        .expect("files");
+    record_report(
+        &ports.runner,
+        "critique",
+        "NOTE: docs/x.md:1 stale\nREVIEWED: src/export.rs\n",
+    );
+    let ports = Arc::new(ports);
+    let dir = temp_dir();
+    let report = engine(&ports, &dir, Duration::from_secs(10)).run(
+        &steps(&["ci", "runner:local:critique"]),
+        pr,
+        false,
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|checked| checked.finding.severity == Severity::MustFix
+                && checked.finding.location.is_none()),
+        "{:?}",
+        report.findings
+    );
+    assert_eq!(report.verdict(), Verdict::MustFix);
+}
+
+fn check(name: &str, state: CheckState) -> Check {
+    Check {
+        name: CheckName::from(name),
+        state,
+        finished_at: Some(SystemTime::UNIX_EPOCH),
+    }
+}
+
+/// The `ci` step over a pull request with `checks`, whose base has `at_base` and whose gate
+/// on the base's tree ends as `gate`.
+fn ci_over(checks: &[Check], at_base: &[Check], gate: Option<CheckState>) -> Verdict {
+    let mut ports = FakePorts::new(sleeping_shell(Duration::ZERO));
+    ports.base_gate = gate;
+    let pr = open_pr(&ports.forge);
+    ports.forge.set_checks(pr, checks.to_vec()).expect("set");
+    ports
+        .forge
+        .set_branch("feature/one", "base-head", at_base.to_vec());
+    let ports = Arc::new(ports);
+    let dir = temp_dir();
+    engine(&ports, &dir, Duration::from_secs(10))
+        .run(&steps(&["ci"]), pr, false)
+        .verdict()
+}
+
+#[test]
+fn check_pr_says_base_fails_when_the_base_check_failed_too() {
+    use CheckState::{Failed, Passed};
+    let ours = [check("build", Failed), check("test", Failed)];
+    let verdict = ci_over(&ours, &ours, Some(Passed));
+    assert_eq!(verdict, Verdict::BaseFails);
+    assert_eq!(verdict.code(), 3);
+
+    // One failure the base does not have, or has no result for, is the slice's.
+    let one_green = [check("build", Failed), check("test", Passed)];
+    assert_eq!(ci_over(&ours, &one_green, Some(Passed)), Verdict::MustFix);
+    assert_eq!(ci_over(&ours, &ours[..1], None), Verdict::MustFix);
+
+    // The base's own gate failing says it alone, of a pull request with a failed check.
+    assert_eq!(ci_over(&ours, &[], Some(Failed)), Verdict::BaseFails);
+    let green = [check("test", Passed)];
+    assert_eq!(ci_over(&green, &[], Some(Failed)), Verdict::Clean);
+
+    // Forgejo ends a check's name with the event that ran it.
+    let on_pr = [check("ci / test (pull_request)", Failed)];
+    let on_push = [check("ci / test (push)", Failed)];
+    assert_eq!(ci_over(&on_pr, &on_push, None), Verdict::BaseFails);
 }
 
 #[test]

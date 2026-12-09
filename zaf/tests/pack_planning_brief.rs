@@ -33,3 +33,17 @@ fn planning_brief_names_no_blocked_by() {
         );
     }
 }
+
+#[test]
+fn planning_brief_says_when_to_mark_a_behaviour_wait() {
+    for needle in [
+        "Needs behaviour:",
+        "acceptance runs another task's behaviour",
+        "not only its stand-in",
+    ] {
+        assert!(
+            PLANNING_BRIEF.contains(needle),
+            "the planning brief lacks {needle}"
+        );
+    }
+}

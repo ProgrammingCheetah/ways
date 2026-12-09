@@ -178,12 +178,13 @@ fn status_output_unchanged() {
         kept.join("\n"),
         "questions 1 (#102)\n\
          question  #102 why?\n\
+         stuck: nothing can move\n\
          running   0\n\
          ready     0\n\
          waiting   1 (#101)\n\
          claimed   0\n\
          epic      #100 challenged 0 of 1  The epic\n\
-         bookkeeper off\n\
+         bookkeeper off (switch it on in the chair, or set [bookkeeper] enabled = true)\n\
          slots     2 free of 2\n\
          budget: no machine cap\n\
          guard     not computed (run `zaf guard`)"

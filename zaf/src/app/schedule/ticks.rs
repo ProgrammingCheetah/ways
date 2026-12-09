@@ -19,6 +19,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use super::trace::{Before, Entry, Line, Recorded};
+use crate::domain::schedule::TickRecord;
 
 /// The trace, under the state folder: one JSON line per real tick.
 pub const TICKS_FILE: &str = "ticks.jsonl";
@@ -59,6 +60,14 @@ pub fn append(state_dir: &Path, entry: &Entry, now: SystemTime) -> Appended {
         Ok(_held) => write(&path, &text, &before, line.text()).err(),
     };
     Appended { line, failed }
+}
+
+/// Appends the line of a tick that stopped now, `why` its sentence, to the trace under
+/// `state_dir`, as [`append`] does: for a scheduler whose tick could not start. Gives why the line
+/// was not written, when it was not.
+pub fn append_stopped(state_dir: &Path, why: &str) -> Option<String> {
+    let now = SystemTime::now();
+    append(state_dir, &Entry::stopped(now, why), now).failed
 }
 
 /// Every line of the trace under `state_dir` that reads back, in the file's order; none when there
@@ -102,6 +111,18 @@ pub fn last(state_dir: &Path, count: usize) -> Vec<Recorded> {
         .collect();
     lines.reverse();
     lines
+}
+
+/// The last `count` ticks of the trace under `state_dir` as [`TickRecord`]s, oldest first: a line
+/// with an `error` is a tick that stopped, with its sentence; any other ran. Read as [`last`] does.
+pub fn records(state_dir: &Path, count: usize) -> Vec<TickRecord> {
+    last(state_dir, count)
+        .into_iter()
+        .map(|recorded| TickRecord {
+            at: recorded.at,
+            failure: recorded.error,
+        })
+        .collect()
 }
 
 /// The whole lines of the trace's last [`TAIL`] bytes under `state_dir`; none when it cannot be

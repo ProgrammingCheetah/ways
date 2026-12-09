@@ -1,6 +1,6 @@
 //! zaf's Vocabulary memory note (`zaf/memory/domain/vocabulary.md`) defines the terms of the plan
-//! graph and the four words for how its nodes relate, and names each concept 0.6.1 and 0.6.2 add;
-//! the MCP note (`zaf/memory/domain/the-mcp.md`) names 0.6.2's two policy rows.
+//! graph and the four words for how its nodes relate, and names each concept 0.6.1, 0.6.2 and 0.6.3
+//! add; the MCP note (`zaf/memory/domain/the-mcp.md`) names 0.6.2's two policy rows.
 
 mod memory_vocabulary {
     use std::fs;
@@ -42,6 +42,17 @@ mod memory_vocabulary {
         ("Batch", "0.6.2 D2"),
         ("Answer set", "0.6.2 D6"),
         ("Escalation", "0.6.2 D13"),
+    ];
+
+    /// The terms 0.6.3 adds (its design's E14), each with the design page it comes from.
+    const STRATEGY_TERMS: [(&str, &str); 7] = [
+        ("Strategy", "0.6.3 D60"),
+        ("Work", "0.6.3 D61"),
+        ("Pretty", "0.6.3 D62"),
+        ("Fast", "0.6.3 D64"),
+        ("publish", "0.6.3 D61"),
+        ("Gate pass", "0.6.3 D76"),
+        ("zaf's login", "0.6.3 D56"),
     ];
 
     fn note() -> String {
@@ -105,6 +116,18 @@ mod memory_vocabulary {
     fn memory_vocabulary_names_isolated_mode() {
         let note = note();
         for (term, source) in ISOLATED_TERMS {
+            let line = defined(&note, term);
+            assert!(
+                line.contains(source),
+                "the term `{term}` does not name where it comes from (`{source}`): {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_vocabulary_names_strategy_pretty_and_gate_pass() {
+        let note = note();
+        for (term, source) in STRATEGY_TERMS {
             let line = defined(&note, term);
             assert!(
                 line.contains(source),

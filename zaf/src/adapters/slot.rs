@@ -64,6 +64,20 @@ impl Slot {
         format!("{} sh -c {}", self.prefix, single_quote(&inside))
     }
 
+    /// [`Slot::command`] that also appends the length of the wait to `waits` (whole seconds, one
+    /// line) once the slot is held, measured from `since` (D46). The loop's time bound reads it.
+    pub fn command_recording(&self, line: &str, waits: &Path, since: SystemTime) -> String {
+        let began = since
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let file = single_quote(&waits.to_string_lossy());
+        let record = format!(
+            "waited=$(( $(date +%s) - {began} ))\n[ \"$waited\" -ge 0 ] || waited=0\n\
+             echo \"$waited\" >> {file}"
+        );
+        self.command(&format!("{record}\n{line}"))
+    }
+
     /// Keeps this process's record until the returned guard drops, for one run at `level`.
     pub fn hold(&self, level: &str) -> Result<Held, PortError> {
         let folder = self.state_dir.join(SLOTS_DIR);

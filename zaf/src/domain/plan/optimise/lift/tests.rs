@@ -24,6 +24,8 @@ fn node(id: &str, provides: &[&str], needs: &[&str]) -> Node {
             writes: BTreeSet::new(),
             provides: names(provides),
             needs: names(needs),
+            behaviour_needs: BTreeSet::new(),
+            implements: BTreeSet::new(),
         }],
     }
 }
@@ -87,6 +89,22 @@ fn node_of<'a>(working: &'a Working, id: &str) -> &'a Node {
         .iter()
         .find(|n| n.id.as_str() == id)
         .unwrap_or_else(|| panic!("no node {id}"))
+}
+
+#[test]
+fn lift_keeps_a_behaviour_wait_on_its_provider() {
+    let mut user = node("B", &[], &["a.api"]);
+    user.behaviours[0].behaviour_needs = names(&["a.api"]);
+    let plan = PlanInput::of(vec![node("A", &["a.api"], &[]), user]);
+    let working = lifted(plan, one());
+    assert!(working.orders.contains(&order("A", "B", "a.api")));
+    assert!(
+        working
+            .plan
+            .nodes
+            .iter()
+            .all(|n| n.kind != NodeKind::Interface)
+    );
 }
 
 #[test]

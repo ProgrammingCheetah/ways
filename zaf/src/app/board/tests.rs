@@ -8,6 +8,74 @@ use crate::ports::{BaseName, PrNumber, SliceName};
 
 mod challenger;
 
+fn solid_page(id: &str) -> crate::fakes::FakeDesign {
+    let design = crate::fakes::FakeDesign::default();
+    design.add_page(crate::ports::Page {
+        id: id.parse().expect("id"),
+        title: "t".to_owned(),
+        status: crate::domain::PageStatus::Current,
+        text: "### 1. One reason to change (single responsibility)\n".to_owned(),
+    });
+    design
+}
+
+#[test]
+fn board_review_posts_with_its_mark() {
+    let board = board_with(&[(7, TicketState::Claimed)]);
+    let design = solid_page("solid");
+    let text = "- [One reason to change] src/a.rs:3: two jobs — fixed\n";
+    let task = TicketId::from(7);
+    let posted = review(
+        &board,
+        Some(&design),
+        "solid",
+        task,
+        ReviewPhase::Pretty,
+        text,
+    );
+    assert_eq!(posted.expect("posts").findings.len(), 1);
+    let comments = board.comments(task);
+    assert_eq!(comments.len(), 1);
+    assert!(comments[0].starts_with("<!-- zaf:review pretty -->\n"));
+    assert!(comments[0].contains("two jobs"));
+}
+
+#[test]
+fn board_review_refuses_before_it_posts() {
+    let board = board_with(&[(7, TicketState::Claimed)]);
+    let design = solid_page("solid");
+    let task = TicketId::from(7);
+    let bad = "- [Invented] a.rs:1: x — fixed";
+    let refused = review(
+        &board,
+        Some(&design),
+        "solid",
+        task,
+        ReviewPhase::Pretty,
+        bad,
+    );
+    assert!(matches!(refused, Err(BoardError::BadReview(_))));
+    assert!(board.comments(task).is_empty());
+    let none = review(
+        &board,
+        None,
+        "solid",
+        task,
+        ReviewPhase::Pretty,
+        "No finding.",
+    );
+    assert!(matches!(none, Err(BoardError::NoPrinciples { .. })));
+}
+
+#[test]
+fn board_review_reads_a_fast_finding() {
+    let board = board_with(&[(7, TicketState::Claimed)]);
+    let task = TicketId::from(7);
+    let text = "- [fast] a.rs:1: 10ms to 4ms — fixed";
+    review(&board, None, "solid", task, ReviewPhase::Fast, text).expect("fast needs no page");
+    assert!(board.comments(task)[0].starts_with("<!-- zaf:review fast -->\n"));
+}
+
 fn ticket(number: u64, label: TicketState) -> Ticket {
     Ticket {
         id: TicketId::from(number),
@@ -81,7 +149,7 @@ fn board_with_body(body: String) -> FakeBoard {
 #[test]
 fn lint_names_a_bad_security_trigger() {
     let board = board_with_body(body("no, it removes x", "sonnet", "S"));
-    let problems = lint(&board, TicketId::from(7)).expect("lints");
+    let problems = lint(&board, None, TicketId::from(7)).expect("lints");
     let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
     assert_eq!(
         lines,
@@ -95,7 +163,7 @@ fn lint_names_a_bad_security_trigger() {
 #[test]
 fn lint_names_every_bad_field() {
     let board = board_with_body(body("maybe", "sonnet", "XXL"));
-    let problems = lint(&board, TicketId::from(7)).expect("lints");
+    let problems = lint(&board, None, TicketId::from(7)).expect("lints");
     let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
     assert_eq!(
         lines,
@@ -109,7 +177,11 @@ fn lint_names_every_bad_field() {
 #[test]
 fn lint_passes_a_good_body() {
     let board = board_with_body(body("yes the token path", "opus", "M"));
-    assert!(lint(&board, TicketId::from(7)).expect("lints").is_empty());
+    assert!(
+        lint(&board, None, TicketId::from(7))
+            .expect("lints")
+            .is_empty()
+    );
 }
 
 /// A planned body of one behaviour, its `Needs` line and `Size` line given (`None` leaves one out).
@@ -126,7 +198,7 @@ fn planned(needs: &str, size: Option<&str>) -> String {
 
 fn lint_lines(text: String) -> Vec<String> {
     let board = board_with_body(text);
-    let problems = lint(&board, TicketId::from(7)).expect("lints");
+    let problems = lint(&board, None, TicketId::from(7)).expect("lints");
     problems.iter().map(ToString::to_string).collect()
 }
 
@@ -193,7 +265,31 @@ fn lint_older_body_unchanged() {
 #[test]
 fn lint_of_an_issue_the_board_does_not_hold_is_an_error() {
     let board = board_with_body(body("no", "sonnet", "S"));
-    assert!(lint(&board, TicketId::from(99)).is_err());
+    assert!(lint(&board, None, TicketId::from(99)).is_err());
+}
+
+#[test]
+fn board_lint_refuses_an_unknown_design_page() {
+    use crate::fakes::FakeDesign;
+    use crate::ports::Page;
+    let design = FakeDesign::default();
+    design.add_page(Page {
+        id: "solid".parse().expect("id"),
+        title: "SOLID".to_owned(),
+        status: crate::domain::PageStatus::Current,
+        text: "x".to_owned(),
+    });
+    let text = body("no", "sonnet", "S").replace(
+        "Design pages: none",
+        "Design pages: solid; nosuchpage (see E5), none",
+    );
+    let board = board_with_body(text);
+    let problems = lint(&board, Some(&design), TicketId::from(7)).expect("lints");
+    let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        lines,
+        ["Design pages: nosuchpage (accepts: a page id in the design index)"]
+    );
 }
 
 #[test]
@@ -972,4 +1068,16 @@ fn a_task_filed_under_no_open_epic_is_refused() {
     let board = FakeBoard::default();
     let task = new_task("export", TASK_BODY, TicketState::Blocked);
     assert!(matches!(file(&board, &task), Err(BoardError::Port(_))));
+}
+
+#[test]
+fn board_drop_closes_a_task_as_not_planned() {
+    let board = FakeBoard::default();
+    board.add_ticket(ticket(2, TicketState::Ready));
+    drop_task(&board, TicketId::from(2), "superseded by #9").expect("drop");
+    assert_eq!(board.closed_as(TicketId::from(2)), Some(false));
+    assert_eq!(
+        board.comments(TicketId::from(2)),
+        ["Dropped: superseded by #9"]
+    );
 }

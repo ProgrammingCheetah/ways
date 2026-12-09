@@ -21,6 +21,9 @@ const BRANCH: &str = "feature/1.2.0";
 const MANIFEST: &str = r#"[project]
 name = "example"
 
+[runners.claude]
+command = "true"
+
 [board]
 kind = "github-issues"
 repo = "example/tracker"

@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK};
+use super::json::{or_say, print_json_pretty};
 use super::report::default_config_dir;
 use super::screen::Screen;
 use crate::app::guard::{self, GuardState};
@@ -40,7 +41,12 @@ fn compute(
         prices: PriceTable::default(),
         now: SystemTime::now(),
     };
-    match guard::run(&state_dir, query, &composition.manifest().spawn.guard) {
+    match guard::run(
+        composition.root(),
+        &state_dir,
+        query,
+        &composition.manifest().spawn.guard,
+    ) {
         Ok(state) => {
             print_state(cli, &state);
             OK
@@ -54,10 +60,7 @@ fn compute(
 
 fn print_state(cli: &Cli, state: &GuardState) {
     if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(state).unwrap_or_else(|_| "{}".to_owned())
-        );
+        or_say(print_json_pretty(state));
     } else {
         print!("{}", drawn(&Screen::detect(), state));
     }

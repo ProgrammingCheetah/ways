@@ -22,7 +22,9 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::brief::{RUNS_DIR, ensure_runs_dir, named_pages};
+use super::brief::{
+    RUNS_DIR, ensure_runs_dir, named_pages, unknown_page_line, unknown_pages as unknown_pages_of,
+};
 use crate::domain::{
     Answer, AnsweredQuestion, Ask, AskError, Instance, PageId, PageStatus, Profile, Question,
     QuestionId, QuoteCheckError, RoleName, TaskBody, TicketId, Verdict,
@@ -179,6 +181,9 @@ pub struct AskOutcome {
     pub answer: Answer,
     /// One line per question, in the order asked, as appended to the log.
     pub lines: Vec<LogLine>,
+    /// The design page ids the task names that no page holds; [`AskOutcome::render`] prints
+    /// each as `unknown design page: <id>`.
+    pub unknown_pages: Vec<String>,
 }
 
 impl AskOutcome {
@@ -193,7 +198,13 @@ impl AskOutcome {
     /// with a recorded read ends on its `read:` line.
     #[must_use]
     pub fn render(&self) -> String {
-        self.answer
+        let unknown: String = self
+            .unknown_pages
+            .iter()
+            .map(|id| format!("{}\n", unknown_page_line(id)))
+            .collect();
+        let answers: String = self
+            .answer
             .questions
             .iter()
             .zip(&self.lines)
@@ -213,7 +224,8 @@ impl AskOutcome {
                 }
                 text
             })
-            .collect()
+            .collect();
+        unknown + &answers
     }
 }
 
@@ -296,9 +308,14 @@ pub fn ask(query: &AskQuery<'_>, ports: &AskPorts<'_>) -> Result<AskOutcome, Ask
         .map(|(question, _)| question.clone())
         .collect();
     let mut unreadable: Vec<(QuestionId, PageId)> = Vec::new();
+    let mut unknown_pages: Vec<String> = Vec::new();
     if !open.is_empty() {
         let ticket = ports.board.task(query.task).map_err(AskFailure::Board)?;
         let template = ticket.task_body().ok();
+        if let (Some(body), Some(design)) = (&template, ports.design) {
+            unknown_pages =
+                unknown_pages_of(design, &body.design_pages()).map_err(AskFailure::Design)?;
+        }
         let chosen =
             choose_pages(ports.design, template.as_ref(), &open).map_err(AskFailure::Design)?;
         let mut fresh_reads = chosen.reads.iter();
@@ -361,7 +378,11 @@ pub fn ask(query: &AskQuery<'_>, ports: &AskPorts<'_>) -> Result<AskOutcome, Ask
         answer.questions.push(entry);
     }
     append_log(&log_path, &lines)?;
-    Ok(AskOutcome { answer, lines })
+    Ok(AskOutcome {
+        answer,
+        lines,
+        unknown_pages,
+    })
 }
 
 /// The ask as given, with an empty context; the ticket's title fills it before a run.
@@ -561,6 +582,26 @@ fn join(ids: &[PageId]) -> String {
         .join(", ")
 }
 
+/// What the keeper's full prompt is written to, inside its run folder.
+pub const PROMPT_FILE: &str = "prompt.md";
+
+/// Writes the keeper's `prompt` to `prompt.md` in its run folder `run_dir` and hands back the
+/// file's path (release 0.6.3, D41): the launch passes a line naming it, so a long prompt no
+/// longer overruns the argument limit.
+pub fn write_prompt(run_dir: &Path, prompt: &str) -> io::Result<PathBuf> {
+    let path = run_dir.join(PROMPT_FILE);
+    fs::write(&path, prompt)?;
+    Ok(path)
+}
+
+/// The one line the keeper is launched with: it names the file that holds the prompt.
+fn prompt_line(file: &Path) -> String {
+    format!(
+        "Your full prompt is in the file {}. Read it, then follow it.",
+        file.display()
+    )
+}
+
 /// The keeper prompt: the role text, then the ask, then the index titles when the task
 /// names no pages, then the pages in full.
 fn keeper_prompt(
@@ -698,10 +739,11 @@ fn try_rung(
         Err(why) => return no_answer(format!("no runner: {why}")),
     };
     let dir = run_dir(query, index, &rung.name)?;
+    let file = write_prompt(&dir, prompt).map_err(|source| state_error(&dir, source))?;
     let request = RunRequest {
         role: RoleName::from(KEEPER_ROLE),
         profile: Profile::Lean,
-        prompt: prompt.to_owned(),
+        prompt: prompt_line(&file),
         dir,
         env: std::collections::BTreeMap::new(),
         holder_file: None,

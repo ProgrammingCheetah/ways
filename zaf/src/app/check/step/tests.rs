@@ -293,6 +293,9 @@ fn a_bot_finding_and_a_scanner_alert_on_the_same_lines_are_one() {
         }),
     };
     forge.set_scanning_alerts(pr, vec![alert]).expect("alert");
+    forge
+        .set_changed_files(pr, &["src/export.rs"])
+        .expect("files");
     let steps: Vec<Step> = ["bot:review-bot", "codeql"]
         .iter()
         .map(|text| text.parse().expect("step"))

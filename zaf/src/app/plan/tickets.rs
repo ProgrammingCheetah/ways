@@ -321,10 +321,16 @@ fn section_of(context: &Context<'_>, part: &Part<'_>, keyed: bool) -> Result<Sec
         .filter(|name| provided.is_some_and(|provided| provided.contains(*name)))
         .cloned()
         .collect();
-    let needs = part
+    let needs: BTreeSet<Name> = part
         .behaviour
         .needs
         .difference(&implements)
+        .cloned()
+        .collect();
+    let behaviour_needs = part
+        .behaviour
+        .behaviour_needs
+        .intersection(&needs)
         .cloned()
         .collect();
     Ok(Section {
@@ -334,6 +340,7 @@ fn section_of(context: &Context<'_>, part: &Part<'_>, keyed: bool) -> Result<Sec
         provides: part.behaviour.provides.clone(),
         implements,
         needs,
+        behaviour_needs,
     })
 }
 
@@ -460,7 +467,7 @@ fn title_of(part: &Part<'_>) -> String {
 
 /// The entries of a `Design pages` field, trimmed, split at each `,` or `;` that is not inside
 /// brackets: `solid; design.md (S7, M16)` is `solid` and `design.md (S7, M16)`.
-fn page_entries(field: &str) -> Vec<&str> {
+pub(crate) fn page_entries(field: &str) -> Vec<&str> {
     let mut entries = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
@@ -590,6 +597,7 @@ fn interface_ticket(
         provides: names,
         implements: BTreeSet::new(),
         needs: BTreeSet::new(),
+        behaviour_needs: BTreeSet::new(),
     };
     let body = PlannedTicket {
         node: node.id.clone(),

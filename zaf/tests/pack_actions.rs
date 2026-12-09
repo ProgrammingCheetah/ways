@@ -1,4 +1,4 @@
-//! The teams pack carries the 25 standard actions a project copies into its `.zaf/actions/`
+//! The teams pack carries the 29 standard actions a project copies into its `.zaf/actions/`
 //! (docs/zaf-actions.md §2, §7). Every file in `plugins/teams/actions/` is executable, parses as an
 //! action, and has the mode, group and phases of the ways repository's copy. Outside the ways
 //! repository, where the pack is not beside the crate, nothing runs.
@@ -8,19 +8,20 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use zaf::app::actions::{ActionMode, PhaseEnd, marks_jj, parse};
+use zaf::app::actions::{ActionKind, ActionMode, PhaseEnd, marks_jj, parse};
 
 mod common;
 
 use common::{Project, REPO, fixtures, outcome, path_with_zaf, run, write};
 
-const NAMES: [&str; 25] = [
+const NAMES: [&str; 29] = [
     "base-open",
     "ci",
     "ci-rerun",
     "ci-wait",
     "commit",
     "design",
+    "fast",
     "fix",
     "implement",
     "merge",
@@ -29,6 +30,8 @@ const NAMES: [&str; 25] = [
     "papers-commit",
     "pr-merge",
     "pr-open",
+    "pretty",
+    "publish",
     "push",
     "release-open",
     "review",
@@ -39,6 +42,7 @@ const NAMES: [&str; 25] = [
     "slice-pr",
     "sync-base",
     "workspace-drop",
+    "work",
     "workspace-open",
 ];
 
@@ -58,7 +62,7 @@ const GIT_NAMES: [&str; 9] = [
 
 /// The actions the pack carries for the machine tier alone (design addendum D20): they install in
 /// `~/.zaf/actions/`, so the ways repository's `.zaf/actions/` holds no copy to compare with.
-const MACHINE_NAMES: [&str; 2] = ["bug-report", "bug-report-query"];
+const MACHINE_NAMES: [&str; 3] = ["bug-report", "bug-report-query", "login"];
 
 /// The actions of isolated mode alone (0.6.1 design D3, D7, I12), with their git versions: the ways
 /// repository is not isolated, so its `.zaf/actions/` holds no copy to compare with.
@@ -86,7 +90,7 @@ fn pack_actions_parse() {
     expected.sort_unstable();
     assert_eq!(
         found, expected,
-        "the pack holds exactly the 25 actions, their git versions, the machine-tier ones and the isolated ones"
+        "the pack holds exactly the 29 actions, their git versions, the machine-tier ones and the isolated ones"
     );
 
     for name in expected {
@@ -198,15 +202,17 @@ fn places(root: &Path) -> [(&'static str, PathBuf); 2] {
 }
 
 /// Each line of `text` naming a `.zaf` folder of the project, as `<line number>: <line>`: a `.zaf/`
-/// path, or the bare `$ZAF_ROOT/.zaf`. The machine's zaf home, `~/.zaf/`, is not the project's.
+/// path, or the bare `$ZAF_ROOT/.zaf`. The machine's zaf home, `~/.zaf/`, is not the project's;
+/// nor is `$workspace/.zaf/`, the project's own folder as a slice workspace checks it out, whose
+/// place is fixed and never the state folder (where Pretty and Fast leave their review, 0.6.3 D62).
 fn dot_zaf_paths(text: &str) -> Vec<String> {
     text.lines()
         .enumerate()
         .filter(|(_, line)| {
             line.contains("$ZAF_ROOT/.zaf")
-                || line
-                    .match_indices(".zaf/")
-                    .any(|(at, _)| !line[..at].ends_with("~/"))
+                || line.match_indices(".zaf/").any(|(at, _)| {
+                    !line[..at].ends_with("~/") && !line[..at].ends_with("$workspace/")
+                })
         })
         .map(|(index, line)| format!("{}: {line}", index + 1))
         .collect()
@@ -222,6 +228,11 @@ fn dot_zaf_paths_name_the_projects_and_pass_the_machine_home() {
     assert_eq!(dot_zaf_paths("cd \"$ZAF_ROOT/.zaf\"\n").len(), 1);
     assert!(dot_zaf_paths("Add this table to ~/.zaf/config.toml\n").is_empty());
     assert!(dot_zaf_paths("dir=$ZAF_WORKSPACES/$slice\n").is_empty());
+    assert!(dot_zaf_paths("review=$workspace/.zaf/review.md\n").is_empty());
+    assert_eq!(
+        dot_zaf_paths("review=$ZAF_STATE/../.zaf/review.md\n").len(),
+        1
+    );
 }
 
 /// The pack's actions find zaf's folders through `ZAF_STATE` and `ZAF_WORKSPACES` (0.6.1 D8, QA
@@ -497,6 +508,43 @@ fn review_phase_ends_when_its_check_exits() {
     );
 }
 
+/// When `check pr` says BaseFails (exit 3), the `review` action exits 3 too, in ways' copy and in
+/// the pack's alike, and still folds an exit it does not know into 2 (0.6.3 design E4, D13).
+#[test]
+fn review_passes_base_fails_on_as_three() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    if !root.join("plugins/teams/actions/review").is_file() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zaf-review-three-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    write(
+        &dir,
+        "bin/zaf",
+        "#!/bin/sh\nexit \"${FAKE_CHECK_EXIT:?}\"\n",
+    );
+    fs::set_permissions(dir.join("bin/zaf"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = format!(
+        "{}:{}",
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    for file in [".zaf/actions/review", "plugins/teams/actions/review"] {
+        for (check, want) in [(0, 0), (1, 1), (2, 2), (3, 3), (7, 2)] {
+            let output = Command::new(root.join(file))
+                .arg("12")
+                .env("ZAF_ROOT", &dir)
+                .env("ZAF_PR", "5")
+                .env("PATH", &path)
+                .env("FAKE_CHECK_EXIT", check.to_string())
+                .output()
+                .expect("spawn");
+            assert_eq!(outcome(&output).0, want, "{file}: check exits {check}");
+        }
+    }
+    fs::remove_dir_all(&dir).expect("clean up");
+}
+
 /// The two Designer actions (docs/zaf-actions.md §7): `design` keeps the Engineer's terminal and is
 /// the Engineer's alone; `review-epic` runs unattended under a declared bound and is no phase
 /// action. Neither calls `gh`, and ways' copies are byte for byte the pack's.
@@ -604,6 +652,7 @@ mod pack_actions {
                 .args(["--no-pager", "--color=never"])
                 .args(args)
                 .current_dir(&dir)
+                .envs(common::jj_home(&dir))
                 .output()
                 .expect("spawn jj");
             assert!(
@@ -663,6 +712,7 @@ mod pack_actions {
             ])
             .args(["-T", template])
             .current_dir(dir)
+            .envs(common::jj_home(dir))
             .output()
             .expect("spawn jj");
         assert!(output.status.success(), "jj log {rev}");
@@ -1339,9 +1389,22 @@ mod pack_actions {
     fn rerun_scene(copy: &str, checks: &str) -> (Project, PathBuf, PathBuf) {
         use std::process::Command;
         let mut project = Project::new(MANIFEST);
+        // A stand-in `zaf check tree` answers from the file `passed` beside it: its text and exit
+        // 0 when the file is there, exit 1 when not. The project's root holds no copy of the
+        // workspace's commits, so the built one could not look them up; the rest is the built one.
+        let tree_shim = project.temp.path().join("tree-shim");
+        fs::create_dir_all(&tree_shim).expect("shim dir");
+        let shim = format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = \"check tree\" ]; then\n    [ -f \"{dir}/passed\" ] && exec cat \"{dir}/passed\"\n    exit 1\nfi\nexec \"{zaf}\" \"$@\"\n",
+            dir = tree_shim.display(),
+            zaf = common::zaf_binary().display(),
+        );
+        write(&tree_shim, "zaf", &shim);
+        fs::set_permissions(tree_shim.join("zaf"), fs::Permissions::from_mode(0o755))
+            .expect("mode");
         project
             .on("pr checks *", checks)
-            .env("PATH", &path_with_zaf(&[&fixtures()]));
+            .env("PATH", &path_with_zaf(&[&tree_shim, &fixtures()]));
         // Any verb makes the missing homes and says so; do it now so the notice stays out of a run.
         let (code, stdout, stderr) = outcome(&project.zaf(&["do"]));
         assert_eq!(code, 0, "{stdout}{stderr}");
@@ -1369,6 +1432,7 @@ mod pack_actions {
                 .args(["--no-pager", "--color=never"])
                 .args(args)
                 .current_dir(&dir)
+                .envs(common::jj_home(&dir))
                 .output()
                 .expect("spawn jj");
             assert!(
@@ -1515,6 +1579,50 @@ mod pack_actions {
     }
 
     #[test]
+    fn ci_rerun_refuses_a_passed_tree() {
+        for copy in COPIES {
+            // A failed check is on the pull request, yet the head's tree has passed: zaf says so.
+            let (project, dir, remote) = rerun_scene(copy, RED);
+            let passed = project.temp.path().join("tree-shim/passed");
+            fs::write(&passed, "passed at 0123abc\n").expect("passed");
+            let before = remote_branch(&remote);
+            let work = commit_field(&dir, "@-", "commit_id");
+
+            let (code, text) = run_script(&project, "ci-rerun", &["42"]);
+
+            assert_eq!(code, 1, "{copy}: {text}");
+            assert!(text.contains("passed at 0123abc"), "{copy}: {text}");
+            assert_eq!(remote_branch(&remote), before, "{copy}: nothing pushed");
+            assert_eq!(commit_field(&dir, "@-", "commit_id"), work, "{copy}");
+            assert_eq!(
+                commit_field(&dir, "@", "empty"),
+                "true",
+                "{copy}: no commit made"
+            );
+        }
+    }
+
+    #[test]
+    fn ci_rerun_refusal_prints_its_reason_as_its_last_line() {
+        for copy in COPIES {
+            // No failed check.
+            let (project, _, _) = rerun_scene(copy, GREEN);
+            let (code, text) = run_script(&project, "ci-rerun", &["42"]);
+            assert_eq!(code, 1, "{copy}: {text}");
+            let last = text.trim_end().lines().last().expect("a line");
+            assert!(last.contains("no check failed"), "{copy}: {text}");
+
+            // The forge's head is not the workspace's latest.
+            let (mut project, _, _) = rerun_scene(copy, RED);
+            project.on_first("pr view *", &format!("{OTHER_HEAD}\n"));
+            let (code, text) = run_script(&project, "ci-rerun", &["42"]);
+            assert_eq!(code, 1, "{copy}: {text}");
+            let last = text.trim_end().lines().last().expect("a line");
+            assert!(last.contains("not the latest commit"), "{copy}: {text}");
+        }
+    }
+
+    #[test]
     fn ci_rerun_refuses_empty_head() {
         for copy in COPIES {
             let (mut project, dir, remote) = rerun_scene(copy, RED);
@@ -1575,7 +1683,9 @@ mod pack_actions {
         write(&project.root, ".zaf/actions/fix", &text);
         let shim_dir = project.temp.path().join("fix-shim");
         let log = project.temp.path().join("fix.log");
-        let real = env!("CARGO_BIN_EXE_zaf");
+        // The rest goes to rerun_scene's stand-in, which answers `check tree` and hands on.
+        let real = project.temp.path().join("tree-shim/zaf");
+        let real = real.display();
         let zaf = format!(
             "#!/bin/sh\necho \"zaf $*\" >> '{log}'\ncase \"$*\" in\n    \"brief \"*) printf '%s\\n%s\\n' /nonexistent/pack 1; exit 0 ;;\n    \"do slice-pr \"*) exit 0 ;;\n    \"launch \"*) exit 0 ;;\n    \"do ci-rerun \"*) shift 2; exec /bin/sh \"$ZAF_ROOT/.zaf/actions/ci-rerun\" \"$@\" ;;\nesac\nexec '{real}' \"$@\"\n",
             log = log.display()
@@ -1781,8 +1891,36 @@ kind = "git"
         project
     }
 
+    /// The action run by `sh`, as `zaf do` would, but with a stand-in `zaf` first on `PATH` that
+    /// passes `check base` (the real verb is #2053's) and hands every other verb to the built zaf:
+    /// `zaf do` puts the built zaf first, so the stand-in could not be reached through it.
     fn git_base_open(project: &Project) -> (i32, String, String) {
-        outcome(&project.zaf(&["do", "--more", "base-open"]))
+        let stand_in = project.temp.path().join("stand-in");
+        fs::create_dir_all(&stand_in).expect("stand-in folder");
+        write(
+            &stand_in,
+            "zaf",
+            &format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"check base\" ]; then exit 0; fi\nexec \"{}\" \"$@\"\n",
+                common::zaf_binary().display()
+            ),
+        );
+        fs::set_permissions(stand_in.join("zaf"), fs::Permissions::from_mode(0o755)).expect("mode");
+        let envs = project.command_in(&project.root, &[]);
+        let mut command = Command::new("sh");
+        command
+            .arg(project.root.join(".zaf/actions/base-open.git"))
+            .current_dir(&project.root)
+            .stdin(std::process::Stdio::null());
+        for (key, value) in envs.get_envs() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        command.env("ZAF_ROOT", &project.root);
+        command.env("PATH", path_with_zaf(&[&stand_in, &fixtures()]));
+        outcome(&command.output().expect("sh"))
     }
 
     /// The commit a branch names in the bare remote, none when it holds no such branch.
@@ -2637,6 +2775,18 @@ kind = "git"
         vcs: Option<&str>,
         slice_pr: &str,
     ) -> (i32, Vec<String>, String) {
+        run_phase_action("implement", copy, root, vcs, slice_pr)
+    }
+
+    /// The pack's `name 42` run as [`run_implement_with`] runs `implement`: `slice_pr` is one more arm of
+    /// the stand-in zaf's `case`.
+    fn run_phase_action(
+        name: &str,
+        copy: &str,
+        root: &Path,
+        vcs: Option<&str>,
+        slice_pr: &str,
+    ) -> (i32, Vec<String>, String) {
         let shims = tempfile::tempdir().expect("temp dir");
         let log = shims.path().join("calls.log");
         let zaf = format!(
@@ -2646,7 +2796,7 @@ kind = "git"
         write(shims.path(), "zaf", &zaf);
         fs::set_permissions(shims.path().join("zaf"), fs::Permissions::from_mode(0o755))
             .expect("mode");
-        let script = repository().join(copy).join("implement");
+        let script = repository().join(copy).join(name);
         let path = format!(
             "{}:{}",
             shims.path().display(),
@@ -2680,6 +2830,91 @@ kind = "git"
                 String::from_utf8_lossy(&output.stderr)
             ),
         )
+    }
+
+    /// `work` takes the claimed task through the programmer to a commit in its slice and stops: it
+    /// claims, opens the slice, launches the programmer and commits, and calls neither `push`,
+    /// `pr-open` nor `slice-pr` (0.6.3 D61). A slice the programmer left with nothing to commit is
+    /// fine; a refused or failed commit is not.
+    #[test]
+    fn work_commits_and_pushes_nothing() {
+        let committed = "    \"do --more commit\"*) exit 0 ;;";
+        let nothing = "    \"do --more commit\"*) echo 'nothing to commit for x' >&2; exit 1 ;;";
+        let refused = "    \"do --more commit\"*) echo 'slice is not open' >&2; exit 1 ;;";
+        let failed = "    \"do --more commit\"*) echo 'jj refused' >&2; exit 2 ;;";
+        for copy in COPIES {
+            for vcs in [Some("git"), None] {
+                let (_temp, root) = git_slice_project();
+                let dir = root.join(".zaf/workspaces").join(IMPLEMENT_SLICE);
+                if vcs.is_some() {
+                    open_git_slice_named(&root, IMPLEMENT_SLICE);
+                }
+
+                let (code, calls, text) = run_phase_action("work", copy, &root, vcs, committed);
+
+                assert_eq!(code, 0, "{copy} {vcs:?}: {text}");
+                let position = |what: &str| calls.iter().position(|call| call.contains(what));
+                assert!(
+                    calls
+                        .first()
+                        .is_some_and(|call| call.starts_with("zaf board claim 42")),
+                    "{copy} {vcs:?}: {calls:?}"
+                );
+                assert_eq!(
+                    opened_a_slice(&calls),
+                    vcs.is_none(),
+                    "{copy} {vcs:?}: {calls:?}"
+                );
+                let launch = position("zaf launch implement --dir ");
+                let commit = position(&format!("zaf do --more commit {IMPLEMENT_SLICE} "));
+                assert!(
+                    launch.is_some() && commit.is_some() && launch < commit,
+                    "{copy} {vcs:?}: the programmer runs, then the commit: {calls:?}"
+                );
+                if vcs.is_some() {
+                    assert!(
+                        calls.iter().any(
+                            |call| call.contains(&format!("--dir {} --prompt ", dir.display()))
+                        ),
+                        "{copy} {vcs:?}: the programmer runs in the open workspace: {calls:?}"
+                    );
+                }
+                for pushed in ["push", "pr-open", "slice-pr"] {
+                    assert!(
+                        position(pushed).is_none(),
+                        "{copy} {vcs:?}: work calls {pushed}: {calls:?}"
+                    );
+                }
+
+                // A programmer that committed everything leaves nothing to commit: still done.
+                let (code, _, text) = run_phase_action("work", copy, &root, vcs, nothing);
+                assert_eq!(code, 0, "{copy} {vcs:?}: {text}");
+
+                // Any other refusal is a refusal, and a failed commit a backend that failed.
+                let (code, _, text) = run_phase_action("work", copy, &root, vcs, refused);
+                assert_eq!(code, 1, "{copy} {vcs:?}: {text}");
+                assert!(text.contains("slice is not open"), "{copy}: {text}");
+                let (code, _, text) = run_phase_action("work", copy, &root, vcs, failed);
+                assert_eq!(code, 2, "{copy} {vcs:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn work_ends_exit_and_leaves_implement_as_it_was() {
+        for copy in COPIES {
+            let file = repository().join(copy).join("work");
+            let text = fs::read_to_string(&file).expect("action");
+            let parsed = parse(&file, &text).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(parsed.metadata.ends, Some(PhaseEnd::Exit), "{copy}");
+            assert!(why_line_of(&text), "{copy}: no `# changed:` line");
+        }
+        let root = repository();
+        assert_eq!(
+            fs::read_to_string(root.join(COPIES[0]).join("work")).expect("ways"),
+            fs::read_to_string(root.join(COPIES[1]).join("work")).expect("pack"),
+            "ways' copy is the pack's"
+        );
     }
 
     fn opened_a_slice(calls: &[String]) -> bool {
@@ -2809,6 +3044,104 @@ kind = "git"
                     "{copy}/{name}"
                 );
             }
+        }
+    }
+
+    /// Runs the pack's `publish <arg>` with a stand-in `zaf` that logs each call and answers
+    /// `slice-pr` as `slice_pr` says, and gives the exit code, the calls and what it printed.
+    fn run_publish(copy: &str, arg: &str, slice_pr: &str) -> (i32, Vec<String>, String) {
+        let shims = tempfile::tempdir().expect("temp dir");
+        let log = shims.path().join("calls.log");
+        let zaf = format!(
+            "#!/bin/sh\necho \"zaf $*\" >> '{log}'\ncase \"$*\" in\n{slice_pr}\nesac\nexit 0\n",
+            log = log.display()
+        );
+        write(shims.path(), "zaf", &zaf);
+        fs::set_permissions(shims.path().join("zaf"), fs::Permissions::from_mode(0o755))
+            .expect("mode");
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = format!(
+            "{}:{}",
+            shims.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .arg(repository().join(copy).join("publish"))
+            .arg(arg)
+            .current_dir(root.path())
+            .env("PATH", path)
+            .env("ZAF_ROOT", root.path())
+            .output()
+            .expect("spawn sh");
+        let calls = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        (
+            output.status.code().expect("an exit code"),
+            calls,
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+
+    /// `publish` (0.6.3 D61) is a zaf action that ends `pr-open` and does one thing: it runs
+    /// `slice-pr` for the task. It claims nothing, opens no slice and starts no model; a refusal
+    /// ends it 1, a backend 2, and a pull request open with a later check failed 3.
+    #[test]
+    fn publish_opens_the_pull_request() {
+        let opened = "    \"do --more slice-pr\"*) echo 7 ;;";
+        for copy in COPIES {
+            let file = repository().join(copy).join("publish");
+            let text = fs::read_to_string(&file).expect("action");
+            let parsed = parse(&file, &text).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(parsed.metadata.kind, Some(ActionKind::Zaf), "{copy}: kind");
+            assert_eq!(parsed.metadata.ends, Some(PhaseEnd::PrOpen), "{copy}: ends");
+
+            let (code, calls, text) = run_publish(copy, "42", opened);
+            assert_eq!(code, 0, "{copy}: {text}");
+            assert_eq!(calls, ["zaf do --more slice-pr 42"], "{copy}");
+
+            let (code, calls, _) = run_publish(copy, "#42", opened);
+            assert_eq!(code, 0, "{copy}");
+            assert_eq!(calls, ["zaf do --more slice-pr 42"], "{copy}");
+
+            let left = "    \"do --more slice-pr\"*) echo 'the pushed head is not on the remote'; \
+                        echo 7; exit 3 ;;";
+            let (code, _, text) = run_publish(copy, "42", left);
+            assert_eq!(code, 3, "{copy}: {text}");
+            assert!(
+                text.contains("publish: pull request #7 is open; left to verify: "),
+                "{copy}: {text}"
+            );
+            assert!(
+                text.contains("the pushed head is not on the remote"),
+                "{text}"
+            );
+
+            let refused = "    \"do --more slice-pr\"*) echo 'nothing to publish'; exit 1 ;;";
+            let (code, _, text) = run_publish(copy, "42", refused);
+            assert_eq!(code, 1, "{copy}: {text}");
+            assert!(text.contains("nothing to publish"), "{copy}: {text}");
+
+            let failed = "    \"do --more slice-pr\"*) echo 'gh refused'; exit 2 ;;";
+            let (code, _, text) = run_publish(copy, "42", failed);
+            assert_eq!(code, 2, "{copy}: {text}");
+
+            let never_ran = "    \"do --more slice-pr\"*) exit 125 ;;";
+            let (code, _, _) = run_publish(copy, "42", never_ran);
+            assert_eq!(
+                code, 2,
+                "{copy}: a step that never ran is a backend failure"
+            );
+
+            let (code, calls, _) = run_publish(copy, "forty-two", opened);
+            assert_eq!(code, 1, "{copy}");
+            assert!(calls.is_empty(), "{copy}: {calls:?}");
         }
     }
 
@@ -2986,6 +3319,7 @@ kind = "git"
             let output = Command::new("jj")
                 .args(["--no-pager", "--color=never", "git", "init", "--colocate"])
                 .current_dir(&repo)
+                .envs(common::jj_home(&repo))
                 .output()
                 .expect("spawn jj");
             assert!(
@@ -3385,6 +3719,7 @@ kind = "git"
                     .args(["--no-pager", "--color=never"])
                     .args(args)
                     .current_dir(&root)
+                    .envs(common::jj_home(&root))
                     .output()
                     .expect("spawn jj");
                 assert!(
@@ -3711,7 +4046,7 @@ fn scene() -> Scene {
 fn scene_in(mut project: Project) -> Scene {
     let shim_dir = project.temp.path().join("shim");
     let log = project.temp.path().join("shim.log");
-    let real = env!("CARGO_BIN_EXE_zaf");
+    let real = common::zaf_binary().display();
     let shim = format!(
         "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n    \"do --more merge-base\"* | \"board done\"* | \"clean\"*) exit 0 ;;\nesac\nexec '{real}' \"$@\"\n",
         log.display()

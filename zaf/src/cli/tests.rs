@@ -44,6 +44,7 @@ fn every_verb_is_listed() {
             "begin",
             "forge",
             "bookkeeper",
+            "login",
             "mcp",
         ]
     );
@@ -64,7 +65,8 @@ fn every_verb_is_listed() {
     assert_eq!(
         board_actions,
         [
-            "ready", "claim", "report", "handoff", "question", "ruling", "done", "file", "lint"
+            "ready", "claim", "report", "handoff", "review", "question", "ruling", "done", "file",
+            "drop", "lint"
         ]
     );
     let slice = command.find_subcommand("slice").expect("slice");
@@ -88,6 +90,7 @@ const BUILT: &[&str] = &[
     "board ruling",
     "board done",
     "board lint",
+    "board drop",
     "brief",
     "changes",
     "check",

@@ -7,8 +7,8 @@ use crate::adapters::notes::{HANDOFF_MARKER, marked};
 use crate::domain::{ChangedFiles, Location, PullRequestFilter, RepoPath, WorkflowFilter};
 use crate::ports::{
     BranchName, CheckBucket, CheckLink, CheckLog, CheckName, CheckRun, CheckState, CiFilter,
-    CommitId, Forge, MergeOutcome, MergeStrategy, NewPullRequest, Opened, PrBody, PrNumber, PrRef,
-    PrTitle,
+    CommitId, Forge, JobId, MergeOutcome, MergeStrategy, NewPullRequest, Opened, PrBody, PrNumber,
+    PrRef, PrTitle,
 };
 
 /// The pull request's head commit.
@@ -777,13 +777,35 @@ fn a_merge_the_instance_does_not_answer_is_unavailable() {
 }
 
 #[test]
-fn a_checks_log_is_its_link() {
+fn forgejo_check_log_reads_the_job_log() {
     let fake = FakeCurl::new();
+    fake.rule(
+        "GET http://forgejo.test/example/tracker/actions/runs/4/jobs/0/attempt/1/logs",
+        "200",
+        "step 1\nerror: boom\n",
+    );
     let forge = the_forge(&fake);
     let link = CheckLink::from("http://forgejo.test/example/tracker/actions/runs/4/jobs/0");
-    assert_eq!(forge.check_log(&link), Ok(CheckLog::AtLink));
+    assert_eq!(
+        forge.check_log(&link),
+        Ok(CheckLog::Failed {
+            job: JobId::from("0"),
+            lines: "step 1\nerror: boom\n".to_owned()
+        })
+    );
     assert_eq!(forge.check_log(&CheckLink::from("")), Ok(CheckLog::NoJob));
-    assert_eq!(fake.asked(), Vec::<String>::new());
+}
+
+#[test]
+fn a_job_log_the_route_does_not_answer_is_the_link() {
+    let fake = FakeCurl::new();
+    fake.on(
+        "GET http://forgejo.test/example/tracker/actions/runs/4/jobs/0/attempt/1/logs",
+        404,
+        &json!({ "message": "not found" }),
+    );
+    let link = CheckLink::from("http://forgejo.test/example/tracker/actions/runs/4/jobs/0");
+    assert_eq!(the_forge(&fake).check_log(&link), Ok(CheckLog::AtLink));
 }
 
 /// The instance answering, the repository readable and writable, and both empty creates

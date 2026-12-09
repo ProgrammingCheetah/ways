@@ -1,4 +1,4 @@
-//! `zaf board ready|claim|report|handoff|question|ruling|done|file|lint`.
+//! `zaf board ready|claim|report|handoff|question|ruling|done|file|drop|lint`.
 //!
 //! The verbs that act as an instance (`claim`, `report`) read who it is from
 //! [`INSTANCE_VAR`], which the spawner sets, in the form the board prints it:
@@ -58,6 +58,11 @@ fn record_in_run(on: TicketId, question: TicketId) -> Result<(), String> {
 /// Runs a board action.
 pub fn run(cli: &Cli, action: &BoardAction) -> u8 {
     let path = cli.verb.path();
+    if matches!(action, BoardAction::Drop { .. })
+        && let Some(code) = refuse_instance(&path, std::env::var(INSTANCE_VAR).ok().as_deref())
+    {
+        return code;
+    }
     if matches!(action, BoardAction::File { .. })
         && let Some(code) = super::exit::refuse_challenger_filing(&path)
     {
@@ -142,12 +147,48 @@ pub fn run(cli: &Cli, action: &BoardAction) -> u8 {
                 print(cli, &json, format!("{task} handed off on {pr}"))
             })
         }
-        BoardAction::Question { on, text, door } => {
-            let command = NewQuestion {
-                on: *on,
-                text: text.clone(),
-                door: *door,
+        BoardAction::Review { task, phase } => {
+            let text = match std::io::read_to_string(std::io::stdin()) {
+                Ok(text) => text,
+                Err(error) => {
+                    crate::eprintln_zaf!("zaf {path}: reading standard input: {error}");
+                    return BACKEND;
+                }
             };
+            let design = match composition.design() {
+                Ok(design) => design,
+                Err(error) => return fail_composition(&path, &error),
+            };
+            let page = &composition.manifest().pretty.page;
+            board::review(board, design.as_deref(), page, *task, *phase, &text).map(|review| {
+                let json = json!({
+                    "task": task.get(),
+                    "phase": phase.as_str(),
+                    "findings": review.findings.len(),
+                });
+                print(
+                    cli,
+                    &json,
+                    format!(
+                        "{task} {} review posted: {} findings",
+                        phase.as_str(),
+                        review.findings.len()
+                    ),
+                )
+            })
+        }
+        BoardAction::Question { on, text, door } => {
+            let acting = std::env::var(INSTANCE_VAR)
+                .ok()
+                .and_then(|text| parse_instance(&text));
+            let command = board::marked_for(
+                acting.as_ref().map(|instance| &instance.role),
+                NewQuestion {
+                    on: *on,
+                    text: text.clone(),
+                    door: *door,
+                },
+            );
             board::question(board, &command).map(|number| {
                 // A question asked inside a phase run is part of that run's record.
                 if let Err(reason) = record_in_run(*on, number) {
@@ -215,10 +256,21 @@ pub fn run(cli: &Cli, action: &BoardAction) -> u8 {
                 print(cli, &json, format!("{number} {terse} under {epic}"))
             })
         }
+        BoardAction::Drop { task, reason } => board::drop_task(board, *task, reason).map(|()| {
+            let json = json!({ "task": task.get(), "outcome": "dropped" });
+            print(cli, &json, format!("{task} dropped"))
+        }),
         // One line per problem: `<field>: <value as written> (accepts: <forms>)` for a bad
         // value, `<field>: missing` for a missing one, `line <n>: unknown field <label>` for an
         // unknown one. `--json` prints `{"issue": <n>, "problems": [{"field", "value", "accepts"}]}`.
-        BoardAction::Lint { issue } => board::lint(board, *issue).map(|problems| {
+        BoardAction::Lint { issue } => {
+            let design = match composition.design() {
+                Ok(design) => design,
+                Err(error) => return fail_composition(&path, &error),
+            };
+            board::lint(board, design.as_deref(), *issue)
+        }
+        .map(|problems| {
             let json = json!({
                 "issue": issue.get(),
                 "problems": problems
@@ -276,6 +328,18 @@ pub fn run(cli: &Cli, action: &BoardAction) -> u8 {
     done.unwrap_or_else(|error| {
         crate::eprintln_zaf!("zaf {path}: {error}");
         exit_code(&error)
+    })
+}
+
+/// The refusal of `board drop` for any caller with `ZAF_INSTANCE` set, whatever it holds: one
+/// line naming the refusal and the way on, and `REFUSED`. `None` for a hand run. Called before
+/// the board is composed, so nothing reaches it.
+fn refuse_instance(path: &str, instance: Option<&str>) -> Option<u8> {
+    instance.filter(|value| !value.is_empty()).map(|_| {
+        crate::eprintln_zaf!(
+            "zaf {path}: refused: dropping a task is the Engineer's; raise a question with `board question`"
+        );
+        REFUSED
     })
 }
 
@@ -349,6 +413,8 @@ pub(super) fn exit_code(error: &BoardError) -> u8 {
         | BoardError::GraphChanged { .. }
         | BoardError::NoSuchType { .. }
         | BoardError::EscalatedElsewhere(_)
+        | BoardError::BadReview(_)
+        | BoardError::NoPrinciples { .. }
         | BoardError::BookkeeperOn => REFUSED,
         // A read that failed is no answer about the task: exit 2, never a refusal.
         BoardError::Unreadable(_) | BoardError::Record(_) | BoardError::LaunchUnreadable(_) => {

@@ -14,15 +14,18 @@
 //! [`WhyThisRun::render`] writes the section.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::app::actions::{ActionKind, parse, resolve};
+use super::RUNS_DIR;
+use crate::app::actions::{ActionKind, SliceRecords, parse, resolve};
+use crate::app::forge;
 use crate::app::schedule::gather::{Beside, gather_one, integration_branch};
-use crate::app::schedule::record::{PHASES_DIR, output_of};
+use crate::app::schedule::record::{PHASES_DIR, instance_of, output_of};
 use crate::app::schedule::tick::{failed_phase, kind_of};
 use crate::app::spawn::phase::Ports;
-use crate::domain::TicketId;
-use crate::domain::schedule::{ActionName, TicketFacts};
+use crate::domain::schedule::{ActionName, RunRecord, TicketFacts};
+use crate::domain::{CheckName, Instance, TicketId};
 use crate::ports::NewQuestion;
 
 /// The heading of the section.
@@ -87,6 +90,17 @@ pub struct FailedRun {
     pub asked: Vec<TicketId>,
     /// What the run folder kept of the run's output; none when it kept none.
     pub output: Option<String>,
+    /// The log of each failed check the forge can show, written into the fix's run folder.
+    pub logs: Vec<CheckLogFile>,
+}
+
+/// One failed check's log, as the brief names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckLogFile {
+    /// The check.
+    pub check: String,
+    /// The file the log was written to, or why it could not be.
+    pub file: Result<PathBuf, String>,
 }
 
 /// One ruled question, in full.
@@ -102,8 +116,13 @@ pub struct Ruling {
 
 /// Why `task`'s `on-fail` run was started, read as the tick reads the ticket. A ticket the tick
 /// would not place (done, closed, of a type with no list) or one something about which cannot be
-/// read is the error, in words.
-pub fn why_this_run(ports: &Ports<'_>, task: TicketId) -> Result<WhyThisRun, String> {
+/// read is the error, in words. The log of each failed check is written into `run_dir`, the run
+/// folder the brief goes to.
+pub fn why_this_run(
+    ports: &Ports<'_>,
+    task: TicketId,
+    run_dir: &Path,
+) -> Result<WhyThisRun, String> {
     let (facts, beside) = gather_one(ports, task)
         .map_err(|skip| skip.reason().to_owned())?
         .ok_or_else(|| format!("{task} is not an open ticket with a phase list"))?;
@@ -131,6 +150,7 @@ pub fn why_this_run(ports: &Ports<'_>, task: TicketId) -> Result<WhyThisRun, Str
                     .map(|run| run.questions.iter().copied().collect())
                     .unwrap_or_default(),
                 output,
+                logs: check_logs(ports, task, &failed.failure.checks, run_dir),
             })
         }
     };
@@ -165,12 +185,25 @@ fn rulings_since(
     facts: &TicketFacts,
     beside: &Beside,
 ) -> Result<Vec<Ruling>, String> {
-    let since: Option<SystemTime> = facts
+    // The newest ended model run, except an `on_fail` run that built no brief: a `fix` that only
+    // ran `ci-rerun` read no ruling, so it moves nothing.
+    let mut since: Option<SystemTime> = None;
+    for run in facts
         .runs
         .iter()
         .filter(|run| !run.live() && kind_of(&beside.list, &run.action) == ActionKind::Model)
-        .map(|run| run.started_at)
-        .max();
+    {
+        if since.is_some_and(|since| run.started_at <= since) {
+            continue;
+        }
+        let on_fail = facts
+            .phases
+            .iter()
+            .any(|phase| phase.on_fail.as_ref() == Some(&run.action));
+        if !on_fail || built_brief(ports, task, run)? {
+            since = Some(run.started_at);
+        }
+    }
     let recorded_since: Vec<TicketId> = facts
         .runs
         .iter()
@@ -205,6 +238,78 @@ fn rulings_since(
         }
     }
     Ok(rulings)
+}
+
+/// Whether `run` built `task`'s brief: its instance's run folder holds one.
+fn built_brief(ports: &Ports<'_>, task: TicketId, run: &RunRecord) -> Result<bool, String> {
+    let phases = ports.state_dir.join(PHASES_DIR);
+    let Some(instance) = instance_of(&phases, task, run, ports.alive)? else {
+        return Ok(false);
+    };
+    Ok(ports
+        .state_dir
+        .join(RUNS_DIR)
+        .join(Instance::slug_of(&instance))
+        .join(format!("brief-{}.md", task.get()))
+        .is_file())
+}
+
+/// Writes the log of each of `checks`, failed at the pull request's head, into `run_dir` as
+/// `ci-log-<task>-<n>.txt`. A check the forge shows no log of (it gives no link, or the link names
+/// no job) gets no file.
+fn check_logs(
+    ports: &Ports<'_>,
+    task: TicketId,
+    checks: &[CheckName],
+    run_dir: &Path,
+) -> Vec<CheckLogFile> {
+    if checks.is_empty() {
+        return Vec::new();
+    }
+    let unread = |why: String| -> Vec<CheckLogFile> {
+        checks
+            .iter()
+            .map(|check| CheckLogFile {
+                check: check.to_string(),
+                file: Err(why.clone()),
+            })
+            .collect()
+    };
+    let pr = match SliceRecords::in_state_dir(ports.state_dir).pr(task) {
+        Ok(Some(pr)) => pr,
+        Ok(None) => return Vec::new(),
+        Err(error) => return unread(error.to_string()),
+    };
+    let runs = match ports.forge.check_runs(pr) {
+        Ok(runs) => runs,
+        Err(error) => return unread(error.to_string()),
+    };
+    let mut logs = Vec::new();
+    for (index, check) in checks.iter().enumerate() {
+        let Some(link) = runs
+            .iter()
+            .find(|run| &run.name == check)
+            .and_then(|run| run.link.as_ref())
+        else {
+            continue;
+        };
+        let file = match forge::log(ports.forge, check, link) {
+            Ok(Some(text)) => {
+                let path = run_dir.join(format!("ci-log-{}-{}.txt", task.get(), index + 1));
+                std::fs::create_dir_all(run_dir)
+                    .and_then(|()| std::fs::write(&path, text))
+                    .map(|()| path.clone())
+                    .map_err(|error| format!("cannot write {}: {error}", path.display()))
+            }
+            Ok(None) => continue,
+            Err(error) => Err(error.to_string()),
+        };
+        logs.push(CheckLogFile {
+            check: check.to_string(),
+            file,
+        });
+    }
+    logs
 }
 
 impl WhyThisRun {
@@ -263,6 +368,16 @@ impl FailedRun {
         text.push_str(".\n");
         if !self.checks.is_empty() {
             let _ = writeln!(text, "Failed checks: {}.", self.checks.join(", "));
+        }
+        for log in &self.logs {
+            match &log.file {
+                Ok(path) => {
+                    let _ = writeln!(text, "The log of `{}` is in {}.", log.check, path.display());
+                }
+                Err(why) => {
+                    let _ = writeln!(text, "The log of `{}` could not be read: {why}.", log.check);
+                }
+            }
         }
         if !self.asked.is_empty() {
             let asked: Vec<String> = self.asked.iter().map(ToString::to_string).collect();

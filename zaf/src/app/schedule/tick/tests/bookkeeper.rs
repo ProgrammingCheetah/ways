@@ -308,7 +308,12 @@ fn batch_takes_only_the_versions_questions() {
 fn unreached_question_goes_first_in_the_next_batch() {
     // Run 1 took 105 and 106 and answered 106; 105 is still open and keeps its age, though a
     // newer question has a lower number.
-    let board = board_with(&[(105, 10, 0), (101, 10, 50)]);
+    let board = board_with(&[(105, 10, 0), (101, 10, 50), (106, 10, 0)]);
+    let mut filed = gate_escalation(CauseMarker::NoCheck).expect("a gate marker");
+    filed.by = crate::domain::Escalator::Bookkeeper(InstanceName::from(
+        "bookkeeper instance 1 on #1".to_owned(),
+    ));
+    board.escalate(id(106), &filed).expect("escalates");
     let state = tempfile::tempdir().expect("state");
     run_folder(state.path(), 1, "105\n106\n", Some("0"));
     let launches = Launches::default();
@@ -366,6 +371,40 @@ fn the_runs_rulings_are_read_through_the_cache() {
         state.path().join("cache/rulings.jsonl").is_file(),
         "the rulings cache serves the runs' rulings"
     );
+}
+
+#[test]
+fn failed_bookkeeper_starts_no_batch_until_resumed() {
+    let board = board_with(&[(101, 10, 0)]);
+    let state = tempfile::tempdir().expect("state");
+    // Run 1 ended and filed nothing.
+    run_folder(state.path(), 1, "101\n", Some("0"));
+    let launches = Launches::default();
+    let run = || {
+        tick_with(
+            &board,
+            state.path(),
+            &Gathered::default(),
+            &idle(1),
+            &Budget::default(),
+            true,
+            &launches,
+        )
+    };
+    let (tick, _) = run();
+    assert_eq!(tick.bookkeeper, None);
+    assert!(tick.failed.is_empty(), "{:?}", tick.failed);
+    assert_eq!(launches.batches(), Vec::<Vec<u64>>::new());
+
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    write(
+        &state
+            .path()
+            .join(crate::app::bookkeeper::resume::RESUMED_FILE),
+        &humantime::format_rfc3339_nanos(later).to_string(),
+    );
+    run();
+    assert_eq!(launches.batches(), [[101]]);
 }
 
 #[test]

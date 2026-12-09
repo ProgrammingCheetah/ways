@@ -23,8 +23,8 @@
 use std::path::{Path, PathBuf};
 
 use super::state::{
-    MachineState, Problem, ProblemKind, ProjectState, QuestionState, ReleaseDueState, WaitState,
-    WatchState,
+    HoldState, MachineState, Problem, ProblemKind, ProjectState, QuestionState, ReleaseDueState,
+    WaitState, WatchState,
 };
 use crate::app::schedule::ask::is_nowhere;
 
@@ -44,6 +44,8 @@ pub enum NextKind {
     Failed,
     /// A project that cannot run.
     Broken,
+    /// An epic whose planning is held.
+    Held,
     /// A release's objectives or design are due.
     Phase,
 }
@@ -124,6 +126,8 @@ pub struct InboxEpic {
     pub total: u32,
     /// Its tasks, each with what it waits on.
     pub tasks: Vec<InboxTask>,
+    /// Why its planning is held, as the hub's state reads it.
+    pub hold: Option<HoldState>,
 }
 
 /// A task of an epic as the item rules read it.
@@ -153,6 +157,7 @@ impl From<&ProjectState> for Inbox {
                     url: epic.url.clone(),
                     done: epic.done,
                     total: epic.total,
+                    hold: epic.hold.clone(),
                     tasks: epic
                         .tasks
                         .iter()
@@ -213,6 +218,7 @@ fn of_project(project: &Inbox) -> Vec<(u64, NextItem)> {
     let mut items = Vec::new();
     signs(project, &mut items);
     questions(project, &mut items);
+    held(project, &mut items);
     unticked(project, &mut items);
     broken(project, &mut items);
     phases(project, &mut items);
@@ -252,6 +258,27 @@ fn signs(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                     shell_word(&project.root),
                     epic.number
                 )),
+                number: Some(epic.number),
+                proposal: None,
+            },
+        ));
+    }
+}
+
+/// An epic whose planning is held: its reason and its way out, as the hold words them.
+fn held(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
+    for epic in &project.epics {
+        let Some(hold) = &epic.hold else { continue };
+        items.push((
+            epic.number,
+            NextItem {
+                kind: NextKind::Held,
+                project: project.project.clone(),
+                title: format!("Epic #{} is held: {}", epic.number, hold.reason),
+                blocks: epic.total.saturating_sub(epic.done),
+                how: hold.way_out.clone(),
+                link: epic.url.clone(),
+                command: None,
                 number: Some(epic.number),
                 proposal: None,
             },
@@ -419,11 +446,14 @@ fn broken(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
         .iter()
         .map(|epic| epic.total.saturating_sub(epic.done))
         .sum();
-    // An epic with every task dropped is shown in the problems, not as the project unable to run.
-    let faults = project
-        .problems
-        .iter()
-        .filter(|problem| problem.kind != ProblemKind::EveryTaskDropped);
+    // An epic with every task dropped, and a failed tick, are shown in the problems, not as the
+    // project unable to run.
+    let faults = project.problems.iter().filter(|problem| {
+        !matches!(
+            problem.kind,
+            ProblemKind::EveryTaskDropped | ProblemKind::TickFailed
+        )
+    });
     for problem in faults {
         let how = match (&problem.fix, problem.kind) {
             (Some(fix), _) => format!("{}. Fix it with `{fix}`.", sentence(&problem.detail)),

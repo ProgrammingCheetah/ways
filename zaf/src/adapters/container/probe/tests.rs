@@ -48,8 +48,13 @@ impl Scene {
         let folder = tempfile::tempdir().expect("scene folder");
         let scene = folder.path().display().to_string();
         let program = folder.path().join("podman");
-        fs::write(&program, FAKE.replace("@SCENE@", &scene)).expect("fake program");
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("executable");
+        // Written under a temporary name and renamed into place: a concurrent fork that
+        // inherited the write handle then never holds the program itself open, so running it
+        // cannot fail with "text file busy".
+        let staging = folder.path().join("podman.tmp");
+        fs::write(&staging, FAKE.replace("@SCENE@", &scene)).expect("fake program");
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o755)).expect("executable");
+        fs::rename(&staging, &program).expect("fake program in place");
         Self { folder }
     }
 

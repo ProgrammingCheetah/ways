@@ -20,6 +20,10 @@
 //! line, and each Bookkeeper run against its batch, worked out from the board and the run folders
 //! on each call; `--json` gives the same fields. It is open to every caller and reads no stdin.
 //!
+//! `resume` (0.6.3 D10) records that the Bookkeeper resumes and prints `resumed <time>`, with
+//! `--json` `{"resumed": "<time>"}`. It reads no stdin; the policy refuses it to every instance. A
+//! record that cannot be written is exit 2.
+//!
 //! Both print other models' and the board's words: their Markdown is [`printable`], so no text
 //! drives the terminal.
 
@@ -29,9 +33,11 @@ use std::io::Read as _;
 use serde_json::json;
 
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use super::{BookkeeperAction, Cli};
 use crate::adapters::process;
 use crate::app::actions::{Caller, INSTANCE_VAR};
+use crate::app::bookkeeper::resume::resume;
 use crate::app::bookkeeper::runs::BOOKKEEPER_ROLE;
 use crate::app::bookkeeper::{
     AnswersFiled, BookkeeperReport, EscalationDocument, FileRefusal, bookkeeper_runs, check_only,
@@ -63,6 +69,7 @@ pub fn run(cli: &Cli, action: &BookkeeperAction) -> u8 {
     let path = cli.verb.path();
     match action {
         BookkeeperAction::Escalations => escalations(cli, &path),
+        BookkeeperAction::Resume => resume_bookkeeper(cli, &path),
         BookkeeperAction::File => answer_set(cli, &path, &SetUse::File),
         BookkeeperAction::Check { run } => answer_set(cli, &path, &SetUse::Check(run.as_deref())),
         BookkeeperAction::Report { version } => version_report(cli, &path, version),
@@ -110,6 +117,29 @@ fn answer_set(cli: &Cli, path: &str, how: &SetUse) -> u8 {
     report(cli, path, outcome)
 }
 
+/// `resume`: records the resume and prints its time.
+fn resume_bookkeeper(cli: &Cli, path: &str) -> u8 {
+    let composition = match Composition::discover_here() {
+        Ok(composition) => composition,
+        Err(error) => return exit::fail_composition(path, &error),
+    };
+    match resume(&composition) {
+        Ok(at) => {
+            let at = humantime::format_rfc3339_seconds(at).to_string();
+            if cli.json {
+                or_say(print_json(&json!({ "resumed": at })));
+            } else {
+                println!("resumed {at}");
+            }
+            OK
+        }
+        Err(error) => {
+            crate::eprintln_zaf!("zaf {path}: cannot record the resume: {error}");
+            BACKEND
+        }
+    }
+}
+
 /// The project found here and its board, or the exit code of the failure, said.
 fn project_board(path: &str) -> Result<(Composition, Box<dyn Board>), u8> {
     let composition = match Composition::discover_here() {
@@ -135,7 +165,7 @@ fn escalations(cli: &Cli, path: &str) -> u8 {
     match escalation_document(board.as_ref()) {
         Ok(document) => {
             if cli.json {
-                println!("{}", document_json(&document));
+                or_say(print_json(&document_json(&document)));
             } else {
                 print!("{}", document_markdown(&document));
             }
@@ -196,7 +226,7 @@ fn version_report(cli: &Cli, path: &str, version: &str) -> u8 {
     match crate::app::bookkeeper::report(board.as_ref(), &runs, &version) {
         Ok(report) => {
             if cli.json {
-                println!("{}", report.to_json(&version));
+                or_say(print_json(&report.to_json(&version)));
             } else {
                 print!("{}", report_markdown(&report, &version));
             }
@@ -322,7 +352,7 @@ fn report(cli: &Cli, path: &str, outcome: Result<Option<AnswersFiled>, FileRefus
         }
         Ok(None) => {
             if cli.json {
-                println!("{}", json!({ "ok": true }));
+                or_say(print_json(&json!({ "ok": true })));
             }
             OK
         }
@@ -347,14 +377,11 @@ fn print_filed(cli: &Cli, filed: &AnswersFiled) {
         let numbers = |questions: &[TicketId]| -> Vec<u64> {
             questions.iter().map(|question| question.get()).collect()
         };
-        println!(
-            "{}",
-            json!({
-                "ruled": numbers(&filed.ruled),
-                "escalated": numbers(&filed.escalated),
-                "skipped": numbers(&filed.skipped),
-            })
-        );
+        or_say(print_json(&json!({
+            "ruled": numbers(&filed.ruled),
+            "escalated": numbers(&filed.escalated),
+            "skipped": numbers(&filed.skipped),
+        })));
         return;
     }
     for (word, questions) in [
@@ -379,7 +406,7 @@ fn print_refusals(cli: &Cli, refusals: &[AnswerRefusal]) {
                 })
             })
             .collect();
-        println!("{}", json!({ "refused": refused }));
+        or_say(print_json(&json!({ "refused": refused })));
         return;
     }
     for refusal in refusals {

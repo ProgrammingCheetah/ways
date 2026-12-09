@@ -469,6 +469,7 @@ fn planned_epic(planned: Option<u64>, challenged: bool) -> Epic {
             closed_at: None,
         }],
         planned_at: planned.map(time),
+        plan_again: None,
         records: Vec::new(),
         challengers: vec![None; usize::from(challenged)],
     }

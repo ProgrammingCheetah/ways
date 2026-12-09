@@ -15,6 +15,9 @@ use common::{Project, outcome, run, write};
 const MANIFEST: &str = r#"[project]
 name = "example"
 
+[runners.claude]
+command = "true"
+
 [board]
 kind = "github-issues"
 repo = "example/tracker"
@@ -357,14 +360,10 @@ fn verb_in(verb: &str, dir: &Path, home: &Path, answers: &str) -> Output {
         std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&inherited)),
     )
     .expect("search path");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zaf"))
+    let mut child = common::zaf_command(home, &home.with_file_name("user-home"))
         .arg(verb)
         .current_dir(dir)
-        .env("HOME", home.with_file_name("user-home"))
         .env("PATH", search_path)
-        .env("ZAF_HOME", home)
-        .env_remove("ZAF_INSTANCE")
-        .env_remove("ZAF_VERSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

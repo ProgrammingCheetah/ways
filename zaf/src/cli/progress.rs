@@ -6,6 +6,7 @@ use std::str::FromStr;
 use std::time::SystemTime;
 
 use super::exit::{BACKEND, OK, REFUSED, fail_composition};
+use super::json::{or_say, print_json};
 use super::{Cli, ProgressAction};
 use crate::app::actions::{Caller, INSTANCE_VAR};
 use crate::app::hub::{PhaseError, PhasePlan, Report, declare, enter, record};
@@ -138,16 +139,13 @@ fn role_of(given: Option<&str>, caller: Result<Caller, String>) -> Result<String
 /// One line, or the plan as JSON: `#330 programmer: write ×2 (3 of 5)`.
 fn print_plan(json: bool, task: TicketId, plan: &PhasePlan) {
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "task": task.get(),
-                "role": plan.role,
-                "phases": plan.phases,
-                "current": plan.current(),
-                "iteration": plan.iteration(),
-            })
-        );
+        or_say(print_json(&serde_json::json!({
+            "task": task.get(),
+            "role": plan.role,
+            "phases": plan.phases,
+            "current": plan.current(),
+            "iteration": plan.iteration(),
+        })));
         return;
     }
     let place = match plan.current() {

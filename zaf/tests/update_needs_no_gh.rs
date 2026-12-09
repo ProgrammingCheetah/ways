@@ -4,7 +4,9 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
+
+mod common;
 
 const RELEASES: &str =
     "GET https://api.github.com/repos/ProgrammingCheetah/ways/releases?per_page=100";
@@ -39,15 +41,13 @@ impl Scene {
     }
 
     fn zaf(&self, args: &[&str], token: Option<&str>) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zaf"));
+        let mut command =
+            common::zaf_command_sealed(&self.temp.path().join("home"), self.temp.path());
         command
             .args(args)
             .current_dir(self.temp.path())
-            .env_clear()
             .env("PATH", self.temp.path().join("bin"))
-            .env("FAKE_CURL_DIR", self.temp.path().join("scene"))
-            .env("ZAF_HOME", self.temp.path().join("home"))
-            .env("HOME", self.temp.path());
+            .env("FAKE_CURL_DIR", self.temp.path().join("scene"));
         if let Some(token) = token {
             command.env("GITHUB_TOKEN", token);
         }
@@ -134,7 +134,7 @@ fn a_rate_limit_ends_the_update_with_exit_2_and_the_binary_as_it_was() {
         403,
         r#"{"message": "API rate limit exceeded for 203.0.113.9."}"#,
     );
-    let binary = Path::new(env!("CARGO_BIN_EXE_zaf"));
+    let binary = common::zaf_binary();
     let before = fs::read(binary).expect("binary");
 
     let output = scene.zaf(&["update"], Some("secret-xyz"));

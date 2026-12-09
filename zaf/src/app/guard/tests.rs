@@ -22,19 +22,20 @@ fn query() -> Query {
 
 fn budgeted(weekly: &str) -> (tempfile::TempDir, GuardState) {
     let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(".zaf")).expect("folder");
     std::fs::write(
         dir.path().join(LOCAL_FILE),
         format!("[budget]\nweekly_usd = {weekly}\n"),
     )
     .expect("local.toml");
-    let state = run(dir.path(), query(), &THRESHOLDS).expect("guard");
+    let state = run(dir.path(), dir.path(), query(), &THRESHOLDS).expect("guard");
     (dir, state)
 }
 
 #[test]
 fn no_budget_is_green_and_says_so() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let state = run(dir.path(), query(), &THRESHOLDS).expect("guard");
+    let state = run(dir.path(), dir.path(), query(), &THRESHOLDS).expect("guard");
     assert_eq!(state.level, Level::Green);
     assert_eq!(state.weekly_usd, None);
     assert_eq!(state.percent, 0.0);
@@ -102,13 +103,30 @@ fn a_bad_budget_is_refused() {
 #[test]
 fn a_price_override_in_local_toml_moves_the_spend() {
     let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(".zaf")).expect("folder");
     std::fs::write(
         dir.path().join(LOCAL_FILE),
         "[budget]\nweekly_usd = 100\n[report.prices]\n\"claude-sonnet-5-5\" = [0, 0, 0, 0]\n\"claude-haiku-5-5\" = [0, 0, 0, 0]\n",
     )
     .expect("local.toml");
-    let state = run(dir.path(), query(), &THRESHOLDS).expect("guard");
+    let state = run(dir.path(), dir.path(), query(), &THRESHOLDS).expect("guard");
     assert!(state.spent_usd < 16.0, "{state:?}");
+}
+
+#[test]
+fn guard_and_layers_read_one_local_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(dir.path().join(".zaf")).expect("folder");
+    std::fs::create_dir_all(&state).expect("state");
+    std::fs::write(
+        dir.path().join(crate::manifest::LOCAL_FILE),
+        "[budget]\nweekly_usd = 100\n",
+    )
+    .expect("layers' file");
+    std::fs::write(state.join(OLD_LOCAL_FILE), "[budget]\nweekly_usd = 1\n").expect("old file");
+    let got = run(dir.path(), &state, query(), &THRESHOLDS).expect("guard");
+    assert_eq!(got.weekly_usd, Some(100.0), "the old file is not read");
 }
 
 #[test]

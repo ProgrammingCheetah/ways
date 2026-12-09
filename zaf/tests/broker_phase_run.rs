@@ -96,14 +96,24 @@ impl Launch {
 /// with `ZAF_RUN` set to `phase` when there is one, and waits until its instance has written its
 /// environment.
 fn launch(project: &Project, phase: Option<&Path>) -> Launch {
+    launch_role(project, "programmer", phase)
+}
+
+/// [`launch`] of `role`, whose instance is named for it.
+fn launch_role(project: &Project, role: &str, phase: Option<&Path>) -> Launch {
     let workspace = project.root.join(".zaf/workspaces/feature-0.3.0-1-2");
     fs::create_dir_all(&workspace).expect("a workspace");
     let dir = workspace.to_str().expect("utf-8");
     let mut command = project.command_in(
         &project.root,
-        &["launch", "programmer", "--dir", dir, "--prompt", "Task #2."],
+        &["launch", role, "--dir", dir, "--prompt", "Task #2."],
     );
-    command.env("ZAF_INSTANCE", "implement instance 1 on #1");
+    let instance = if role == "programmer" {
+        "implement"
+    } else {
+        role
+    };
+    command.env("ZAF_INSTANCE", format!("{instance} instance 1 on #1"));
     if let Some(phase) = phase {
         command.env("ZAF_RUN", phase);
     }
@@ -190,6 +200,28 @@ fn brokered_board_question_is_recorded_in_the_phase_run() {
         format!("{QUESTION}\n"),
         "nothing more is asked"
     );
+}
+
+#[test]
+fn fix_instance_raises_a_question_through_the_mcp() {
+    let project = project();
+    let manifest = project.root.join(".zaf.toml");
+    let text = fs::read_to_string(&manifest).expect("manifest");
+    fs::write(
+        &manifest,
+        format!(
+            "{text}\n[roles.fix]\nmodel = \"sonnet\"\neffort = \"high\"\nprofile = \"lean\"\nturns = 5\n"
+        ),
+    )
+    .expect("manifest written");
+    let _scheduler = scheduler(&project);
+    let phase = phase_run(&project);
+    let launch = launch_role(&project, "fix", Some(&phase));
+    let seen = launch.seen.clone();
+    assert!(seen.contains_key("ZAF_KEY"), "{seen:?}");
+    assert!(seen.contains_key("ZAF_BROKER"), "{seen:?}");
+    ask_through_the_broker(&seen);
+    launch.end();
 }
 
 #[test]

@@ -12,6 +12,8 @@
 //! none of it. `V` selects the current version: the status line takes the version typed, and its
 //! release folder is made, so its objectives are due and it waits on the Engineer
 //! ([`crate::app::release::select_version`]); a version released or already begun is refused.
+//! `S` sets this machine's `[spawn] slots`: the number typed is written to the local layer
+//! through the settings writer ([`crate::app::settings::set_local`]), then a tick is asked for.
 //!
 //! Each control is asked about on the status line first ([`Ask`]), and runs only on a yes. What
 //! is pure is here: which version, what is asked, what a key answers, the scheduler's command
@@ -20,6 +22,7 @@
 
 pub mod machine;
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use ratatui::text::Span;
@@ -35,8 +38,8 @@ use crate::domain::screen::Meaning;
 use crate::domain::{EpicStage, TicketId};
 
 /// The keys that ask for a control: start and stop the build, tick now, stop a task, select the
-/// current version.
-pub const KEYS: [char; 5] = ['b', 'B', 't', 'x', 'V'];
+/// current version, switch the Bookkeeper, set the slots.
+pub const KEYS: [char; 7] = ['b', 'B', 't', 'x', 'V', 'K', 'S'];
 
 /// A control the chair runs once the Engineer said yes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +77,25 @@ pub enum Control {
         /// The version typed, checked when it runs.
         version: String,
     },
+    /// Write `[bookkeeper] enabled = on` to the local layer.
+    SwitchBookkeeper {
+        /// The project's root.
+        root: PathBuf,
+        /// What `enabled` becomes.
+        on: bool,
+    },
+    /// Write `[spawn] slots` to the local layer, then ask for a tick.
+    SetSlots {
+        /// The project's root.
+        root: PathBuf,
+        /// What `slots` becomes.
+        slots: NonZeroU32,
+    },
+    /// Resume a Bookkeeper whose run failed.
+    ResumeBookkeeper {
+        /// The project's root.
+        root: PathBuf,
+    },
 }
 
 impl Control {
@@ -84,6 +106,9 @@ impl Control {
             | Self::StopBuild { root, .. }
             | Self::StopTask { root, .. }
             | Self::SelectVersion { root, .. }
+            | Self::SwitchBookkeeper { root, .. }
+            | Self::SetSlots { root, .. }
+            | Self::ResumeBookkeeper { root }
             | Self::Tick { root } => root,
         }
     }
@@ -96,6 +121,11 @@ impl Control {
             Self::StopTask { task, .. } => format!("stopping {task}…"),
             Self::Tick { .. } => "asking the scheduler for a tick…".to_owned(),
             Self::SelectVersion { version, .. } => format!("selecting {version}…"),
+            Self::SwitchBookkeeper { on, .. } => {
+                format!("switching the Bookkeeper {}…", on_off(*on))
+            }
+            Self::SetSlots { slots, .. } => format!("setting the slots to {slots}…"),
+            Self::ResumeBookkeeper { .. } => "resuming the Bookkeeper…".to_owned(),
         }
     }
 
@@ -107,6 +137,9 @@ impl Control {
             Self::StopTask { task, .. } => format!("{task} was not stopped"),
             Self::Tick { .. } => "no tick was asked for".to_owned(),
             Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
+            Self::SwitchBookkeeper { .. } => "the Bookkeeper was not switched".to_owned(),
+            Self::SetSlots { .. } => SLOTS_NOT_SET.to_owned(),
+            Self::ResumeBookkeeper { .. } => "the Bookkeeper was not resumed".to_owned(),
         }
     }
 
@@ -118,8 +151,17 @@ impl Control {
             Self::StopTask { task, .. } => format!("{task} was not stopped"),
             Self::Tick { .. } => "no tick was asked for".to_owned(),
             Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
+            Self::SwitchBookkeeper { on, .. } => {
+                format!("the Bookkeeper was not switched {}", on_off(*on))
+            }
+            Self::SetSlots { .. } => SLOTS_NOT_SET.to_owned(),
+            Self::ResumeBookkeeper { .. } => "the Bookkeeper did not resume".to_owned(),
         }
     }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 /// What the chair asks on the status line before a control runs.
@@ -148,7 +190,20 @@ pub enum Ask {
         /// What was typed so far.
         typed: String,
     },
+    /// How many slots this machine runs, typed on the status line.
+    Slots {
+        /// The project's root.
+        root: PathBuf,
+        /// The digits typed so far.
+        typed: String,
+    },
 }
+
+/// What is said when the slots are not set.
+const SLOTS_NOT_SET: &str = "the slots were not set";
+
+/// The most digits the status line takes for the slots.
+const SLOTS_DIGITS: usize = 3;
 
 /// What is said when no version is selected.
 const NOT_SELECTED: &str = "no version was selected";
@@ -212,6 +267,26 @@ pub fn answer(ask: &Ask, key: Key) -> Answered {
             Answered::Ask(retyped(root, shorter))
         }
         (Ask::Select { root, .. }, Key::CtrlU) => Answered::Ask(retyped(root, String::new())),
+        (Ask::Slots { .. }, Key::Esc) => Answered::Cancelled(SLOTS_NOT_SET.to_owned()),
+        (Ask::Slots { root, typed }, Key::Enter) => {
+            typed.parse().map_or(Answered::Waiting, |slots| {
+                Answered::Run(Control::SetSlots {
+                    root: root.clone(),
+                    slots,
+                })
+            })
+        }
+        (Ask::Slots { root, typed }, Key::Char(c))
+            if c.is_ascii_digit() && typed.len() < SLOTS_DIGITS =>
+        {
+            Answered::Ask(slots_typed(root, format!("{typed}{c}")))
+        }
+        (Ask::Slots { root, typed }, Key::Backspace) => {
+            let mut shorter = typed.clone();
+            shorter.pop();
+            Answered::Ask(slots_typed(root, shorter))
+        }
+        (Ask::Slots { root, .. }, Key::CtrlU) => Answered::Ask(slots_typed(root, String::new())),
         _ => Answered::Waiting,
     }
 }
@@ -221,6 +296,18 @@ fn retyped(root: &Path, typed: String) -> Ask {
         root: root.to_owned(),
         typed,
     }
+}
+
+fn slots_typed(root: &Path, typed: String) -> Ask {
+    Ask::Slots {
+        root: root.to_owned(),
+        typed,
+    }
+}
+
+/// What `S` asks on `state`: this machine's slots, typed.
+pub fn slots(state: &ChairState) -> Ask {
+    slots_typed(&state.root, String::new())
 }
 
 /// What `V` asks on `state`: the version to select, typed.
@@ -371,6 +458,31 @@ pub fn stop_task(state: &ChairState, ticket: Option<TicketId>) -> Result<Ask, St
     })
 }
 
+/// What `K` asks on `state`: after a failed run the switch resumes the Bookkeeper (it calls
+/// `bookkeeper.resume`); otherwise it writes `[bookkeeper] enabled` to the local layer
+/// (`settings.local`), on when it is off and off when it is on.
+pub fn bookkeeper(state: &ChairState) -> Ask {
+    let view = &state.bookkeeper;
+    if view.failed {
+        return Ask::Confirm {
+            words: "The Bookkeeper's run failed. Resume it?".to_owned(),
+            control: Control::ResumeBookkeeper {
+                root: state.root.clone(),
+            },
+            yes: true,
+        };
+    }
+    let on = !view.enabled;
+    Ask::Confirm {
+        words: format!("Switch the Bookkeeper {} for this machine?", on_off(on)),
+        control: Control::SwitchBookkeeper {
+            root: state.root.clone(),
+            on,
+        },
+        yes: true,
+    }
+}
+
 /// What `key`, one of [`KEYS`], asks on `state`, `ticket` being the one selected; none for
 /// another key.
 pub fn asked(
@@ -384,6 +496,8 @@ pub fn asked(
         't' => tick(state),
         'x' => stop_task(state, ticket),
         'V' => Ok(select(state)),
+        'K' => Ok(bookkeeper(state)),
+        'S' => Ok(slots(state)),
         _ => return None,
     })
 }
@@ -395,6 +509,7 @@ pub fn hints(ask: &Ask) -> Vec<Hint> {
         Ask::Confirm { yes: false, .. } => vec![hint("y", "yes"), hint("Enter/n/Esc", "no")],
         Ask::Version { .. } => vec![hint("1-9", "build that version"), hint("Esc", "cancel")],
         Ask::Select { .. } => vec![hint("Enter", "select"), hint("Esc", "cancel")],
+        Ask::Slots { .. } => vec![hint("Enter", "set"), hint("Esc", "cancel")],
     }
 }
 
@@ -440,6 +555,17 @@ pub fn spans(ask: &Ask, theme: Theme) -> Vec<Span<'static>> {
                 "  · such as 0.7.0 · Enter selects · Esc cancels".to_owned(),
             ));
         }
+        Ask::Slots { typed, .. } => {
+            spans.push(Span::styled(
+                "Slots on this machine: ".to_owned(),
+                theme.bold(),
+            ));
+            spans.push(paint(Meaning::Noun, format!("{typed}▏")));
+            spans.push(paint(
+                Meaning::Dim,
+                "  · 1 or more · Enter sets · Esc cancels".to_owned(),
+            ));
+        }
     }
     spans
 }
@@ -457,6 +583,12 @@ pub trait Controls: Send + Sync {
     fn tick(&self, root: &Path) -> Result<String, Failure>;
     /// Selects `version` as the current one of the project at `root`: makes its release folder.
     fn select(&self, root: &Path, version: &str) -> Result<String, Failure>;
+    /// Writes `[bookkeeper] enabled = on` to the local layer of the project at `root`.
+    fn switch_bookkeeper(&self, root: &Path, on: bool) -> Result<String, Failure>;
+    /// Writes `[spawn] slots` to the local layer of the project at `root`, then asks for a tick.
+    fn set_slots(&self, root: &Path, slots: NonZeroU32) -> Result<String, Failure>;
+    /// Resumes the failed Bookkeeper of the project at `root`.
+    fn resume_bookkeeper(&self, root: &Path) -> Result<String, Failure>;
 }
 
 /// Runs `control` through `controls`: what it did, or why it did not, in a line.
@@ -467,6 +599,9 @@ pub fn carry_out(controls: &dyn Controls, control: &Control) -> Result<String, S
         Control::StopTask { root, task } => controls.stop_task(root, *task),
         Control::Tick { root } => controls.tick(root),
         Control::SelectVersion { root, version } => controls.select(root, version),
+        Control::SwitchBookkeeper { root, on } => controls.switch_bookkeeper(root, *on),
+        Control::SetSlots { root, slots } => controls.set_slots(root, *slots),
+        Control::ResumeBookkeeper { root } => controls.resume_bookkeeper(root),
     };
     done.map_err(|(Failure::Refused(why) | Failure::Failed(why))| {
         format!("{}: {why}", control.failed_words())

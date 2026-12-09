@@ -24,7 +24,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::check::{CheckError, Checked, optimised, prepare};
+use super::check::{CheckError, Checked, Reading, optimised, prepare};
 use super::tickets::{TicketError, TicketToFile, tickets};
 use crate::app::release::design_text;
 use crate::domain::plan::read::PlanGraph;
@@ -119,7 +119,7 @@ fn list(tickets: &[TicketId]) -> String {
 }
 
 /// What a filing did, for the summary line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FiledPlan {
     /// The number of the record posted.
     pub record: u64,
@@ -187,6 +187,7 @@ pub fn file(
     vcs: &dyn Vcs,
     epic: TicketId,
     plan: &[u8],
+    planner: Option<&Path>,
 ) -> Result<FiledPlan, FileError> {
     let _lock = locked(&manifest.state.root_in(root), epic)?;
     // A half-filed epic is finished first, whatever the new plan says: its check would read the
@@ -201,7 +202,11 @@ pub fn file(
             record: last.record.k,
         });
     }
-    let prepared = prepare(root, manifest, board, vcs, epic, plan, None)?;
+    let reading = Reading {
+        finishing: None,
+        planner,
+    };
+    let prepared = prepare(root, manifest, board, vcs, epic, plan, reading)?;
     let epic_now = &prepared.epic;
     let (plan_made, measures) = optimised(&prepared.input)?;
     let vocabulary_text = epic_now

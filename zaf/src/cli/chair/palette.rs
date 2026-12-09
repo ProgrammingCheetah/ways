@@ -93,6 +93,7 @@ pub const SECTIONS: [Section; 6] = [
             entry("Stop the build", "B", key('B')),
             entry("Tick now", "t", key('t')),
             entry("Stop the selected task", "x", key('x')),
+            entry("Set the slots", "S", key('S')),
         ],
     },
     Section {

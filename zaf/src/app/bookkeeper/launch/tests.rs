@@ -2,6 +2,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::app::bookkeeper::runs::{bookkeeper_runs, failure_of};
+use crate::app::schedule::lock::SchedulerLock;
+use crate::app::schedule::request::Requests;
 use crate::app::spawn::runs::{EXIT_FILE, LAUNCH_FILE};
 use crate::domain::{Ticket, TicketState};
 use crate::fakes::{FakeBoard, FakeRunner};
@@ -239,19 +242,31 @@ fn an_empty_batch_launches_nothing() {
 }
 
 #[test]
-fn a_launch_that_fails_leaves_nothing_reserved() {
+fn bookkeeper_launch_that_fails_before_a_model_counts_as_failed() {
     let project = Project::new();
     let board = board();
-    // #99 is no ticket: the brief cannot read it.
-    let error = prepare(&project.composition, &version(), &[ticket(99)], &board)
+    // No main branch: the workspace cannot be made, so no model starts.
+    project.git(&["branch", "-m", "trunk"]);
+    let error = prepare(&project.composition, &version(), &[ticket(12)], &board)
         .err()
         .expect("refused");
     assert!(matches!(error, SpawnError::Port(_)), "{error}");
-    let runs = project.state_dir().join("runs");
+
+    let runs = bookkeeper_runs(&project.state_dir(), &board, &|_| false).expect("read");
+    let [read] = runs.as_slice() else {
+        panic!("one run is left: {runs:?}");
+    };
+    assert!(read.run.ended && !read.run.filed && !read.run.model_started);
+    assert_eq!(read.run.batch, [ticket(12)]);
     assert!(
-        !runs.exists() || fs::read_dir(runs).expect("runs").next().is_none(),
-        "the reservation is taken back"
+        read.last_line.contains("no main branch"),
+        "{}",
+        read.last_line
     );
+    let failure = failure_of(&project.state_dir(), &runs)
+        .expect("read")
+        .expect("the Bookkeeper has failed");
+    assert_eq!(failure.run, read.run.name);
 }
 
 #[test]
@@ -308,6 +323,28 @@ fn a_failed_bookkeeper_run_is_recorded_and_posts_no_marker() {
         "error"
     );
     assert!(comments(&board).is_empty());
+}
+
+#[test]
+fn bookkeeper_end_writes_a_tick_request() {
+    let project = Project::new();
+    let prepared = prepared(&project, &board(), &[12]);
+    let state_dir = project.state_dir();
+    let me = process::holder_of(std::process::id()).expect("this process");
+    let (_lock, _) = SchedulerLock::take(&state_dir, &me, "0.3.1", "0.6.3", SystemTime::now())
+        .expect("a scheduler is up");
+    let (mut requests, _) = Requests::start(&state_dir).expect("the scheduler's file");
+
+    // No output is recorded, so the run ends in an error: an end like any other.
+    supervise(
+        &FakeRunner::default(),
+        &prepared.launched.run_dir,
+        &prepared.request,
+    );
+
+    let looked = requests.look().expect("a look");
+    let whos: Vec<&str> = looked.requests.iter().map(|one| one.who.as_str()).collect();
+    assert_eq!(whos, ["bookkeeper-end bookkeeper instance 1 on #12"]);
 }
 
 #[test]

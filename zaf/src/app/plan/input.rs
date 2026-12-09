@@ -17,7 +17,8 @@
 //! holds the name (an interface ticket whose signatures hold it, else the ticket that provides it,
 //! which a wait names by its number); the epic the vocabulary gives the name to, as `I@<epic>.1`,
 //! the node a wait on that epic's first plan resolves through (it reads as `epic #<n>`) while the
-//! epic has filed no ticket that holds the name; and, for a name written `#<n>`, that filed task.
+//! epic has filed no ticket that holds the name; and, for a name written `#<n>`, that filed task,
+//! of this epic or another.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -91,7 +92,7 @@ pub fn fill(
         if vocabulary.existing.contains(name) {
             continue;
         }
-        match provider(name, needs_it, &others, all, epic, vocabulary) {
+        match provider(name, needs_it, &others, all, vocabulary) {
             Provider::None => {}
             Provider::Node(node) => outside.push((name.clone(), node)),
             Provider::Older(owner) => older.push(OlderEpicName {
@@ -131,14 +132,13 @@ fn provider(
     needs_it: bool,
     others: &[&Epic],
     all: &[Epic],
-    epic: &Epic,
     vocabulary: &Vocabulary,
 ) -> Provider {
     if let Some(number) = name.task() {
+        // A task of this epic counts too (D36): a plan may wait on a ticket it has already filed.
         let filed = needs_it
             && all
                 .iter()
-                .filter(|other| other.id != epic.id)
                 .flat_map(|other| &other.tasks)
                 .any(|task| task.number == number);
         return if filed {

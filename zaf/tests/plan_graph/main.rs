@@ -53,7 +53,7 @@ pub struct ExpectedPlan {
 
 /// What a fixture expects: the plan refused with a code, or an expected plan and its measures
 /// before and after. A fixture has one of the two, which [`Expect::outcome`] tells.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
     pub refused: Option<RefusalCode>,
@@ -63,7 +63,7 @@ pub struct Expect {
 }
 
 /// The two things a fixture can expect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Outcome<'a> {
     Refused(RefusalCode),
     Plan {
@@ -92,7 +92,7 @@ impl Expect {
 }
 
 /// A fixture file.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fixture {
     pub name: String,
@@ -115,8 +115,17 @@ pub fn fixtures() -> Vec<(String, Fixture)> {
         .into_iter()
         .map(|path| {
             let text = fs::read_to_string(&path).expect("a fixture reads");
-            let fixture: Fixture = serde_json::from_str(&text)
+            let mut fixture: Fixture = serde_json::from_str(&text)
                 .unwrap_or_else(|error| panic!("{} does not load: {error}", path.display()));
+            // The fixtures predate the quotient (D40): what they expect of it is the formula's.
+            let lanes = fixture.plan.lanes;
+            for side in [&mut fixture.expect.before, &mut fixture.expect.after]
+                .into_iter()
+                .flatten()
+            {
+                side.quotient =
+                    zaf::domain::plan::measure::quotient(side.work, side.critical, lanes);
+            }
             let file = path.file_name().expect("a file name").to_string_lossy();
             (file.into_owned(), fixture)
         })

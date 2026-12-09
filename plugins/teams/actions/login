@@ -1,0 +1,74 @@
+#!/bin/sh
+# zaf description: hold zaf's model token in this machine's store: `get` prints the stored token and `save` stores the one token read on stdin; zaf's own default is the file login/token under the zaf home, and a machine swaps the store by editing this file
+# zaf 1: refused: the parameter is not `get` or `save`, `get` has no token stored, or `save` read no token or more than one word; nothing was changed
+# zaf 2: the store failed (neither ZAF_HOME nor HOME is set, or the token cannot be read or written)
+# zaf mode: 755
+# changed: new; a machine-tier action (release 0.6.3, D56), installed in ~/.zaf/actions/ and never in a project's
+
+# The contract is the two parameters, their output and the codes above: zaf never reads the store
+# itself, so a machine may keep the token anywhere (a keychain, `pass`). The token is never put on
+# a command line and never written to stderr.
+
+case ${1-}:$# in
+    get:1 | save:1) ;;
+    *)
+        echo "login: use \`login get\` or \`login save\` (the token on stdin)" >&2
+        exit 1
+        ;;
+esac
+
+if [ -n "${ZAF_HOME:-}" ]; then
+    home=$ZAF_HOME
+elif [ -n "${HOME:-}" ]; then
+    home=$HOME/.zaf
+else
+    echo "login: neither ZAF_HOME nor HOME is set" >&2
+    exit 2
+fi
+folder=$home/login
+store=$folder/token
+
+# Whatever is made from here on is the owner's alone.
+umask 077
+
+if [ "$1" = get ]; then
+    if [ ! -e "$store" ]; then
+        echo "login: no token is stored" >&2
+        exit 1
+    fi
+    token=$(cat -- "$store") || {
+        echo "login: cannot read $store" >&2
+        exit 2
+    }
+    if [ -z "$token" ]; then
+        echo "login: no token is stored" >&2
+        exit 1
+    fi
+    printf '%s\n' "$token"
+    exit 0
+fi
+
+# One token: one line holding one word, with or without its newline.
+token=
+IFS= read -r token || :
+rest=$(cat)
+case $token in
+    '' | *[[:space:]]*) token= ;;
+esac
+if [ -z "$token" ] || [ -n "$rest" ]; then
+    echo "login: save reads one token on stdin" >&2
+    exit 1
+fi
+
+failed() {
+    echo "login: cannot write $store" >&2
+    exit 2
+}
+mkdir -p -- "$folder" && chmod 700 "$folder" || failed
+# A folder in the token's place would take the new file inside it.
+[ ! -d "$store" ] || failed
+# Written beside the store and renamed over it, so a reader sees the old token or the new one.
+new=$(mktemp "$folder/.token.XXXXXX") || failed
+trap 'rm -f "$new"' EXIT
+trap 'exit 2' HUP INT TERM
+printf '%s\n' "$token" >"$new" && chmod 600 "$new" && mv -f -- "$new" "$store" || failed

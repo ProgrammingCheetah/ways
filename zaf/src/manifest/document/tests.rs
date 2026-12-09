@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::domain::{Profile, RuntimeKind};
+use crate::domain::{Profile, ReleaseVersion, RuntimeKind};
 use crate::manifest::{
     BranchPattern, CheckTarget, CommandLine, Effort, ForgeUrl, HomeKind, HomeLink, ModelName,
     ProjectName, RepoName, Rung, RunnerName,
@@ -332,7 +332,18 @@ fn project_and_board_alone_load_with_the_pack_defaults() {
     assert_eq!(manifest.isolation, None);
     assert!(manifest.forbidden.commands.is_empty());
     let role_names: Vec<&str> = manifest.roles.keys().map(AsRef::as_ref).collect();
-    assert_eq!(role_names, ["challenger", "planning", "programmer", "team"]);
+    assert_eq!(
+        role_names,
+        [
+            "bookkeeper",
+            "challenger",
+            "fast",
+            "planning",
+            "pretty",
+            "programmer",
+            "team"
+        ]
+    );
     let team = &manifest.roles[&RoleName::from("team")];
     assert_eq!(team.profile, Profile::Build);
     assert_eq!(team.batch, Some(4));
@@ -1005,15 +1016,173 @@ fn names(list: &[ActionName]) -> Vec<&str> {
 }
 
 #[test]
+fn pack_carries_build_and_build_fast() {
+    let manifest =
+        load(&with("[phases]\nTask = \"build\"\nBug = \"build-fast\"\n")).expect("loads");
+    let task = manifest.phase_list("Task", None).expect("build");
+    assert_eq!(
+        names(&task),
+        ["work", "pretty", "publish", "ci", "review", "merge"]
+    );
+    let bug = manifest.phase_list("Bug", None).expect("build-fast");
+    assert_eq!(
+        names(&bug),
+        ["work", "pretty", "fast", "publish", "ci", "review", "merge"]
+    );
+}
+
+#[test]
+fn pretty_and_fast_roles_have_pack_defaults() {
+    let manifest = load(&with("")).expect("loads");
+    let programmer = manifest
+        .roles
+        .get(&RoleName::from("programmer"))
+        .expect("programmer");
+    for name in ["pretty", "fast"] {
+        assert_eq!(
+            manifest.roles.get(&RoleName::from(name)),
+            Some(programmer),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_type_has_its_phase_list() {
     let manifest = load(&with(
         "[phases]\nTask = [\"implement\", \"ci\", \"merge\"]\n",
     ))
     .expect("loads");
-    let list = manifest.phase_list("Task").expect("a list for Task");
-    assert_eq!(names(list), ["implement", "ci", "merge"]);
-    assert_eq!(manifest.phase_list("Bug"), None, "no list for Bug");
+    let list = manifest.phase_list("Task", None).expect("a list for Task");
+    assert_eq!(names(&list), ["implement", "ci", "merge"]);
+    assert_eq!(manifest.phase_list("Bug", None), None, "no list for Bug");
     assert!(load(MINIMAL).expect("loads").phases.is_empty());
+}
+
+const STRATEGIES: &str = "[strategies]\nbuild = [\"work\", \"pretty\", \"publish\", \"ci\", \"review\", \"merge\"]\n\
+    build-fast = [\"work\", \"pretty\", \"fast\", \"publish\", \"ci\", \"review\", \"merge\"]\n";
+
+#[test]
+fn phases_name_a_strategy() {
+    let manifest = load(&with(&format!(
+        "{STRATEGIES}[phases]\nTask = \"build\"\nBug = \"build-fast\"\n"
+    )))
+    .expect("loads");
+    assert_eq!(
+        names(&manifest.phase_list("Task", None).expect("Task")),
+        ["work", "pretty", "publish", "ci", "review", "merge"]
+    );
+    assert_eq!(
+        names(&manifest.phase_list("Bug", None).expect("Bug")),
+        ["work", "pretty", "fast", "publish", "ci", "review", "merge"]
+    );
+}
+
+#[test]
+fn phases_still_read_a_list() {
+    let manifest = load(&with(&format!(
+        "{STRATEGIES}[phases]\nTask = \"build\"\nBug = [\"fix\", \"ci\"]\n"
+    )))
+    .expect("loads");
+    assert_eq!(
+        names(&manifest.phase_list("Bug", None).expect("Bug")),
+        ["fix", "ci"]
+    );
+}
+
+#[test]
+fn version_maps_a_type_to_another_strategy() {
+    let manifest = load(&with(&format!(
+        "{STRATEGIES}[phases]\nTask = \"build\"\nBug = \"build\"\n\
+         [versions.\"0.7.0\".phases]\nTask = \"build-fast\"\n"
+    )))
+    .expect("loads");
+    let version = ReleaseVersion::from("0.7.0");
+    let other = ReleaseVersion::from("0.6.9");
+    let fast = manifest.phase_list("Task", Some(&version)).expect("Task");
+    assert!(fast.iter().any(|name| name.as_str() == "fast"));
+    let plain = manifest.phase_list("Task", Some(&other)).expect("Task");
+    assert!(!plain.iter().any(|name| name.as_str() == "fast"));
+    let bug = manifest.phase_list("Bug", Some(&version)).expect("Bug");
+    assert!(
+        !bug.iter().any(|name| name.as_str() == "fast"),
+        "a type the version leaves out keeps [phases]"
+    );
+}
+
+#[test]
+fn manifest_refuses_an_unknown_strategy() {
+    let error = load(&with("[phases]\nTask = \"missing\"\n")).expect_err("unknown");
+    assert!(
+        matches!(error, ManifestError::UnknownStrategy { .. }),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("`missing`"), "{text}");
+    assert!(text.contains("`Task`"), "{text}");
+    let in_version = "[phases]\nTask = \"build\"\n[versions.\"0.7.0\".phases]\nTask = \"x\"\n";
+    let text = load(&with(in_version)).expect_err("unknown").to_string();
+    assert!(text.contains("[versions.\"0.7.0\".phases]"), "{text}");
+    // The pack's strategies are there without a [strategies] table.
+    load(&with("[phases]\nTask = \"build-fast\"\n")).expect("the pack's");
+}
+
+#[test]
+fn manifest_refuses_pretty_after_publish() {
+    let late = "[strategies]\nlate = [\"work\", \"publish\", \"pretty\", \"ci\"]\n";
+    let error = load(&with(late)).expect_err("pretty after publish");
+    assert!(
+        matches!(error, ManifestError::ReviewAfterPublish { .. }),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("`late`"), "{text}");
+    assert!(text.contains("`pretty`"), "{text}");
+    assert!(text.contains("`publish`"), "{text}");
+    let after_implement = "[phases]\nTask = [\"implement\", \"fast\", \"merge\"]\n";
+    let error = load(&with(after_implement)).expect_err("fast after implement");
+    assert!(
+        matches!(error, ManifestError::ReviewAfterPublish { .. }),
+        "{error}"
+    );
+    let before = "[phases]\nTask = [\"work\", \"pretty\", \"fast\", \"publish\"]\n";
+    load(&with(before)).expect("before publish");
+}
+
+#[test]
+fn manifest_refuses_an_empty_strategy() {
+    let error = load(&with("[strategies]\nnone = []\n")).expect_err("empty");
+    assert!(
+        matches!(error, ManifestError::EmptyPhaseList { .. }),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("[strategies] `none`"), "{text}");
+}
+
+#[test]
+fn manifest_refuses_an_action_twice_in_a_strategy() {
+    let twice = "[strategies]\ntwice = [\"work\", \"ci\", \"work\"]\n";
+    let error = load(&with(twice)).expect_err("twice");
+    assert!(
+        matches!(error, ManifestError::PhaseListedTwice { .. }),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("`twice`"), "{text}");
+    assert!(text.contains("`work`"), "{text}");
+}
+
+#[test]
+fn a_version_list_is_checked_as_a_list() {
+    let error = load(&with(
+        "[phases]\nTask = [\"ci\"]\n[versions.\"1.0.0\".phases]\nTask = []\n",
+    ))
+    .expect_err("empty");
+    assert!(
+        matches!(error, ManifestError::EmptyPhaseList { .. }),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1051,12 +1220,12 @@ fn a_higher_layer_replaces_a_list() {
     let manifest =
         load_layers(&[(".zaf.toml", root), (".zaf/config.toml", &folder)], None).expect("loads");
     assert_eq!(
-        names(manifest.phase_list("Task").expect("Task")),
+        names(&manifest.phase_list("Task", None).expect("Task")),
         ["build", "merge"],
         "the root's list replaces the folder's whole list, never merged"
     );
     assert_eq!(
-        names(manifest.phase_list("Bug").expect("Bug")),
+        names(&manifest.phase_list("Bug", None).expect("Bug")),
         ["fix"],
         "a type only the lower layer lists keeps its list"
     );

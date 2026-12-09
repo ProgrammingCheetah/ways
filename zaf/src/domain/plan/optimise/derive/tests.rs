@@ -26,6 +26,8 @@ fn node(id: &str, provides: &[&str], needs: &[&str]) -> Node {
             writes: BTreeSet::new(),
             provides: names(provides),
             needs: names(needs),
+            behaviour_needs: BTreeSet::new(),
+            implements: BTreeSet::new(),
         }],
     }
 }

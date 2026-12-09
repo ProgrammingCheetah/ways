@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::SystemTime;
 
 use super::*;
 use crate::app::doctor::fake::FakeCommands;
@@ -21,72 +22,82 @@ fn with_container() -> Manifest {
 }
 
 /// The report doctor makes in `root`, with the container lines filled as `zaf doctor` fills
-/// them: through `probe`, on a host whose OS is `os`.
+/// them: through `probe`, on a host whose OS is `os`, with a saved login.
 fn report(root: &Path, manifest: &Manifest, probe: &dyn ContainerProbe, os: &str) -> Report {
     let mut report = doctor(root, None, manifest, &FakeCommands::new());
-    report.container = manifest
-        .container
-        .as_ref()
-        .map(|section| check(section, probe, os));
+    report.container = manifest.container.as_ref().map(|section| {
+        let login = ModelLogin {
+            saved_at: SystemTime::UNIX_EPOCH,
+        };
+        check(section, probe, os, Ok(Some(login)))
+    });
     report
 }
 
-/// The report's lines that speak of the container's probes: every container line but the
-/// warning that container mode is not ready, which has a test of its own.
+#[test]
+fn doctor_fails_container_mode_without_zafs_login() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let manifest = with_container();
+    let section = manifest.container.as_ref().expect("a container section");
+    let runtime = FakeContainerRuntime::default();
+    runtime.add_image(&ImageRef::from(IMAGE), Inside::BOTH);
+    let line = "container login: zaf has no login of its own: run `zaf login save`";
+
+    for os in ["linux", MACOS] {
+        let mut without = doctor(dir.path(), None, &manifest, &FakeCommands::new());
+        without.container = Some(check(section, &runtime, os, Ok(None)));
+        assert!(!without.passed(), "{os}");
+        assert!(
+            without.lines().iter().any(|found| found == line),
+            "{os}: {:?}",
+            without.lines()
+        );
+    }
+
+    let locked = PortError::Unavailable("locked".to_owned());
+    assert!(!check(section, &runtime, "linux", Err(locked)).passed());
+
+    // With a saved login, or with no [container], doctor is as it was.
+    let with = report(dir.path(), &manifest, &runtime, "linux");
+    let base = doctor(dir.path(), None, &manifest, &FakeCommands::new());
+    assert_eq!(with.passed(), base.passed());
+    let plain = report(dir.path(), &manifest_with(""), &runtime, "linux");
+    for found in [with, plain] {
+        assert!(
+            !found.lines().iter().any(|l| l.contains("zaf login save")),
+            "{:?}",
+            found.lines()
+        );
+    }
+}
+
+/// The report's container lines.
 fn container_lines(report: &Report) -> Vec<String> {
     report
         .lines()
         .into_iter()
-        .filter(|line| line.starts_with("container") && !line.starts_with("container mode:"))
+        .filter(|line| line.starts_with("container"))
         .collect()
 }
 
-/// The review of 0.6.1 moved what is left of container mode to 0.6.3 (#1848): with
-/// `[container]`, doctor's first container line warns that it is not ready in this version and
-/// does not isolate yet, whatever the probes say, and fails nothing; without it, no such line.
+/// With what is left of container mode built (D75), doctor no longer warns that it is not
+/// ready, on any host.
 #[test]
-fn doctor_warns_that_container_mode_is_not_ready() {
+fn doctor_drops_the_not_ready_warning() {
     let dir = tempfile::tempdir().expect("temp dir");
     let manifest = with_container();
     let runtime = FakeContainerRuntime::default();
     runtime.add_image(&ImageRef::from(IMAGE), Inside::BOTH);
-    let warning = format!("container mode: not ready (warning): {NOT_READY}");
-    assert!(warning.contains("not ready in this version"), "{warning}");
-    assert!(warning.contains("does not isolate yet"), "{warning}");
-    assert!(warning.contains("#1848"), "{warning}");
-
-    let usable = report(dir.path(), &manifest, &runtime, "linux");
-    assert_eq!(
-        usable
-            .lines()
-            .into_iter()
-            .find(|line| line.starts_with("container")),
-        Some(warning.clone()),
-        "the first container line"
-    );
-    assert!(
-        usable
-            .container
-            .as_ref()
-            .is_some_and(ContainerCheck::passed)
-    );
-    let base = doctor(dir.path(), None, &manifest, &FakeCommands::new());
-    assert_eq!(usable.passed(), base.passed(), "a warning fails nothing");
 
     for os in ["linux", MACOS] {
         let lines = report(dir.path(), &manifest, &runtime, os).lines();
-        assert_eq!(
-            lines.iter().filter(|line| **line == warning).count(),
-            1,
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("not ready") || line.starts_with("container mode:")),
             "{os}: {lines:?}"
         );
     }
-    let plain = report(dir.path(), &manifest_with(""), &runtime, "linux");
-    assert!(
-        !plain.lines().iter().any(|line| line.contains(NOT_READY)),
-        "{:?}",
-        plain.lines()
-    );
 }
 
 #[test]

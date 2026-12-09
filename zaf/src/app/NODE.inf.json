@@ -93,7 +93,7 @@
     },
     {
       "name": "doctor/",
-      "role": "actions.rs (every action of either tier with its validity and mode), needed.rs (each action name the project needs and the tier that provides it), phases.rs (each action a [phases] list names), hub.rs (the hub service line), fake.rs (Commands fake) and tests.rs",
+      "role": "actions.rs (every action of either tier with its validity and mode), needed.rs (each action name the project needs and the tier that provides it), phases.rs (each action a [phases] list names), hub.rs (the hub service line), zaf_login.rs (zaf's own login and its end), fake.rs (Commands fake) and tests.rs",
       "node": false
     },
     {
@@ -148,7 +148,17 @@
     },
     {
       "name": "local_ci.rs",
-      "role": "the local CI the tick drives (ci_tick): a detached `spawn ci-run` per head with no record while a CI checkout is free (local_ci/run.rs), the checkouts at <state>/ci/<slot> taken by an OS lock and made a head or a tree (local_ci/checkout.rs), and the gate on one tree for delivery (local_ci/gate_tree.rs)",
+      "role": "the local CI the tick drives (ci_tick): a detached `spawn ci-run` per head with no record while a CI checkout is free (local_ci/run.rs), the checkouts at <state>/ci/<slot> taken by an OS lock and made a head or a tree (local_ci/checkout.rs), and the gate on one tree for delivery (local_ci/gate_tree.rs); the record of passed trees at <state>/cache/gate-passes.jsonl (local_ci/passes.rs, D76) and the keys it is asked with (local_ci/gate_key.rs, stand-ins until their task)",
+      "node": false
+    },
+    {
+      "name": "login.rs",
+      "role": "zaf's own model login (D56 to D59): status, save and the token a launch is given, when a login ends and the saved time zaf keeps itself in `<zaf home>/login.saved`, and whether a run failed on it and the latest run that did, from the board's trusted `Login failed:` questions (login/failure.rs); every call of the `login` action under `<zaf home>/login.lock` (login/action.rs)",
+      "node": false
+    },
+    {
+      "name": "login/",
+      "role": "action.rs (the one locked call of the `login` action), failure.rs",
       "node": false
     },
     {

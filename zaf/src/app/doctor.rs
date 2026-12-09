@@ -35,14 +35,17 @@
 //! no `[design]` section gets a warning that names what the section is for; it never fails the
 //! report (D24). A manifest with `[container]` gets a line each for the runtime, its rootless
 //! mode, the image, and `claude` and `zaf` inside it, read through the container probe (see
-//! [`ContainerCheck`]); without it, none. A `[vcs] kind = "git"` project or a
+//! [`ContainerCheck`]); without it, none. With it, no saved login of zaf's own fails the report
+//! too. A `[vcs] kind = "git"` project or a
 //! `[forge] kind = "local"` gets one `git version` line against [`GIT_FLOOR`]; below it fails the
 //! report, and for a local forge the line names `git merge-tree --write-tree` (see
 //! [`GitVersionCheck`]). A `[board] kind = "local"` board asks no token and no network: it gets a
 //! line for its folder, which must be makeable and writable, and without `[container]` a warning
 //! that its trust is advisory (see [`LocalBoardCheck`]). The pack's actions are checked against
 //! the project's zaf home, `[state] home` when set, each missing one named (see
-//! [`HomeActionsCheck`]).
+//! [`HomeActionsCheck`]). zaf's own login gets a line with the day it ends, a warning from a month
+//! before that day, and a warning when there is none; it never fails the report (see
+//! [`ZafLoginCheck`]).
 
 use std::fmt;
 use std::fs;
@@ -70,12 +73,15 @@ pub mod hub;
 pub mod local_board;
 mod mcp;
 mod needed;
+mod old_guard_file;
+mod older_actions;
 mod overrides;
 mod paint;
 mod phases;
 mod profile_gaps;
 mod profile_mcp;
 mod repository;
+mod zaf_login;
 
 pub use actions::ActionCheck;
 pub use container::ContainerCheck;
@@ -84,11 +90,14 @@ pub use hub::HubCheck;
 pub use local_board::LocalBoardCheck;
 pub use mcp::McpCheck;
 pub use needed::NeededCheck;
+pub use old_guard_file::OldGuardFile;
+pub use older_actions::{OlderAction, check as older_actions_check};
 pub use overrides::{RoleOverrideNote, bash_zaf_lines};
 pub use phases::PhaseCheck;
 pub use profile_gaps::{GapKind, ProfileGap};
 pub use profile_mcp::ProfileMcpCheck;
 pub use repository::{GIT_FLOOR, GitVersionCheck, RepositoryCheck};
+pub use zaf_login::ZafLoginCheck;
 
 /// Where a credentials file holds its access token's expiry, in milliseconds since the epoch.
 const EXPIRES_AT: &str = "/claudeAiOauth/expiresAt";
@@ -476,6 +485,10 @@ pub struct Report {
     pub actions_dir: PathCheck,
     /// One entry per generated profile; informational, it never fails the report.
     pub logins: Vec<LoginCheck>,
+    /// zaf's own login and when it ends; filled by the caller, which holds the composition.
+    /// Informational, it never fails the report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zaf_login: Option<ZafLoginCheck>,
     /// Whether the Engineer's own Claude holds zaf's MCP server at user scope; informational,
     /// it never fails the report.
     pub mcp: McpCheck,
@@ -537,14 +550,14 @@ pub struct Report {
     /// report.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub forge: Vec<BackendCheck>,
-    /// Whether the hub service runs (see [`hub::check`]); informational, it never fails the
-    /// report. Filled by the caller, which holds the process table and the LAN address.
+    /// Whether the hub service runs (see [`hub::check`]); informational, except a unit that
+    /// crash-loops or ended `failed`, which fails the report. Filled by the caller, which holds the process table and the LAN address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hub: Option<HubCheck>,
     /// The container of `[container]`, when the manifest sets it (see [`container::check`]);
     /// none without it, which prints no container line. Filled by the caller, which holds the
-    /// probe and the host's OS. A missing runtime or image, a tool that fails inside the image,
-    /// or a macOS host fails the report; a rootful runtime only warns.
+    /// probe, the host's OS and zaf's login. A missing runtime or image, a tool that fails inside
+    /// the image, a macOS host or no saved login fails the report; a rootful runtime only warns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<ContainerCheck>,
     /// The board on disk's folder and its trust, for `[board] kind = "local"` (see
@@ -558,6 +571,19 @@ pub struct Report {
     /// fails the report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_actions: Option<HomeActionsCheck>,
+    /// The project's actions that shadow a differing pack action of the same name (see
+    /// [`older_actions_check`]); filled by the caller. A warning, it never fails the report.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub older_actions: Vec<OlderAction>,
+    /// One line per failure of the tick's own preflight ([`crate::app::preflight`]), stale
+    /// profiles aside (they are `stale`'s); filled by the caller, which holds the composition.
+    /// Any fails the report.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preflight: Vec<String>,
+    /// Guard's settings left in the state folder's old `local.toml`, which guard no longer reads;
+    /// it fails the report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_guard_file: Option<OldGuardFile>,
 }
 
 impl Report {
@@ -568,12 +594,14 @@ impl Report {
             && self.profile_mcp.iter().all(|check| check.ok)
             && self.profile_gaps.is_empty()
             && self.stale.is_empty()
+            && self.preflight.is_empty()
             && self.actions.iter().all(|check| check.ok)
             && self.actions_error.is_none()
             && self.needed.iter().all(|check| check.ok)
             && self.phases.iter().all(|check| check.ok)
             && self.design.as_ref().is_none_or(|check| check.ok)
             && self.design_index.as_ref().is_none_or(|check| check.ok)
+            && self.hub.as_ref().is_none_or(|check| !check.failed())
             && self.workspaces.ok
             && self.repository.as_ref().is_none_or(|check| check.ok)
             && self.git_version.as_ref().is_none_or(|check| check.ok)
@@ -583,6 +611,7 @@ impl Report {
             && self.container.as_ref().is_none_or(ContainerCheck::passed)
             && self.local_board.as_ref().is_none_or(|check| check.ok)
             && self.home_actions.as_ref().is_none_or(HomeActionsCheck::ok)
+            && self.old_guard_file.is_none()
     }
 
     /// The tools that are missing, too old or unknown.
@@ -652,8 +681,11 @@ impl Report {
             |c| !c.ok(),
             HomeActionsCheck::painted,
         ));
+        groups.extend(each(&self.older_actions, |_| false, OlderAction::painted));
+        groups.extend(each(&self.old_guard_file, |_| true, OldGuardFile::painted));
         // Informational: a missing login never fails the report, so it keeps its place.
         groups.extend(each(&self.logins, |_| false, LoginCheck::painted));
+        groups.extend(each(&self.zaf_login, |_| false, ZafLoginCheck::painted));
         groups.push(Group::passing(self.mcp.painted()));
         groups.extend(each(&self.packs, |c| !c.ok, PackCheck::painted));
         groups.extend(each(&self.profile_mcp, |c| !c.ok, ProfileMcpCheck::painted));
@@ -689,6 +721,11 @@ impl Report {
             |_| true,
             |stale| with_commands(Meaning::Failed, &stale),
         ));
+        groups.extend(each(
+            &self.preflight,
+            |_| true,
+            |line| with_commands(Meaning::Failed, line),
+        ));
         groups.extend(self.actions.iter().map(|check| Group {
             failed: !check.ok,
             lines: check.painted(),
@@ -707,7 +744,7 @@ impl Report {
             lines: check.painted(),
         }));
         groups.extend(each([&self.workspaces], |c| !c.ok, PathCheck::painted));
-        groups.extend(each(&self.hub, |_| false, HubCheck::painted));
+        groups.extend(each(&self.hub, |c| c.failed(), HubCheck::painted));
         if self.no_design_section {
             groups.push(Group::passing(no_design_line()));
         }
@@ -1087,6 +1124,7 @@ pub fn doctor_with(
         workspaces,
         actions_dir,
         logins: logins(root, manifest, commands, claude_home, now),
+        zaf_login: None,
         mcp: mcp::check(commands),
         profile_mcp: profile_mcp::check(root, manifest, commands),
         profile_gaps: profile_gaps::check(root, manifest),
@@ -1110,6 +1148,9 @@ pub fn doctor_with(
         container: None,
         local_board: None,
         home_actions: None,
+        older_actions: Vec::new(),
+        preflight: Vec::new(),
+        old_guard_file: old_guard_file::check(root, manifest),
     }
 }
 

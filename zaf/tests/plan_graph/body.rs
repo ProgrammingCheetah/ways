@@ -42,6 +42,7 @@ fn section(key: Option<&str>, behaviour: &Behaviour) -> Section {
         provides: behaviour.provides.clone(),
         implements: BTreeSet::new(),
         needs: behaviour.needs.clone(),
+        behaviour_needs: behaviour.behaviour_needs.clone(),
     }
 }
 
@@ -214,6 +215,8 @@ fn behaviour(provides: &str) -> Behaviour {
         writes: BTreeSet::from([zaf::domain::plan::Area::from("hub")]),
         provides: BTreeSet::from([Name::from(provides)]),
         needs: BTreeSet::new(),
+        behaviour_needs: BTreeSet::new(),
+        implements: BTreeSet::new(),
     }
 }
 

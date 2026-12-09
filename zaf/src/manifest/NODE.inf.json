@@ -63,7 +63,7 @@
   "notes": [
     "Only [project] and [board] are required; vcs, forge, gate, style and pack are optional and design defaults to kind none",
     "Sections: project, requires, board, vcs, forge, design, style, workspaces, branches, gate, runners, roles, check, ask, bookkeeper, spawn, isolation, pack, forbidden, phases",
-    "[bookkeeper] (0.6.2 D22): enabled false, start_at 10, quiet_seconds 120, longest_wait_minutes 20, timeout_minutes 20, notes []; the load refuses timeout_minutes above longest_wait_minutes (O4's bound) and enabled with no [roles.bookkeeper], which the pack does not default",
+    "[bookkeeper] (0.6.2 D22): enabled false, start_at 10, quiet_seconds 120, longest_wait_minutes 20, timeout_minutes 20, notes []; the load refuses timeout_minutes above longest_wait_minutes (O4's bound); [roles.bookkeeper] takes the pack's default (0.6.3 D53)",
     "[phases] maps a task type's name to its ordered list of action names; the load refuses an empty list and a name listed twice, and a higher layer replaces a type's whole list",
     "isolation: nothing acts on it; kind container is refused at load, naming [container], and kind process loads with a doctor warning to remove it (0.6.1 D1)",
     "Board kind forgejo-issues needs url and repo; token_env names the variable holding the token (FORGEJO_TOKEN by default), never the token. Forge kind forgejo takes the same keys",

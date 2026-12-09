@@ -627,7 +627,7 @@ turns = 200
 steps = ["ci"]
 
 [phases]
-Task = ["implement", "ci", "review", "merge"]
+Task = "build"
 Bug = ["implement", "ci", "review", "merge"]
 "#;
 

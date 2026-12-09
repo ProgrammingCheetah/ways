@@ -22,8 +22,9 @@ use crate::adapters::issues::{
 };
 use crate::adapters::notes::{
     EpicNotes, LeaseNote, RULING_MARKER, SIGNATURE_TEXT, escalation_of, escalation_to_write,
-    held_by, live_claim, marked, recorded_escalation, recorded_ruling, recorded_ruling_record,
-    release_line, report_marker, ruling_comment, signature_marker, unmarked,
+    existing_report, held_by, live_claim, marked, recorded_escalation, recorded_ruling,
+    recorded_ruling_record, release_line, report_marker, ruling_comment, signature_marker,
+    trusted_ruling, unmarked,
 };
 use crate::domain::schedule::Priority;
 use crate::domain::{
@@ -198,7 +199,7 @@ impl ForgejoBoard {
             return Ok(None);
         };
         let row = self.issue(task)?;
-        if !waits_on_ruling(row.has_label(EPIC_LABEL), &states(&row)) {
+        if !waits_on_ruling(row.has_label(EPIC_LABEL), row.is_open(), &states(&row)) {
             return Ok(None);
         }
         self.change(&row, Some(TicketState::Ready), &[TicketState::Question])?;
@@ -256,6 +257,7 @@ impl ForgejoBoard {
                     planned_at: notes.planned_at,
                     challengers: notes.challengers,
                     records: notes.records,
+                    plan_again: notes.plan_again,
                 })
             })
             .collect()
@@ -333,6 +335,20 @@ impl Board for ForgejoBoard {
         };
         if row.is_pull() || !row.is_open() || !row.has_label(EPIC_LABEL) {
             return Err(not_open_epic());
+        }
+        self.epic_from(&row)
+    }
+
+    /// One issue read: not there, a pull request, open or not labelled `epic` is no closed epic.
+    fn closed_epic(&self, id: TicketId) -> Result<Epic, PortError> {
+        let not_closed_epic = || PortError::NotFound(format!("{id} is not a closed epic"));
+        let row = match self.issue(id) {
+            Ok(row) => row,
+            Err(PortError::NotFound(_)) => return Err(not_closed_epic()),
+            Err(error) => return Err(error),
+        };
+        if row.is_pull() || row.is_open() || !row.has_label(EPIC_LABEL) {
+            return Err(not_closed_epic());
         }
         self.epic_from(&row)
     }
@@ -445,6 +461,16 @@ impl Board for ForgejoBoard {
         match self.issue(number) {
             Ok(row) if row.is_pull() => Ok(None),
             Ok(row) => Ok(row.opened()),
+            Err(PortError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One issue read: its `user`; none for an issue that is not there or whose account was
+    /// deleted.
+    fn opened_by(&self, number: TicketId) -> Result<Option<Login>, PortError> {
+        match self.issue(number) {
+            Ok(row) => Ok(row.author),
             Err(PortError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -600,6 +626,26 @@ impl Board for ForgejoBoard {
             .map(drop)
     }
 
+    /// Closes the open epic; it carries no `not planned` label, so it reads as completed. A
+    /// closed one is left as it is.
+    fn close_epic(&self, epic: TicketId) -> Result<(), PortError> {
+        let row = self.issue(epic)?;
+        if row.is_pull() || !row.has_label(EPIC_LABEL) {
+            return Err(PortError::Rejected(format!("{epic} is not an epic")));
+        }
+        if !row.is_open() {
+            return Ok(());
+        }
+        let endpoint = format!("issues/{}", epic.get());
+        self.api
+            .send::<serde_json::Value>(
+                Method::Patch,
+                &endpoint,
+                Some(&json!({ "state": "closed" })),
+            )
+            .map(drop)
+    }
+
     fn trusted_logins(&self) -> Result<Vec<Login>, PortError> {
         self.trusted.get(|| self.api.own_login().map(Login::from))
     }
@@ -612,9 +658,13 @@ impl Board for ForgejoBoard {
         let marker = report_marker(instance);
         let report = marked(&marker, body);
         let comments = self.comments(task)?;
-        let existing = comments
-            .iter()
-            .find(|comment| unmarked(&marker, &comment.body).is_some());
+        let existing = existing_report(
+            &marker,
+            comments
+                .iter()
+                .map(|comment| (comment, comment.body.as_str(), comment.author.as_ref())),
+            || self.trusted_logins(),
+        )?;
         match existing {
             Some(comment) if comment.body == report => Ok(()),
             Some(comment) => self
@@ -651,7 +701,7 @@ impl Board for ForgejoBoard {
     }
 
     /// Lists the `question` issues, open and closed, whose body says `Raised on #<task>`,
-    /// oldest first, each with the text of its ruling comment when it has one.
+    /// oldest first, each with the text of its trusted ruling comment when it has one.
     fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
         let mut rows = self.issues(&[QUESTION_LABEL], "all")?;
         rows.retain(|row| {
@@ -660,14 +710,17 @@ impl Board for ForgejoBoard {
         let tickets = self.tickets(&rows)?;
         let ids: Vec<TicketId> = rows.iter().map(|row| TicketId::from(row.number)).collect();
         let all_comments = self.comments_of(&ids)?;
-        Ok(tickets
+        tickets
             .into_iter()
             .zip(all_comments)
             .map(|(ticket, comments)| {
-                let ruling = recorded_ruling(comments.iter().map(|c| c.body.as_str()));
-                (ticket, ruling)
+                let comments = comments
+                    .iter()
+                    .map(|c| (c.body.as_str(), c.author.as_ref()));
+                let ruling = recorded_ruling(comments, || self.trusted_logins())?;
+                Ok((ticket, ruling))
             })
-            .collect())
+            .collect()
     }
 
     /// Opens the issue with `question`, `state/question` and, for a door, `door`.
@@ -701,7 +754,10 @@ impl Board for ForgejoBoard {
         let ruling = record.text.as_str();
         let row = self.issue(question)?;
         let comments = self.comments(question)?;
-        match recorded_ruling(comments.iter().map(|c| c.body.as_str())) {
+        let authored = comments
+            .iter()
+            .map(|c| (c.body.as_str(), c.author.as_ref()));
+        match recorded_ruling(authored, || self.trusted_logins())? {
             Some(existing) if existing.trim() != ruling.trim() => {
                 let different_ruling_error =
                     PortError::Conflict(format!("{question} already has a different ruling"));
@@ -724,12 +780,12 @@ impl Board for ForgejoBoard {
     /// One paged list of the repository's comments updated since `since` (all of them when
     /// none is given), keeping the issues where one that opens with the ruling marker changed;
     /// then one read of each such issue, for its text and the ticket it held, and of each
-    /// question's comments (design 0.6.2, D14). The first ruling comment of an issue is its
-    /// ruling, as [`Board::record_ruling`] reads it, whichever marked comment the list found, and
+    /// question's comments (design 0.6.2, D14). The first ruling comment of an issue by a
+    /// trusted login is its ruling, as [`Board::record_ruling`] reads it, whichever marked comment the list found, and
     /// its time is that comment's `updated_at`: a later marked comment on a ruled question
     /// changes nothing, and lists nothing when the ruling itself did not change since `since`.
-    /// Its `by` and `replan` marks count only from a trusted login; any other login's ruling
-    /// reads as the Engineer's. A pull request, and an issue that is no question, is no ruled
+    /// Any other login's marked comment is a plain comment, and a question with none but those
+    /// is not ruled. A pull request, and an issue that is no question, is no ruled
     /// question. In question order.
     fn rulings(&self, since: Option<SystemTime>) -> Result<Vec<RuledQuestion>, PortError> {
         let endpoint = match since {
@@ -764,11 +820,11 @@ impl Board for ForgejoBoard {
         let all_comments = self.comments_of(&ids)?;
         let mut ruled = Vec::new();
         for (row, comments) in rows.iter().zip(all_comments) {
-            let Some(comment) = comments
+            let authored = comments
                 .iter()
-                .find(|comment| unmarked(RULING_MARKER, &comment.body).is_some())
-                .filter(|comment| changed_after(comment))
-            else {
+                .map(|comment| (comment, comment.body.as_str(), comment.author.as_ref()));
+            let first = trusted_ruling(authored, || self.trusted_logins())?;
+            let Some(comment) = first.filter(|comment| changed_after(comment)) else {
                 continue;
             };
             let Some(ruling) =

@@ -546,7 +546,7 @@ fn gather_keeps_no_changed_file_when_the_forge_names_none() {
 }
 
 #[test]
-fn adjacent_model_actions_are_folded_into_one_phase_with_each_end() {
+fn each_listed_action_is_its_own_phase() {
     let list = [
         listed("implement", ActionKind::Model, PhaseEnd::PrOpen, None),
         listed(
@@ -564,8 +564,13 @@ fn adjacent_model_actions_are_folded_into_one_phase_with_each_end() {
         [
             Phase {
                 name: ActionName::from("implement"),
-                ends: vec![PhaseEnd::PrOpen, PhaseEnd::Exit],
+                ends: vec![PhaseEnd::PrOpen],
                 on_fail: None,
+            },
+            Phase {
+                name: ActionName::from("document"),
+                ends: vec![PhaseEnd::Exit],
+                on_fail: Some(ActionName::from("ignored")),
             },
             Phase {
                 name: ActionName::from("ci"),
@@ -587,7 +592,32 @@ fn adjacent_model_actions_are_folded_into_one_phase_with_each_end() {
 }
 
 #[test]
-fn a_folded_pair_of_model_actions_is_gathered_as_one_phase() {
+fn build_list_runs_pretty_after_work_ends() {
+    let list = [
+        listed("work", ActionKind::Model, PhaseEnd::PrOpen, None),
+        listed("pretty", ActionKind::Model, PhaseEnd::Exit, None),
+        listed("publish", ActionKind::Zaf, PhaseEnd::PrOpen, None),
+        listed("ci", ActionKind::Wait, PhaseEnd::CiDone, Some("fix")),
+        listed(
+            "review",
+            ActionKind::Wait,
+            PhaseEnd::ReviewPosted,
+            Some("fix"),
+        ),
+        listed("merge", ActionKind::Zaf, PhaseEnd::Merged, None),
+    ];
+    let phases = phases_of(&list);
+    let names: Vec<String> = phases.iter().map(|p| p.name.to_string()).collect();
+    assert_eq!(
+        names,
+        ["work", "pretty", "publish", "ci", "review", "merge"]
+    );
+    assert_eq!(phases[0].ends, [PhaseEnd::PrOpen]);
+    assert_eq!(phases[1].ends, [PhaseEnd::Exit]);
+}
+
+#[test]
+fn a_pair_of_model_actions_is_gathered_as_two_phases() {
     let mut scene = Scene::new();
     scene.manifest = MANIFEST
         .replace(
@@ -607,10 +637,8 @@ fn a_folded_pair_of_model_actions_is_gathered_as_one_phase() {
     assert_eq!(
         names,
         [
-            (
-                "implement".to_owned(),
-                vec![PhaseEnd::PrOpen, PhaseEnd::Exit]
-            ),
+            ("implement".to_owned(), vec![PhaseEnd::PrOpen]),
+            ("document".to_owned(), vec![PhaseEnd::Exit]),
             ("ci".to_owned(), vec![PhaseEnd::CiDone]),
             ("merge".to_owned(), vec![PhaseEnd::Merged]),
         ]
@@ -1799,6 +1827,7 @@ fn gather_finds_git_folder_once() {
             exit: None,
             questions: BTreeSet::new(),
             last_line: None,
+            last_message: None,
         })
         .collect();
     let head = CommitId::from("h1");
@@ -1893,6 +1922,7 @@ fn planned_body(
             provides: names(provides),
             implements: names(implements),
             needs: names(needs),
+            behaviour_needs: BTreeSet::new(),
         }],
     }
     .to_string()
@@ -2146,10 +2176,31 @@ fn never_challenged_epic_not_voided() {
 
 /// A planned ticket #7 of the scene's epic, holding the kept wait `on` for `token`.
 fn graph_ticket_waiting(scene: &Scene, on: crate::domain::plan::WaitOn) {
-    use crate::domain::plan::body::{PlannedTicket, Section};
-    use crate::domain::plan::{NodeId, NodeKind, Wait as Line};
-    use crate::domain::{SecurityTrigger, TaskModel, TaskTemplate};
+    use crate::domain::plan::Wait as Line;
     let token = Name::from("token");
+    let planned = planned_ticket("D", &[], &["token"], vec![Line { on, name: token }]);
+    scene.board.add_ticket(Ticket {
+        id: id(7),
+        epic: Some(id(EPIC)),
+        title: "Issue 7".into(),
+        body: planned.to_string().as_str().into(),
+        state: Some(TicketState::Ready),
+        url: "".into(),
+        kind: None,
+    });
+}
+
+/// A planned ticket of node `node`, providing and needing the given names, holding `waits`.
+fn planned_ticket(
+    node: &str,
+    provides: &[&str],
+    needs: &[&str],
+    waits: Vec<crate::domain::plan::Wait>,
+) -> crate::domain::plan::body::PlannedTicket {
+    use crate::domain::plan::body::{PlannedTicket, Section};
+    use crate::domain::plan::{NodeId, NodeKind};
+    use crate::domain::{SecurityTrigger, TaskModel, TaskTemplate};
+    let names = |names: &[&str]| names.iter().map(|name| Name::from(*name)).collect();
     let section = Section {
         key: None,
         template: TaskTemplate {
@@ -2169,27 +2220,19 @@ fn graph_ticket_waiting(scene: &Scene, on: crate::domain::plan::WaitOn) {
             style: None,
         },
         writes: BTreeSet::new(),
-        provides: BTreeSet::new(),
+        provides: names(provides),
         implements: BTreeSet::new(),
-        needs: BTreeSet::from([token.clone()]),
+        needs: names(needs),
+        behaviour_needs: BTreeSet::new(),
     };
-    let planned = PlannedTicket {
-        node: NodeId::from("D"),
+    PlannedTicket {
+        node: NodeId::from(node),
         kind: NodeKind::Body,
         signatures: Vec::new(),
         turns: Vec::new(),
-        waits: vec![Line { on, name: token }],
+        waits,
         sections: vec![section],
-    };
-    scene.board.add_ticket(Ticket {
-        id: id(7),
-        epic: Some(id(EPIC)),
-        title: "Issue 7".into(),
-        body: planned.to_string().as_str().into(),
-        state: Some(TicketState::Ready),
-        url: "".into(),
-        kind: None,
-    });
+    }
 }
 
 fn on_epic(epic: u64, state: EpicState) -> Dependency {
@@ -2276,6 +2319,54 @@ fn a_wait_on_an_epic_closed_as_not_planned_is_gathered_as_dead() {
     assert_eq!(dead[0].name, Some(Name::from("token")));
 }
 
+/// Puts a planned ticket #51 of epic #50, providing `token`, on the board.
+fn token_provider(scene: &Scene) {
+    scene.board.add_ticket(Ticket {
+        id: id(51),
+        epic: Some(id(50)),
+        title: "Provider".into(),
+        body: planned_ticket("P", &["token"], &[], Vec::new())
+            .to_string()
+            .as_str()
+            .into(),
+        state: Some(TicketState::Ready),
+        url: "".into(),
+        kind: None,
+    });
+}
+
+/// A wait on a closed epic for a name whose provider ticket was dropped (closed as not planned)
+/// can never end, though the epic itself closed as completed.
+#[test]
+fn closed_epic_whose_provider_was_dropped_is_a_dead_dependency() {
+    use crate::domain::schedule::DeadReason;
+    let scene = Scene::new();
+    scene.board.add_signed_epic(id(50), "Other epic");
+    token_provider(&scene);
+    scene.board.close_not_planned(id(51));
+    scene.board.close_at(id(50), time(3000));
+    graph_ticket_waiting(&scene, crate::domain::plan::WaitOn::Epic(id(50)));
+
+    let dead = dead_of_seven(&scene);
+
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    assert_eq!(dead[0].reason, DeadReason::NameNotProvided { epic: id(50) });
+    assert_eq!(dead[0].name, Some(Name::from("token")));
+}
+
+/// The same epic with its provider built is no dead dependency.
+#[test]
+fn closed_epic_whose_provider_was_built_is_alive() {
+    let scene = Scene::new();
+    scene.board.add_signed_epic(id(50), "Other epic");
+    token_provider(&scene);
+    scene.board.close_at(id(51), time(2000));
+    scene.board.close_at(id(50), time(3000));
+    graph_ticket_waiting(&scene, crate::domain::plan::WaitOn::Epic(id(50)));
+
+    assert!(dead_of_seven(&scene).is_empty());
+}
+
 /// A graph ticket's wait on a ticket carries its name, so a dead one is asked about by the name
 /// and not by a `Blocked by:` line the ticket does not have.
 #[test]
@@ -2294,6 +2385,41 @@ fn a_graph_tickets_wait_on_a_ticket_carries_its_name() {
             ..Dependency::blocked_by(id(9), Standing::ClosedNotPlanned)
         }]
     );
+}
+
+#[test]
+fn epic_with_no_task_is_not_closed() {
+    let scene = Scene::new();
+    assert_eq!(scene.gather().done_epics, []);
+}
+
+#[test]
+fn epic_with_a_done_task_and_none_open_is_listed_as_done() {
+    let scene = Scene::new();
+    scene.task(7, EPIC, TicketState::Done, "none");
+    scene.task(8, EPIC, TicketState::Ready, "none");
+    assert_eq!(scene.gather().done_epics, [], "#8 is open");
+
+    scene.board.close_not_planned(id(8));
+    assert_eq!(scene.gather().done_epics, [id(EPIC)]);
+}
+
+#[test]
+fn epic_with_every_task_dropped_is_not_closed() {
+    let scene = Scene::new();
+    scene.task(7, EPIC, TicketState::Ready, "none");
+    scene.board.close_not_planned(id(7));
+    assert_eq!(scene.gather().done_epics, []);
+}
+
+#[test]
+fn epic_with_an_open_question_is_not_closed() {
+    for on in [EPIC, 7] {
+        let scene = Scene::new();
+        scene.task(7, EPIC, TicketState::Done, "none");
+        scene.question(30, on);
+        assert_eq!(scene.gather().done_epics, [], "a question on #{on}");
+    }
 }
 
 /// Every ruled question the gather honours, whoever wrote it and whatever comes before its

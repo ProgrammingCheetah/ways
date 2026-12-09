@@ -366,6 +366,11 @@ fn a_forgejo_forge_opens_merges_and_reads_its_checks_over_the_api() {
         )
         .on(&format!("POST {API}/pulls/12/merge"), 200, "")
         .on(
+            "GET http://forgejo.test/example/tracker/actions/runs/4/jobs/0/attempt/1/logs",
+            200,
+            "error: boom\n",
+        )
+        .on(
             &format!("GET {API}/commits/{SHA}/statuses*"),
             200,
             &serde_json::json!([
@@ -394,9 +399,7 @@ fn a_forgejo_forge_opens_merges_and_reads_its_checks_over_the_api() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(
         stdout,
-        format!(
-            "--- ci / test (pull_request): the forge has no API for a job's log; read it at {link}\n"
-        )
+        "--- failed log lines of ci / test (pull_request) (job 0)\nerror: boom\n"
     );
 
     let (code, stdout, stderr) = forge(&project, &["merge", "12", "--match-head-commit", SHA]);
@@ -410,6 +413,8 @@ fn a_forgejo_forge_opens_merges_and_reads_its_checks_over_the_api() {
             format!("GET {API}/pulls/12"),
             format!("GET {API}/pulls/12"),
             format!("GET {API}/commits/{SHA}/statuses?page=1&limit=50"),
+            "GET http://forgejo.test/example/tracker/actions/runs/4/jobs/0/attempt/1/logs"
+                .to_owned(),
             format!("GET {API}/pulls/12"),
             format!("POST {API}/pulls/12/merge"),
         ]

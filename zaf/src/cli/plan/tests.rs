@@ -1,6 +1,9 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
-use super::moved_lines;
+use super::{moved_lines, planning_folder};
+use crate::app::actions::Caller;
 use crate::app::plan::file::file;
 use crate::app::plan::show::moved_waits;
 use crate::domain::{DocumentSignature, TicketId};
@@ -29,6 +32,24 @@ fn section(node: &str, writes: &str, provides: &str, needs: &str) -> String {
          Tests: it_works\nSecurity trigger: no\nModel: sonnet\nSize: S\n\
          Writes: {writes}\nProvides: {provides}\nNeeds: {needs}\n\n"
     )
+}
+
+#[test]
+fn only_a_planning_caller_has_a_planning_folder() {
+    let role = |name: &str| Caller::Role(name.into());
+    let run = || Some(OsString::from("/state/runs/p"));
+    assert_eq!(
+        planning_folder(role("planning"), run()),
+        Some(PathBuf::from("/state/runs/p"))
+    );
+    for (caller, run) in [
+        (role("implement"), run()),
+        (Caller::Engineer, run()),
+        (role("planning"), None),
+        (role("planning"), Some(OsString::new())),
+    ] {
+        assert_eq!(planning_folder(caller, run), None);
+    }
 }
 
 #[test]
@@ -64,7 +85,7 @@ fn plan_show_names_each_moved_wait() {
     ]
     .concat();
     let epic = TicketId::from(EPIC);
-    let filed = file(root, &manifest, &board, &vcs, epic, plan.as_bytes()).expect("filed");
+    let filed = file(root, &manifest, &board, &vcs, epic, plan.as_bytes(), None).expect("filed");
     let expected = "wait A on cli: dropped, met by existing code\n\
                     wait C on x: dropped, implied by another path\n\
                     wait D on a.api: moved, lifted to the interface\n";

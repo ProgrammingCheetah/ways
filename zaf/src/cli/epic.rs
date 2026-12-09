@@ -37,6 +37,7 @@ use serde_json::json;
 
 use super::do_action::this_terminal;
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use super::screen::{DefaultAnswer, Screen, ask_yes};
 use super::seat::Seat;
 use super::setup::as_instance;
@@ -165,7 +166,7 @@ fn wait_verb(
     } = waited
     else {
         if cli.json {
-            println!("{}", json!({ "returned": "nothing_yet" }));
+            or_say(print_json(&json!({ "returned": "nothing_yet" })));
         } else {
             println!("nothing yet");
         }
@@ -174,10 +175,9 @@ fn wait_verb(
     // An epic closed since the first read is no open epic to show.
     let view = epic::show(board, epic).ok();
     if cli.json {
-        println!(
-            "{}",
-            json!({ "returned": reason, "epic": view, "questions": questions })
-        );
+        or_say(print_json(
+            &json!({ "returned": reason, "epic": view, "questions": questions }),
+        ));
         return OK;
     }
     match &view {
@@ -229,7 +229,7 @@ fn check_verb(
     match check::check(board, epic, tests, &shell) {
         Ok(failures) => {
             if cli.json {
-                println!("{}", json!(failures));
+                or_say(print_json(&json!(failures)));
             } else {
                 for line in &failures {
                     println!("{}", crate::domain::printable(line));
@@ -284,14 +284,14 @@ pub fn run(cli: &Cli, action: &EpicAction) -> u8 {
         })
         .map(|list| {
             if cli.json {
-                println!("{}", json!(list.epics));
+                or_say(print_json(&json!(list.epics)));
             } else {
                 print!("{}", Screen::detect().draw(&list.lines()));
             }
         }),
         EpicAction::Show { epic } => epic::show(board.as_ref(), *epic).map(|view| {
             if cli.json {
-                println!("{}", json!(view));
+                or_say(print_json(&json!(view)));
             } else {
                 let drawn = Screen::detect().draw(&view.lines());
                 if cli.more {
@@ -316,10 +316,9 @@ pub fn run(cli: &Cli, action: &EpicAction) -> u8 {
                         FileOutcome::Filed(_) => "filed",
                         FileOutcome::AlreadyFiled(_) => "already_filed",
                     };
-                    println!(
-                        "{}",
-                        json!({ "epic": number.get(), "version": version, "outcome": word })
-                    );
+                    or_say(print_json(
+                        &json!({ "epic": number.get(), "version": version, "outcome": word }),
+                    ));
                 } else {
                     println!("{number}");
                 }
@@ -343,10 +342,9 @@ pub fn run(cli: &Cli, action: &EpicAction) -> u8 {
                     }
                 };
                 if cli.json {
-                    println!(
-                        "{}",
-                        json!({ "epic": epic, "signed": signed, "sha256": hash.as_str() })
-                    );
+                    or_say(print_json(
+                        &json!({ "epic": epic, "signed": signed, "sha256": hash.as_str() }),
+                    ));
                 } else {
                     println!("{terse}");
                 }

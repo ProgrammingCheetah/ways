@@ -245,6 +245,7 @@ impl LocalBoard {
             planned_at: notes.planned_at,
             challengers: notes.challengers,
             records: notes.records,
+            plan_again: notes.plan_again,
         })
     }
 }
@@ -278,6 +279,14 @@ impl Board for LocalBoard {
     fn opened_at(&self, number: TicketId) -> Result<Option<SystemTime>, PortError> {
         match self.read(number) {
             Ok(ticket) => Ok(Some(ticket.opened_at)),
+            Err(PortError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn opened_by(&self, number: TicketId) -> Result<Option<Login>, PortError> {
+        match self.read(number) {
+            Ok(ticket) => Ok(Some(ticket.opened_by)),
             Err(PortError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -452,6 +461,21 @@ impl Board for LocalBoard {
         self.add(task, close, "")
     }
 
+    /// A `close` change, as done, on the open epic.
+    fn close_epic(&self, epic: TicketId) -> Result<(), PortError> {
+        let ticket = self.read(epic)?;
+        if !ticket.labelled(EPIC_LABEL) {
+            return Err(PortError::Rejected(format!("{epic} is not an epic")));
+        }
+        if !ticket.is_open() {
+            return Ok(());
+        }
+        let close = ChangeKind::Close {
+            reason: CloseReason::Done,
+        };
+        self.add(epic, close, "")
+    }
+
     /// The listed `[board] trusted_logins` when there are any, else `[board] login`.
     fn trusted_logins(&self) -> Result<Vec<Login>, PortError> {
         if self.trusted.is_empty() {
@@ -467,7 +491,8 @@ impl Board for LocalBoard {
 
     /// A `report` change, unless the instance's latest report says the same.
     fn report(&self, task: TicketId, instance: &Instance, body: &str) -> Result<(), PortError> {
-        if self.read(task)?.report_of(instance) == Some(body) {
+        let trusted = self.trusted_logins()?;
+        if self.read(task)?.report_of(instance, &trusted) == Some(body) {
             return Ok(());
         }
         let report = ChangeKind::Report {
@@ -557,7 +582,11 @@ impl Board for LocalBoard {
             return Ok(None);
         };
         let waiting = self.read(task)?;
-        if !waits_on_ruling(waiting.labelled(EPIC_LABEL), &waiting.states()) {
+        if !waits_on_ruling(
+            waiting.labelled(EPIC_LABEL),
+            waiting.is_open(),
+            &waiting.states(),
+        ) {
             return Ok(None);
         }
         self.relabel(

@@ -6,9 +6,9 @@
 //! input the generator reads ([`PARTS`]). [`stale`] compares each generated profile's stamp with
 //! the live manifest, the project's place and this zaf; doctor, status and the spawner call it,
 //! so a profile built from an older manifest (or an older generation) is named instead of run
-//! with yesterday's deny list. The deny rules name the project root and the state folder by
-//! their absolute paths, so each is a part too: a project moved since its profiles were made
-//! has them stale, never guarding the old paths.
+//! with yesterday's deny list. The deny rules name the project root, the state folder and the
+//! zaf home by their absolute paths, so each is a part too: one moved since the profiles were
+//! made has them stale, never guarding the old paths.
 //!
 //! A stamp is stale when its generation differs from this zaf's or is missing (stale once, for
 //! stamps written before the number existed), or when an input's digest differs. The zaf version
@@ -30,6 +30,7 @@ use std::fs;
 use std::path::Path;
 
 use super::{Boundary, GENERATION, generated, home, read_project_rules, rule_path};
+use crate::composition::zaf_home;
 use crate::domain::Profile;
 use crate::manifest::{HomeKind, Manifest, VcsKind};
 
@@ -37,7 +38,7 @@ use crate::manifest::{HomeKind, Manifest, VcsKind};
 pub const STAMP_FILE: &str = ".zaf-stamp.json";
 
 /// The inputs the generator reads, one stamped part each.
-pub const PARTS: [&str; 8] = [
+pub const PARTS: [&str; 9] = [
     "requires",
     "gate",
     "forbidden",
@@ -46,6 +47,7 @@ pub const PARTS: [&str; 8] = [
     "roles/project.md",
     ROOT_PART,
     STATE_PART,
+    ZAF_HOME_PART,
 ];
 
 /// The part of the project root, whose manifest files the deny rules name by absolute path.
@@ -53,6 +55,9 @@ pub const ROOT_PART: &str = "root";
 
 /// The part of the state folder, whose named paths the deny rules name by absolute path.
 pub const STATE_PART: &str = "state";
+
+/// The part of the zaf home, whose login folder the deny rules name by absolute path.
+pub const ZAF_HOME_PART: &str = "zaf home";
 
 /// The part stamped beside [`PARTS`] only when `[profiles] home = "own"`: the own HOME and its
 /// links.
@@ -83,10 +88,10 @@ fn digest(text: &str) -> String {
 /// The digest of each input the generator reads, by part name.
 ///
 /// `project_rules` is the text of `roles/project.md`, when there is one, and `boundary` the
-/// project's root and state folder. Only what the generator reads counts: the `[requires]` tool
+/// project's root and state folder and the zaf home. Only what the generator reads counts: the `[requires]` tool
 /// names, the gate lines, the forbidden commands with `[profiles] deny`, each role's profile,
-/// model and effort, the `[pack]` section, the project's rules, the root and the state folder as
-/// the deny rules spell them, and with `[profiles] home = "own"` the [`HOME_PART`].
+/// model and effort, the `[pack]` section, the project's rules, the root, the state folder and the
+/// zaf home as the deny rules spell them, and with `[profiles] home = "own"` the [`HOME_PART`].
 pub(super) fn parts(
     manifest: &Manifest,
     project_rules: Option<&str>,
@@ -135,6 +140,10 @@ pub(super) fn parts(
         // As the deny rules spell them, so a stamp moves exactly when its rules would.
         (ROOT_PART, rule_path(boundary.root)),
         (STATE_PART, rule_path(boundary.state_dir)),
+        (
+            ZAF_HOME_PART,
+            boundary.zaf_home.map(rule_path).unwrap_or_default(),
+        ),
     ]);
     // An own HOME is built by `init`, so a profile stamped without it is stale. Only a manifest
     // that asks for one stamps the part, so every other project's stamp stays what it was.
@@ -176,7 +185,12 @@ pub(super) fn bytes(
 #[cfg(test)]
 pub fn write_stamps(root: &Path, state_dir: &Path, manifest: &Manifest) {
     let rules = read_project_rules(state_dir).ok().flatten();
-    let boundary = Boundary { root, state_dir };
+    let zaf_home = zaf_home();
+    let boundary = Boundary {
+        root,
+        state_dir,
+        zaf_home: zaf_home.as_deref(),
+    };
     for profile in generated(manifest) {
         let home = home(state_dir, profile);
         fs::create_dir_all(&home).expect("profile home");
@@ -331,7 +345,13 @@ fn names_in_words(names: &[String]) -> String {
 /// of another generation, or with none, is stale for that alone: its digests mean nothing here.
 pub fn stale(root: &Path, state_dir: &Path, manifest: &Manifest) -> Vec<StaleProfile> {
     let rules = read_project_rules(state_dir).ok().flatten();
-    let live = parts(manifest, rules.as_deref(), Boundary { root, state_dir });
+    let zaf_home = zaf_home();
+    let boundary = Boundary {
+        root,
+        state_dir,
+        zaf_home: zaf_home.as_deref(),
+    };
+    let live = parts(manifest, rules.as_deref(), boundary);
     generated(manifest)
         .into_iter()
         .filter_map(|profile| {

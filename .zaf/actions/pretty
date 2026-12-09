@@ -1,0 +1,73 @@
+#!/bin/sh
+# zaf description: phase pretty: run Pretty, a model that reviews the slice's diff against the project's page on how code is divided and makes its own fixes, on `zaf brief --phase pretty` in the slice workspace, then post the review it left with `board review --phase pretty`; it pushes nothing, and a question it raises holds the task until it is ruled, when `pretty` runs again
+# zaf 1: refused: the argument is not <task>, the slice has no workspace, Pretty left no review, or a step refused (the brief, the launch or the review was refused)
+# zaf 2: a backend failed (a verb or a step failed, or Pretty exited non-zero)
+# zaf mode: 755
+# zaf target: task
+# zaf kind: model
+# zaf ends: exit
+
+# The task as a bare number; zaf has already read it as one.
+task=${1#\#}
+# zaf sets ZAF_SLICE on a `target: task` run, and ZAF_RUN to the run's own folder. No pull request
+# exists before `publish`, so ZAF_PR is not needed.
+if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_STATE" ] || [ -z "$ZAF_WORKSPACES" ] || [ -z "$ZAF_SLICE" ] || [ -z "$ZAF_RUN" ]; then
+    echo "usage: pretty <task>, run by zaf with ZAF_ROOT, ZAF_STATE, ZAF_WORKSPACES, ZAF_SLICE and ZAF_RUN set" >&2
+    exit 1
+fi
+case $task in
+    "" | *[!0-9]*)
+        echo "task $1 is not an issue number" >&2
+        exit 1
+        ;;
+esac
+
+# A step ends this action with its own code when it is 1, a refusal; any other code, 125 (a step
+# that never ran) included, is a backend that failed.
+stop() {
+    case $1 in
+        1) exit 1 ;;
+        *) exit 2 ;;
+    esac
+}
+
+cd "$ZAF_ROOT" || exit 2
+
+# `work` opened the slice and committed the programmer's change; Pretty reads that workspace as it
+# stands and never opens one.
+workspace=$ZAF_WORKSPACES/$ZAF_SLICE
+if [ ! -d "$workspace" ]; then
+    echo "pretty: the slice of task #$task has no workspace at $workspace; run its work phase first" >&2
+    exit 1
+fi
+
+# The first line `zaf brief` prints is the pack's path, the second its size.
+brief=$(zaf brief "$task" --phase pretty) || stop $?
+pack=$(printf '%s\n' "$brief" | awk 'NR == 1')
+
+# Pretty writes its review inside the workspace, the one place its role may write: this run's
+# folder lies under the state folder's `phases/`, which every profile denies. It goes in the
+# project's own zaf folder as the workspace holds it (fixed, unlike the state folder), whose
+# allow-list keeps it out of version control, so the review is never committed. A review an
+# earlier run left is removed first, so only this run's is posted.
+review=$workspace/.zaf/review.md
+rm -f "$review"
+
+# Pretty starts through zaf's one launcher (0.6.1 D9), a fresh run on the pack, in the workspace. It
+# runs as the `pretty` role, whose `[roles.pretty]` gives its profile, model, effort and turns. A
+# refused launch (the build is stopped, or no broker answers) is a refusal; a run that failed is a
+# backend. Nothing is pushed here: `publish` pushes the slice, so one CI run covers Pretty's fixes.
+zaf launch pretty --dir "$workspace" \
+    --prompt "Task #$task, Pretty. Pack: $pack. Workspace: $workspace. Write your review to: $review" || stop $?
+
+if [ ! -s "$review" ]; then
+    echo "pretty: Pretty left no review at $review" >&2
+    exit 1
+fi
+
+# The review leaves the workspace for this run's folder, and is posted from there. The verb refuses
+# a finding whose principle is not one of the division page's `###` headings, and its refusal ends
+# this action 1 with the refused lines printed.
+kept=$ZAF_RUN/review.md
+mv -f "$review" "$kept" || exit 2
+zaf board review "$task" --phase pretty < "$kept" || stop $?

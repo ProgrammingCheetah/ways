@@ -11,7 +11,7 @@ use crate::app::projects::Projects;
 use crate::app::setup::ensure_homes;
 use crate::app::test::TestName;
 use crate::composition::Composition;
-use crate::domain::{CommandPath, DEFAULT_TASK_TYPE, RoleName, TicketId};
+use crate::domain::{CommandPath, DEFAULT_TASK_TYPE, ReleaseVersion, RoleName, TicketId};
 use crate::manifest::ProjectFiles;
 use crate::ports::PrNumber;
 
@@ -32,7 +32,9 @@ pub mod exit;
 pub mod forge;
 pub mod guard;
 pub mod hub;
+pub mod json;
 pub mod launch;
+pub mod login;
 pub mod mcp;
 pub mod plan;
 pub mod profile;
@@ -45,6 +47,7 @@ pub mod setup;
 pub mod slice;
 pub mod spawn;
 pub mod spawn_ci_run;
+pub mod spawn_launch;
 pub mod spawn_phase;
 pub mod spawn_start;
 pub mod spawn_stop;
@@ -112,6 +115,14 @@ pub enum Verb {
         /// Read the last results without running.
         #[arg(long)]
         status: bool,
+        /// For `tree`: the commit whose tree is asked after.
+        commit: Option<String>,
+        /// For `tree`: whose pass is asked, `gate` (the default) or `forge`.
+        #[arg(long)]
+        kind: Option<String>,
+        /// For `base`: the version whose integration branch is checked; `ZAF_VERSION` without it.
+        #[arg(long)]
+        version: Option<String>,
     },
     /// A task's change: stat first, hunks on request.
     Changes {
@@ -277,11 +288,19 @@ pub enum Verb {
         action: ForgeAction,
     },
     /// The Bookkeeper's answer set: file it (the Bookkeeper's alone) or check it; list the open
-    /// escalations, or report a version's questions and the Bookkeeper's runs.
+    /// escalations, report a version's questions and the Bookkeeper's runs, or resume it after a
+    /// failed run.
     Bookkeeper {
         /// What to do: with the answer set on stdin, or a read of the board.
         #[command(subcommand)]
         action: BookkeeperAction,
+    },
+    /// zaf's own model login: save the token a run is launched with, or say when it ends. The
+    /// Engineer's alone.
+    Login {
+        /// What to do with the login.
+        #[command(subcommand)]
+        action: LoginAction,
     },
     /// Serve zaf's verbs as MCP tools over stdin and stdout, for a client that starts it.
     ///
@@ -293,6 +312,17 @@ pub enum Verb {
     /// docs/zaf-actions.md (§5.4).
     #[command(hide = true)]
     Mcp,
+}
+
+/// `zaf login …`.
+#[derive(Debug, clap::Subcommand, strum::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
+pub enum LoginAction {
+    /// Save the token of `claude setup-token`, typed at this terminal: it takes no argument and
+    /// reads no pipe. Refused inside Claude Code and with no terminal on stdin.
+    Save,
+    /// Say when the saved token was saved and when it ends, about a year later; never the token.
+    Status,
 }
 
 /// `zaf bookkeeper …`.
@@ -313,6 +343,9 @@ pub enum BookkeeperAction {
     /// from the board on each call: the question, the ticket it holds, why it was escalated, the
     /// recommended answer, the questions that rest on it and how to answer. Open to every caller.
     Escalations,
+    /// Resume the Bookkeeper after a failed run: record the time, so a run that ended before it
+    /// no longer counts as failed. The Engineer's alone: refused to every instance.
+    Resume,
     /// Report the version's questions, each in one section (ruled by the Bookkeeper, escalated,
     /// ruled by the Engineer without escalation, still open) with a count line, and each Bookkeeper
     /// run against its batch: worked out from the board and the run folders on each call. Open to
@@ -484,6 +517,15 @@ pub enum PlanAction {
         /// The epic whose graph is verified: its release gives the vocabulary.
         epic: TicketId,
     },
+    /// Post `<!-- zaf:plan-again -->` and the note on the epic, which asks for planning once
+    /// more; the scheduler's tick acts on it, this verb only writes it. Refused to every
+    /// instance; the Engineer's session, a terminal and the chair run it.
+    Again {
+        /// The epic to plan again.
+        epic: TicketId,
+        /// Why, in a few words (optional).
+        note: Option<String>,
+    },
 }
 
 /// `zaf progress …`.
@@ -551,6 +593,13 @@ pub enum SpawnAction {
     #[command(hide = true)]
     PhaseRun {
         /// The phase run folder.
+        run_folder: PathBuf,
+    },
+    /// The supervisor of a planning or challenger launch the tick started: runs the launch of a
+    /// run folder through `zaf launch`, then records how it ended.
+    #[command(hide = true)]
+    LaunchRun {
+        /// The launch's run folder, `.zaf/runs/<instance slug>`.
         run_folder: PathBuf,
     },
     /// A local CI run the tick starts: runs `[gate] full` on a run folder's commit in its CI
@@ -626,6 +675,16 @@ pub enum BoardAction {
         /// The hand-off.
         text: String,
     },
+    /// Post the review read from standard input on a task, marked `<!-- zaf:review <phase> -->`:
+    /// findings `- [<principle>] <file>:<line>: <what> — fixed|asked #<q>`, or `No finding.`;
+    /// a text that is not one is refused and nothing is posted.
+    Review {
+        /// The task.
+        task: TicketId,
+        /// `pretty` (each finding names a principle of `[pretty] page`) or `fast` (tagged `fast`).
+        #[arg(long)]
+        phase: crate::domain::pretty::ReviewPhase,
+    },
     /// Raise a question for the Engineer on an issue.
     Question {
         /// The issue that waits.
@@ -682,6 +741,13 @@ pub enum BoardAction {
         #[arg(long)]
         blocked: bool,
     },
+    /// Close a task as not planned and post the reason; refused to every instance.
+    Drop {
+        /// The task.
+        task: TicketId,
+        /// Why it is dropped; posted on the task.
+        reason: String,
+    },
     /// Name every field of a task's body that does not follow the template.
     Lint {
         /// The task.
@@ -712,6 +778,9 @@ pub enum SliceAction {
     Drop {
         /// The task.
         task: TicketId,
+        /// The release the slice's branches build toward, in place of `ZAF_VERSION`.
+        #[arg(long, value_parser = slice::release_version)]
+        version: Option<ReleaseVersion>,
     },
 }
 
@@ -746,6 +815,7 @@ impl Verb {
             Self::Plan { action } => Some(action.into()),
             Self::Forge { action } => Some(action.into()),
             Self::Bookkeeper { action } => Some(action.into()),
+            Self::Login { action } => Some(action.into()),
             Self::Begin { action, .. } => action.as_ref().map(Into::into),
             _ => None,
         };
@@ -905,7 +975,26 @@ fn run_verb(cli: &Cli) -> u8 {
         Verb::Board { action } => board::run(cli, action),
         Verb::Ask { task, questions } => ask::run(cli, *task, questions),
         Verb::Brief { task, phase } => brief::run(cli, *task, phase.as_deref()),
-        Verb::Check { target, status } => check::run(cli, target, *status),
+        Verb::Check {
+            target,
+            status,
+            commit,
+            kind,
+            version,
+        } => match target.as_str() {
+            "base" if !*status && commit.is_none() && kind.is_none() => {
+                check::base(cli, version.as_deref())
+            }
+            "base" => {
+                crate::eprintln_zaf!("zaf check: `base` takes only --version");
+                exit::REFUSED
+            }
+            _ if version.is_some() => {
+                crate::eprintln_zaf!("zaf check: --version goes with `base`: `check base`");
+                exit::REFUSED
+            }
+            _ => check::run(cli, target, *status, commit.as_deref(), kind.as_deref()),
+        },
         Verb::Changes { task, path } => changes::run(cli, *task, path.as_deref()),
         Verb::Clean { task } => clean::run(cli, *task),
         Verb::Launch { role, dir, prompt } => launch::run(cli, role, dir, prompt),
@@ -947,6 +1036,10 @@ fn run_verb(cli: &Cli) -> u8 {
             ..
         } => spawn_phase::launcher(cli, run_folder),
         Verb::Spawn {
+            action: Some(SpawnAction::LaunchRun { run_folder }),
+            ..
+        } => spawn_launch::run(cli, run_folder),
+        Verb::Spawn {
             action: Some(SpawnAction::CiRun { run_folder }),
             ..
         } => spawn_ci_run::ci_run(cli, run_folder),
@@ -986,6 +1079,7 @@ fn run_verb(cli: &Cli) -> u8 {
         } => begin::run(cli, version.as_deref().unwrap_or_default(), *phase),
         Verb::Forge { action } => forge::run(cli, action),
         Verb::Bookkeeper { action } => bookkeeper::run(cli, action),
+        Verb::Login { action } => login::run(cli, action),
         Verb::Mcp => mcp::run(cli),
     }
 }

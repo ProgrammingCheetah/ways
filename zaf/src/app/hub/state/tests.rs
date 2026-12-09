@@ -97,6 +97,55 @@ impl World {
     }
 }
 
+fn write_trace(world: &World, lines: &[&str]) {
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(
+        world
+            .dir
+            .path()
+            .join(crate::app::schedule::ticks::TICKS_FILE),
+        text,
+    )
+    .expect("the trace");
+}
+
+#[test]
+fn hub_state_carries_the_last_tick_result() {
+    let world = World::new();
+    assert_eq!(world.gather(at(1_000)).last_tick, None, "no trace, no tick");
+
+    let ran = r#"{"at":"1970-01-01T00:01:40Z"}"#;
+    let failed = r#"{"at":"1970-01-01T00:03:20Z","error":"the board is unreachable"}"#;
+    let failed_again = r#"{"at":"1970-01-01T00:05:00Z","error":"the board is unreachable"}"#;
+    write_trace(&world, &[ran, failed, failed_again]);
+
+    let state = world.gather(at(1_000));
+    let tick = state.last_tick.expect("the last tick");
+    assert_eq!(tick.at, "1970-01-01T00:05:00Z");
+    assert_eq!(tick.failure.as_deref(), Some("the board is unreachable"));
+    assert_eq!(tick.failed_in_a_row, 2);
+    assert!(
+        state
+            .problems
+            .iter()
+            .any(|problem| problem.kind == ProblemKind::TickFailed),
+        "{:?}",
+        state.problems
+    );
+
+    let ran_again = r#"{"at":"1970-01-01T00:06:40Z"}"#;
+    write_trace(&world, &[ran, failed, failed_again, ran_again]);
+    let state = world.gather(at(1_000));
+    let tick = state.last_tick.expect("the last tick");
+    assert_eq!((tick.failure, tick.failed_in_a_row), (None, 0));
+    assert!(
+        state
+            .problems
+            .iter()
+            .all(|problem| problem.kind != ProblemKind::TickFailed)
+    );
+}
+
 #[test]
 fn epics_with_stage_and_groups() {
     let world = World::new();
@@ -631,6 +680,7 @@ fn read_with(root: &Path, now: SystemTime, running: usize) -> ProjectState {
         groups: Vec::new(),
         line_state: LineState::NotStarted,
         line_question: None,
+        hold: None,
         tasks: Vec::new(),
     }];
     state
@@ -679,7 +729,8 @@ fn missing_project_kept() {
     let home = dir.path().join("home");
     let fine = listed(dir.path(), &home, "fine");
     let gone = listed(dir.path(), &home, "gone");
-    std::fs::remove_dir_all(&gone).expect("remove the folder");
+    // A gone folder is dropped from the list on read (D49); a gone manifest stays, as missing.
+    std::fs::remove_file(gone.join(".zaf.toml")).expect("remove the manifest");
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
 
@@ -699,7 +750,7 @@ fn missing_project_kept() {
     assert!(second.missing);
     assert_eq!(second.root, gone);
     assert_eq!(second.project, "gone");
-    assert_eq!(second.reason.as_deref(), Some("its folder is gone"));
+    assert_eq!(second.reason.as_deref(), Some("its manifest is gone"));
     assert!(second.epics.is_empty() && second.queue.is_empty());
     assert_eq!(
         reads.load(Ordering::SeqCst),
@@ -757,7 +808,7 @@ fn machine_line_sums() {
     listed(dir.path(), &home, "alpha");
     listed(dir.path(), &home, "beta");
     let gone = listed(dir.path(), &home, "gone");
-    std::fs::remove_dir_all(gone).expect("remove the folder");
+    std::fs::remove_file(gone.join(".zaf.toml")).expect("remove the manifest");
 
     let state = gather_machine_with(
         &home,
@@ -1268,4 +1319,154 @@ fn hub_state_counts_every_question_escalated_when_the_escalations_cannot_be_read
             .all(|question| question.escalation.is_none()),
         "and none shows an escalation it does not have"
     );
+}
+
+/// 0.6.3 D10: while the Bookkeeper has failed, the questions are the Engineer's, as when it is
+/// off: for `zaf epic wait` and the watch view (this read) and for the chair.
+#[test]
+fn failed_bookkeeper_questions_wait_on_the_engineer() {
+    use crate::app::bookkeeper::resume::RESUMED_FILE;
+    use crate::app::chair::{BookkeeperFacts, ReleaseVersion};
+    use crate::app::schedule::lock::SchedulerLock;
+    use crate::domain::WaitsOn;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join(".zaf.toml"),
+        r#"[project]
+name = "demo"
+
+[board]
+kind = "github-issues"
+repo = "owner/demo"
+
+[roles.bookkeeper]
+model = "fable"
+effort = "xhigh"
+profile = "build"
+turns = 200
+
+[bookkeeper]
+enabled = true
+"#,
+    )
+    .expect("manifest");
+    let composition = Composition::load_with_home(dir.path(), None).expect("loads");
+    let state_dir = composition.state_dir();
+    let run = state_dir.join("runs/bookkeeper-instance-1-on-1");
+    std::fs::create_dir_all(&run).expect("run folder");
+    std::fs::write(
+        run.join(runs::LAUNCH_FILE),
+        r#"{"instance":"bookkeeper instance 1 on #1","tasks":[],"reserved_at":"1970-01-01T00:00:00Z"}"#,
+    )
+    .expect("record");
+    std::fs::write(run.join("exit"), "error").expect("exit");
+    let me = process::holder_of(std::process::id()).expect("this process");
+    let _lock = SchedulerLock::take(&state_dir, &me, "0.6.3", "0.6.3", at(0)).expect("lock");
+
+    let board = counted_board();
+    let state = read_project(&composition, Ok(&board), Vec::new(), at(10));
+    let facts = BookkeeperFacts::read(
+        &board,
+        &composition.manifest().bookkeeper,
+        Some(&ReleaseVersion::from("0.6.3")),
+        &state_dir,
+        &process::alive,
+        at(10),
+    )
+    .expect("facts");
+    assert!(!state.questions.is_empty());
+    for question in &state.questions {
+        assert!(state.escalated(question), "{state:?}");
+        assert_eq!(facts.of(TicketId::from(question.number)), WaitsOn::Engineer);
+    }
+
+    let later = SystemTime::now() + Duration::from_secs(60);
+    std::fs::write(
+        state_dir.join(RESUMED_FILE),
+        humantime::format_rfc3339_nanos(later).to_string(),
+    )
+    .expect("resumed");
+    let state = read_project(&composition, Ok(&board), Vec::new(), at(10));
+    assert!(!state.bookkeeper_failed, "{state:?}");
+}
+
+/// The hub over a board and run folders on which each hold holds one epic
+/// ([`every_hold`](crate::app::spawn::tick::held::every_hold)): `epic` carries `reason` and
+/// `way_out`, and the chair's item read from the hub's state says the same.
+fn hub_and_chair_show(epic: u64, reason: &str, way_out: &str) {
+    use crate::app::hub::next::{Inbox, NextKind, items};
+    let mut world = World::new();
+    world.board = crate::app::spawn::tick::held::every_hold(world.dir.path());
+
+    let state = world.gather(at(1_000));
+
+    assert_eq!(state.reason, None);
+    let shown = state
+        .epics
+        .iter()
+        .find(|shown| shown.number == epic)
+        .and_then(|shown| shown.hold.clone());
+    assert_eq!(
+        shown,
+        Some(HoldState {
+            reason: reason.to_owned(),
+            way_out: way_out.to_owned(),
+        })
+    );
+    let item = items(&Inbox::from(&state))
+        .into_iter()
+        .find(|item| item.kind == NextKind::Held && item.number == Some(epic))
+        .expect("the chair's item");
+    assert_eq!(item.title, format!("Epic #{epic} is held: {reason}"));
+    assert_eq!(item.how, way_out);
+}
+
+#[test]
+fn hub_and_chair_show_a_question_hold() {
+    hub_and_chair_show(2, "question #9 is open on the epic", "rule #9");
+}
+
+#[test]
+fn hub_and_chair_show_a_planned_nothing_hold() {
+    hub_and_chair_show(
+        3,
+        "planning ran once since the signature and filed no task",
+        "rule its question, or zaf plan again 3",
+    );
+}
+
+#[test]
+fn hub_and_chair_show_a_planning_failed_hold() {
+    hub_and_chair_show(
+        4,
+        "planning failed twice",
+        "fix the cause, then zaf plan again 4",
+    );
+}
+
+#[test]
+fn hub_and_chair_show_a_replan_cap_hold() {
+    hub_and_chair_show(
+        5,
+        "planning from rulings filed nothing three times",
+        "zaf plan again 5",
+    );
+}
+
+#[test]
+fn hub_and_chair_show_a_version_hold() {
+    hub_and_chair_show(
+        7,
+        "#6's planner was refused on the design's vocabulary (#12)",
+        "rule #12",
+    );
+}
+
+/// An epic the tick launches on is held nowhere: a signed epic with no planning run yet.
+#[test]
+fn hub_shows_no_hold_on_an_epic_the_tick_launches_on() {
+    let world = World::new();
+    let state = world.gather(at(1_000));
+    assert_eq!(state.epics[0].hold, None);
 }

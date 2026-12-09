@@ -11,6 +11,7 @@ fn gate_section(full: &str, light: Option<&str>) -> GateSection {
         light: light.map(CommandLine::from),
         tests: None,
         slot: None,
+        toolchain: None,
     }
 }
 

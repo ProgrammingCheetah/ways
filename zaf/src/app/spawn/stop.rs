@@ -15,6 +15,10 @@
 //!
 //! A stopped run records no `exit`: the launcher shares the group and goes with the action, so
 //! nobody is left to record one, and a dead holder with no exit reads as no exit code, never as 0.
+//! An instance inside the build's container outlives the runtime's client on the host, so each
+//! signal also goes, through [`ContainerRuntime::signal`], to every group the run folder records
+//! inside one (0.6.3 D74), before the host's. A host run records none.
+//!
 //! Nothing is stored and no tick is asked for. The whole stop holds `spawn.lock`, so a tick never
 //! starts a phase between the signals and the release.
 //!
@@ -27,9 +31,11 @@ use std::time::Duration;
 
 use super::{Released, SpawnError, lock};
 use crate::app::actions::PHASES_DIR;
+use crate::app::broker::end_launch;
+use crate::app::launch::signal_inside;
 use crate::app::schedule::record::{RecordedGroup, recorded_groups};
-use crate::domain::TicketId;
-use crate::ports::{Board, Holder, PortError};
+use crate::domain::{StopSignal, TicketId};
+use crate::ports::{Board, ContainerRuntime, Holder, PortError};
 
 pub mod build;
 pub mod mark;
@@ -152,6 +158,14 @@ pub enum StopError {
     /// The board failed.
     #[error(transparent)]
     Port(#[from] PortError),
+    /// A launch's key could not be ended; the instances are ended and the claim is released.
+    #[error("the key of the launch in {run_dir} could not be ended: {reason}")]
+    LaunchKey {
+        /// The launch's run folder.
+        run_dir: PathBuf,
+        /// Why.
+        reason: String,
+    },
 }
 
 /// A live run, as read from its folder.
@@ -179,6 +193,19 @@ pub fn stop(
     processes: &dyn Processes,
     grace: Duration,
 ) -> Result<Stopped, StopError> {
+    stop_on(task, state_dir, board, processes, grace, None)
+}
+
+/// [`stop`] with `runtime` as the container runtime, through which a containerised instance is
+/// signalled inside.
+pub fn stop_on(
+    task: TicketId,
+    state_dir: &Path,
+    board: &dyn Board,
+    processes: &dyn Processes,
+    grace: Duration,
+    runtime: Option<&dyn ContainerRuntime>,
+) -> Result<Stopped, StopError> {
     let _held = lock(state_dir)?;
     let live = live_runs(
         &state_dir.join(PHASES_DIR),
@@ -193,7 +220,7 @@ pub fn stop(
         .iter()
         .map(|run| (run.run_dir.as_path(), &run.holder))
         .collect();
-    let killed = end(&ending, processes, grace);
+    let killed = end(&ending, processes, grace, runtime);
     let mut runs = Vec::new();
     for (run, killed) in live.into_iter().zip(killed) {
         if processes.alive(&run.holder) {
@@ -210,6 +237,18 @@ pub fn stop(
             killed,
         });
     }
+    // The launches the instances made go with them: their keys name nothing from now on.
+    let ended: Vec<(StoppedRun, Option<TicketId>)> =
+        runs.iter().cloned().map(|run| (run, Some(task))).collect();
+    let mut key_failure = None;
+    for run_dir in build::ended_launches(state_dir, &ended) {
+        if let Err(error) = end_launch(&run_dir) {
+            key_failure.get_or_insert(StopError::LaunchKey {
+                run_dir,
+                reason: error.to_string(),
+            });
+        }
+    }
     let mut released = Vec::new();
     for claim in board.claims()?.iter().filter(|claim| claim.task == task) {
         board.release(task, &claim.instance)?;
@@ -217,6 +256,9 @@ pub fn stop(
             task,
             instance: claim.instance.clone(),
         });
+    }
+    if let Some(failure) = key_failure {
+        return Err(failure);
     }
     Ok(Stopped {
         task,
@@ -230,13 +272,25 @@ pub fn stop(
 /// (D14), get `SIGTERM`; then one wait of up to `grace` for every holder to be gone; then
 /// `SIGKILL`. Returns, for each run, whether the kill was needed. Once a holder is gone its groups'
 /// stragglers are killed too, since nothing of a stopped instance may go on.
-fn end(runs: &[(&Path, &Holder)], processes: &dyn Processes, grace: Duration) -> Vec<bool> {
+fn end(
+    runs: &[(&Path, &Holder)],
+    processes: &dyn Processes,
+    grace: Duration,
+    runtime: Option<&dyn ContainerRuntime>,
+) -> Vec<bool> {
     let targets: Vec<Vec<Option<u32>>> = runs
         .iter()
         .map(|(run_dir, holder)| targets(run_dir, holder, processes))
         .collect();
     let send = |signal: Signal| {
-        for ((_, holder), groups) in runs.iter().zip(&targets) {
+        for ((run_dir, holder), groups) in runs.iter().zip(&targets) {
+            if let Some(runtime) = runtime {
+                let sig = match signal {
+                    Signal::Terminate => StopSignal::Term,
+                    Signal::Kill => StopSignal::Kill,
+                };
+                signal_inside(runtime, run_dir, sig);
+            }
             for group in groups {
                 processes.signal(holder, *group, signal);
             }

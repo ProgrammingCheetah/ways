@@ -194,7 +194,8 @@ fn a_body_that_is_not_a_watch_is_refused_and_nothing_runs() {
 fn a_project_gone_from_the_machine_has_no_watch_started_but_may_be_stopped() {
     let (home, project, root) = home_with_project();
     let watcher = Fake::new();
-    drop(project);
+    // A gone folder is dropped from the list on read (D49); a gone manifest stays, as missing.
+    std::fs::remove_file(project.path().join(".zaf.toml")).expect("manifest gone");
 
     let (status, body) = post(
         home.path(),

@@ -5,6 +5,8 @@
 # zaf mode: 750
 # zaf group: release
 # zaf vcs: jj
+# changed: runs `zaf check base` on a branch it makes, and takes a red one back off the remote, refusing
+# changed: warns on stderr, still exiting 0, when the working copy has uncommitted changes or the previous version's integration branch is not an ancestor of the new one
 # changed: runs the jj `[vcs] program` names (ZAF_VCS_PROGRAM), else jj on PATH
 # changed: marked `vcs: jj`: a git project takes a `base-open.git` and never this file
 
@@ -72,6 +74,38 @@ if [ -z "$default_head" ]; then
     exit 1
 fi
 
+# The facts, then the warnings (D18): neither ever changes the exit code. jj snapshots the working
+# copy as any command does; its commit holds the same files and nothing moves. What zaf's own runs
+# write under .zaf is not something a person left uncommitted.
+warn_dirty() {
+    if changes=$(jj --no-pager --color=never -R "$ZAF_ROOT" diff --summary -r @ 'all() ~ root:".zaf"' 2>/dev/null) && [ -n "$changes" ]; then
+        echo "warning: the working copy has uncommitted changes" >&2
+    fi
+}
+
+# The newest other branch beside this one on the remote (same prefix, version order, below this
+# one), or nothing.
+previous_branch() {
+    case $branch in
+        */*) ;;
+        *) return 0 ;;
+    esac
+    names=$(jj_run bookmark list --remote "$remote" -T 'name ++ "\n"' "glob:\"${branch%/*}/*\"" 2>/dev/null) || return 0
+    printf '%s\n%s\n' "$names" "$branch" | awk 'NF' | sort -uV | awk -v b="$branch" '$0 == b { print prev; exit } { prev = $0 }'
+}
+
+# $1 is the revset the new branch is, as of now.
+warn_previous() {
+    prev=$(previous_branch)
+    [ -n "$prev" ] || return 0
+    behind=$(commit_of "remote_bookmarks(exact:\"$prev\", exact:\"$remote\") ~ ::($1)") || return 0
+    if [ -n "$behind" ]; then
+        echo "warning: the previous integration branch $prev is not an ancestor of $branch" >&2
+    fi
+}
+
+warn_dirty
+
 remote_rev="remote_bookmarks(exact:\"$branch\", exact:\"$remote\")"
 remote_head=$(commit_of "$remote_rev") || exit 2
 
@@ -84,6 +118,7 @@ if [ -n "$remote_head" ]; then
         echo "$branch on $remote shares no history with the default branch" >&2
         exit 1
     fi
+    warn_previous "$remote_rev"
     exit 0
 fi
 
@@ -104,4 +139,17 @@ if ! pushed=$(jj_run git push --remote "$remote" --bookmark "exact:$branch" 2>&1
     jj_run bookmark forget "exact:$branch" >&2
     exit 2
 fi
+# A new branch must not open on a red base: the gate runs on it through the check verb (one owner
+# of the gate run). A red one is taken back off the remote, so a second run is not handed it.
+checked=$(zaf check base 2>&1)
+code=$?
+if [ "$code" -ne 0 ]; then
+    printf '%s\n' "$checked" | tail -n 5 >&2
+    jj_run bookmark delete "exact:$branch" >&2
+    jj_run git push --remote "$remote" --bookmark "exact:$branch" >&2 || true
+    echo "$branch was not opened: the base is red" >&2
+    [ "$code" -eq 1 ] && exit 1
+    exit 2
+fi
+warn_previous "$default_head"
 echo "made $branch"

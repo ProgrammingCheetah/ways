@@ -4,6 +4,8 @@
 # zaf 2: a backend failed (git is missing or refused, the fetch failed, the forge could not say its default branch, or the push failed)
 # zaf mode: 750
 # zaf group: release
+# changed: runs `zaf check base` on a branch it makes, and takes a red one back off the remote, refusing
+# changed: warns on stderr, still exiting 0, when the working copy has uncommitted changes or the previous version's integration branch is not an ancestor of the new one
 # changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: the git version of `base-open`, which a git project takes in its place; it pushes the default branch's commit straight to the remote, with no checkout, switch or local branch
 
@@ -60,12 +62,45 @@ if ! default_head=$(git_run rev-parse --verify --quiet "refs/remotes/$remote/$de
     exit 1
 fi
 
+# The facts, then the warnings (D18): neither ever changes the exit code. What zaf's own runs write
+# under .zaf is not something a person left uncommitted.
+warn_dirty() {
+    if changes=$(git_run status --porcelain -- . ':(exclude).zaf' 2>/dev/null) && [ -n "$changes" ]; then
+        echo "warning: the working copy has uncommitted changes" >&2
+    fi
+}
+
+# The newest other branch beside this one on the remote (same prefix, version order, below this
+# one), or nothing.
+previous_branch() {
+    case $branch in
+        */*) ;;
+        *) return 0 ;;
+    esac
+    names=$(git_run for-each-ref --format='%(refname:strip=3)' "refs/remotes/$remote/${branch%/*}/" 2>/dev/null) || return 0
+    printf '%s\n%s\n' "$names" "$branch" | awk 'NF' | sort -uV | awk -v b="$branch" '$0 == b { print prev; exit } { prev = $0 }'
+}
+
+# $1 is the commit the new branch is, as of now.
+warn_previous() {
+    prev=$(previous_branch)
+    [ -n "$prev" ] || return 0
+    if ! git_run merge-base --is-ancestor "refs/remotes/$remote/$prev" "$1" 2>/dev/null; then
+        echo "warning: the previous integration branch $prev is not an ancestor of $branch" >&2
+    fi
+}
+
+warn_dirty
+
 if remote_head=$(git_run rev-parse --verify --quiet "refs/remotes/$remote/$branch^{commit}"); then
     # On the remote already: it must descend from the default branch at any point (a commit
     # landing on the default branch later does not unmake it), that is, share a commit with it.
     git_run merge-base "$default_head" "$remote_head" >/dev/null 2>&1
     case $? in
-        0) exit 0 ;;
+        0)
+            warn_previous "$remote_head"
+            exit 0
+            ;;
         1)
             echo "$branch on $remote shares no history with the default branch" >&2
             exit 1
@@ -85,4 +120,16 @@ if ! pushed=$(git_run push --quiet "$remote" "$default_head:refs/heads/$branch" 
     printf '%s\n' "$pushed" >&2
     exit 2
 fi
+# A new branch must not open on a red base: the gate runs on it through the check verb (one owner
+# of the gate run). A red one is taken back off the remote, so a second run is not handed it.
+checked=$(zaf check base 2>&1)
+code=$?
+if [ "$code" -ne 0 ]; then
+    printf '%s\n' "$checked" | tail -n 5 >&2
+    git_run push --quiet "$remote" --delete "$branch" >&2 || true
+    echo "$branch was not opened: the base is red" >&2
+    [ "$code" -eq 1 ] && exit 1
+    exit 2
+fi
+warn_previous "$default_head"
 echo "made $branch"

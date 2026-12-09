@@ -79,9 +79,10 @@ pub(super) fn check_phases(
     let machine_home = zaf_home.unwrap_or(&project_folder);
     manifest
         .phases
-        .iter()
+        .keys()
+        .filter_map(|task_type| Some((task_type, manifest.phase_list(task_type, None)?)))
         .flat_map(|(task_type, list)| {
-            list.iter()
+            list.into_iter()
                 .map(move |name| check_phase(root, machine_home, task_type, name.as_str()))
         })
         .collect()

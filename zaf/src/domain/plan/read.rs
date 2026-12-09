@@ -198,6 +198,26 @@ fn turn_name(area: &impl std::fmt::Display) -> Name {
     Name::from(format!("turn:{area}"))
 }
 
+/// The nodes whose every ticket is closed as not planned (a re-plan may file a live one beside a
+/// dropped one under the same node): a turn after one of them is no wait, so a dropped ticket
+/// strands no later turn (D39).
+fn dropped_nodes(nodes: &[PlanNode]) -> BTreeSet<NodeId> {
+    let live: BTreeSet<&NodeId> = nodes
+        .iter()
+        .filter(|node| {
+            node.filed
+                .as_ref()
+                .is_none_or(|filed| filed.standing != Standing::ClosedNotPlanned)
+        })
+        .map(|node| &node.id)
+        .collect();
+    nodes
+        .iter()
+        .filter(|node| !live.contains(&node.id))
+        .map(|node| node.id.clone())
+        .collect()
+}
+
 /// The name an older ticket provides, and a wait on it is labelled with: its number.
 fn number_name(ticket: TicketId) -> Name {
     Name::from(ticket.to_string())
@@ -249,6 +269,7 @@ impl PlanGraph {
         });
         let nodes: Vec<PlanNode> = planned.iter().map(|p| p.node.clone()).collect();
         let ids: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();
+        let dropped = dropped_nodes(&nodes);
         let providers = providers(&planned);
         let by_ticket: BTreeMap<TicketId, NodeId> = planned
             .iter()
@@ -281,7 +302,8 @@ impl PlanGraph {
                         }
                     }
                     for turn in &ticket.turns {
-                        if turn.0 != node.id && ids.contains(&turn.0) {
+                        if turn.0 != node.id && ids.contains(&turn.0) && !dropped.contains(&turn.0)
+                        {
                             orders.insert(Order {
                                 from: turn.0.clone(),
                                 to: node.id.clone(),

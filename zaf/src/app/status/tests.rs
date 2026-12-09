@@ -9,6 +9,7 @@ use crate::domain::{BatchRule, Escalation, Escalator, StartAt};
 use crate::app::release::due_releases;
 use crate::app::spawn::runs;
 use crate::app::spawn::tick::PlannedLaunch;
+use crate::app::spawn::tick::held::every_hold;
 use crate::domain::{
     Budget, Instance, InstanceNumber, OpenTicket, RoleName, RulingRecord, SizeTable, TaskSize,
     TicketId, TicketState,
@@ -145,7 +146,7 @@ fn the_screen_joins_board_run_folders_and_guard() {
          \x20 team instance 1 on #2\n\
          ready     2 (#3 #4)\n\
          claimed   1 (#5)\n\
-         bookkeeper off\n\
+         bookkeeper off (switch it on in the chair, or set [bookkeeper] enabled = true)\n\
          slots     1 free of 2\n\
          machine: 0 instances in 0 projects, 0.0 units in use\n\
          budget: no machine cap\n\
@@ -727,6 +728,46 @@ fn status_names_an_epic_whose_every_task_was_dropped() {
     assert!(json["dead_blockers"].is_array(), "existing fields stay");
 }
 
+/// Leaves one stopped tick in the trace under `dir`, `secs` after the epoch.
+fn stopped_tick(dir: &std::path::Path, secs: u64, why: &str) {
+    use crate::app::schedule::trace::Entry;
+    let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    let appended = crate::app::schedule::ticks::append(dir, &Entry::stopped(at, why), at);
+    assert_eq!(appended.failed, None);
+}
+
+#[test]
+fn status_shows_the_last_tick_and_its_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    stopped_tick(dir.path(), 1_700_000_000, "the board is down");
+    stopped_tick(dir.path(), 1_700_000_060, "the board is still down");
+
+    let status = status(&board(), dir.path(), 2, &all_alive).expect("status");
+
+    let text = status.render_text();
+    assert!(
+        text.contains(
+            "last tick 2023-11-14T22:14:20Z failed (2 in a row): the board is still down\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn status_json_problems_hold_a_failed_tick() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    stopped_tick(dir.path(), 1_700_000_000, "the board is down");
+
+    let status = status(&board(), dir.path(), 2, &all_alive).expect("status");
+
+    let json: serde_json::Value = serde_json::from_str(&status.to_json()).expect("json");
+    assert_eq!(json["problems"][0]["kind"], "tick-failed");
+    assert_eq!(
+        json["problems"][0]["detail"],
+        "last tick 2023-11-14T22:13:20Z failed (1 in a row): the board is down"
+    );
+}
+
 #[test]
 fn each_open_epic_shows_with_its_stage() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -898,6 +939,25 @@ fn a_running_phase_is_listed_and_holds_a_slot() {
         json["running_count"], 1,
         "existing fields keep their meaning"
     );
+}
+
+#[test]
+fn status_names_the_pretty_phase() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    phase_folder(dir.path(), 3, "pretty", "pretty instance 1 on #1");
+    let board = FakeBoard::default();
+
+    let status = status(&board, dir.path(), 4, &all_alive).expect("status");
+
+    // The phase is named by its action (D66): `pretty` needs no code of its own on the screen.
+    assert_eq!(status.phases[0].action.to_string(), "pretty");
+    let text = status.render_text();
+    assert!(
+        text.contains("running   1\n  pretty #3 (epic #1)\n"),
+        "{text}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&status.to_json()).expect("json");
+    assert_eq!(json["phases"][0]["action"], "pretty");
 }
 
 #[test]
@@ -1135,6 +1195,7 @@ fn epic_of(version: &str) -> Epic {
         body: body.as_str().into(),
         tasks: Vec::new(),
         planned_at: None,
+        plan_again: None,
         records: Vec::new(),
         challengers: Vec::new(),
     }
@@ -1369,6 +1430,7 @@ fn the_lines_joined_are_the_rendered_text() {
     status.waiting = Some(vec![WaitingLine {
         task: 4,
         on: "task 3".to_owned(),
+        moves: false,
     }]);
     status.releases.push(ReleaseLine {
         version: "0.5.3".to_owned(),
@@ -1476,7 +1538,7 @@ fn its_first_block_is_the_inbox() {
             }
             NextKind::Phase => Some("release 0.6.0: ".to_owned()),
             // Status draws no line for these: adding them is out of scope (#468).
-            NextKind::Unticked | NextKind::Broken => None,
+            NextKind::Unticked | NextKind::Broken | NextKind::Held => None,
         })
         .collect();
 
@@ -1557,7 +1619,7 @@ fn reordering_keeps_every_line() {
         "running   0".to_owned(),
         "ready     2 (#3 #4)".to_owned(),
         "claimed   0".to_owned(),
-        "bookkeeper off".to_owned(),
+        "bookkeeper off (switch it on in the chair, or set [bookkeeper] enabled = true)".to_owned(),
         "slots     2 free of 2".to_owned(),
         "machine: 0 instances in 0 projects, 0.0 units in use".to_owned(),
         "budget: no machine cap".to_owned(),
@@ -1569,6 +1631,14 @@ fn reordering_keeps_every_line() {
     wanted.sort();
     got.sort();
     assert_eq!(got, wanted, "{text}");
+}
+
+#[test]
+fn status_says_how_to_switch_the_bookkeeper_on() {
+    assert_eq!(
+        BookkeeperLine::default().text(),
+        "off (switch it on in the chair, or set [bookkeeper] enabled = true)"
+    );
 }
 
 /// A Bookkeeper's run folder for instance `number`, started `minutes_ago`, its batch `batch`.
@@ -1666,7 +1736,10 @@ fn status_shows_the_next_batch() {
     };
 
     let (board, open) = bookkeeper_board(&[]);
-    assert_eq!(read(&board, &open, false, false).text(), "off");
+    assert_eq!(
+        read(&board, &open, false, false).text(),
+        "off (switch it on in the chair, or set [bookkeeper] enabled = true)"
+    );
     assert_eq!(read(&board, &open, true, false).text(), "on, nothing waits");
 
     // Four wait; the oldest opened 5 minutes ago, so its 20 minutes end 15 minutes from now.
@@ -1839,4 +1912,133 @@ fn status_marks_an_escalated_question() {
         "{}",
         screen.render(true)
     );
+}
+
+/// `zaf status` over a board and run folders on which each hold holds one epic: the held lines,
+/// in epic order, under `stuck`, as the tick reads each hold.
+#[test]
+fn status_lists_each_held_epic_with_reason_and_way_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let board = every_hold(dir.path());
+
+    let screen = status(&board, dir.path(), 2, &none_alive).expect("status");
+
+    let text = screen.render_text();
+    assert!(
+        text.contains(
+            "stuck: nothing can move\n\
+             held      #2 question #9 is open on the epic\n\
+             \x20 way out: rule #9\n\
+             held      #3 planning ran once since the signature and filed no task\n\
+             \x20 way out: rule its question, or zaf plan again 3\n\
+             held      #4 planning failed twice\n\
+             \x20 way out: fix the cause, then zaf plan again 4\n\
+             held      #5 planning from rulings filed nothing three times\n\
+             \x20 way out: zaf plan again 5\n\
+             held      #6 question #12 is open on the epic\n\
+             \x20 way out: rule #12\n\
+             held      #7 #6's planner was refused on the design's vocabulary (#12)\n\
+             \x20 way out: rule #12\n"
+        ),
+        "{text}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&screen.to_json()).expect("json");
+    assert_eq!(json["held"].as_array().map(Vec::len), Some(6));
+    assert_eq!(json["held"][0]["epic"], 2);
+    assert_eq!(
+        json["held"][3]["reason"],
+        "planning from rulings filed nothing three times"
+    );
+    assert_eq!(json["held"][3]["way_out"], "zaf plan again 5");
+}
+
+/// `zaf status` over [`every_hold`]: `epic`'s held line with `reason`, its way out, the same in
+/// `--json`, and the chair's item from the same screen in the same words.
+fn status_and_chair_show(epic: u64, reason: &str, way_out: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let board = every_hold(dir.path());
+
+    let screen = status(&board, dir.path(), 2, &none_alive).expect("status");
+
+    let text = screen.render_text();
+    let lines = format!("held      #{epic} {reason}\n  way out: {way_out}\n");
+    assert!(text.contains(&lines), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&screen.to_json()).expect("json");
+    let held = json["held"]
+        .as_array()
+        .expect("held")
+        .iter()
+        .find(|held| held["epic"] == epic)
+        .cloned()
+        .expect("held in --json");
+    assert_eq!(held["reason"], reason);
+    assert_eq!(held["way_out"], way_out);
+    let item = screen
+        .needs_you()
+        .into_iter()
+        .find(|item| item.kind == NextKind::Held && item.number == Some(epic))
+        .expect("the chair's item");
+    assert_eq!(item.title, format!("Epic #{epic} is held: {reason}"));
+    assert_eq!(item.how, way_out);
+}
+
+#[test]
+fn status_and_chair_show_a_question_hold() {
+    status_and_chair_show(2, "question #9 is open on the epic", "rule #9");
+}
+
+#[test]
+fn status_and_chair_show_a_planned_nothing_hold() {
+    status_and_chair_show(
+        3,
+        "planning ran once since the signature and filed no task",
+        "rule its question, or zaf plan again 3",
+    );
+}
+
+#[test]
+fn status_and_chair_show_a_planning_failed_hold() {
+    status_and_chair_show(
+        4,
+        "planning failed twice",
+        "fix the cause, then zaf plan again 4",
+    );
+}
+
+#[test]
+fn status_and_chair_show_a_replan_cap_hold() {
+    status_and_chair_show(
+        5,
+        "planning from rulings filed nothing three times",
+        "zaf plan again 5",
+    );
+}
+
+#[test]
+fn status_and_chair_show_a_version_hold() {
+    status_and_chair_show(
+        7,
+        "#6's planner was refused on the design's vocabulary (#12)",
+        "rule #12",
+    );
+}
+
+#[test]
+fn status_says_stuck_when_nothing_can_move() {
+    use super::stuck;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let idle = status(&FakeBoard::default(), dir.path(), 2, &none_alive).expect("status");
+    assert!(idle.stuck);
+    assert!(idle.render_text().contains("stuck: nothing can move\n"));
+    let json: serde_json::Value = serde_json::from_str(&idle.to_json()).expect("json");
+    assert_eq!(json["stuck"], true);
+
+    // A ready task can move; so can a running one or a wait on a check; a built version is done.
+    let busy = status(&board(), dir.path(), 2, &none_alive).expect("status");
+    assert!(!busy.stuck);
+    assert!(!busy.render_text().contains("stuck:"));
+    assert!(!stuck::nothing_can_move(1, 0, 0, false));
+    assert!(!stuck::nothing_can_move(0, 0, 1, false));
+    assert!(!stuck::nothing_can_move(0, 0, 0, true));
+    assert!(stuck::nothing_can_move(0, 0, 0, false));
 }

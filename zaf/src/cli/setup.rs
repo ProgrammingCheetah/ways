@@ -16,7 +16,7 @@ use crate::adapters::shell::SystemShell;
 use crate::app::actions::Terminal;
 use crate::app::init::{InitError, Question, init_with_home};
 use crate::app::isolate::isolate;
-use crate::app::profile::{ProfileError, current_pack_tag};
+use crate::app::profile::{ProfileError, current_pack_tag, zaf_has_login};
 use crate::app::release::next_version;
 use crate::app::setup::{
     LegacyMove, ReplaceAction, SetupError, SetupReport, move_legacy_manifest, plan, setup, writes,
@@ -369,15 +369,21 @@ pub fn run(cli: &Cli) -> u8 {
     {
         steps.started(first);
     }
-    let mut report = match setup(
-        composition.root(),
-        zaf_home.as_deref(),
-        Some(&composition.home_dir()),
-        composition.manifest(),
-        &ShellCommands::new(composition.shell()),
-        composition.shell().as_ref(),
-        asker.as_mut().map(|asker| asker as &mut dyn ReplaceAction),
-    ) {
+    let set_up = zaf_has_login(&composition)
+        .map_err(SetupError::Profile)
+        .and_then(|zaf_login| {
+            setup(
+                composition.root(),
+                zaf_home.as_deref(),
+                Some(&composition.home_dir()),
+                composition.manifest(),
+                &ShellCommands::new(composition.shell()),
+                composition.shell().as_ref(),
+                asker.as_mut().map(|asker| asker as &mut dyn ReplaceAction),
+                zaf_login,
+            )
+        });
+    let mut report = match set_up {
         Ok(report) => report,
         Err(error) => {
             // Dropping the reporter stops a spinner and clears its line.

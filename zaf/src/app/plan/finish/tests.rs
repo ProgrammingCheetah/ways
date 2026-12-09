@@ -66,6 +66,7 @@ fn finish_of(root: &Path, board: &FakeBoard) -> Result<Finished, FileError> {
         board,
         &FakeVcs::default(),
         TicketId::from(EPIC),
+        None,
     )
 }
 
@@ -79,6 +80,7 @@ fn four_tickets(root: &Path) -> Vec<Ticket> {
         &FakeVcs::default(),
         TicketId::from(EPIC),
         plan().as_bytes(),
+        None,
     )
     .expect("filed");
     scratch

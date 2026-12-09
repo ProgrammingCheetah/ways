@@ -10,8 +10,9 @@
 //! `zaf do` from the project root with `ZAF_RUN` (the run folder), `ZAF_SIZE` (the task's size)
 //! and `ZAF_INSTANCE` (`<action> instance <n> on #<epic>`) set, records the child's process in
 //! the run folder's `pid`, waits on it, and as its first step once it has ended reads the head of
-//! the task's pull request and records it in the run folder's `head-end` (empty when the task has
-//! no pull request, no file when the head cannot be read), then its exit code in the `exit` file,
+//! the task's pull request and records it in the run folder's `head-end` (with no pull request, the
+//! slice workspace's latest commit; empty with no workspace either; no file when the head cannot
+//! be read), then its exit code in the `exit` file,
 //! last (a signal `n` records `128 + n`), then runs the `post-phase`
 //! hook if there is one, told `{"task", "action", "exit"}` on stdin (a hook that fails is logged in
 //! the run folder's `post-phase.log` and changes nothing), then asks for one tick: a line in the
@@ -27,6 +28,7 @@ use std::process::{Command, Stdio};
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use super::slice::VERSION_VAR;
 use crate::adapters::process;
 use crate::app::actions::{
@@ -95,16 +97,13 @@ pub fn run(cli: &Cli, task: TicketId, action: &str) -> u8 {
                         })
                     })
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "task": task.get(),
-                        "action": action,
-                        "instance": started.instance,
-                        "run": started.run_dir,
-                        "released": released,
-                    })
-                );
+                or_say(print_json(&serde_json::json!({
+                    "task": task.get(),
+                    "action": action,
+                    "instance": started.instance,
+                    "run": started.run_dir,
+                    "released": released,
+                })));
             } else {
                 for released in &started.released {
                     println!("released {} from {}", released.task, released.instance);
@@ -154,7 +153,7 @@ fn detach(root: &Path, run_dir: &Path) -> Result<Holder, String> {
 }
 
 /// A phase is not nested in the action that started it: it carries none of that action's state.
-fn clear_action_state(command: &mut Command) {
+pub(super) fn clear_action_state(command: &mut Command) {
     for var in [ACTION_VAR, DEPTH_VAR, CHAIN_VAR, LOG_VAR, HEAD_VAR] {
         command.env_remove(var);
     }
@@ -309,14 +308,21 @@ fn open_output(run_dir: &Path) -> Option<(Stdio, Stdio)> {
 }
 
 /// The head of `task`'s pull request now, read by the launcher once its child has ended: the head
-/// the phase left ([`record::head_now`]). No pull request recorded is none; a project or a forge
-/// that cannot be built, or a forge that cannot say, leaves it unknown.
+/// the phase left ([`record::head_now`]). With no pull request recorded it is the slice
+/// workspace's latest commit, none when no workspace is recorded either (0.6.3 D61); a project, a
+/// forge or a VCS that cannot be built, or one that cannot say, leaves it unknown.
 fn head_left(task: TicketId) -> HeadEnd {
     let Ok(composition) = Composition::discover_here() else {
         return HeadEnd::Unknown;
     };
     let forge = composition.forge().ok();
-    record::head_now(forge.as_deref(), &composition.state_dir(), task)
+    let vcs = composition.vcs().ok();
+    record::head_now(
+        forge.as_deref(),
+        vcs.as_deref(),
+        &composition.state_dir(),
+        task,
+    )
 }
 
 /// The launcher: runs the action of the phase run folder `run_dir` and waits for it.

@@ -16,10 +16,12 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use super::super::board::INSTANCE_VAR;
 use super::tick::RUN_VAR;
 use crate::app::actions::MINUTE;
+use crate::app::bookkeeper::due;
 use crate::app::build::{self, BuildError};
 use crate::app::hub::controls::{Failure, WatchStarted, WatchStopped, Watcher};
 use crate::app::schedule::binary;
@@ -85,6 +87,11 @@ impl Watcher for Hub {
         let state_dir = composition.state_dir();
         if let Some(mark) = mark::stopped(&state_dir) {
             return Err(Failure::Refused(mark.why(&state_dir)));
+        }
+        // The refusals of every start, as `spawn start` runs them (D12, D17), before the build
+        // start changes anything.
+        if let Some(why) = crate::cli::spawn_start::pre_start_refusal(&composition, version) {
+            return Err(Failure::Refused(why));
         }
         self.open_the_build(&composition, version)?;
         let program = match &self.program {
@@ -174,9 +181,23 @@ impl Tick for Process {
         crate::eprintln_zaf!("zaf hub: watch {}: {line}", self.root.display());
     }
 
+    fn unloadable(&self) -> Option<String> {
+        self.composition().err()
+    }
+
+    fn next_batch(&self, ticked_at: SystemTime) -> Option<Duration> {
+        let composition = self.composition().ok()?;
+        due::next_batch(&composition, &self.version, ticked_at)
+    }
+
     fn version_built(&self) -> bool {
         self.composition()
             .is_ok_and(|composition| built::version_built(&composition, &self.version))
+    }
+
+    fn delivery_waits(&self) -> bool {
+        self.composition()
+            .is_ok_and(|composition| built::delivery_waits(&composition, &self.version))
     }
 
     fn open_release(&self) -> Result<Opened, String> {

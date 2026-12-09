@@ -13,7 +13,8 @@
 //! `papers-commit`: the papers stay in the excluded `.zaf/`. Nothing is pushed to the team.
 //!
 //! The build's container (0.6.1 D13, Q6): with `[container]` set, [`start`] ensures it from
-//! [`container_spec`] once its actions have run, and a container that does not start refuses the
+//! [`prepared_spec`] once its actions have run (its profiles copied and every bind source made,
+//! 0.6.3 D69 and D71), and a container that does not start refuses the
 //! start, saying why. [`open_release`] is the build's finish, the one path every release caller
 //! takes (D7): once it has opened the release pull request, or in isolated mode delivered
 //! (ruling #1538), it ends the container. The build's
@@ -28,7 +29,7 @@ use super::actions::{
     Caller, MINUTE, NO_SUCH_ACTION, Nesting, PhaseEnv, RunOutcome, RunRequest, RunResult,
     SliceContext, Terminal, run_action,
 };
-use super::container::{BuildContainer, container_name, container_spec};
+use super::container::{BuildContainer, container_name, prepared_spec};
 use super::deliver::{DeliverRefusal, Delivered, deliver_with_home};
 use super::isolate::copy_instructions;
 use super::release::{Phase, ReleaseFolder, phase_due};
@@ -215,11 +216,15 @@ fn start_on(
         Some(isolated) => (open_isolated(&run, isolated, root)?, String::new()),
     };
     if let Some(runtime) = runtime {
-        runtime
-            .ensure(&container_spec(composition, version))
-            .map_err(|error| {
-                BuildError::Refused(format!("the build's container did not start: {error}"))
-            })?;
+        // The bind sources are made first (D71), and the profiles copied (D69).
+        let spec = prepared_spec(composition, version).map_err(|error| {
+            BuildError::Refused(format!(
+                "the build's container did not start: cannot make its mounts: {error}"
+            ))
+        })?;
+        runtime.ensure(&spec).map_err(|error| {
+            BuildError::Refused(format!("the build's container did not start: {error}"))
+        })?;
     }
     Ok(Started {
         made: line_after(&opened, MADE_PREFIX).is_some(),

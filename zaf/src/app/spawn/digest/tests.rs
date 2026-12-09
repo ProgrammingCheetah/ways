@@ -226,6 +226,7 @@ fn the_outcome_lines_are_what_the_tick_did() {
             action: ActionName::from("implement"),
             units: 2,
         }),
+        also_started: Vec::new(),
         waits: vec![Launched {
             task: id(9),
             action: ActionName::from("review"),

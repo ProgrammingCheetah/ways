@@ -96,6 +96,23 @@ class Fixtures(unittest.TestCase):
         self.assertNotIn("I@1005.1", {o["to"] for o in out["orders"]})
         self.assertIn({"from": "I@1005.1", "to": "Z", "needs": "x"}, out["orders"])
 
+    def test_a_name_has_one_implementer_open_or_done(self):
+        # D35: a re-plan's new task may replace a dropped implementer, not a live one.
+        def plan(filed):
+            held = {"text": "p implements q", "size": 1, "writes": ["store"], "implements": ["q"]}
+            return {"record": 2, "nodes": [
+                {"id": "I@7.1", "kind": "interface", "filed": "open", "epic": "7", "behaviours": [
+                    {"text": "the signature of q", "size": 1, "writes": ["sig:q"], "provides": ["q"]}]},
+                {"id": "P", "filed": filed, "epic": "7", "behaviours": [held]},
+                {"id": "N", "epic": "7", "behaviours": [
+                    {"text": "n implements q", "size": 1, "writes": ["cli"], "implements": ["q"]}]},
+            ]}
+        for filed in ("open", "done"):
+            with self.subTest(filed):
+                with self.assertRaises(Refused) as caught:
+                    optimize(plan(filed), "all", "one")
+                self.assertEqual(caught.exception.code, "two-implementers")
+
     def test_listing_order_gives_the_same_plan(self):
         by_name = {f["name"]: f for f in load_fixtures()}
         self.assertEqual(

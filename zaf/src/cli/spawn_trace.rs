@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK};
+use super::json::{or_say, print_json};
 use crate::adapters::clock;
 use crate::app::schedule::ticks::{self, TICKS_FILE};
 use crate::app::schedule::trace::listing::{self, Filter};
@@ -34,7 +35,7 @@ pub fn run(cli: &Cli, ticket: Option<TicketId>, since: Option<SystemTime>) -> u8
     };
     let filter = Filter { ticket, since };
     if cli.json {
-        println!("{}", listing::to_json(&recorded, &filter, cli.more));
+        or_say(print_json(&listing::to_json(&recorded, &filter, cli.more)));
         return OK;
     }
     if recorded.is_empty() {

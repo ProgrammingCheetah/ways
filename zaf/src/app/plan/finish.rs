@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use super::check::{optimised, prepare};
+use super::check::{Reading, optimised, prepare};
 use super::file::{FileError, FiledPlan, complete, locked};
 use super::tickets::tickets;
 use crate::app::release::design_text;
@@ -21,7 +21,7 @@ use crate::manifest::Manifest;
 use crate::ports::{Board, NewQuestion, Vcs};
 
 /// What a finish did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Finished {
     /// The epic's last record has its mark, or the epic has no record: nothing was posted.
     Nothing,
@@ -53,6 +53,7 @@ pub fn finish(
     board: &dyn Board,
     vcs: &dyn Vcs,
     epic: TicketId,
+    planner: Option<&Path>,
 ) -> Result<Finished, FileError> {
     let _lock = locked(&manifest.state.root_in(root), epic)?;
     let epic_now = board.epic(epic).map_err(|error| match error {
@@ -105,7 +106,10 @@ pub fn finish(
         vcs,
         epic,
         record.plan.as_bytes(),
-        Some(record.k),
+        Reading {
+            finishing: Some(record.k),
+            planner,
+        },
     )?;
     let (plan_made, measures) = optimised(&prepared.input)?;
     let made = tickets(&prepared.parsed, &plan_made, &prepared.shapes(&design))

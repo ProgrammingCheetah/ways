@@ -163,3 +163,42 @@ fn spawn_start_verb_with_a_bad_version_keeps_the_stop_mark() {
     assert_eq!(said.code, REFUSED);
     assert!(mark::stopped(&state_dir).is_some(), "nothing was lifted");
 }
+
+#[test]
+fn spawn_start_refuses_a_red_base() {
+    let why = red_base_refusal(&Ok(CheckState::Failed), "0.6.3").expect("refused");
+
+    assert!(why.starts_with("red base"), "{why}");
+    assert!(why.contains("0.6.3"), "{why}");
+    assert_eq!(red_base_refusal(&Ok(CheckState::Passed), "0.6.3"), None);
+}
+
+#[test]
+fn spawn_start_refuses_a_missing_existing_path() {
+    use crate::domain::DocumentSignature;
+    use crate::fakes::FakeVcs;
+    use std::time::UNIX_EPOCH;
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let manifest: Manifest =
+        "[project]\nname = \"b\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n"
+            .parse()
+            .expect("the manifest loads");
+    let folder = root.path().join(".teams/releases/0.6.0");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let design = "# Design\n\n```toml vocabulary\n[names.\"cli\"]\nno_signature = true\nexisting = \"zaf/src/cli.rs\"\n\n[names.\"app\"]\nno_signature = true\nexisting = \"zaf/src/app.rs\"\n```\n";
+    std::fs::write(
+        folder.join("design.md"),
+        DocumentSignature::sign(design, UNIX_EPOCH),
+    )
+    .expect("design");
+    let vcs = FakeVcs::default();
+    vcs.set_paths("feature/0.6.0", &["README.md"]);
+
+    let why = start_refusal(root.path(), &manifest, &vcs, "0.6.0").expect("refused");
+
+    assert!(why.contains("zaf/src/cli.rs"), "{why}");
+    assert!(why.contains("zaf/src/app.rs"), "{why}");
+    vcs.set_paths("feature/0.6.0", &["zaf/src/cli.rs", "zaf/src/app.rs"]);
+    assert_eq!(start_refusal(root.path(), &manifest, &vcs, "0.6.0"), None);
+}

@@ -74,6 +74,14 @@ while :; do
         since=$(date +%s)
     fi
 
+    # A head whose tree the forge's checks already passed (D79) is not waited on. zaf answers, never
+    # the record file; any other answer, a refusal or a failure, means the wait goes on.
+    if zaf check tree "$head" --kind forge >/dev/null 2>&1; then
+        echo "the tree of $head already passed the forge's checks"
+        echo "$head"
+        exit 0
+    fi
+
     # One line per check: its bucket (pass, fail, pending, skipping or cancel), name and link;
     # none while the forge reports no checks.
     checks=$(zaf forge checks "$pr") || exit 2

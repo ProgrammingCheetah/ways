@@ -9,18 +9,16 @@ use super::sections::{
     BranchesSection, ChecksSection, ContainerSection, DesignKind, DesignSection, EnvSection,
     EnvVarName, EnvironmentSection, ForbiddenSection, ForgeKind, ForgeSection, ForgeUrl,
     GateSection, ISOLATED_RELEASE_FOLDER, IsolatedSection, IsolationKind, IsolationSection,
-    MergeSection, PackSection, ProfilesSection, ProjectSection, ReleaseSection, RoleSection,
-    RunnerName, RunnerSection, SpawnSection, StateSection, StyleSection, ToolName, VcsKind,
-    VcsSection, WorkspacesSection, scheduler_drop_rule, scheduler_drops,
+    MergeSection, PackSection, PrettySection, ProfilesSection, ProjectSection, ReleaseSection,
+    RoleSection, RunnerName, RunnerSection, SpawnSection, StateSection, StrategyName, StyleSection,
+    ToolName, TypePhases, VcsKind, VcsSection, VersionSection, WorkspacesSection,
+    scheduler_drop_rule, scheduler_drops,
 };
 use super::{ManifestError, Requirement, layers};
-use crate::domain::{MAX_QUESTIONS, RoleName};
+use crate::domain::{MAX_QUESTIONS, ReleaseVersion, RoleName};
 
 /// The key of an `[actions.<name>]` table that names its token's variable.
 const TOKEN_ENV_KEY: &str = "token_env";
-
-/// The role the Bookkeeper runs as, `[roles.bookkeeper]`.
-const BOOKKEEPER_ROLE: &str = "bookkeeper";
 
 /// A project's `ZAF.toml`. Only `[project]` and `[board]` are required.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -84,6 +82,9 @@ pub struct Manifest {
     /// `[merge]`: `merge.per_tick: u32`, the merges one tick may land, at least 1. Default: 1.
     #[serde(default)]
     pub merge: MergeSection,
+    /// `[pretty]`: the page whose principles Pretty's review names. Default page: `divide`.
+    #[serde(default)]
+    pub pretty: PrettySection,
     /// `[isolated]`: zaf works in its own place and delivers one branch into the team's
     /// checkout; absent means the project is not isolated (release 0.6.1, D2).
     #[serde(default)]
@@ -112,22 +113,91 @@ pub struct Manifest {
     #[serde(default)]
     pub environment: EnvironmentSection,
     /// `[phases]`: a task type's name (the forge's issue type, such as `Task` or `Bug`) to its
-    /// ordered list of action names, as in `Task = ["implement", "ci", "merge"]`. A higher layer
-    /// replaces a type's whole list. Read as `Manifest.phases: BTreeMap<String, Vec<ActionName>>`.
+    /// ordered list of action names, as in `Task = ["implement", "ci", "merge"]`, or to the name of
+    /// a `[strategies]` entry, as in `Task = "build"` (release 0.6.3, D60). A higher layer replaces
+    /// a type's whole entry.
     #[serde(default)]
-    pub phases: BTreeMap<String, Vec<ActionName>>,
+    pub phases: BTreeMap<String, TypePhases>,
+    /// `[strategies]`: a name to an ordered list of action names, which `[phases]` and
+    /// `[versions."<v>".phases]` may name, as in `build = ["work", "pretty", "publish", "ci"]`.
+    /// The pack defines `build` and `build-fast`; a project's entry of the same name wins. The
+    /// load refuses a type naming a strategy that is not here, and any list, a type's or a
+    /// strategy's, that is empty, names an action twice, or lists `pretty` or `fast` after
+    /// `publish` (or `implement`), the phase that opens the pull request.
+    #[serde(default)]
+    pub strategies: BTreeMap<StrategyName, Vec<ActionName>>,
+    /// `[versions."<v>"]`: what a release changes, `[versions."<v>".phases]` among it.
+    #[serde(default)]
+    pub versions: BTreeMap<ReleaseVersion, VersionSection>,
+    /// The file each leaf key was set by, filled where the layers merge; not part of the file.
+    #[serde(skip)]
+    origins: Origins,
+}
+
+/// The layer file of each leaf key a load merged, by dotted path. How a manifest was read says
+/// nothing about what it holds, so two origins are always equal and a manifest compares by its
+/// settings alone.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Origins(pub(super) BTreeMap<String, PathBuf>);
+
+impl PartialEq for Origins {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Origins {}
+
+/// Where a setting's value came from (release 0.6.3, D50): the pack's default, or the file of the
+/// layer that set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Provenance {
+    /// No layer set the key: the value is the default.
+    Default,
+    /// The layer file that set the key.
+    File(PathBuf),
 }
 
 impl Manifest {
+    /// Where the leaf `key` (a dotted path such as `spawn.slots`) got its value: the default, or
+    /// the file of the layer that set it. A key no layer set, or one that names no leaf, reads as
+    /// the default.
+    pub fn provenance(&self, key: &str) -> Provenance {
+        self.origins
+            .0
+            .get(key)
+            .map_or(Provenance::Default, |file| Provenance::File(file.clone()))
+    }
+
+    /// This manifest with the layer files its keys came from.
+    pub(super) fn with_origins(mut self, origins: Origins) -> Self {
+        self.origins = origins;
+        self
+    }
+
     /// The `[vcs]` kind; none when the manifest has no `[vcs]`.
     pub fn vcs_kind(&self) -> Option<VcsKind> {
         self.vcs.as_ref().map(|section| section.kind)
     }
 
-    /// The ordered phase actions of the task type `task_type`; none when `[phases]` has no list
-    /// for it: `Manifest::phase_list(type) -> Option<&[ActionName]>`.
-    pub fn phase_list(&self, task_type: &str) -> Option<&[ActionName]> {
-        self.phases.get(task_type).map(Vec::as_slice)
+    /// The ordered phase actions of the task type `kind` for a task of `version` (release 0.6.3,
+    /// D60): the entry of `[versions."<version>".phases]` when `version` is given and names the
+    /// type, else the entry of `[phases]`; a strategy's name is read as its `[strategies]` list.
+    /// None when no entry names the type. A strategy that is not there never reaches here: the
+    /// load refuses it.
+    pub fn phase_list(
+        &self,
+        kind: &str,
+        version: Option<&ReleaseVersion>,
+    ) -> Option<Vec<ActionName>> {
+        let entry = version
+            .and_then(|version| self.versions.get(version))
+            .and_then(|section| section.phases.get(kind))
+            .or_else(|| self.phases.get(kind))?;
+        match entry {
+            TypePhases::List(list) => Some(list.clone()),
+            TypePhases::Strategy(name) => self.strategies.get(name).cloned(),
+        }
     }
 
     /// Every variable the manifest names as holding a token: `[board]`'s and `[forge]`'s
@@ -153,7 +223,12 @@ impl Manifest {
     /// Reads, defaults and validates the one manifest file at `path`; an error names it.
     pub fn load(path: &Path) -> Result<Self, ManifestError> {
         let table = layers::read_table(path)?;
-        Self::from_table(table).map_err(|error| error.in_files(&[path]))
+        let mut merged = toml::Table::new();
+        let mut origins = Origins::default();
+        layers::merge_from(&mut merged, table, path, &mut origins);
+        Self::from_table(merged)
+            .map(|manifest| manifest.with_origins(origins))
+            .map_err(|error| error.in_files(&[path]))
     }
 
     /// Reads the manifest of the project at `root` from the files it holds (`.zaf.toml`,
@@ -184,25 +259,7 @@ impl Manifest {
         self.validate_paths()?;
         self.validate_limits()?;
         self.validate_isolated()?;
-        self.validate_bookkeeper()?;
         self.validate_phases()
-    }
-
-    /// An enabled Bookkeeper with no `[roles.bookkeeper]`: the pack gives the role no default,
-    /// so nothing would say how it runs (D22).
-    fn validate_bookkeeper(&self) -> Result<(), ManifestError> {
-        if self.bookkeeper.enabled && !self.roles.contains_key(&RoleName::from(BOOKKEEPER_ROLE)) {
-            return Err(invalid(
-                "bookkeeper",
-                "enabled",
-                &format!(
-                    "is true, but there is no `[roles.{BOOKKEEPER_ROLE}]`: the pack has no default \
-                     for the role, so set its `model`, `effort`, `profile` and `turns`, or leave \
-                     `enabled` out"
-                ),
-            ));
-        }
-        Ok(())
     }
 
     /// An `[isolated]` section zaf could not honour: a board or forge that is not `local` (D2),
@@ -296,22 +353,36 @@ impl Manifest {
         Ok(())
     }
 
-    /// A phase list zaf could not run: empty, or naming an action twice.
+    /// A phase list zaf could not run (release 0.6.3, D60): a type naming a strategy that is not
+    /// there, and any list, a type's or a strategy's, that is empty, names an action twice, or
+    /// lists `pretty` or `fast` after the phase that opens the pull request.
     fn validate_phases(&self) -> Result<(), ManifestError> {
-        for (task_type, list) in &self.phases {
-            if list.is_empty() {
-                return Err(ManifestError::EmptyPhaseList {
-                    task_type: task_type.clone(),
-                });
-            }
-            for (at, name) in list.iter().enumerate() {
-                if list[..at].contains(name) {
-                    return Err(ManifestError::PhaseListedTwice {
-                        task_type: task_type.clone(),
-                        name: name.to_string(),
+        let version_entries = self.versions.iter().flat_map(|(version, section)| {
+            section
+                .phases
+                .iter()
+                .map(move |(kind, entry)| (format!("[versions.\"{version}\".phases]"), kind, entry))
+        });
+        let entries = self
+            .phases
+            .iter()
+            .map(|(kind, entry)| ("[phases]".to_owned(), kind, entry))
+            .chain(version_entries);
+        for (table, kind, entry) in entries {
+            let place = format!("{table} `{kind}`");
+            match entry {
+                TypePhases::List(list) => validate_phase_list(&place, list)?,
+                TypePhases::Strategy(name) if !self.strategies.contains_key(name) => {
+                    return Err(ManifestError::UnknownStrategy {
+                        list: place,
+                        strategy: name.to_string(),
                     });
                 }
+                TypePhases::Strategy(_) => {}
             }
+        }
+        for (name, list) in &self.strategies {
+            validate_phase_list(&format!("[strategies] `{name}`"), list)?;
         }
         Ok(())
     }
@@ -570,6 +641,14 @@ impl Manifest {
         for (name, role) in RoleSection::pack_defaults() {
             self.roles.entry(RoleName::from(name)).or_insert(role);
         }
+        // The pack's strategies (D60); a project's own entry of the same name wins.
+        let build = ["work", "pretty", "publish", "ci", "review", "merge"];
+        let build_fast = ["work", "pretty", "fast", "publish", "ci", "review", "merge"];
+        for (name, actions) in [("build", &build[..]), ("build-fast", &build_fast[..])] {
+            self.strategies
+                .entry(StrategyName::from(name))
+                .or_insert_with(|| actions.iter().map(|a| ActionName::from(*a)).collect());
+        }
     }
 }
 
@@ -580,6 +659,47 @@ impl FromStr for Manifest {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::from_table(text.parse::<toml::Table>()?)
     }
+}
+
+/// The actions that open the pull request: `publish`, and `implement`, which runs `slice-pr`
+/// (release 0.6.3, D61).
+const PUBLISHING_ACTIONS: [&str; 2] = ["publish", "implement"];
+
+/// The actions that review the slice before it is pushed: Pretty and Fast (D60).
+const REVIEW_ACTIONS: [&str; 2] = ["pretty", "fast"];
+
+/// Refuses a list of actions zaf could not run, `place` naming it in the error: an empty one, one
+/// naming an action twice, and one listing `pretty` or `fast` after the phase that opens the pull
+/// request.
+fn validate_phase_list(place: &str, list: &[ActionName]) -> Result<(), ManifestError> {
+    if list.is_empty() {
+        return Err(ManifestError::EmptyPhaseList {
+            list: place.to_owned(),
+        });
+    }
+    for (at, name) in list.iter().enumerate() {
+        if list[..at].contains(name) {
+            return Err(ManifestError::PhaseListedTwice {
+                list: place.to_owned(),
+                name: name.to_string(),
+            });
+        }
+    }
+    let publish = list
+        .iter()
+        .position(|name| PUBLISHING_ACTIONS.contains(&name.as_str()));
+    if let Some(publish) = publish
+        && let Some(review) = list[publish + 1..]
+            .iter()
+            .find(|name| REVIEW_ACTIONS.contains(&name.as_str()))
+    {
+        return Err(ManifestError::ReviewAfterPublish {
+            list: place.to_owned(),
+            review: review.to_string(),
+            publish: list[publish].to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn require_key(

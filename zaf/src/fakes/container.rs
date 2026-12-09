@@ -1,5 +1,6 @@
 //! The in-memory container runtime: containers by name, replaced when a spec asks for another
-//! image or other mounts, and every `ensure`, `exec` and `end` recorded. Its probe answers from
+//! image or other mounts, and every `ensure`, `exec`, `signal` and `end` recorded. Its `ensure` refuses a
+//! bind mount whose host path is missing, as podman does (0.6.3 D71). Its probe answers from
 //! what a test arranged: the runtime there and rootless, and only the images added. With
 //! `adapters::container::CliRuntime` it is the vocabulary's `runtime.adapter`.
 
@@ -7,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::domain::{ContainerId, ContainerSpec, ImageRef};
-use crate::ports::{ContainerProbe, ContainerRuntime, PortError, Probes};
+use crate::domain::{ContainerId, ContainerSpec, ImageRef, ProcessGroup, StopSignal};
+use crate::ports::{
+    ContainerProbe, ContainerRuntime, PortError, Probes, passable, refuse_group, with_only,
+};
 
 /// One call on the port, as the fake got it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +28,15 @@ pub enum ContainerCall {
         env: Vec<(String, String)>,
         /// The words run.
         argv: Vec<String>,
+    },
+    /// `signal` of a process group inside a container.
+    Signal {
+        /// The container.
+        id: ContainerId,
+        /// The group signalled.
+        group: ProcessGroup,
+        /// The signal sent.
+        sig: StopSignal,
     },
     /// `end` of a container.
     End(ContainerId),
@@ -141,6 +153,13 @@ impl ContainerRuntime for FakeContainerRuntime {
     fn ensure(&self, spec: &ContainerSpec) -> Result<ContainerId, PortError> {
         let mut state = self.state();
         state.calls.push(ContainerCall::Ensure(spec.clone()));
+        // As podman does: a bind mount whose host path is not there is refused, nothing run.
+        if let Some(missing) = spec.mounts.iter().find(|mount| !mount.host.exists()) {
+            return Err(PortError::Backend(format!(
+                "invalid mount config for type \"bind\": bind source path does not exist: {}",
+                missing.host.display()
+            )));
+        }
         let found = state
             .running
             .iter()
@@ -160,7 +179,8 @@ impl ContainerRuntime for FakeContainerRuntime {
         Ok(state.start(spec))
     }
 
-    /// Runs argv on the host in `dir` with exactly `env`, as the real runtime does inside.
+    /// Runs argv on the host in `dir` with exactly `env`, as the real runtime does inside: the
+    /// values in the command's environment, never on its command line.
     fn exec(
         &self,
         id: &ContainerId,
@@ -174,15 +194,26 @@ impl ContainerRuntime for FakeContainerRuntime {
             env: env.to_vec(),
             argv: argv.to_vec(),
         });
-        // As the adapter does: a name `env -i` would misread (empty, or holding `=`) is left out.
-        let assignments = env
-            .iter()
-            .filter(|(name, _)| !name.is_empty() && !name.contains('='))
-            .map(|(name, value)| format!("{name}={value}"));
-        let mut command = Command::new("env");
-        command.arg("-i").args(assignments).args(argv);
-        command.current_dir(dir);
+        let words = with_only(env, argv);
+        let mut command = Command::new(&words[0]);
+        command.args(&words[1..]).current_dir(dir);
+        command.envs(passable(env).map(|(name, value)| (name, value)));
         command
+    }
+
+    fn signal(
+        &self,
+        id: &ContainerId,
+        group: ProcessGroup,
+        sig: StopSignal,
+    ) -> Result<(), PortError> {
+        refuse_group(group)?;
+        self.state().calls.push(ContainerCall::Signal {
+            id: id.clone(),
+            group,
+            sig,
+        });
+        Ok(())
     }
 
     fn end(&self, id: &ContainerId) -> Result<(), PortError> {

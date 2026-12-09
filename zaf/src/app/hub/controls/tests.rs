@@ -848,7 +848,7 @@ fn answer_needs_key() {
 }
 
 /// A hub serving over a zaf home whose list holds two projects: `here`, a folder with a manifest,
-/// and `gone`, a folder that does not exist. `GET /api/state` reads that list.
+/// and `gone`, a folder with no manifest. `GET /api/state` reads that list.
 struct DropHub {
     port: u16,
     key: String,
@@ -862,7 +862,11 @@ fn drop_hub() -> DropHub {
     std::fs::create_dir_all(&here).expect("folder");
     std::fs::write(here.join(".zaf.toml"), "").expect("manifest");
     Projects::add(home.path(), &here).expect("listed");
-    Projects::add(home.path(), &home.path().join("gone")).expect("listed");
+    // A gone folder is dropped from the list on read (D49); a folder with no manifest stays, as
+    // missing.
+    let gone = home.path().join("gone");
+    std::fs::create_dir_all(&gone).expect("folder");
+    Projects::add(home.path(), &gone).expect("listed");
     let root = home.path().to_owned();
     let state: Arc<StateReader> = Arc::new(move || {
         Ok(crate::app::hub::state::gather_machine(
@@ -988,7 +992,8 @@ fn drop_needs_key() {
         let answer = hub.drop(&gone, key);
         assert_eq!(status_of(&answer), "HTTP/1.1 403 Forbidden", "{key:?}");
     }
-    assert!(hub.folders().contains(&gone), "still on the list");
+    let listed = gone.canonicalize().expect("the folder resolves");
+    assert!(hub.folders().contains(&listed), "still on the list");
 }
 
 // ---- POST /api/watch: a keyed start and stop of the project's watch, inside the hub ----

@@ -70,6 +70,8 @@ fn a_moved_wait_names_the_node_a_merge_made() {
             writes: BTreeSet::from([Area::from("app/update")]),
             provides: BTreeSet::new(),
             needs: BTreeSet::from([Name::from("cli")]),
+            behaviour_needs: BTreeSet::new(),
+            implements: BTreeSet::new(),
         }],
     };
     let mut plan = PlanInput::of(vec![node("A"), node("B")]);

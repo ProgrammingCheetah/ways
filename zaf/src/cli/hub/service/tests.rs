@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use clap::Parser;
 
@@ -47,7 +48,50 @@ fn host(dir: &tempfile::TempDir, os: &'static str) -> Host {
         exe: PathBuf::from("/opt/zaf/bin/zaf"),
         project: PathBuf::from("/work/demo"),
         zaf_home: None,
+        env_file: Some(dir.path().join("zaf/hub.env")),
+        token_envs: vec!["FORGEJO_TOKEN".to_owned(), "OTHER_TOKEN".to_owned()],
+        environment: BTreeMap::from([
+            ("FORGEJO_TOKEN".to_owned(), "secret-one".to_owned()),
+            ("OTHER_TOKEN".to_owned(), "secret two".to_owned()),
+        ]),
     }
+}
+
+#[test]
+fn hub_service_install_writes_the_env_file_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host = host(&dir, "linux");
+    let file = host.env_file.clone().expect("a path");
+    // An older file, readable by all, is replaced whole.
+    std::fs::create_dir_all(file.parent().expect("dir")).expect("dir");
+    std::fs::write(&file, "OLD=1\n").expect("old");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+
+    let run = run_on(&["install"], &host, &FakeSystemctl::default());
+    assert_eq!(run.code, 0, "{}", run.err);
+    let text = std::fs::read_to_string(&file).expect("hub.env");
+    assert_eq!(
+        text,
+        "FORGEJO_TOKEN=secret-one\nOTHER_TOKEN=\"secret two\"\n"
+    );
+    let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!run.out.contains("secret") && !run.err.contains("secret"));
+}
+
+#[test]
+fn hub_service_install_refuses_an_unset_token_variable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut host = host(&dir, "linux");
+    host.environment.remove("OTHER_TOKEN");
+    let run = run_on(&["install"], &host, &FakeSystemctl::default());
+    assert_eq!(run.code, 1, "{}", run.err);
+    assert!(run.err.contains("OTHER_TOKEN"), "{}", run.err);
+    assert!(!run.err.contains("secret"), "{}", run.err);
+    assert!(!host.env_file.as_ref().expect("path").exists());
+    assert!(!unit_in(&host).exists());
+    assert!(run.calls.is_empty());
 }
 
 struct Run {

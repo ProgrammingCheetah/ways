@@ -584,12 +584,15 @@ pub fn to_json(rows: &[EpicRow]) -> String {
 }
 
 fn json_of(rows: &[EpicRow], outside: Option<&Outside>) -> String {
-    serde_json::to_string_pretty(&serde_json::json!({
+    serde_json::to_string_pretty(&value_of(rows, outside)).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn value_of(rows: &[EpicRow], outside: Option<&Outside>) -> serde_json::Value {
+    serde_json::json!({
         "note": ESTIMATE_NOTE,
         "epics": rows,
         "outside_any_epic": outside,
-    }))
-    .unwrap_or_else(|_| "{}".to_owned())
+    })
 }
 
 impl EpicView {
@@ -612,6 +615,11 @@ impl EpicView {
     /// anything did.
     pub fn render_text(&self) -> String {
         screen::plain(&self.lines())
+    }
+
+    /// What [`Self::to_json`] writes, as a value for the caller to print.
+    pub fn value(&self) -> serde_json::Value {
+        value_of(&self.rows, self.outside.as_ref())
     }
 
     /// The rows as JSON, with `outside_any_epic` holding the line's figures, or null.

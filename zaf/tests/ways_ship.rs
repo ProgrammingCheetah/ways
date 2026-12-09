@@ -103,20 +103,9 @@ fn project() -> Project {
     jj(&root, &["git", "push", "--bookmark", BASE]);
 
     // The built `zaf` first on PATH, then the fake gh, so a body can say `zaf do`.
-    let bin = Path::new(env!("CARGO_BIN_EXE_zaf"))
-        .parent()
-        .expect("the binary's folder")
-        .to_owned();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let search_path = std::env::join_paths(
-        [bin, fixtures]
-            .into_iter()
-            .chain(std::env::split_paths(&inherited)),
-    )
-    .expect("search path");
     project
-        .env("PATH", &search_path.to_string_lossy())
+        .env("PATH", &common::path_zaf_first(&[&fixtures]))
         .env("CI_WAIT_INTERVAL", "0")
         .env("CI_WAIT_GRACE", "0");
     project

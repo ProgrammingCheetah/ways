@@ -374,6 +374,7 @@ enum Slot {
     Writes,
     Provides,
     Needs,
+    NeedsBehaviour,
     Template(TaskField),
 }
 
@@ -386,6 +387,7 @@ impl Slot {
             "Writes" => Self::Writes,
             "Provides" => Self::Provides,
             "Needs" => Self::Needs,
+            "Needs behaviour" => Self::NeedsBehaviour,
             other => Self::Template(other.parse::<TaskField>().ok()?),
         })
     }
@@ -398,12 +400,16 @@ impl Slot {
             Self::Writes => "Writes".to_owned(),
             Self::Provides => "Provides".to_owned(),
             Self::Needs => "Needs".to_owned(),
+            Self::NeedsBehaviour => "Needs behaviour".to_owned(),
             Self::Template(field) => field.to_string(),
         }
     }
 
     fn is_list(self) -> bool {
-        matches!(self, Self::Writes | Self::Provides | Self::Needs)
+        matches!(
+            self,
+            Self::Writes | Self::Provides | Self::Needs | Self::NeedsBehaviour
+        )
     }
 
     /// Whether a continuation line may follow it.
@@ -464,6 +470,7 @@ struct Draft {
     writes: BTreeSet<Area>,
     provides: BTreeSet<super::Name>,
     needs: BTreeSet<super::Name>,
+    behaviour_needs: BTreeSet<super::Name>,
     acceptance: Vec<String>,
     over: BTreeSet<Slot>,
 }
@@ -789,6 +796,7 @@ impl Scan {
             writes: BTreeSet::new(),
             provides: BTreeSet::new(),
             needs: BTreeSet::new(),
+            behaviour_needs: BTreeSet::new(),
             acceptance: Vec::new(),
             over: BTreeSet::new(),
         });
@@ -848,6 +856,7 @@ impl Scan {
             let size = match slot {
                 Slot::Writes => draft.writes.len(),
                 Slot::Provides => draft.provides.len(),
+                Slot::NeedsBehaviour => draft.behaviour_needs.len(),
                 _ => draft.needs.len(),
             };
             if size >= MAX_ITEMS {
@@ -863,7 +872,7 @@ impl Scan {
                 return;
             }
             let item = match slot {
-                Slot::Needs => Need::parse(piece).map(Item::Need),
+                Slot::Needs | Slot::NeedsBehaviour => Need::parse(piece).map(Item::Need),
                 _ => is_name(piece).then_some(Item::Name),
             };
             let Some(item) = item else {
@@ -883,6 +892,11 @@ impl Scan {
                 continue;
             };
             match (slot, item) {
+                (Slot::NeedsBehaviour, Item::Need(need)) => {
+                    let name = need.into_name();
+                    draft.needs.insert(name.clone());
+                    draft.behaviour_needs.insert(name)
+                }
                 (_, Item::Need(need)) => draft.needs.insert(need.into_name()),
                 (Slot::Writes, Item::Name) => draft.writes.insert(Area::from(piece)),
                 (_, Item::Name) => draft.provides.insert(piece.into()),
@@ -1088,6 +1102,8 @@ impl Scan {
                 writes: draft.writes.clone(),
                 provides: draft.provides.clone(),
                 needs: draft.needs.clone(),
+                behaviour_needs: draft.behaviour_needs.clone(),
+                implements: BTreeSet::new(),
             }],
         });
         let fields = draft

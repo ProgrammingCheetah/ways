@@ -27,7 +27,7 @@ use super::local_ci::gate_tree_for;
 use super::release::ReleaseFolder;
 use super::schedule::gather::integration_branch;
 use crate::composition::Composition;
-use crate::domain::{RepoPath, of_version};
+use crate::domain::{RepoPath, TicketId, of_version};
 use crate::manifest::{IsolatedSection, PROJECT_DIR, ROOT_FILE};
 use crate::ports::{Board, BranchName, CheckState, CommitId, NewQuestion, PortError, TreeId};
 
@@ -378,9 +378,35 @@ fn question_text(
         }
         DeliverRefusal::Port(_) => return None,
     };
-    Some(format!(
-        "Delivery of {version} stopped and nothing was delivered: {failed}."
-    ))
+    Some(format!("{}: {failed}.", stopped(version)))
+}
+
+/// What every question a refused delivery raises begins with: the marker [`waits`] finds it by.
+fn stopped(version: &str) -> String {
+    format!("Delivery of {version} stopped and nothing was delivered")
+}
+
+/// The version's lowest open epic: where a refused delivery raises its question.
+fn epic_of(board: &dyn Board, version: &str) -> Result<Option<TicketId>, PortError> {
+    Ok(of_version(&board.epics()?, version)
+        .map(|epic| epic.id)
+        .min())
+}
+
+/// Whether a refused delivery of `version` has its question open on `board` (0.6.3 D48): the one
+/// [`raise`] opened on the version's lowest epic, found by what it begins with. A board that
+/// cannot be read says none is open, so the delivery is tried again.
+pub fn waits(board: &dyn Board, version: &str) -> bool {
+    let Ok(Some(epic)) = epic_of(board, version) else {
+        return false;
+    };
+    let marker = stopped(version);
+    board.questions().is_ok_and(|open| {
+        open.iter().any(|ticket| {
+            NewQuestion::raised_on(ticket.body.as_str()) == Some(epic)
+                && NewQuestion::text_of(ticket).starts_with(&marker)
+        })
+    })
 }
 
 /// `paths`, comma-separated.
@@ -394,8 +420,7 @@ fn listed(paths: &[RepoPath]) -> String {
 
 /// Raises `text` on `version`'s lowest open epic; none raised when the version has none.
 fn raise(board: &dyn Board, version: &str, text: &str) -> Result<(), PortError> {
-    let epics = board.epics()?;
-    let Some(epic) = of_version(&epics, version).map(|epic| epic.id).min() else {
+    let Some(epic) = epic_of(board, version)? else {
         return Ok(());
     };
     board::question(

@@ -6,21 +6,24 @@ use std::process::Command;
 
 use super::Cli;
 use super::exit::{BACKEND, OK, REFUSED, fail, fail_composition, note_design_paths};
+use super::json::{or_say, print_json};
 use super::slice::{VERSION_VAR, fail_slice};
 
 use crate::adapters::process;
 use crate::app::actions::{ActionName, Caller, parse, resolve_for};
 use crate::app::brief::{
-    ActionsView, BriefActionsError, BriefError, BriefPorts, BriefQuery, NodesChain, PhaseView,
-    WhyThisRun, brief_for_run, why_this_run,
+    ActionsView, Brief, BriefActionsError, BriefError, BriefPorts, BriefQuery, NodesChain,
+    PhaseBrief, PhaseView, PrettyView, RUNS_DIR, WhyThisRun, brief_dir, brief_for_run,
+    ensure_briefs_dir, unknown_page_line, why_this_run,
 };
+use crate::app::launch::{PAPERS_DIR, Paper, stage_papers};
 use crate::app::release::{design_text, design_vocabulary};
 use crate::app::slice::{self, SliceQuery};
 use crate::app::spawn::phase::Ports;
 use crate::composition::Composition;
 use crate::domain::plan::Vocabulary;
-use crate::domain::{Ticket, TicketId, TicketType};
-use crate::ports::{BaseName, Board, Forge, PrNumber, Vcs};
+use crate::domain::{Instance, ReleaseVersion, RepoPath, Ticket, TicketId, TicketType};
+use crate::ports::{BaseName, Board, Forge, PortError, PrNumber, Vcs};
 
 /// The environment variable naming the instance a brief or an ask is for.
 pub const INSTANCE_VAR: &str = "ZAF_INSTANCE";
@@ -33,6 +36,12 @@ const NODES_BINARY: &str = "nodes";
 
 /// The file at the project root that marks a node tree.
 const NODE_TREE_FILE: &str = "NODE.inf.json";
+
+/// The phase whose pack carries Pretty's sections (0.6.3 D62).
+const PRETTY_PHASE: &str = "pretty";
+
+/// The phase whose pack carries Fast's brief (0.6.3 D64).
+const FAST_PHASE: &str = "fast";
 
 /// What a resumed phase's pack reads its diff and findings from, owned until the pack is built.
 struct Resumed {
@@ -73,7 +82,8 @@ fn check_phase(
     phase: &str,
 ) -> Result<PhaseOf, u8> {
     let kind = ticket.kind.as_ref().map(TicketType::as_str);
-    let list = kind.and_then(|kind| composition.manifest().phase_list(kind));
+    let list = kind.and_then(|kind| composition.manifest().phase_list(kind, None));
+    let list = list.as_deref();
     if list.is_some_and(|list| list.iter().any(|name| name.as_str() == phase)) {
         return Ok(PhaseOf::Listed);
     }
@@ -158,6 +168,35 @@ fn resume(
     }))
 }
 
+/// Where the slice Pretty reviews is and the base it merges into.
+struct PrettySlice {
+    workspace: Option<PathBuf>,
+    base: BaseName,
+}
+
+/// The slice of the task, for `--phase pretty`: no pull request exists yet, so the diff is read in
+/// the recorded workspace against the task's base.
+fn pretty_slice(
+    path: &str,
+    cli: &Cli,
+    composition: &Composition,
+    board: &dyn Board,
+    task: TicketId,
+) -> Result<PrettySlice, u8> {
+    let query = SliceQuery {
+        task,
+        version: std::env::var(VERSION_VAR)
+            .ok()
+            .filter(|version| !version.is_empty()),
+    };
+    let target = slice::resolve(board, &composition.manifest().branches, &query)
+        .map_err(|error| fail_slice(path, cli, &error))?;
+    Ok(PrettySlice {
+        workspace: composition.slice_records().workspace(task),
+        base: target.base,
+    })
+}
+
 /// An `on-fail` run's `## Why this run`, rendered: the ticket gathered as the tick gathers it. A
 /// forge that cannot be built or a ticket that cannot be read writes the section with the reason
 /// instead, so the pack is still written.
@@ -187,7 +226,10 @@ fn why_section(composition: &Composition, board: &dyn Board, task: TicketId) -> 
         now: std::time::SystemTime::now(),
         vcs: vcs.as_deref(),
     };
-    match why_this_run(&ports, task) {
+    let run_dir = state_dir
+        .join(RUNS_DIR)
+        .join(Instance::slug_of(&instance()));
+    match why_this_run(&ports, task, &run_dir) {
         Ok(why) => why.render(),
         Err(reason) => WhyThisRun::unread(&reason),
     }
@@ -206,6 +248,7 @@ pub fn run(cli: &Cli, task: TicketId, phase: Option<&str>) -> u8 {
         Err(error) => return fail_composition(&path, &error),
     };
     let mut why = None;
+    let mut pretty = None;
     let resumed = match phase {
         None => None,
         Some(phase) => {
@@ -220,13 +263,26 @@ pub fn run(cli: &Cli, task: TicketId, phase: Option<&str>) -> u8 {
                 }
                 Err(code) => return code,
             }
+            if phase == PRETTY_PHASE {
+                pretty = match pretty_slice(&path, cli, &composition, board.as_ref(), task) {
+                    Ok(slice) => Some(slice),
+                    Err(code) => return code,
+                };
+            }
             match resume(&path, cli, &composition, board.as_ref(), task) {
                 Ok(resumed) => resumed,
                 Err(code) => return code,
             }
         }
     };
-    let design = match composition.design() {
+    // In the instance's briefs folder, which a build's container mounts read-only; `runs/` it never
+    // mounts (D72). Staged before the design source is read, so the ticket may name a paper's page.
+    let own_briefs = brief_dir(&composition.state_dir(), &instance());
+    let papers = match release_papers(&composition, &own_briefs) {
+        Ok(papers) => papers,
+        Err(error) => return fail(&path, &error),
+    };
+    let design = match composition.design_with_papers(&own_briefs) {
         Ok(design) => design,
         Err(error) => return fail_composition(&path, &error),
     };
@@ -252,6 +308,7 @@ pub fn run(cli: &Cli, task: TicketId, phase: Option<&str>) -> u8 {
         state_dir: &state_dir,
         style: style.as_deref(),
         vocabulary: vocabulary.as_ref(),
+        papers: &papers,
     };
     let ports = BriefPorts {
         board: board.as_ref(),
@@ -266,15 +323,40 @@ pub fn run(cli: &Cli, task: TicketId, phase: Option<&str>) -> u8 {
         vcs: composition.manifest().vcs_kind(),
     };
     let phase_view = resumed.as_ref().map(Resumed::view);
-    match brief_for_run(&query, &ports, view, phase_view.as_ref(), why.as_deref()) {
-        Ok(brief) if cli.json => {
-            println!("{}", serde_json::json!(brief));
-            OK
-        }
+    let pretty_vcs = match &pretty {
+        Some(_) => match composition.vcs() {
+            Ok(vcs) => Some(vcs),
+            Err(error) => return fail_composition(&path, &error),
+        },
+        None => None,
+    };
+    let pretty_view = pretty
+        .as_ref()
+        .zip(pretty_vcs.as_deref())
+        .map(|(slice, vcs)| PrettyView {
+            workspace: slice.workspace.as_deref(),
+            base: &slice.base,
+            vcs,
+            page: &composition.manifest().pretty.page,
+        });
+    let own = match (&pretty_view, phase) {
+        (Some(view), _) => Some(PhaseBrief::Pretty(view)),
+        (None, Some(FAST_PHASE)) => Some(PhaseBrief::Fast),
+        (None, _) => None,
+    };
+    match brief_for_run(
+        &query,
+        &ports,
+        view,
+        phase_view.as_ref(),
+        why.as_deref(),
+        own,
+    ) {
         Ok(brief) => {
-            println!("{}", brief.path.display());
-            println!("~{} tokens", brief.tokens);
-            OK
+            for id in &brief.unknown_pages {
+                crate::eprintln_zaf!("{}", unknown_page_line(id));
+            }
+            print_brief(&brief, cli.json)
         }
         Err(BriefActionsError::Brief(error)) => fail_brief(&path, error, &composition),
         Err(error @ BriefActionsError::Actions(_)) => {
@@ -282,6 +364,17 @@ pub fn run(cli: &Cli, task: TicketId, phase: Option<&str>) -> u8 {
             BACKEND
         }
     }
+}
+
+/// Prints where the pack is, or the pack's record as JSON.
+fn print_brief(brief: &Brief, json: bool) -> u8 {
+    if json {
+        or_say(print_json(&serde_json::json!(brief)));
+    } else {
+        println!("{}", brief.path.display());
+        println!("~{} tokens", brief.tokens);
+    }
+    OK
 }
 
 /// Reports why no pack was written and returns the exit code.
@@ -309,6 +402,33 @@ fn fail_brief(path: &str, error: BriefError, composition: &Composition) -> u8 {
 fn style_file(composition: &Composition) -> Option<PathBuf> {
     let style = composition.manifest().style.as_ref()?;
     Some(composition.root().join(&style.path))
+}
+
+/// The papers of the release `ZAF_VERSION` names, staged into `dir`, the instance's briefs folder
+/// (`papers.stage`), each signed one named by its staged copy, which the instance reads whether it
+/// runs on the host or in the build's container; none with no version, or an instance name that
+/// is not one folder of `briefs` (the pack refuses it).
+fn release_papers(composition: &Composition, dir: &Path) -> Result<Vec<Paper>, PortError> {
+    let Some(version) = std::env::var(VERSION_VAR)
+        .ok()
+        .filter(|version| !version.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    let name = instance();
+    if name.contains(['/', '\\']) || name == "." || name == ".." {
+        return Ok(Vec::new());
+    }
+    ensure_briefs_dir(&composition.state_dir())
+        .map_err(|error| PortError::Backend(format!("cannot make the briefs folder: {error}")))?;
+    let mut papers = stage_papers(composition, &ReleaseVersion::from(version), dir)?;
+    let staged = std::path::absolute(dir.join(PAPERS_DIR)).unwrap_or_else(|_| dir.join(PAPERS_DIR));
+    for paper in papers.iter_mut().filter(|paper| paper.signed) {
+        if let Some(file) = Path::new(paper.name.as_str()).file_name() {
+            paper.name = RepoPath::from(staged.join(file).display().to_string());
+        }
+    }
+    Ok(papers)
 }
 
 /// The vocabulary of the release `ZAF_VERSION` names, read from its design as the file stands

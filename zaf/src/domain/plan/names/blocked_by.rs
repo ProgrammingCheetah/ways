@@ -20,6 +20,8 @@ fn behaviour(text: &str) -> Behaviour {
         writes: BTreeSet::new(),
         provides: BTreeSet::new(),
         needs: BTreeSet::new(),
+        behaviour_needs: BTreeSet::new(),
+        implements: BTreeSet::new(),
     }
 }
 

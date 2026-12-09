@@ -490,12 +490,13 @@ impl Work<'_> {
                 .recv()
                 .map_err(|_| io::Error::other("the chair closed before it was answered"))
         };
-        let completion = begin::complete_phase(
+        let completion = begin::complete_phase_checked(
             board.as_ref(),
             &folder,
             self.version,
             phase,
             SystemTime::now(),
+            &|| crate::cli::begin::design_refusal(&composition, self.version),
             &ask,
         );
         let _ = std::fs::remove_file(&ready);

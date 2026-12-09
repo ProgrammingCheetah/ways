@@ -467,14 +467,15 @@ fn the_tick_launches_a_ready_wait() {
 }
 
 #[test]
-fn the_tick_starts_one_model_phase() {
+fn the_tick_starts_one_model_phase_in_its_one_free_slot() {
     let scene = Scene::new();
     // Both are in the lane at implement since the same time: the lower task goes first (#497).
     scene.task(5, "S");
     scene.task(3, "S");
     let gathered = scene.gather();
     assert_eq!(numbers(&gathered), [3, 5], "in task order");
-    let (tick, calls) = run(&scene.board, &gathered, Ok(()));
+    let (tick, calls) = run_with(&scene.board, &gathered, 1, Ok(()));
+    assert!(tick.outcome.also_started.is_empty(), "{tick:?}");
     assert_eq!(
         calls.start,
         [PlannedModel::Phase {
@@ -491,6 +492,81 @@ fn the_tick_starts_one_model_phase() {
             units: 2,
         })
     );
+}
+
+/// No slot idles until the next tick while a phase is ready: three ready phases and two free
+/// slots start two, lowest task first, and the third waits for a slot.
+#[test]
+fn the_tick_starts_a_model_phase_for_each_free_slot() {
+    let scene = Scene::new();
+    scene.task(7, "S");
+    scene.task(5, "S");
+    scene.task(3, "S");
+    let (tick, calls) = run(&scene.board, &scene.gather(), Ok(()));
+    let started = |task: u64| Started {
+        task: id(task),
+        action: name("implement"),
+        units: 2,
+    };
+    assert_eq!(calls.start.len(), 2, "one start a free slot: {calls:?}");
+    assert_eq!(tick.outcome.started, Some(started(3)));
+    assert_eq!(tick.outcome.also_started, [started(5)]);
+    assert_eq!(tick.outcome.units(), 4, "both hold their units");
+    assert!(tick.failed.is_empty(), "{tick:?}");
+}
+
+/// Each start is planned against what the ones before it took of the budget: with room for one
+/// S and three free slots, one starts.
+#[test]
+fn the_starts_of_one_tick_stay_inside_the_budget() {
+    let scene = Scene::new();
+    scene.task(3, "S");
+    scene.task(5, "S");
+    let budget = Budget {
+        units: Some(3),
+        ..Budget::default()
+    };
+    let (tick, calls) = run_on(
+        &scene.board,
+        &scene.gather(),
+        &idle(3),
+        &budget,
+        &mut |_: &PlannedModel| Ok(()),
+    );
+    assert_eq!(calls.start.len(), 1, "the second S does not fit: {calls:?}");
+    assert!(tick.outcome.also_started.is_empty(), "{tick:?}");
+}
+
+/// A start that fails ends step 6: the phases started before it stay recorded, and no other
+/// entry is tried.
+#[test]
+fn a_failed_start_keeps_the_ones_before_it_and_tries_no_other() {
+    let scene = Scene::new();
+    scene.task(3, "S");
+    scene.task(5, "S");
+    scene.task(7, "S");
+    let mut asked = 0;
+    let (tick, calls) = run_on(
+        &scene.board,
+        &scene.gather(),
+        &idle(3),
+        &Budget::default(),
+        &mut |_: &PlannedModel| {
+            asked += 1;
+            if asked == 2 {
+                Err("exit 2".to_owned())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(calls.start.len(), 2, "the third is not tried: {calls:?}");
+    assert_eq!(
+        tick.outcome.started.map(|started| started.task),
+        Some(id(3))
+    );
+    assert!(tick.outcome.also_started.is_empty());
+    assert_eq!(tick.failed, ["exit 2"]);
 }
 
 #[test]
@@ -1013,6 +1089,107 @@ fn ci_failed() -> Scene {
     scene.task(3, "S");
     scene.open_pr(3, Some(CheckState::Failed));
     scene
+}
+
+#[test]
+fn no_fix_or_merge_starts_while_the_base_is_red() {
+    let scene = ci_failed();
+    let (_, calls) = run(&scene.board, &scene.gather(), Ok(()));
+    assert_eq!(
+        calls.start.len(),
+        1,
+        "the fix starts with the base green: {calls:?}"
+    );
+
+    scene.task(4, "S");
+    scene
+        .board
+        .open_question(&NewQuestion {
+            on: id(4),
+            text: "The integration branch is red. Red base: feature/v1 at abc1234.".to_owned(),
+            door: false,
+        })
+        .expect("question");
+    let (_, calls) = run(&scene.board, &scene.gather(), Ok(()));
+    assert!(
+        calls.start.is_empty(),
+        "no fix while the base is red: {calls:?}"
+    );
+    assert!(
+        calls.run.is_empty(),
+        "no merge while the base is red: {calls:?}"
+    );
+}
+
+/// A scene whose tasks #3 and #4 each passed ci at h1 and then had their review exit 3, gathered
+/// over the integration branch `feature/v1` at `head`, which the branch reached at `reached_at`.
+fn reviews_exited_three(head: &str, reached_at: Option<SystemTime>) -> (Scene, Gathered) {
+    let scene = Scene::with_list(r#"["implement", "ci", "review", "merge"]"#);
+    scene.action("implement", "model", "pr-open");
+    scene.action("ci", "wait", "ci-done");
+    scene.action("review", "wait", "exit");
+    scene.action("merge", "zaf", "merged");
+    for task in [3, 4] {
+        scene.task(task, "S");
+        scene.open_pr(task, Some(CheckState::Passed));
+        scene.phase_run_at(task, "review", 40, Some(3), "the base fails\n", "h1");
+    }
+    let mut gathered = scene.gather();
+    gathered.base = Some(crate::app::schedule::gather::Base {
+        branch: "feature/v1".into(),
+        facts: crate::domain::schedule::BaseFacts {
+            head: Some(CommitId::from(head)),
+            checks: Vec::new(),
+            reached_at,
+        },
+    });
+    (scene, gathered)
+}
+
+#[test]
+fn base_fails_raises_the_red_base_question_once_per_epic() {
+    let (scene, mut gathered) = reviews_exited_three("b1", None);
+
+    let (tick, _) = run(&scene.board, &gathered, Ok(()));
+    assert_eq!(tick.outcome.questions, [id(EPIC)], "{:?}", scene.asked());
+    let asked = scene.asked();
+    assert_eq!(asked.len(), 1, "no failed wait beside it: {asked:?}");
+    assert!(
+        asked[0].1.ends_with("Red base: feature/v1 at b1."),
+        "{asked:?}"
+    );
+
+    // Open, then ruled: the same epic and head is never asked again.
+    let (tick, _) = run(&scene.board, &gathered, Ok(()));
+    assert!(tick.outcome.questions.is_empty(), "{:?}", scene.asked());
+    let question = scene.board.questions().expect("lists")[0].id;
+    scene
+        .board
+        .record_ruling(
+            question,
+            &crate::domain::RulingRecord::engineer("Carry on."),
+        )
+        .expect("rules");
+    let (tick, _) = run(&scene.board, &gathered, Ok(()));
+    assert!(tick.outcome.questions.is_empty(), "{:?}", scene.asked());
+
+    // A new head is a new key.
+    gathered.base.as_mut().expect("base").facts.head = Some(CommitId::from("b2"));
+    let (tick, _) = run(&scene.board, &gathered, Ok(()));
+    assert_eq!(tick.outcome.questions, [id(EPIC)], "{:?}", scene.asked());
+}
+
+#[test]
+fn a_review_from_before_the_base_head_asks_about_its_own_wait() {
+    let later = SystemTime::now() + std::time::Duration::from_secs(3600);
+    let (scene, gathered) = reviews_exited_three("b2", Some(later));
+    let (tick, _) = run(&scene.board, &gathered, Ok(()));
+    assert_eq!(
+        tick.outcome.questions,
+        [id(3), id(4)],
+        "{:?}",
+        scene.asked()
+    );
 }
 
 #[test]
@@ -2047,6 +2224,7 @@ mod fixing {
             }),
             questions: BTreeSet::new(),
             last_line: None,
+            last_message: None,
         }
     }
 
@@ -2647,6 +2825,7 @@ fn a_launch_is_due() -> crate::app::spawn::Snapshot {
             title: "Epic 20".into(),
             signature: Some(Signature::of(&body, SystemTime::UNIX_EPOCH)),
             planned_at: None,
+            plan_again: None,
             records: Vec::new(),
             body,
             tasks: Vec::new(),
@@ -2656,12 +2835,14 @@ fn a_launch_is_due() -> crate::app::spawn::Snapshot {
     }
 }
 
-/// A tick's outcome that passed `task`'s `phase` over for a launch.
-fn passed(task: u64, phase: &str) -> TickOutcome {
+/// A tick's outcome that passed `task`'s `phase` over for a launch; `first_model` when the phase
+/// is the first model phase of the task's list.
+fn passed(task: u64, phase: &str, first_model: bool) -> TickOutcome {
     TickOutcome {
         passed_over: vec![crate::app::spawn::PassedOver {
             task: id(task),
             phase: name(phase),
+            first_model,
             reason: crate::app::spawn::outcome::SLOT_TO_A_LAUNCH.to_owned(),
         }],
         ..TickOutcome::default()
@@ -2722,10 +2903,74 @@ fn tick_names_a_passed_over_phase() {
 
 #[test]
 fn ready_implement_waits_at_most_three_ticks() {
+    waits_at_most_three_ticks(&Scene::new());
+}
+
+/// D21 under the `build` strategy: its first model phase is `work`, which is owed the slot as
+/// `implement` is in the old list.
+#[test]
+fn ready_work_waits_at_most_three_ticks_under_build() {
+    waits_at_most_three_ticks(&build_scene());
+}
+
+/// A scene whose `Task` list is the `build` strategy's, every action written.
+fn build_scene() -> Scene {
+    let scene = Scene::with_list(r#"["work", "pretty", "publish", "ci", "merge"]"#);
+    scene.action("work", "model", "exit");
+    scene.action("pretty", "model", "exit");
+    scene.action("publish", "zaf", "pr-open");
+    scene.action("ci", "wait", "ci-done");
+    scene.action("merge", "zaf", "merged");
+    scene
+}
+
+/// 0.6.3 D61: before `publish` there is no pull request, and a run starts at the slice
+/// workspace's latest commit, as it ends there, so runs at different trees are told apart.
+#[test]
+fn a_phase_before_publish_starts_at_the_workspace_head() {
+    let scene = build_scene();
+    scene.task(3, "S");
+    let workspace = scene.root.join("workspaces/feature-3");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let slice = SliceName::from("feature-3");
+    scene.vcs.open(&slice, &BaseName::from("base"));
+    scene.vcs.place(&slice, &workspace).expect("placed");
+    scene
+        .vcs
+        .edit(&slice, "src/lib.rs", 1, 0, "+work")
+        .expect("edit");
+    let worked = scene.vcs.commit(&slice, "work").expect("commit");
+    write(
+        &scene.root.join(".zaf/slices/3"),
+        &workspace.display().to_string(),
+    );
+    scene.phase_run_at(3, "work", 10, Some(0), "", worked.as_str());
+
+    scene
+        .start_phase(&PlannedModel::Phase {
+            task: id(3),
+            action: name("pretty"),
+            units: 1,
+        })
+        .expect("pretty starts");
+    let pretty = scene
+        .run_folders()
+        .into_iter()
+        .find(|dir| fs::read_to_string(dir.join("action")).is_ok_and(|text| text == "pretty"))
+        .expect("pretty's run folder");
+    assert_eq!(
+        fs::read_to_string(pretty.join("head")).expect("head"),
+        worked.as_str(),
+        "the run starts at the workspace's latest commit"
+    );
+}
+
+/// Task 3 of `scene`, ready at its list's first model phase, is passed over for a due launch on
+/// three ticks and placed before any launch on the fourth.
+fn waits_at_most_three_ticks(scene: &Scene) {
     use crate::app::guard::Level;
     use crate::app::spawn::tick::plan_owing;
     use crate::app::spawn::{EpicSkip, Settings, SpawnState};
-    let scene = Scene::new();
     scene.task(3, "S");
     let snapshot = a_launch_is_due();
     let settings = Settings {
@@ -2766,6 +3011,7 @@ fn ready_implement_waits_at_most_three_ticks() {
             "tick {number}: the launch took the slot"
         );
         assert_eq!(tick.outcome.passed_over.len(), 1, "tick {number}: {tick:?}");
+        assert!(tick.outcome.passed_over[0].first_model, "{tick:?}");
     }
     assert_eq!(placed_on, Some(4), "placed on the fourth tick");
 }
@@ -2774,21 +3020,88 @@ fn ready_implement_waits_at_most_three_ticks() {
 fn the_count_restarts_when_the_phase_is_not_passed_over() {
     let state_dir = tempfile::tempdir().expect("tempdir");
     let recent = || crate::app::schedule::ticks::last(state_dir.path(), PASSED_OVER_LIMIT);
-    trace(state_dir.path(), &passed(3, "implement"));
-    trace(state_dir.path(), &passed(3, "implement"));
+    trace(state_dir.path(), &passed(3, "implement", true));
+    trace(state_dir.path(), &passed(3, "implement", true));
     assert_eq!(owed(&recent()), None, "two ticks are not three");
     // A tick that placed it, or found it no longer ready, names it not: the run is broken.
     trace(state_dir.path(), &TickOutcome::default());
-    trace(state_dir.path(), &passed(3, "implement"));
-    trace(state_dir.path(), &passed(3, "implement"));
+    trace(state_dir.path(), &passed(3, "implement", true));
+    trace(state_dir.path(), &passed(3, "implement", true));
     assert_eq!(owed(&recent()), None);
-    trace(state_dir.path(), &passed(3, "implement"));
+    trace(state_dir.path(), &passed(3, "implement", true));
     assert_eq!(owed(&recent()), Some(id(3)));
-    // Another phase passed over is not counted: only implement's ticks are.
+    // Another phase passed over is not counted: only a list's first model phase's ticks are.
     for _ in 0..PASSED_OVER_LIMIT {
-        trace(state_dir.path(), &passed(3, "review"));
+        trace(state_dir.path(), &passed(3, "pretty", false));
     }
     assert_eq!(owed(&recent()), None);
+    // `work`, the first model phase under `build`, is counted as `implement` is.
+    for _ in 0..PASSED_OVER_LIMIT {
+        trace(state_dir.path(), &passed(4, "work", true));
+    }
+    assert_eq!(owed(&recent()), Some(id(4)));
+}
+
+#[test]
+fn launches_wait_until_a_newer_login_is_saved() {
+    let failure = || Ok(Some((RunId::from("run".to_owned()), time(50))));
+    let saved = |secs| {
+        move || {
+            Ok(Some(ModelLogin {
+                saved_at: time(secs),
+            }))
+        }
+    };
+    let unreadable = || Err(PortError::Unavailable("gone".to_owned()));
+    assert!(login_hold(failure(), &|| Ok(None)).0, "no login");
+    assert!(login_hold(failure(), &saved(40)).0, "an older login");
+    assert!(login_hold(failure(), &saved(50)).0, "not saved after it");
+    assert!(login_hold(failure(), &unreadable).0, "an unread login");
+    assert!(!login_hold(failure(), &saved(60)).0, "a newer login");
+    assert!(!login_hold(Ok(None), &|| Ok(None)).0, "no failure");
+    let unread = login_hold(Err(PortError::Unavailable("gone".to_owned())), &saved(60));
+    assert!(!unread.0 && unread.1.is_some(), "{unread:?}");
+
+    // Held, neither a ticket's model phase nor an epic's planning starts.
+    let scene = Scene::new();
+    scene.task(3, "S");
+    scene.board.add_signed_epic(id(7), "Issue 7");
+    let held = Gathered {
+        login_held: true,
+        ..scene.gather()
+    };
+    let (tick, calls) = run(&scene.board, &held, Ok(()));
+    assert!(calls.is_empty(), "{calls:?}");
+    assert_eq!(lines(&tick.held), [format!("#3 skipped: {LOGIN_FAILED}")]);
+    let holder = Holder {
+        pid: LIVE,
+        start: "1000".to_owned(),
+    };
+    let prepare = |login_held| {
+        crate::app::spawn::prepare_reading(
+            &scene.board,
+            &scene.state_dir,
+            &scene.manifest,
+            &live,
+            &holder,
+            &Vec::new,
+            &|| login_held,
+        )
+        .expect("prepares")
+        .plan
+    };
+    let plan = prepare(true);
+    assert!(plan.launches.is_empty(), "{plan:?}");
+    assert!(
+        plan.skipped_lines()
+            .contains(&format!("#7 skipped: {LOGIN_FAILED}")),
+        "{plan:?}"
+    );
+
+    // A newer login saved, both start.
+    let (_, calls) = run(&scene.board, &scene.gather(), Ok(()));
+    assert_eq!(calls.start.len(), 1, "{calls:?}");
+    assert_eq!(prepare(false).launches.len(), 1);
 }
 
 mod bookkeeper;

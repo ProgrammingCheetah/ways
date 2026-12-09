@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::check::{CheckError, optimised, prepare};
+use super::check::{CheckError, Reading, optimised, prepare};
 use super::replan::of_record;
 use crate::domain::plan::graph::Dag;
 use crate::domain::plan::read::{BadRecord, KeptRead, PlanGraph};
@@ -22,7 +22,7 @@ use crate::domain::plan::{
     Behaviour, Measures, MovedWait, Node, NodeId, NodeKind, Optimised, Order, PlanInput, Size,
     Weight,
 };
-use crate::domain::{Epic, TaskBody, TicketId};
+use crate::domain::{Epic, Standing, TaskBody, TicketId};
 use crate::manifest::Manifest;
 use crate::ports::{Board, PortError, Vcs};
 
@@ -51,7 +51,7 @@ pub enum ViewKind {
 }
 
 /// An epic's graph as it reads now: its nodes, its waits, its layers and what they measure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlanView {
     /// The epic.
     pub epic: TicketId,
@@ -68,6 +68,8 @@ pub struct PlanView {
     pub layers: Vec<Vec<NodeId>>,
     /// The chain, the width of each layer, the work and the critical path.
     pub measures: Measures,
+    /// The tickets closed as not planned, which the view leaves out (D37), sorted.
+    pub dropped: Vec<TicketId>,
 }
 
 /// Why an epic's graph is not shown.
@@ -200,6 +202,24 @@ fn view_before(epic: &Epic) -> Result<PlanView, ShowError> {
 
 /// The view of `epic`, read with the release's open epics at hand.
 fn view(epic: &Epic, release: &[Epic]) -> Result<PlanView, ShowError> {
+    // A ticket closed as not planned is no node of the view; the view lists it apart (D37).
+    let mut dropped: Vec<TicketId> = epic
+        .tasks
+        .iter()
+        .filter(|task| task.standing == Standing::ClosedNotPlanned)
+        .map(|task| task.number)
+        .collect();
+    dropped.sort();
+    let live = Epic {
+        tasks: epic
+            .tasks
+            .iter()
+            .filter(|task| task.standing != Standing::ClosedNotPlanned)
+            .cloned()
+            .collect(),
+        ..epic.clone()
+    };
+    let epic = &live;
     let graph = PlanGraph::read(epic, release);
     let weights = weights(epic);
     let titles: BTreeMap<TicketId, String> = epic
@@ -228,7 +248,9 @@ fn view(epic: &Epic, release: &[Epic]) -> Result<PlanView, ShowError> {
     } else {
         ViewKind::After
     };
-    assemble(epic.id, kind, weighed, graph.orders, graph.kept)
+    let mut shown = assemble(epic.id, kind, weighed, graph.orders, graph.kept)?;
+    shown.dropped = dropped;
+    Ok(shown)
 }
 
 /// Lays the nodes out in layers and measures them.
@@ -270,6 +292,8 @@ fn assemble(
                     writes: Default::default(),
                     provides: Default::default(),
                     needs: Default::default(),
+                    behaviour_needs: Default::default(),
+                    implements: Default::default(),
                 }],
             })
             .collect(),
@@ -286,6 +310,7 @@ fn assemble(
         kept: kept.into_iter().collect(),
         layers: dag.layers(),
         measures: crate::domain::plan::measure::measure(&measured, PlanInput::of(Vec::new()).lanes),
+        dropped: Vec::new(),
     })
 }
 
@@ -322,7 +347,10 @@ pub fn moved_waits(
             vcs,
             epic,
             record.plan.as_bytes(),
-            Some(record.k),
+            Reading {
+                finishing: Some(record.k),
+                planner: None,
+            },
         )?;
         let ids: Vec<NodeId> = prepared
             .parsed

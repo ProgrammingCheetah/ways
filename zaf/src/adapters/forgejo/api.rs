@@ -410,6 +410,13 @@ impl ForgejoApi {
         self.call(method, &self.repo_path(endpoint), body, true)
     }
 
+    /// `GET <path>` on the instance's web side (outside `/api/v1`) with the same token, returning
+    /// whatever status came back: only a call with no answer, or with no token, is an error.
+    pub fn web(&self, path: &str) -> Result<Reply, PortError> {
+        let path = format!("/{}", path.trim_start_matches('/'));
+        self.call(Method::Get, &path, None, true)
+    }
+
     /// The login the token posts as: `GET /api/v1/user`, which needs the token.
     pub fn own_login(&self) -> Result<String, PortError> {
         let path = format!("{API_ROOT}/user");

@@ -445,7 +445,25 @@ pub fn complete_phase(
     at: SystemTime,
     ask: &dyn Fn(&str) -> io::Result<String>,
 ) -> Result<Completion, CompleteError> {
-    let missing = missing_after(board, folder, version, phase)?;
+    complete_phase_checked(board, folder, version, phase, at, &|| None, ask)
+}
+
+/// [`complete_phase`] with a `refusal` run on the design before it is asked about: a line it
+/// gives (the missing `existing` paths of the vocabulary, `release::missing_paths_refusal`) is
+/// [`Completion::Missing`], and the document is not signed.
+pub fn complete_phase_checked(
+    board: &dyn Board,
+    folder: &ReleaseFolder,
+    version: &str,
+    phase: Phase,
+    at: SystemTime,
+    refusal: &dyn Fn() -> Option<String>,
+    ask: &dyn Fn(&str) -> io::Result<String>,
+) -> Result<Completion, CompleteError> {
+    let mut missing = missing_after(board, folder, version, phase)?;
+    if missing.is_empty() && phase == Phase::Design {
+        missing.extend(refusal());
+    }
     if !missing.is_empty() {
         return Ok(Completion::Missing(missing));
     }

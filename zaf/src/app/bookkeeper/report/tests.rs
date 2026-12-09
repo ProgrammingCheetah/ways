@@ -177,7 +177,10 @@ fn run(n: u32, batch: &[u64]) -> BookkeeperRun {
         model_started: true,
         ended: true,
         filed: true,
+        failed_on_login: false,
         exit: None,
+        ended_at: None,
+        last_line: None,
     }
 }
 

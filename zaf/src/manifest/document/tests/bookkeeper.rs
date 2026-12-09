@@ -1,12 +1,12 @@
-//! `[bookkeeper]` (release 0.6.2, D22): its defaults, and the two refusals that keep O4's
-//! bound and the Bookkeeper's role.
+//! `[bookkeeper]` (release 0.6.2, D22): its defaults, the refusal that keeps O4's bound, and
+//! the role's pack default (0.6.3 D53).
 
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 use super::{MINIMAL, load, with};
-use crate::domain::{RepoPath, StartAt};
-use crate::manifest::BookkeeperSection;
+use crate::domain::{Profile, RepoPath, RoleName, StartAt};
+use crate::manifest::{BookkeeperSection, Effort, ModelName};
 
 const ROLE: &str =
     "[roles.bookkeeper]\nmodel = \"fable\"\neffort = \"high\"\nprofile = \"build\"\nturns = 80\n";
@@ -93,14 +93,23 @@ fn manifest_refuses_a_run_limit_over_the_longest_wait() {
 }
 
 #[test]
-fn manifest_refuses_the_bookkeeper_without_its_role() {
-    let error = load(&with("[bookkeeper]\nenabled = true\n"))
-        .expect_err("an enabled Bookkeeper with no role is refused")
-        .to_string();
-    assert!(error.contains("[bookkeeper] `enabled`"), "{error}");
-    assert!(error.contains("[roles.bookkeeper]"), "{error}");
+fn bookkeeper_role_has_a_pack_default() {
+    let role = RoleName::from("bookkeeper");
+    let manifest = load(MINIMAL).expect("loads");
+    let default = &manifest.roles[&role];
+    assert_eq!(default.model, ModelName::from("fable"));
+    assert_eq!(default.effort, Effort::Xhigh);
+    assert_eq!(default.profile, Profile::Build);
+    assert_eq!(default.turns, 200);
 
-    load(&with(&format!("[bookkeeper]\nenabled = true\n{ROLE}")))
-        .expect("an enabled Bookkeeper with its role loads");
-    load(&with("[bookkeeper]\nenabled = false\n")).expect("a Bookkeeper that is off needs no role");
+    let written = load(&with(ROLE)).expect("a written role loads");
+    assert_eq!(written.roles[&role].effort, Effort::High);
+    assert_eq!(written.roles[&role].turns, 80);
+}
+
+#[test]
+fn bookkeeper_on_without_a_role_section_loads() {
+    let manifest = load(&with("[bookkeeper]\nenabled = true\n")).expect("loads with no role");
+    assert!(manifest.bookkeeper.enabled);
+    assert!(manifest.roles.contains_key(&RoleName::from("bookkeeper")));
 }

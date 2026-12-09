@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,43 @@ use crate::ports::{GateRun, GateVerdict, PortError, Shell};
 /// How often the run looks at the child.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// What a [`Launcher`] wraps: the script in, the command that runs it out.
+type Build = dyn Fn(&str) -> Result<Command, PortError>;
+
+/// Builds the command that runs a script somewhere other than the host's own `sh`: inside the
+/// build's container (D68), where the runtime has set the folder and the whole environment.
+/// Built and never started; a failure to reach the place is the run's.
+#[derive(Clone)]
+pub struct Launcher(Rc<Build>);
+
+impl Launcher {
+    /// A launcher that builds its command with `build`.
+    ///
+    /// An inherent constructor: it wraps a closure, which no std conversion takes.
+    pub fn new(build: impl Fn(&str) -> Result<Command, PortError> + 'static) -> Self {
+        Self(Rc::new(build))
+    }
+
+    /// The command that runs `script`.
+    pub fn command(&self, script: &str) -> Result<Command, PortError> {
+        (self.0)(script)
+    }
+}
+
+impl std::fmt::Debug for Launcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Launcher")
+    }
+}
+
+impl PartialEq for Launcher {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Launcher {}
+
 /// Runs command lines through `sh -c` in `dir`, killing a run past `timeout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemShell {
@@ -26,6 +64,7 @@ pub struct SystemShell {
     /// Whether `env` is set on top of zaf's own environment (`true`) or is the whole of it.
     inherit: bool,
     slot: Option<(Slot, String)>,
+    launcher: Option<Launcher>,
 }
 
 impl SystemShell {
@@ -39,7 +78,17 @@ impl SystemShell {
             env: BTreeMap::new(),
             inherit: true,
             slot: None,
+            launcher: None,
         }
+    }
+
+    /// The same shell with every line started through `launcher` (inside the build's
+    /// container), which then owns the folder and the environment; with none, lines run on the
+    /// host. A slot still records the run, but its prefix wraps nothing: it names a host command.
+    #[must_use]
+    pub fn with_launcher(mut self, launcher: Option<Launcher>) -> Self {
+        self.launcher = launcher;
+        self
     }
 
     /// The same shell with every line run inside `slot`, its record naming `level`; with no
@@ -75,17 +124,25 @@ impl Shell for SystemShell {
         // `exec 2>&1` first, so even a syntax error in the line is reported on the captured stream.
         // The record lives as long as the run: it drops when this function returns.
         let (_held, line_to_run) = match &self.slot {
+            Some((slot, level)) if self.launcher.is_some() => {
+                (Some(slot.hold(level)?), line.as_ref().to_owned())
+            }
             Some((slot, level)) => (Some(slot.hold(level)?), slot.command(line.as_ref())),
             None => (None, line.as_ref().to_owned()),
         };
         let script = format!("exec 2>&1\n{line_to_run}");
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(&script).current_dir(&self.dir);
-        if !self.inherit {
-            command.env_clear();
-        }
+        let mut command = if let Some(launcher) = &self.launcher {
+            launcher.command(&script)?
+        } else {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(&script).current_dir(&self.dir);
+            if !self.inherit {
+                command.env_clear();
+            }
+            command.envs(&self.env);
+            command
+        };
         command
-            .envs(&self.env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

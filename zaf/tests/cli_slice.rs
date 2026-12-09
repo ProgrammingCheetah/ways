@@ -141,6 +141,45 @@ fn slice_open_alias_writes_the_record() {
 }
 
 #[test]
+fn slice_drop_takes_a_version() {
+    let project = project();
+    let seen = project.root.join("seen");
+    provide(
+        &project,
+        "slice-drop",
+        &format!(
+            "# zaf target: task\nprintf '%s %s' \"$ZAF_VERSION\" \"$ZAF_SLICE\" > '{}'",
+            seen.display()
+        ),
+    );
+
+    let (code, _, stderr) = outcome(&project.zaf(&["slice", "drop", "2", "--version", "0.9.0"]));
+
+    assert_eq!(code, 0, "{stderr}");
+    let seen = fs::read_to_string(seen).expect("the action ran");
+    assert_eq!(seen, "0.9.0 feature/0.9.0-1-2");
+}
+
+#[test]
+fn slice_drop_refuses_a_version_with_a_path() {
+    let project = project();
+    let ran = project.root.join("ran");
+    provide(
+        &project,
+        "slice-drop",
+        &format!("touch '{}'", ran.display()),
+    );
+
+    for version in ["../x", "..", "a/b", ""] {
+        let (code, _, stderr) =
+            outcome(&project.zaf(&["slice", "drop", "2", "--version", version]));
+        assert_eq!(code, 2, "{version:?}: {stderr}");
+        assert!(stderr.contains("not a release version"), "{stderr}");
+        assert!(!ran.exists(), "{version:?} ran the action");
+    }
+}
+
+#[test]
 fn a_slice_alias_exits_with_the_actions_own_code() {
     let project = project();
     provide(&project, "slice-drop", "echo gone\nexit 1");

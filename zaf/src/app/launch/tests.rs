@@ -8,12 +8,150 @@ use std::time::SystemTime;
 use clap::CommandFactory;
 
 use super::*;
-use crate::app::broker::{Broker, Keys, LAUNCH_RECORD, serve};
-use crate::app::schedule::record::groups;
+use crate::app::broker::{Broker, Keys, LAUNCH_RECORD, serve, socket_in};
+use crate::app::schedule::record::{GROUPS_FILE, InsideGroup, groups, inside_groups};
 use crate::app::spawn::stop::mark::{MARK_FILE, Stopped, clear_stopped, mark_stopped};
 use crate::cli::Cli;
 use crate::cli::mcp::Catalog;
 use crate::fakes::{ContainerCall, FakeContainerRuntime};
+
+/// What the test's `login` action prints.
+const TOKEN: &str = "sk-zafs-own-token";
+
+/// A machine `login` action whose `get` prints [`TOKEN`].
+fn with_login(place: &Place) {
+    let actions = place.root.with_file_name("home").join("actions");
+    fs::create_dir_all(&actions).expect("the actions folder");
+    let action = actions.join("login");
+    fs::write(&action, format!("#!/bin/sh\necho {TOKEN}\n")).expect("the action");
+    fs::set_permissions(&action, fs::Permissions::from_mode(0o755)).expect("executable");
+}
+
+/// [`Place::inherited`] with the two API key variables.
+fn with_api_keys(place: &Place) -> Env {
+    let mut vars = place.inherited().into_vars();
+    for name in API_KEY_VARS {
+        vars.insert(name.to_owned(), "someone-elses".to_owned());
+    }
+    Env::from(vars)
+}
+
+#[test]
+fn launch_puts_the_token_and_the_scrub_in_the_runner_env_only() {
+    let place = Place::new("");
+    with_login(&place);
+    let launched = place.launch("programmer");
+    let seen = place.seen();
+    assert_eq!(seen.get(TOKEN_VAR).map(String::as_str), Some(TOKEN));
+    assert_eq!(seen.get(SCRUB_VAR).map(String::as_str), Some("1"));
+    assert_ne!(std::env::var(TOKEN_VAR).ok().as_deref(), Some(TOKEN));
+    for entry in fs::read_dir(&launched.run).expect("the run folder") {
+        let text = fs::read_to_string(entry.expect("an entry").path()).unwrap_or_default();
+        assert!(!text.contains(TOKEN), "the run folder keeps no token");
+    }
+
+    // In a container the two go in `exec`'s environment, never in the line it runs.
+    let place = Place::new(CONTAINER);
+    with_login(&place);
+    let runtime = FakeContainerRuntime::default();
+    let launched = launch_on(
+        &place.composition,
+        &place.request("programmer"),
+        &place.inherited(),
+        Some(&runtime),
+    )
+    .expect("launches");
+    assert_eq!(launched.exit, 0);
+    let seen = place.seen();
+    assert_eq!(seen.get(TOKEN_VAR).map(String::as_str), Some(TOKEN));
+    assert_eq!(seen.get(SCRUB_VAR).map(String::as_str), Some("1"));
+    let execs: Vec<_> = runtime
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            ContainerCall::Exec { env, argv, .. } => Some((env, argv)),
+            _ => None,
+        })
+        .collect();
+    let [(env, argv)] = execs.as_slice() else {
+        panic!("one exec: {execs:?}");
+    };
+    assert!(env.contains(&(TOKEN_VAR.to_owned(), TOKEN.to_owned())));
+    assert!(env.contains(&(SCRUB_VAR.to_owned(), "1".to_owned())));
+    assert!(!argv.iter().any(|word| word.contains(TOKEN)), "{argv:?}");
+}
+
+#[test]
+fn keeper_launch_gets_the_token() {
+    for extra in ["", CONTAINER] {
+        let place = Place::without_broker(extra);
+        with_login(&place);
+        let fake = FakeContainerRuntime::default();
+        let runtime = (!extra.is_empty()).then_some(&fake as &dyn ContainerRuntime);
+        let (launched, _) = launch_captured_on(
+            &place.composition,
+            &place.request("keeper"),
+            "env > env.seen",
+            &with_api_keys(&place),
+            runtime,
+        )
+        .expect("starts");
+        assert_eq!(launched.exit, 0);
+        let seen = place.seen();
+        assert_eq!(seen.get(TOKEN_VAR).map(String::as_str), Some(TOKEN));
+        assert_eq!(seen.get(SCRUB_VAR).map(String::as_str), Some("1"));
+        for name in API_KEY_VARS {
+            assert!(!seen.contains_key(name), "{name} reaches the keeper");
+        }
+        assert_ne!(std::env::var(TOKEN_VAR).ok().as_deref(), Some(TOKEN));
+        for entry in fs::read_dir(&launched.run).expect("the run folder") {
+            let text = fs::read_to_string(entry.expect("an entry").path()).unwrap_or_default();
+            assert!(!text.contains(TOKEN), "the run folder keeps no token");
+        }
+        // In a container it goes in `exec`'s environment, never in the line it runs.
+        for call in fake.calls() {
+            if let ContainerCall::Exec { argv, .. } = call {
+                assert!(!argv.iter().any(|word| word.contains(TOKEN)), "{argv:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn launch_drops_api_key_variables() {
+    for extra in ["", CONTAINER] {
+        let place = Place::new(extra);
+        with_login(&place);
+        let fake = FakeContainerRuntime::default();
+        let runtime = (!extra.is_empty()).then_some(&fake as &dyn ContainerRuntime);
+        launch_on(
+            &place.composition,
+            &place.request("programmer"),
+            &with_api_keys(&place),
+            runtime,
+        )
+        .expect("launches");
+        let seen = place.seen();
+        assert!(seen.contains_key(TOKEN_VAR));
+        for name in API_KEY_VARS {
+            assert!(!seen.contains_key(name), "{name} reaches the runner");
+        }
+    }
+
+    // With no login of zaf's own, the runner logs in as it did before.
+    let place = Place::new("");
+    launch_from(
+        &place.composition,
+        &place.request("programmer"),
+        &with_api_keys(&place),
+    )
+    .expect("launches");
+    let seen = place.seen();
+    assert!(!seen.contains_key(SCRUB_VAR));
+    for name in API_KEY_VARS {
+        assert!(seen.contains_key(name), "{name}");
+    }
+}
 
 /// The tokens the test manifest names: the board's, the forge's and an action's.
 const TOKENS: [&str; 3] = ["BOARD_TOKEN", "FORGE_TOKEN", "BUG_TOKEN"];
@@ -60,9 +198,10 @@ impl Place {
         fs::create_dir_all(&state).expect("the state folder");
         let broker = serve(
             &self.composition,
-            &state.join(BROKER_SOCKET),
+            &socket_in(&state),
             Keys::load(&state).expect("keys"),
             Arc::new(Catalog::new(Cli::command())),
+            None,
         )
         .expect("serves");
         self.broker = Some(broker);
@@ -86,6 +225,11 @@ impl Place {
         .expect("manifest");
         let composition =
             Composition::discover_with_home(&root, Some(&base.join("home"))).expect("composes");
+        // The fake refuses a bind source that is missing, as podman does: the build's start made
+        // them before the instances launched.
+        if composition.manifest().container.is_some() {
+            crate::app::container::prepared_spec(&composition, "0.6.1").expect("the sources");
+        }
         Self {
             root,
             workspace,
@@ -192,12 +336,7 @@ fn launch_env_holds_only_allowed_variables() {
     assert_eq!(vars[KEY_VAR], key.to_string());
     assert_eq!(
         vars[BROKER_VAR],
-        place
-            .root
-            .join(".zaf")
-            .join(BROKER_SOCKET)
-            .display()
-            .to_string()
+        socket_in(&place.root.join(".zaf")).display().to_string()
     );
 
     // Not clean: the inherited environment passes, less every ZAF_ variable and every token.
@@ -525,11 +664,7 @@ fn launch_in_container_execs_with_allowed_env() {
     assert_eq!(*dir, place.workspace, "the workspace's host path");
     assert_eq!(
         argv[..],
-        [
-            "sh".to_owned(),
-            "-c".to_owned(),
-            launch_line(&place.composition, &request).expect("a line"),
-        ]
+        inside_argv(&launch_line(&place.composition, &request).expect("a line"))
     );
 
     // Exactly the environment the launcher builds on the host: no token, no inherited ZAF_.
@@ -561,6 +696,47 @@ fn launch_in_container_execs_with_allowed_env() {
     // The launch still records its group and writes its record.
     assert_eq!(groups(&launched.run).len(), 1);
     assert!(launched.run.join(LAUNCH_RECORD).exists());
+}
+
+#[test]
+fn containerised_instance_finds_its_profile_copy_where_it_is_pointed() {
+    use crate::app::container::profile_copy_dir;
+    use crate::app::profile::{CONFIG_DIR_VAR, GIT_CONFIG_GLOBAL_VAR};
+    use crate::composition::HOME_VAR;
+
+    let place = Place::new(&format!("{CONTAINER}[profiles]\nhome = \"own\"\n"));
+    let runtime = FakeContainerRuntime::default();
+    launch_on(
+        &place.composition,
+        &place.request("programmer"),
+        &place.inherited(),
+        Some(&runtime),
+    )
+    .expect("launches");
+
+    let calls = runtime.calls();
+    let [ContainerCall::Ensure(spec), ContainerCall::Exec { env, .. }] = &calls[..] else {
+        panic!("one ensure, then one exec: {calls:?}");
+    };
+    let given: BTreeMap<String, String> = env.iter().cloned().collect();
+    let copy = profile_copy_dir(&place.composition, Profile::Lean);
+    // The config folder and the own HOME the instance is given lie in what the container mounts
+    // there: the profile's copy, never the real folder (D69).
+    for name in [CONFIG_DIR_VAR, HOME_VAR, GIT_CONFIG_GLOBAL_VAR] {
+        let path = Path::new(&given[name]);
+        let mount = spec
+            .mounts
+            .iter()
+            .filter(|mount| path.starts_with(mount.inside()))
+            .max_by_key(|mount| mount.inside().components().count())
+            .unwrap_or_else(|| panic!("{name}={}: nothing is mounted there", path.display()));
+        assert!(
+            mount.host.starts_with(&copy),
+            "{name}={} is bound from {}",
+            path.display(),
+            mount.host.display()
+        );
+    }
 }
 
 #[test]
@@ -662,7 +838,7 @@ fn launch_refuses_without_a_broker() {
         &place.inherited(),
     )
     .expect_err("refused");
-    let socket = place.root.join(".zaf").join(BROKER_SOCKET);
+    let socket = socket_in(&place.root.join(".zaf"));
     assert!(
         matches!(&error, LaunchError::NoBroker { socket: asked } if *asked == socket),
         "{error:?}"
@@ -674,7 +850,7 @@ fn launch_refuses_without_a_broker() {
     assert_nothing_started(&place);
 
     // A socket left by a broker that is gone answers nothing either.
-    fs::create_dir_all(place.root.join(".zaf")).expect("state");
+    fs::create_dir_all(socket.parent().expect("the broker's folder")).expect("the folder");
     drop(std::os::unix::net::UnixListener::bind(&socket).expect("binds"));
     assert!(socket.exists(), "the stale socket stays");
     let error = launch_from(
@@ -735,7 +911,7 @@ fn launch_refuses_while_the_build_is_stopped() {
 #[test]
 fn keeper_launch_needs_no_broker() {
     let place = Place::without_broker("");
-    let socket = place.root.join(".zaf").join(BROKER_SOCKET);
+    let socket = socket_in(&place.root.join(".zaf"));
     assert!(!socket.exists(), "no broker");
     let launched = place.launch("keeper");
     let seen = place.seen();
@@ -752,6 +928,65 @@ fn keeper_launch_needs_no_broker() {
     )
     .expect_err("refused");
     assert!(matches!(error, LaunchError::NoBroker { .. }), "{error:?}");
+}
+
+/// #2198: with `[container]` set the keeper's captured launch runs its line through the runtime's
+/// `exec` in the build's container, with the keeper's environment and no `token_env` name; its stdout is
+/// still the transcript. With no `[container]` it runs on the host, and with no version it starts
+/// nothing.
+#[test]
+fn keeper_runs_inside_the_container() {
+    let place = Place::without_broker(CONTAINER);
+    let runtime = FakeContainerRuntime::default();
+    let request = place.request("keeper");
+    let line = "echo answered; env > env.seen";
+    let (launched, transcript) = launch_captured_on(
+        &place.composition,
+        &request,
+        line,
+        &place.inherited(),
+        Some(&runtime),
+    )
+    .expect("starts");
+    assert_eq!(launched.exit, 0);
+    assert_eq!(transcript, "answered\n");
+
+    let calls = runtime.calls();
+    let [
+        ContainerCall::Ensure(spec),
+        ContainerCall::Exec { id, dir, env, argv },
+    ] = &calls[..]
+    else {
+        panic!("one ensure, then one exec: {calls:?}");
+    };
+    assert_eq!(*spec, container_spec(&place.composition, "0.6.1"));
+    assert_eq!(*id, runtime.running()[0].1);
+    assert_eq!(*dir, place.workspace);
+    assert_eq!(argv[..], inside_argv(line));
+    let given: BTreeMap<String, String> = env.iter().cloned().collect();
+    assert_eq!(given[INSTANCE_VAR], "keeper instance 7 on #1415");
+    assert!(!given.contains_key(KEY_VAR), "the keeper has no key");
+    for token in TOKENS {
+        assert!(!given.contains_key(token), "the container is given {token}");
+    }
+    assert!(!given.contains_key("ZAF_ACTION"));
+    assert_eq!(groups(&launched.run).len(), 1, "its group is recorded");
+
+    // No version names no container: nothing is made or started.
+    let place = Place::without_broker(CONTAINER);
+    let runtime = FakeContainerRuntime::default();
+    let mut vars = place.inherited().into_vars();
+    vars.remove("ZAF_VERSION");
+    let error = launch_captured_on(
+        &place.composition,
+        &place.request("keeper"),
+        line,
+        &Env::from(vars),
+        Some(&runtime),
+    );
+    assert!(matches!(error, Err(LaunchError::NoVersion)), "{error:?}");
+    assert!(runtime.calls().is_empty());
+    assert_nothing_started(&place);
 }
 
 /// O4, "nothing new starts": `zaf ask` starts its keeper through `launch_captured`, which a
@@ -789,4 +1024,288 @@ fn a_captured_launch_refuses_while_the_build_is_stopped() {
     .expect("starts once the build is started again");
     assert_eq!(launched.exit, 0);
     assert_eq!(transcript, "answered\n");
+}
+
+const LIMITED: &str = "model = \"opus\"\neffort = \"high\"\nprofile = \"build\"\nturns = 5\n";
+
+fn limit_names(limits: &[ToolName]) -> Vec<&str> {
+    limits.iter().map(AsRef::as_ref).collect()
+}
+
+#[test]
+fn role_tool_limits_only_add_to_the_pack_list() {
+    let pack = RoleSection::pack_tool_limits("challenger");
+    let challenger = RoleName::from("challenger");
+
+    // A shorter or an empty manifest list, or none, still launches with the whole pack list.
+    for list in [
+        "disallowed_tools = [\"Agent\"]\n",
+        "disallowed_tools = []\n",
+        "",
+    ] {
+        let place = Place::without_broker(&format!("[roles.challenger]\n{LIMITED}{list}"));
+        let limits = tool_limits(&place.composition, &challenger);
+        assert_eq!(limit_names(&limits), pack, "{list}");
+    }
+
+    // A tool outside the pack's list is added after it.
+    let place = Place::without_broker(&format!(
+        "[roles.planning]\n{LIMITED}disallowed_tools = [\"Bash\"]\n"
+    ));
+    let limits = tool_limits(&place.composition, &RoleName::from("planning"));
+    assert_eq!(
+        limit_names(&limits),
+        ["Agent", "Edit", "Write", "NotebookEdit", "Bash"]
+    );
+}
+
+/// A project with a Claude runner and the roles given, in a scratch folder.
+fn limited_project(name: &str, roles: &str) -> (PathBuf, Composition) {
+    let root = std::env::temp_dir().join(format!("zaf-launch-{name}-{}", std::process::id()));
+    fs::create_dir_all(&root).expect("create a scratch dir");
+    fs::write(
+        root.join(".zaf.toml"),
+        format!(
+            "[project]\nname = \"bookshelf\"\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n\
+             [runners.claude]\ncommand = \"claude -p {{prompt}} --model {{model}} --add-dir {{root}}\"\n{roles}"
+        ),
+    )
+    .expect("write the manifest");
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    (root, composition)
+}
+
+const ROLE_BODY: &str = "model = \"opus\"\neffort = \"high\"\nprofile = \"build\"\nturns = 5\n";
+
+#[test]
+fn dry_run_prints_the_line_the_launch_runs() {
+    let (root, composition) = limited_project(
+        "describe",
+        &format!("[roles.challenger]\n{ROLE_BODY}[roles.planning]\n{ROLE_BODY}"),
+    );
+    let run = root.join("run");
+    let lines =
+        describe_launch(&composition, &RoleName::from("challenger"), &run).expect("describes");
+    assert!(
+        lines.launch.contains(" launch 'challenger' --dir "),
+        "{}",
+        lines.launch
+    );
+    assert!(
+        lines.launch.contains(&*run.to_string_lossy()),
+        "{}",
+        lines.launch
+    );
+    // `{root}` is the run folder, and the runner line is the one `zaf launch` runs.
+    assert!(
+        lines
+            .runner
+            .contains(&format!("--add-dir '{}'", run.display())),
+        "{}",
+        lines.runner
+    );
+    assert!(
+        lines
+            .runner
+            .ends_with(" --disallowedTools Agent Edit Write NotebookEdit Bash WebFetch WebSearch")
+    );
+    let request = RunRequest {
+        role: RoleName::from("challenger"),
+        profile: Profile::Build,
+        prompt: "<prompt>".to_owned(),
+        dir: run.clone(),
+        env: BTreeMap::new(),
+        holder_file: None,
+    };
+    let (line, _) = composition.role_launch_in(&request, &run).expect("launch");
+    assert_eq!(lines.runner, line);
+    let planning =
+        describe_launch(&composition, &RoleName::from("planning"), &run).expect("describes");
+    assert!(
+        planning
+            .runner
+            .ends_with(" --disallowedTools Agent Edit Write NotebookEdit")
+    );
+    fs::remove_dir_all(&root).expect("clean up");
+}
+
+#[test]
+fn every_limited_role_launch_carries_its_tool_limits() {
+    let (root, composition) = limited_project(
+        "limits",
+        &format!(
+            "[roles.programmer]\n{ROLE_BODY}disallowed_tools = [\"WebFetch\", \"Bash\"]\n\
+             [roles.challenger]\n{ROLE_BODY}disallowed_tools = [\"Bash\", \"Task\"]\n\
+             [roles.planning]\n{ROLE_BODY}[roles.team]\n{ROLE_BODY}"
+        ),
+    );
+    let runner = |role: &str| {
+        describe_launch(&composition, &RoleName::from(role), &root)
+            .expect("describes")
+            .runner
+    };
+    assert!(runner("programmer").ends_with(" --disallowedTools WebFetch Bash"));
+    assert!(runner("challenger").ends_with(
+        " --disallowedTools Agent Edit Write NotebookEdit Bash WebFetch WebSearch Task"
+    ));
+    assert!(runner("planning").ends_with(" --disallowedTools Agent Edit Write NotebookEdit"));
+    assert!(!runner("team").contains("--disallowedTools"));
+    fs::remove_dir_all(&root).expect("clean up");
+}
+
+/// The fake runtime, keeping every signal it was asked to send.
+#[derive(Default)]
+struct Signalling {
+    fake: FakeContainerRuntime,
+    sent: std::sync::Mutex<Vec<(ContainerId, ProcessGroup, StopSignal)>>,
+}
+
+impl Signalling {
+    fn sent(&self) -> Vec<(ContainerId, ProcessGroup, StopSignal)> {
+        self.sent.lock().expect("the signals").clone()
+    }
+}
+
+impl ContainerRuntime for Signalling {
+    fn ensure(&self, spec: &crate::domain::ContainerSpec) -> Result<ContainerId, PortError> {
+        self.fake.ensure(spec)
+    }
+
+    fn exec(
+        &self,
+        id: &ContainerId,
+        dir: &Path,
+        env: &[(String, String)],
+        argv: &[String],
+    ) -> Command {
+        self.fake.exec(id, dir, env, argv)
+    }
+
+    fn signal(
+        &self,
+        id: &ContainerId,
+        group: ProcessGroup,
+        sig: StopSignal,
+    ) -> Result<(), PortError> {
+        let mut sent = self.sent.lock().expect("the signals");
+        sent.push((id.clone(), group, sig));
+        Ok(())
+    }
+
+    fn end(&self, id: &ContainerId) -> Result<(), PortError> {
+        self.fake.end(id)
+    }
+}
+
+/// A runner whose run passes its time bound.
+struct PastItsBound;
+
+impl crate::ports::Runner for PastItsBound {
+    fn run(&self, _: &RunRequest) -> Result<crate::ports::RunOutput, PortError> {
+        Err(PortError::TimedOut {
+            bound: Duration::from_secs(60),
+            command: "zaf launch".to_owned(),
+        })
+    }
+}
+
+/// Launches a programmer into `runtime`'s container: the launch, and the group its line ran in.
+fn launch_inside(place: &Place, runtime: &Signalling) -> (Launched, InsideGroup) {
+    let launched = launch_on(
+        &place.composition,
+        &place.request("programmer"),
+        &place.inherited(),
+        Some(runtime),
+    )
+    .expect("launches");
+    let leader = fs::read_to_string(place.workspace.join("leader")).expect("the line's shell");
+    let inside = InsideGroup {
+        container: runtime.fake.running()[0].1.clone(),
+        group: ProcessGroup(leader.trim().parse().expect("a pid")),
+    };
+    (launched, inside)
+}
+
+#[test]
+fn time_bound_ends_the_instance_inside_the_container() {
+    let place = Place::new(CONTAINER);
+    let runtime = Signalling::default();
+    let (launched, inside) = launch_inside(&place, &runtime);
+    assert_eq!(inside_groups(&launched.run), std::slice::from_ref(&inside));
+
+    let request = run_request(&place.composition, &place.request("programmer")).expect("a run");
+    crate::app::bookkeeper::launch::supervise_on(
+        &PastItsBound,
+        &launched.run,
+        &request,
+        Some(&runtime),
+    );
+
+    assert_eq!(
+        runtime.sent(),
+        [(inside.container, inside.group, StopSignal::Kill)]
+    );
+}
+
+#[test]
+fn task_stop_ends_the_instance_inside_the_container() {
+    let place = Place::new(CONTAINER);
+    let runtime = Signalling::default();
+    let (_, inside) = launch_inside(&place, &runtime);
+    assert_eq!(inside_groups(&place.phase), std::slice::from_ref(&inside));
+
+    // The phase run the launch was made inside, still going: held by a process of its own.
+    let mut sleep = Command::new("sleep");
+    std::os::unix::process::CommandExt::process_group(&mut sleep, 0);
+    let mut held = sleep.arg("60").spawn().expect("a holder");
+    let holder = crate::adapters::process::holder_of(held.id()).expect("its start");
+    fs::write(place.phase.join("pid"), holder.to_string()).expect("pid");
+    // The launch's host group ended with it, so its id is left out; the inside line stays.
+    let line = format!("inside {} {}\n", inside.container, inside.group.0);
+    fs::write(place.phase.join(GROUPS_FILE), line).expect("groups");
+    let reaper = std::thread::spawn(move || held.wait());
+
+    crate::app::spawn::stop::stop_on(
+        place.request("programmer").task,
+        &place.composition.state_dir(),
+        &crate::fakes::FakeBoard::default(),
+        &crate::cli::spawn_stop::Machine,
+        crate::app::spawn::stop::GRACE,
+        Some(&runtime),
+    )
+    .expect("stops");
+    reaper.join().expect("joins").expect("reaped");
+
+    assert_eq!(
+        runtime.sent(),
+        [StopSignal::Term, StopSignal::Kill].map(|sig| (
+            inside.container.clone(),
+            inside.group,
+            sig
+        ))
+    );
+}
+
+#[test]
+fn a_host_launch_records_no_group_inside() {
+    let place = Place::new("");
+    let launched = place.launch("programmer");
+    assert!(inside_groups(&launched.run).is_empty());
+}
+
+#[test]
+fn the_keeper_inside_records_its_group_and_keeps_its_errors() {
+    let place = Place::new(CONTAINER);
+    let runtime = Signalling::default();
+    let (launched, _) = launch_captured_on(
+        &place.composition,
+        &place.request("keeper"),
+        "echo no luck >&2",
+        &place.inherited(),
+        Some(&runtime),
+    )
+    .expect("launches");
+    assert_eq!(inside_groups(&launched.run).len(), 1);
+    let errors = fs::read_to_string(place.workspace.join(ERRORS_FILE)).expect("errors");
+    assert_eq!(errors, "no luck\n", "the mark is not part of the errors");
 }

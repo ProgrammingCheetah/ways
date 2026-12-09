@@ -11,7 +11,7 @@
 //! ([`Placement::of`]), names each one its epic or a question holds back ([`Held`]), then walks the
 //! lane, lowest ticket first. Each entry the gate lets through goes to the step of its kind: step 3
 //! runs a `zaf`-kind action inline ([`run_zaf_actions`]), step 4 launches a wait
-//! ([`launch_waits`]), step 6 starts at most one model phase ([`start_planned`]). Step 3 lands at
+//! ([`launch_waits`]), step 6 starts a model phase for each free slot ([`start_planned`]). Step 3 lands at
 //! most `[merge] per_tick` merges (D30): once that many merged, or the forge refused one after
 //! another had merged, every other merge of the lane waits for the next tick
 //! ([`run_merge_group`]). An entry the
@@ -22,7 +22,8 @@
 //! in [`TickOutcome::asked`]. The model phase is planned against the slots that the project's live model runs hold,
 //! counted from the run folders whether or not their tickets read ([`Gathered::model_runs`]),
 //! beside the launches of the plan: a dead process, or a wait, holds none. A failed model start
-//! records nothing as started and tries no other entry; it is named in [`PhaseTick::failed`].
+//! ends step 6: the ones started before it stay recorded, no other entry is tried, and it is named
+//! in [`PhaseTick::failed`].
 //!
 //! Between step 5 and step 6 the Bookkeeper's step launches one Bookkeeper on the version's
 //! waiting questions when the batch rule says due ([`launch_due`], 0.6.2 D2 and D3): it holds no
@@ -31,9 +32,15 @@
 //!
 //! A ready model phase that finds no slot because this tick's launches took it is passed over,
 //! and named with why ([`TickOutcome::passed_over`]): in the tick's output, its trace line and
-//! `zaf status`. A ready `implement` phase the last [`PASSED_OVER_LIMIT`] trace lines each name so
-//! is owed the next slot ([`owed`]): the launch plan holds one back for it, and step 6 places it
-//! before any other model phase (D21).
+//! `zaf status`. A ready phase that starts its ticket's work, the first model phase of the
+//! ticket's own list ([`first_model_phase`]: `implement` in the old list, `work` under `build`),
+//! that the last [`PASSED_OVER_LIMIT`] trace lines each name so is owed the next slot ([`owed`]):
+//! the launch plan holds one back for it, and step 6 places it before any other model phase
+//! (D21).
+//!
+//! After a run failed on the model login the tick starts no model until a newer login is saved
+//! ([`login_hold`], 0.6.3 D59): no model phase, each named in [`PhaseTick::held`], and no
+//! Bookkeeper. The `zaf` actions and the waits, which run no model, go on.
 //!
 //! Nothing is stored: each tick places every ticket again from the facts, and hands the placement
 //! back ([`PhaseTick::placement`]) for the scheduler to keep as a cache, never to decide from. The
@@ -43,11 +50,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Instant, SystemTime};
 
-use super::ask::{Cause, FailedWait, Hold, ask_outcome, hold_of, is_red, waiting_causes};
+use super::ask::{
+    Cause, FailedWait, Hold, ask_outcome, base_fails, hold_of, is_red, red_base_open,
+    waiting_causes,
+};
 use super::gather::{Beside, Gathered};
 use super::trace::Recorded;
 use crate::app::actions::{ActionKind, ActionName, ListedPhase};
 use crate::app::bookkeeper::due::{BatchLaunched, DueStep, launch_due};
+use crate::app::login::ModelLogin;
 use crate::app::spawn::inline::run_zaf_actions;
 use crate::app::spawn::outcome::{PassedOver, Ran, SLOT_TO_A_LAUNCH, Started, TickOutcome};
 use crate::app::spawn::start::{InUse, PlannedModel, start_planned};
@@ -56,8 +67,35 @@ use crate::domain::schedule::{
     Failure, GroupBase, LaneEntry, Phase, PhaseEnd, PhaseStatus, Place, Placement, RunRecord,
     TicketFacts, WaitingOn, current_phase, gets_nowhere, latest_counted_run, place, weight,
 };
-use crate::domain::{Budget, CommitId, Fit, TicketId, Units};
-use crate::ports::{Board, PrNumber};
+use crate::domain::{Budget, CommitId, Fit, RunId, TaskSize, TicketId, Units};
+use crate::ports::{Board, PortError, PrNumber};
+
+/// Why the tick starts no model after a run failed on the model login (0.6.3 D59).
+pub const LOGIN_FAILED: &str = "a run failed on the model login: run zaf login save";
+
+/// Whether the tick starts no model because of the model login (0.6.3 D59), and what could not be
+/// read, in words. `failure` is the latest run that failed on it and when
+/// ([`crate::app::login::latest_login_failure`]); `login` reads the login zaf holds
+/// ([`crate::app::login::status`]), and only after a failure. It holds until a login saved after
+/// the failure exists, so a login that cannot be read holds too. A failure that cannot be read
+/// holds nothing, as an unreadable `Red base:` question does.
+pub fn login_hold(
+    failure: Result<Option<(RunId, SystemTime)>, PortError>,
+    login: &dyn Fn() -> Result<Option<ModelLogin>, PortError>,
+) -> (bool, Option<String>) {
+    let failed_at = match failure {
+        Ok(Some((_, at))) => at,
+        Ok(None) => return (false, None),
+        Err(error) => {
+            let unread = format!("cannot read the latest login failure: {error}");
+            return (false, Some(unread));
+        }
+    };
+    match login() {
+        Ok(saved) => (saved.is_none_or(|login| login.saved_at <= failed_at), None),
+        Err(error) => (true, Some(format!("cannot read the model login: {error}"))),
+    }
+}
 
 /// Why an action may not start now, as the gate found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,15 +376,33 @@ pub struct Steps<'a> {
     pub bookkeeper: Option<DueStep<'a>>,
 }
 
-/// The phase whose ticks passed over are counted: a ready `implement` phase passed over
-/// [`PASSED_OVER_LIMIT`] ticks in a row goes before any launch on the next (D21).
-pub const IMPLEMENT: &str = "implement";
+/// The phase whose ticks passed over are counted (D21): the first model phase of a ticket's own
+/// list, the one that starts its work (`implement` in the old list, `work` under `build`). A
+/// ready one passed over [`PASSED_OVER_LIMIT`] ticks in a row goes before any launch on the next.
+/// None for a list with no model phase.
+pub fn first_model_phase(list: &[ListedPhase]) -> Option<&ActionName> {
+    list.iter()
+        .find(|listed| listed.kind == ActionKind::Model)
+        .map(|listed| &listed.action)
+}
 
-/// How many ticks in a row a ready [`IMPLEMENT`] phase may be passed over for a launch. A fixed
-/// rule, not a setting (D21).
-pub const PASSED_OVER_LIMIT: usize = 3;
+/// Whether `entry` is ready at the first model phase of its ticket's own list
+/// ([`first_model_phase`]), `beside` holding each ticket's list.
+fn at_first_model_phase(beside: &BTreeMap<TicketId, Beside>, entry: &LaneEntry) -> bool {
+    beside
+        .get(&entry.ticket)
+        .and_then(|beside| first_model_phase(&beside.list))
+        .is_some_and(|first| *first == entry.next)
+}
 
-/// The task whose ready [`IMPLEMENT`] phase each of the last [`PASSED_OVER_LIMIT`] ticks passed
+/// The phase a failed check or a ruled question starts; held while the base is red.
+const FIX: &str = "fix";
+
+/// How many ticks in a row a ready [`first_model_phase`] may be passed over for a launch. A fixed
+/// rule, not a setting (D21); the merge order reads the same limit (D42), so it lives in the core.
+pub use crate::domain::schedule::PASSED_OVER_LIMIT;
+
+/// The task whose ready [`first_model_phase`] each of the last [`PASSED_OVER_LIMIT`] ticks passed
 /// over for a launch, `recent` being the trace's last lines, oldest first: it goes before any
 /// launch this tick (D21). Of several, the lowest. None when `recent` holds fewer lines, or no
 /// task is named on each: one placed, or no longer ready, in any of them broke its run. The count
@@ -358,7 +414,7 @@ pub fn owed(recent: &[Recorded]) -> Option<TicketId> {
             .did
             .passed_over
             .iter()
-            .filter(|step| step.phase.as_str() == IMPLEMENT)
+            .filter(|step| step.first_model)
             .map(|step| step.task)
             .collect()
     };
@@ -371,12 +427,36 @@ pub fn owed(recent: &[Recorded]) -> Option<TicketId> {
     every.first().copied()
 }
 
+/// How many ticks in a row `ticket` was passed over at its merge (D42), `recent` being the
+/// trace's last lines, oldest first: [`PASSED_OVER_LIMIT`] when each of the last that many places
+/// it as waiting on the merge of another ticket, else 0 (one line where it was placed anywhere
+/// else, or none, broke its run). Derived from the trace and never stored, like [`owed`].
+pub fn passed_over_at_merge(recent: &[Recorded], ticket: TicketId) -> usize {
+    let Some(start) = recent.len().checked_sub(PASSED_OVER_LIMIT) else {
+        return 0;
+    };
+    let waits_on_a_merge = |recorded: &Recorded| {
+        recorded
+            .places
+            .as_ref()
+            .and_then(|places| places.get(&ticket))
+            .is_some_and(|place| place.as_str().contains("merge of"))
+    };
+    if recent[start..].iter().all(waits_on_a_merge) {
+        PASSED_OVER_LIMIT
+    } else {
+        0
+    }
+}
+
 /// The lane entries at a model action whose slot went to a launch this tick: none when a model
-/// started (one starts a tick, so the others wait for that), or no launch was made; otherwise
+/// started (the slots left went to models, so the others wait for those), or no launch was made; otherwise
 /// each entry that finds no free slot and would find one were it not for this tick's
-/// `launched_now` launches, lowest ticket first.
+/// `launched_now` launches, lowest ticket first, each marked when it is its ticket's
+/// [`first_model_phase`] (`beside` holds the lists).
 fn passed_over(
     models: &[LaneEntry],
+    beside: &BTreeMap<TicketId, Beside>,
     started: Option<&Started>,
     in_use: &InUse,
     launched_now: usize,
@@ -403,6 +483,7 @@ fn passed_over(
         .map(|entry| PassedOver {
             task: entry.ticket,
             phase: entry.next.clone(),
+            first_model: at_first_model_phase(beside, entry),
             reason: SLOT_TO_A_LAUNCH.to_owned(),
         })
         .collect()
@@ -427,7 +508,7 @@ pub struct Machine {
     /// The launches reserved this tick, counted in `launches_here`: a ready model phase that
     /// finds no slot for them is passed over ([`TickOutcome::passed_over`]).
     pub launched_now: usize,
-    /// The task whose ready [`IMPLEMENT`] phase is owed a slot this tick ([`owed`]): the launch
+    /// The task whose ready [`first_model_phase`] is owed a slot this tick ([`owed`]): the launch
     /// plan held one back for it, and step 6 places it first.
     pub owed: Option<TicketId>,
 }
@@ -499,6 +580,28 @@ pub fn sort_lane(gathered: &Gathered, placement: &Placement, now: SystemTime) ->
         }
     }
     sorted
+}
+
+/// The phase whose exit may say the failure is the base's. Another wait's same code means
+/// something else (`ci`: the checks still run).
+const REVIEW: &str = "review";
+
+/// Each task whose current phase is a failed `review`, with its failure, in the order gathered.
+/// Read from the facts, not the lane: a review with an `on-fail` is no failed wait there.
+fn failed_reviews(gathered: &Gathered) -> Vec<(TicketId, Failure)> {
+    gathered
+        .tickets
+        .iter()
+        .filter_map(|facts| {
+            let current = current_phase(facts)?;
+            match current.status {
+                PhaseStatus::Failed(failure) if current.phase.name.as_str() == REVIEW => {
+                    Some((facts.ticket, failure))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// The exit code of `zaf do` for an action that never ran.
@@ -692,7 +795,7 @@ fn run_merge_group(
 /// ([`super::ask::ask`]). The model phase is planned against `machine` and the live model runs of
 /// the run folders ([`Gathered::model_runs`]), within `budget`. A board that fails step 5, or a
 /// lock it cannot take, is named in [`PhaseTick::failed`] and step 6 still runs; a start that
-/// fails is named there too and tries no other entry, and so is a count of the live model runs
+/// fails is named there too and ends step 6, and so is a count of the live model runs
 /// that failed, which starts no model.
 pub fn tick(
     board: &dyn Board,
@@ -705,11 +808,29 @@ pub fn tick(
 ) -> PhaseTick {
     let placement = Placement::of(&gathered.tickets, now);
     let mut sorted = sort_lane(gathered, &placement, now);
+    let mut tick = PhaseTick::default();
+    // While a `Red base:` question is open no fix and no merge starts (E4, D13); implement, ci
+    // and review go on. A board that cannot be read holds nothing back and fails the tick's note.
+    match red_base_open(board) {
+        Ok(true) => {
+            let is_held =
+                |entry: &LaneEntry| entry.next.as_str() == FIX || is_merge(gathered, entry);
+            sorted.zaf.retain(|entry| !is_held(entry));
+            sorted.models.retain(|entry| !is_held(entry));
+        }
+        Ok(false) => {}
+        Err(error) => tick
+            .failed
+            .push(format!("cannot read the open questions: {error}")),
+    }
     let follows = follow_fresh(gathered, &mut sorted.zaf, now);
-    let mut tick = PhaseTick {
-        held: held(gathered, now),
-        ..PhaseTick::default()
-    };
+    tick.held = held(gathered, now);
+    if gathered.login_held {
+        tick.held.extend(sorted.models.drain(..).map(|entry| Held {
+            ticket: entry.ticket,
+            reason: LOGIN_FAILED.to_owned(),
+        }));
+    }
     // A red integration branch lands one merge a tick, its question ruled or not: any merge of a
     // group may be what broke it (D31, Q2). Read from the forge each tick; nothing is stored.
     let per_tick = if is_red(gathered) {
@@ -721,7 +842,14 @@ pub fn tick(
     tick.outcome.ran = ran;
     tick.held.extend(deferred);
     tick.outcome.waits = launch_waits(&sorted.waits, steps.launch, steps.log);
-    let causes: Vec<Cause> = (sorted.failed_waits.iter().cloned().map(Cause::FailedWait))
+    // A review that found the base's failure asks about the base, not about its own failed wait.
+    let reviews = failed_reviews(gathered);
+    let base_failed = base_fails(gathered, &reviews, machine.merge_per_tick);
+    let failed_waits = sorted
+        .failed_waits
+        .iter()
+        .filter(|failed| !base_failed.iter().any(|(task, _)| *task == failed.ticket));
+    let causes: Vec<Cause> = (failed_waits.cloned().map(Cause::FailedWait))
         .chain(sorted.nowhere.iter().cloned().map(Cause::Nowhere))
         .chain(waiting_causes(
             gathered,
@@ -729,6 +857,7 @@ pub fn tick(
             now,
             machine.merge_per_tick,
         ))
+        .chain(base_failed.iter().map(|(_, cause)| cause.clone()))
         .collect();
     match ask_outcome(board, state_dir, &causes) {
         Ok(asked) => {
@@ -742,7 +871,8 @@ pub fn tick(
     // A step of its own after the questions and before the model start (0.6.2 D3): it reads
     // neither the slots nor the guard, holds no slot and is not the one model start, so a red
     // budget stops it no more than a full slot does. A failure fails the tick and stops no step.
-    if let Some(step) = steps.bookkeeper.as_mut() {
+    let bookkeeper = steps.bookkeeper.as_mut();
+    if let Some(step) = bookkeeper.filter(|_| !gathered.login_held) {
         match launch_due(board, state_dir, step, now) {
             Ok(launched) => tick.bookkeeper = launched,
             Err(error) => tick
@@ -762,7 +892,7 @@ pub fn tick(
             return tick;
         }
     };
-    let in_use = InUse {
+    let at_start = InUse {
         now,
         units: machine.units,
         e_live: machine.e_live,
@@ -771,25 +901,52 @@ pub fn tick(
     };
     // No epic launch is a candidate here: the tick's launcher is not wired to start one by `zaf
     // spawn phase` yet, so only the tickets' model phases are planned. The phase owed a slot, if
-    // it is still in the lane at implement, is planned first and alone (D21).
-    let owed: Vec<LaneEntry> = sorted
+    // it is still in the lane at its list's first model phase, is planned first and alone (D21).
+    let mut owed: Vec<LaneEntry> = sorted
         .models
         .iter()
-        .filter(|entry| Some(entry.ticket) == machine.owed && entry.next.as_str() == IMPLEMENT)
+        .filter(|entry| {
+            Some(entry.ticket) == machine.owed && at_first_model_phase(&gathered.beside, entry)
+        })
         .cloned()
         .collect();
-    let started = match start_planned(&owed, &[], &in_use, budget, steps.start) {
-        Ok(None) => start_planned(&sorted.models, &[], &in_use, budget, steps.start),
-        first => first,
-    };
-    match started {
-        Ok(started) => tick.outcome.started = started,
-        Err(error) => tick.failed.push(error),
+    // One model for each slot that is free and fits the budget, so no slot idles until the next
+    // tick while a phase is ready: each start is planned against what the ones before it took,
+    // since none of them is read back before the tick ends. The phase owed a slot goes first.
+    let mut in_use = at_start;
+    let mut ready = sorted.models.clone();
+    let mut starts: Vec<Started> = Vec::new();
+    loop {
+        let planned = match start_planned(&owed, &[], &in_use, budget, steps.start) {
+            Ok(None) => start_planned(&ready, &[], &in_use, budget, steps.start),
+            first => first,
+        };
+        match planned {
+            Ok(Some(started)) => {
+                let size = ready
+                    .iter()
+                    .find(|entry| entry.ticket == started.task)
+                    .map_or(TaskSize::XS, |entry| entry.size);
+                owed.retain(|entry| entry.ticket != started.task);
+                ready.retain(|entry| entry.ticket != started.task);
+                in_use = in_use.with(&started, size);
+                starts.push(started);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tick.failed.push(error);
+                break;
+            }
+        }
     }
+    let mut starts = starts.into_iter();
+    tick.outcome.started = starts.next();
+    tick.outcome.also_started = starts.collect();
     tick.outcome.passed_over = passed_over(
         &sorted.models,
+        &gathered.beside,
         tick.outcome.started.as_ref(),
-        &in_use,
+        &at_start,
         machine.launched_now,
         budget,
     );

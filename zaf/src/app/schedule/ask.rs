@@ -24,6 +24,9 @@
 //!   the tickets merge into. Asked at once, on each epic that has a ticket not done, since the
 //!   question on an epic is what makes its tickets wait: a merge is never held by a red branch
 //!   itself, or the fix could not land.
+//! - **A review that found the base's failure** ([`base_fails`], D13): a task's `review` exited 3
+//!   at the integration branch's current head. The same question, with the same marker, on the
+//!   task's epic, in place of the failed wait's.
 //!
 //! A wait on a question or on an unsigned epic has no clock: the Engineer already has it.
 //!
@@ -67,21 +70,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::gather::{Base, Gathered};
 use crate::app::actions::ActionName;
 use crate::app::board::{self, BoardError};
+use crate::app::check::Verdict;
 use crate::app::spawn::blockers::{cycles, render_cycle};
 use crate::app::spawn::outcome::{Asked, TickOutcome};
 use crate::app::spawn::{SpawnError, lock};
 use crate::domain::schedule::{
-    Awaited, DeadDependency, DeadReason, Failure, NOWHERE_LIMIT, OverdueChallenge, OverdueCheck,
-    Placement, RunRecord, TicketFacts, dead_dependencies, dependency_graph, nowhere, overdue,
-    unchallenged,
+    Awaited, DeadDependency, DeadReason, ExitCode, Failure, NOWHERE_LIMIT, OverdueChallenge,
+    OverdueCheck, Placement, RunRecord, TicketFacts, dead_dependencies, dependency_graph, nowhere,
+    overdue, unchallenged,
 };
-use crate::domain::{CheckName, CommitId, RepoPath, Ticket, TicketId};
+use crate::domain::{CauseMarker, CheckName, CommitId, RepoPath, Ticket, TicketId};
 use crate::ports::BranchName;
 use crate::ports::{Board, NewQuestion};
 
 /// What closes a getting-nowhere question: the start of the last run it counted, which a ruling
 /// then marks as the point the count starts again from.
 const MARKER: &str = "Last run: ";
+
+/// The action whose questions are marked as Pretty's (0.6.3, D63).
+const PRETTY_ACTION: &str = "pretty";
 
 /// How many characters of a head a cause's short line shows.
 const SHORT_HEAD: usize = 7;
@@ -101,6 +108,8 @@ pub struct Hold {
     pub codes: Vec<i32>,
     /// The last line of the last run's output; none when it left none.
     pub last_line: Option<String>,
+    /// The last message of the last run (D14); none when it left none.
+    pub last_message: Option<String>,
     /// When the last run started, as the question marks it.
     last_run: String,
 }
@@ -194,7 +203,8 @@ fn shown(at: SystemTime) -> String {
 /// log: "<line>". It is not started again until this is ruled. Last run: <stamp>.`
 ///
 /// With no pull request it got nowhere `with no pull request`, and at `no head` when the forge
-/// gives the pull request none.
+/// gives the pull request none. The `pretty` action's ends with `Pretty: #<task>.` after that
+/// ([`nowhere_marker`]).
 pub fn nowhere_text(hold: &Hold) -> String {
     let codes: Vec<String> = hold.codes.iter().map(i32::to_string).collect();
     let last = hold.last_line.as_ref().map_or_else(
@@ -202,20 +212,37 @@ pub fn nowhere_text(hold: &Hold) -> String {
         |line| format!("\"{line}\""),
     );
     let at = hold.at();
+    let message = hold
+        .last_message
+        .as_ref()
+        .map_or_else(String::new, |message| {
+            format!(" Its last message: \"{message}\".")
+        });
     format!(
         "{} got nowhere {} {at} (exit codes {}); the last line of its log: {last}. \
-         It is not started again until this is ruled. {MARKER}{}.",
+         It is not started again until this is ruled.{message} {}",
         hold.action,
         times(codes.len()),
         codes.join(", "),
-        hold.last_run
+        nowhere_marker(hold)
     )
+}
+
+/// What closes a getting-nowhere question: `Last run: <stamp>.`, and for the `pretty` action
+/// `Pretty: #<task>.` after it.
+fn nowhere_marker(hold: &Hold) -> String {
+    let run = format!("{MARKER}{}.", hold.last_run);
+    if hold.action == ActionName::from(PRETTY_ACTION) {
+        CauseMarker::with_pretty(&run, hold.task)
+    } else {
+        run
+    }
 }
 
 /// Whether `text` is a getting-nowhere question ([`nowhere_text`]): `<action> got nowhere …`,
 /// ending with the run marker.
 pub fn is_nowhere(text: &str) -> bool {
-    let text = text.trim();
+    let text = CauseMarker::without_pretty(text);
     text.split_once(" got nowhere ")
         .is_some_and(|(action, _)| !action.is_empty() && !action.contains(char::is_whitespace))
         && text
@@ -226,7 +253,7 @@ pub fn is_nowhere(text: &str) -> bool {
 /// The run a ruled question of `action` counted up to, read from its text: a getting-nowhere
 /// question, or a failure question raised before getting nowhere counted.
 pub fn marked_run<'a>(text: &'a str, action: &ActionName) -> Option<&'a str> {
-    let text = text.trim();
+    let text = CauseMarker::without_pretty(text);
     let named = [
         format!("{action} got nowhere "),
         format!("{action} failed "),
@@ -262,6 +289,7 @@ pub fn hold_of(facts: &TicketFacts, action: &ActionName) -> Option<Hold> {
             .last_line
             .as_ref()
             .map(|line| line.as_str().to_owned()),
+        last_message: newest.last_message.clone(),
         last_run: stamp(newest.started_at),
     })
 }
@@ -389,7 +417,8 @@ pub enum Cause {
         /// How long it has waited.
         waited: Duration,
     },
-    /// A check failed at the head of the integration branch the epic's tickets merge into (R29).
+    /// The integration branch the epic's tickets merge into is red: a check failed at its head
+    /// (R29), or a review found the failure is the base's (D13).
     RedBase {
         /// The epic, which the question is raised on.
         epic: TicketId,
@@ -397,7 +426,8 @@ pub enum Cause {
         branch: BranchName,
         /// The commit it is at.
         head: CommitId,
-        /// The checks that failed there, in the forge's order.
+        /// The checks that failed there, in the forge's order; none when only a review says the
+        /// branch is red.
         checks: Vec<CheckName>,
         /// The project's `[merge] per_tick`: how many merges one tick may have landed there
         /// before the branch went red (Q3).
@@ -450,7 +480,7 @@ impl Cause {
     /// deadline: <n>.` or `Red base: <branch> at <head>.`
     pub fn marker(&self) -> String {
         match self {
-            Self::Nowhere(hold) => format!("{MARKER}{}.", hold.last_run),
+            Self::Nowhere(hold) => nowhere_marker(hold),
             Self::FailedWait(failed) => failed_wait_marker(failed),
             Self::OverdueCheck { overdue, .. } => match overdue.awaited {
                 Awaited::Base(_) => base_deadline_marker(&overdue.head),
@@ -611,23 +641,23 @@ impl Cause {
                 checks,
                 per_tick,
             } => {
-                let (noun, verb) = if checks.len() == 1 {
-                    ("check", "has")
-                } else {
-                    ("checks", "have")
+                let at = short(head.as_str());
+                let names = checks
+                    .iter()
+                    .map(|check| check.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let why = match checks.len() {
+                    0 => format!("a review found a failure at {at} that is the branch's own"),
+                    1 => format!("the check {names} has failed at {at}"),
+                    _ => format!("the checks {names} have failed at {at}"),
                 };
                 format!(
-                    "The integration branch {branch} is red: the {noun} {} {verb} failed at {}. \
+                    "The integration branch {branch} is red: {why}. \
                      The tickets of epic {epic} merge into it, so they wait on this question. \
                      File a fix, or rule to carry on: once this is ruled they go on, merges \
                      included, though the branch is still red at that commit. Up to {per_tick} merges may have \
                      landed in one tick, so the suspects are the branch's latest merges. {}",
-                    checks
-                        .iter()
-                        .map(|check| check.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    short(head.as_str()),
                     self.marker()
                 )
             }
@@ -820,6 +850,48 @@ pub fn red_base(gathered: &Gathered, placement: &Placement, per_tick: u32) -> Ve
         .collect()
 }
 
+/// The causes the reviews that exited [`Verdict::BaseFails`] raise (D13), each with its task, in
+/// the order of `reviews`, the failed `review` phases as the tick read them: the red base of the
+/// task's epic at the integration branch's head, whether or not the forge shows a failed check
+/// there. None when that head is unknown, and none for a review that ended before the branch
+/// reached it, which says nothing of this head. Two tasks of an epic give the same question,
+/// which [`ask`] raises once.
+pub fn base_fails(
+    gathered: &Gathered,
+    reviews: &[(TicketId, Failure)],
+    per_tick: u32,
+) -> Vec<(TicketId, Cause)> {
+    let Some(Base {
+        branch,
+        facts: base,
+    }) = &gathered.base
+    else {
+        return Vec::new();
+    };
+    let Some(head) = &base.head else {
+        return Vec::new();
+    };
+    let code = ExitCode::from(i32::from(Verdict::BaseFails.code()));
+    let of_this_head = |failure: &Failure| {
+        let times = base.reached_at.zip(failure.at);
+        failure.exit == Some(code) && times.is_none_or(|(reached, failed)| failed >= reached)
+    };
+    reviews
+        .iter()
+        .filter(|(_, failure)| of_this_head(failure))
+        .filter_map(|(task, _)| {
+            let cause = Cause::RedBase {
+                epic: gathered.beside.get(task)?.epic,
+                branch: branch.clone(),
+                head: head.clone(),
+                checks: base.failed_checks(),
+                per_tick,
+            };
+            Some((*task, cause))
+        })
+        .collect()
+}
+
 /// Whether a check failed at the head of the integration branch `gathered` read, as the forge says
 /// now: the branch is red (R29). A head with no check, and a branch that is unknown, are not red.
 /// Nothing is stored: the next tick reads it again.
@@ -856,6 +928,15 @@ fn issues_and_texts(questions: &[Ticket]) -> Vec<(TicketId, String)> {
             Some((on, NewQuestion::text_of(question).trim().to_owned()))
         })
         .collect()
+}
+
+/// Whether a `Red base:` question is open on the board (D13): while one is, no `fix` and no
+/// `merge` starts on any task of the version (E4). Read from the open questions each tick.
+pub fn red_base_open(board: &dyn Board) -> Result<bool, AskError> {
+    Ok(board.questions()?.iter().any(|question| {
+        let text = crate::domain::QuestionText::from(NewQuestion::text_of(question).trim());
+        crate::domain::CauseMarker::of(&text) == Some(crate::domain::CauseMarker::RedBase)
+    }))
 }
 
 /// Raises one question for each cause that has none, in order, and lists what it raised.

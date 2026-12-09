@@ -13,7 +13,7 @@
 use std::time::SystemTime;
 
 use super::facts::{Report, RunRecord, TicketFacts};
-use super::outcome::{Failure, Outcome, is_machinery, outcome};
+use super::outcome::{Failure, Outcome, is_machinery, outcome, read_head};
 use super::place::WaitingOn;
 use crate::newtype::text_newtype;
 
@@ -53,13 +53,12 @@ impl PhaseEnd {
     }
 }
 
-/// One step of a ticket: a single action, or adjacent model actions the caller folded into one
-/// run, named by the first.
+/// One step of a ticket: a single listed action, run once, with its own end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Phase {
-    /// Its name: the action that runs it, the first of a fold.
+    /// Its name: the action that runs it.
     pub name: ActionName,
-    /// The facts that end it, one per folded action; it ends when every one holds. A phase with
+    /// The facts that end it; it ends when every one holds (the caller gives one). A phase with
     /// none never ends, so it stays current where it can be seen rather than being passed by
     /// (the caller never builds one: every listed action declares an end).
     pub ends: Vec<PhaseEnd>,
@@ -309,12 +308,13 @@ fn last_run_asked(phase: &Phase, facts: &TicketFacts, report: Option<&Report>) -
         .is_some_and(|run| !run.questions.is_empty())
 }
 
-/// The latest counted run of `phase` at the pull request's current head: one that ended, not by
-/// the machinery ([`is_machinery`]), and left the head ([`RunRecord::left`]). None when there is
-/// none; [`phase_status`] then reads the checks alone.
+/// The latest counted run of `phase` at the head the ticket is read at ([`read_head`]: the pull
+/// request's, or before one the workspace's): one that ended, not by the machinery
+/// ([`is_machinery`]), and left the head ([`RunRecord::left`]). None when there is none;
+/// [`phase_status`] then reads the checks alone.
 #[must_use]
 pub fn latest_counted_run<'a>(phase: &Phase, facts: &'a TicketFacts) -> Option<&'a RunRecord> {
-    let head = facts.head();
+    let head = read_head(facts);
     facts
         .runs
         .iter()

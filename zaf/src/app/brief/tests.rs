@@ -69,6 +69,7 @@ fn query<'a>(state_dir: &'a Path, style: Option<&'a Path>) -> BriefQuery<'a> {
         state_dir,
         style,
         vocabulary: None,
+        papers: &[],
     }
 }
 
@@ -103,7 +104,7 @@ fn the_pack_holds_every_section_in_order() {
 
     let brief = brief(&query(state.path(), Some(&style)), &ports).expect("brief");
 
-    let expected_path = state.path().join("runs/programmer-3/brief-12.md");
+    let expected_path = state.path().join("briefs/programmer-3/brief-12.md");
     assert_eq!(brief.path, expected_path);
     let text = fs::read_to_string(&brief.path).expect("pack");
     assert_eq!(brief.chars, text.chars().count());
@@ -151,7 +152,7 @@ fn the_pack_holds_every_section_in_order() {
     assert!(section(&text, "Style").contains("Name things by what they mean."));
     assert!(section(&text, "Interface").contains("`ask` `[\"-t\", \"<task>\""));
     assert_eq!(
-        fs::read_to_string(state.path().join("runs/.gitignore")).expect("ignore"),
+        fs::read_to_string(state.path().join("briefs/.gitignore")).expect("ignore"),
         "*\n"
     );
 }
@@ -432,7 +433,9 @@ fn the_run_folder_is_the_instance_slug() {
 
     let brief = brief(&named, &ports).expect("brief");
 
-    let expected = state.path().join("runs/team-instance-12-on-16/brief-12.md");
+    let expected = state
+        .path()
+        .join("briefs/team-instance-12-on-16/brief-12.md");
     assert_eq!(brief.path, expected);
     assert!(expected.is_file());
 }
@@ -987,4 +990,26 @@ fn brief_keeps_owned_paths_of_a_pre_plan_ticket() {
     assert!(owned.contains("### src/export\n"));
     assert!(owned.contains("### src/cli/export.rs\n"));
     assert!(!owned.contains("src/lists/store.rs"));
+}
+
+#[test]
+fn brief_names_an_unknown_design_page() {
+    let state = tempfile::tempdir().expect("temp dir");
+    let board = board_with(&BODY.replace("1001 again", "9999 again"));
+    let design = design();
+    let ports = BriefPorts {
+        board: &board,
+        design: Some(&design),
+        nodes: None,
+    };
+
+    let brief = brief(&query(state.path(), None), &ports).expect("brief");
+
+    assert_eq!(brief.unknown_pages, ["9999"]);
+    let text = fs::read_to_string(&brief.path).expect("pack");
+    assert!(
+        section(&text, "Design pages").contains("unknown design page: 9999\n"),
+        "{text}"
+    );
+    assert!(!text.contains("unknown design page: 1001"));
 }

@@ -19,23 +19,28 @@
 
 mod checkout;
 mod gate_command;
+mod gate_key;
 mod gate_tree;
+mod passes;
 pub mod run;
 
 use std::fs::{self, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use self::checkout::take_free;
-use crate::adapters::local_forge::check_record::read_check;
+use self::checkout::{take_free, tree_in_store};
+use crate::adapters::local_forge::check_record::{CheckRecord, Timestamp, read_check, write_check};
 use crate::app::actions::VERSION_VAR;
 use crate::app::schedule::binary;
 use crate::app::schedule::gather::integration_branch;
 use crate::composition::Composition;
 use crate::manifest::ForgeKind;
-use crate::ports::{CommitId, Forge, PortError, PrNumber};
+use crate::ports::{CheckState, CommitId, Forge, PortError, PrNumber};
 
 pub use gate_command::gate_command;
-pub use gate_tree::{gate_tree, gate_tree_for};
+pub use gate_key::{forge_key, gate_key};
+pub use gate_tree::{gate_tree, gate_tree_for, gate_tree_logged};
+pub use passes::{GateKey, InputsDigest, PassKind, passed, passed_tree, record_pass};
 
 /// The folder of the CI checkouts, under the state folder.
 const CHECKOUTS_DIR: &str = "ci";
@@ -46,6 +51,17 @@ const TICK_LOCK: &str = "tick.lock";
 /// The folder of `composition`'s CI checkouts, `<state>/ci`: each checkout is `<state>/ci/<slot>`.
 pub fn checkouts_dir(composition: &Composition) -> PathBuf {
     composition.state_dir().join(CHECKOUTS_DIR)
+}
+
+/// The repository a CI checkout is a worktree of: the store beside the project, or the project's
+/// own where there is no store.
+pub fn gate_repository(composition: &Composition) -> PathBuf {
+    let store = composition.store_dir();
+    if store.is_dir() {
+        store
+    } else {
+        composition.root().to_owned()
+    }
 }
 
 /// A gate run the tick started.
@@ -120,6 +136,9 @@ pub fn ci_tick_with(
         if read_check(&records, &commit).is_some() {
             continue;
         }
+        if record_if_tree_passed(composition, version, &records, &commit) {
+            continue;
+        }
         let Some(taken) = take_free(&dir, slots)? else {
             break;
         };
@@ -128,6 +147,45 @@ pub fn ci_tick_with(
         started.push(CiStarted { commit, slot, run });
     }
     Ok(started)
+}
+
+/// Records a passed check for `commit` at once, with no run, when its tree already passed zaf's
+/// gate for the build toward `version` (D77): the record of passed trees is asked as the gate asks
+/// it, and what passed is never run again. Whether it did; a tree that cannot be read, a key that
+/// cannot be made or a record that cannot be written is no pass, and the head runs.
+fn record_if_tree_passed(
+    composition: &Composition,
+    version: &str,
+    records: &Path,
+    commit: &CommitId,
+) -> bool {
+    let Some(tree) = tree_in_store(&composition.store_dir(), commit) else {
+        return false;
+    };
+    let Ok(key) = gate_key(composition, version, &tree) else {
+        return false;
+    };
+    let state = composition.state_dir();
+    if !passed(&state, &key) {
+        return false;
+    }
+    let Ok((relative, _)) = run::new_run_dir(&state) else {
+        return false;
+    };
+    let output = relative.join(run::OUTPUT_FILE);
+    let note = format!("passed at once: tree {tree} already passed the gate\n");
+    if fs::write(state.join(&output), note).is_err() {
+        return false;
+    }
+    let now = Timestamp::new(SystemTime::now());
+    let record = CheckRecord {
+        state: CheckState::Passed,
+        output,
+        started: now,
+        ended: Some(now),
+        run: relative,
+    };
+    write_check(records, commit, &record).is_ok()
 }
 
 /// The heads the local CI checks, each once: the integration branch's once a pull request has

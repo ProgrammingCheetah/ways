@@ -108,6 +108,7 @@ fn ways() -> ProjectState {
             groups: Vec::new(),
             line_state: LineState::Working,
             line_question: None,
+            hold: None,
             tasks,
         }],
         queue: vec![
@@ -125,6 +126,7 @@ fn ways() -> ProjectState {
             ),
         ],
         escalations_unread: false,
+        bookkeeper_failed: false,
         problems: vec![Problem {
             kind: ProblemKind::Profile,
             detail: "profiles lean and build are older than the manifest".to_owned(),
@@ -644,6 +646,31 @@ fn an_epic_with_every_task_dropped_is_a_project_problem_and_no_next_item() {
 }
 
 #[test]
+fn chair_inbox_shows_a_failed_tick() {
+    let mut project = ways();
+    let failed = |at| crate::domain::schedule::TickRecord {
+        at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(at),
+        failure: Some("the board is unreachable".into()),
+    };
+    let ticks = crate::domain::schedule::last_ticks(&[failed(100), failed(200), failed(300)]);
+    project.problems = crate::app::hub::state::Problem::tick_failed(&ticks)
+        .into_iter()
+        .collect();
+    project.last_tick = crate::app::hub::state::TickState::of(&ticks);
+
+    let next = next_for_project(&project);
+    let state = build(&project, &next);
+
+    assert!(state.problems.iter().any(|problem| {
+        problem.kind == TroubleKind::Project(ProblemKind::TickFailed)
+            && problem.headline.contains("(3 in a row)")
+            && problem.headline.contains("the board is unreachable")
+            && problem.verb.is_none()
+    }));
+    assert!(next.iter().all(|item| item.kind != NextKind::Broken));
+}
+
+#[test]
 fn unparsed_tasks_cycles_and_dead_blockers_are_problems() {
     let mut project = ways();
     project.status.unparsed = vec![crate::app::hub::state::UnparsedTask {
@@ -930,6 +957,8 @@ fn chair_shows_a_waiting_question_as_the_bookkeepers() {
         ),
         due: BatchDue::At(at),
         running: false,
+        enabled: true,
+        failed: false,
     };
 
     let state = build_with(&project, &next, &facts);
@@ -983,6 +1012,8 @@ fn chair_gives_a_getting_nowhere_question_to_the_bookkeeper_as_waits_on_does() {
         waits: Waits::new(true, vec![TicketId::from(299)], Vec::new()),
         due: BatchDue::Now,
         running: false,
+        enabled: true,
+        failed: false,
     };
 
     let state = build_with(&project, &next, &facts);
@@ -998,4 +1029,28 @@ fn chair_gives_a_getting_nowhere_question_to_the_bookkeeper_as_waits_on_does() {
         .map(|question| question.number)
         .collect();
     assert_eq!(waiting, [TicketId::from(299)]);
+}
+
+#[test]
+fn chair_shows_the_pretty_phase() {
+    let mut project = ways();
+    // The core places #241 at `pretty`, a phase of the build strategy (D66): its square names it.
+    for line in &mut project.epics[0].tasks {
+        if line.number == 241 {
+            line.phase = Some("pretty".to_owned());
+            line.phases_done = 1;
+            line.phases_total = 6;
+        }
+    }
+
+    let state = build(&project, &next_for_project(&project));
+
+    let epic = state.epic(TicketId::from(224)).expect("the epic is open");
+    let square = epic
+        .squares
+        .iter()
+        .find(|square| square.ticket == TicketId::from(241))
+        .expect("a square");
+    assert_eq!(square.phase.as_deref(), Some("pretty"));
+    assert_eq!((square.phases_done, square.phases_total), (1, 6));
 }

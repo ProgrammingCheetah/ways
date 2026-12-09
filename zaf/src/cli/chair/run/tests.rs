@@ -106,6 +106,22 @@ impl Controls for Starter {
     fn select(&self, _root: &std::path::Path, version: &str) -> Result<String, Failure> {
         Ok(format!("{version} is the current version"))
     }
+
+    fn switch_bookkeeper(&self, _root: &std::path::Path, _on: bool) -> Result<String, Failure> {
+        Ok("switched".to_owned())
+    }
+
+    fn set_slots(
+        &self,
+        _root: &std::path::Path,
+        _slots: std::num::NonZeroU32,
+    ) -> Result<String, Failure> {
+        Ok("set".to_owned())
+    }
+
+    fn resume_bookkeeper(&self, _root: &std::path::Path) -> Result<String, Failure> {
+        Ok("resumed".to_owned())
+    }
 }
 
 #[test]

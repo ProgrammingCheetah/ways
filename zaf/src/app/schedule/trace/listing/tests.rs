@@ -24,6 +24,7 @@ fn moved(ticket: u64, from: Option<&str>, to: Option<&str>) -> Move {
 fn line(at: u64, moved: Vec<Move>) -> Recorded {
     Recorded {
         at: time(at),
+        error: None,
         places: None,
         moved,
         did: Did::default(),

@@ -110,6 +110,20 @@ pub struct InlineOpened {
     pub land_head: Option<CommitId>,
 }
 
+/// The head a run starts at, recorded as its folder's `head`: the pull request's head the facts
+/// hold; before the task has a pull request, the slice workspace's latest commit (0.6.3 D61,
+/// [`record::workspace_head`]), so a run's start and its end are read alike. None when neither is
+/// known.
+fn start_head(ports: &Ports<'_>, facts: &TicketFacts, task: TicketId) -> Option<CommitId> {
+    if facts.pull.is_some() {
+        return facts.head().cloned();
+    }
+    match record::workspace_head(ports.vcs, ports.state_dir, task) {
+        HeadEnd::Left(head) => head,
+        HeadEnd::Unknown => None,
+    }
+}
+
 /// The head `action`'s run is told as `ZAF_HEAD`: the pull request's head the facts hold, when
 /// `action` is the land phase (the phase that ends at `merged`) and the pull request has a head.
 /// It is the head Land was derived at, read from the same facts the gate placed the ticket by, so
@@ -192,7 +206,16 @@ pub fn start(
         .kind
         .as_ref()
         .map_or(DEFAULT_TASK_TYPE, |kind| kind.as_str());
-    if ports.manifest.phase_list(task_type).is_none() {
+    let version = ports
+        .board
+        .epics()
+        .ok()
+        .and_then(|epics| crate::app::schedule::gather::version_of(&epics, &ticket));
+    if ports
+        .manifest
+        .phase_list(task_type, version.as_ref())
+        .is_none()
+    {
         return Err(PhaseError::Refused(format!(
             "[phases] has no list for the type {task_type}"
         )));
@@ -244,7 +267,7 @@ pub fn start(
     state.next_instance = number.saturating_add(1);
     super::save(ports.state_dir, &state)?;
 
-    let head = facts.head().cloned();
+    let head = start_head(ports, &facts, task);
     let run_dir = record::open(
         &ports.state_dir.join(PHASES_DIR),
         &record::Opening {
@@ -455,12 +478,13 @@ pub fn open_inline(
     };
     state.next_instance = number.saturating_add(1);
     super::save(ports.state_dir, &state)?;
+    let head = start_head(ports, &facts, task);
     let run_dir = record::open(
         &ports.state_dir.join(PHASES_DIR),
         &record::Opening {
             task,
             action,
-            head: facts.head(),
+            head: head.as_ref(),
             size: facts.size,
             instance: &instance,
             inline: Some(this),

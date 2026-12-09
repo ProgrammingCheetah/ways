@@ -7,10 +7,11 @@
 //! tree is no commit any record could name. The gate's output is kept in a run folder of its own,
 //! for whoever reads why delivery stopped.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::checkout::{At, take_free};
-use super::run::{OUTPUT_FILE, gate_at, new_run_dir};
+use super::run::{OUTPUT_FILE, gate_at, new_run_dir, passed_at};
 use super::{checkouts_dir, version_here};
 use crate::composition::Composition;
 use crate::ports::{CheckState, PortError, TreeId};
@@ -30,6 +31,21 @@ pub fn gate_tree_for(
     version: &str,
     tree: &TreeId,
 ) -> Result<CheckState, PortError> {
+    gate_tree_logged(composition, version, tree).map(|(verdict, _)| verdict)
+}
+
+/// [`gate_tree_for`], with the file the gate's output went to.
+pub fn gate_tree_logged(
+    composition: &Composition,
+    version: &str,
+    tree: &TreeId,
+) -> Result<(CheckState, PathBuf), PortError> {
+    // A passed tree costs nothing: no checkout is waited for or taken.
+    let (_, run_dir) = new_run_dir(&composition.state_dir())?;
+    let output = run_dir.join(OUTPUT_FILE);
+    if let Some(verdict) = passed_at(composition, version, &At::Tree(tree), &output)? {
+        return Ok((verdict, output));
+    }
     let slots = super::ci_slots(composition);
     let dir = checkouts_dir(composition);
     let taken = loop {
@@ -38,14 +54,7 @@ pub fn gate_tree_for(
         }
         std::thread::sleep(WAIT);
     };
-    let (_, run_dir) = new_run_dir(&composition.state_dir())?;
-    let verdict = gate_at(
-        composition,
-        version,
-        &taken.dir,
-        &At::Tree(tree),
-        &run_dir.join(OUTPUT_FILE),
-    );
+    let verdict = gate_at(composition, version, &taken.dir, &At::Tree(tree), &output);
     drop(taken);
-    verdict
+    Ok((verdict?, output))
 }

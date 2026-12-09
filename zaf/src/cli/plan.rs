@@ -7,7 +7,9 @@
 //! path (`--more` adds the work and the narrow layers), and exits 0; `--json` gives
 //! `{"before": …, "after": …}` with the measures' own keys. An epic that is no open epic, a design
 //! that is not signed and a plan that does not read exit 1; a board or a version control that
-//! cannot answer exits 2. Nothing is written to the board or the repository.
+//! cannot answer exits 2. Nothing is written to the board or the repository. A release vocabulary
+//! refusal of `plan check` or `plan file` to a planning caller is recorded in its run folder (see
+//! [`vocabulary_refused`](crate::app::plan::vocabulary_refused)).
 //!
 //! `zaf plan file <epic>` files the plan on stdin as the epic's plan (see [`file`]): the record,
 //! each ticket once, the filing mark, then one summary line and one line for each wait the
@@ -35,23 +37,28 @@
 //! filed before 0.6.0 exits 1 with the one line "planned before 0.6.0: plan verify checks graph
 //! epics".
 
+use std::ffi::OsString;
 use std::io::Read;
+use std::path::PathBuf;
 
 use serde_json::json;
 
 use super::PlanAction;
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use super::{Cli, Composition};
+use crate::app::actions::Caller;
 use crate::app::plan::check::{self, CheckError};
 use crate::app::plan::file::{self as filing, FileError};
 use crate::app::plan::finish::{self, Finished};
 use crate::app::plan::show::{self, PlanView, ShowError, ViewKind};
 use crate::app::plan::verify::{self, VerifyError};
 use crate::app::release::VocabularyLoadError;
-use crate::domain::TicketId;
 use crate::domain::plan::read::WaitTarget;
 use crate::domain::plan::text::MAX_PLAN_BYTES;
-use crate::domain::plan::{Measures, MovedWait, NodeId, WaitMove};
+use crate::domain::plan::{Measures, MovedWait, NodeId, PlanInput, WaitMove};
+use crate::domain::{PLANNING_ROLE, TicketId};
+use crate::ports::RUN_VAR;
 
 /// Runs the verb.
 pub fn run(cli: &Cli, action: &PlanAction) -> u8 {
@@ -60,6 +67,26 @@ pub fn run(cli: &Cli, action: &PlanAction) -> u8 {
         PlanAction::File { epic } => file(cli, *epic),
         PlanAction::Show { epic, before } => show(cli, *epic, *before),
         PlanAction::Verify { epic } => verify(cli, *epic),
+        PlanAction::Again { epic, note } => again(cli, *epic, note.as_deref()),
+    }
+}
+
+/// `zaf plan again <epic> [<note>]`: posts the mark and the note on the epic and prints nothing,
+/// exit 0. A board that cannot take the comment exits 2. The tick alone acts on the mark.
+fn again(cli: &Cli, epic: TicketId, note: Option<&str>) -> u8 {
+    let path = cli.verb.path();
+    let composition = match Composition::discover_here() {
+        Ok(composition) => composition,
+        Err(error) => return exit::fail_composition(&path, &error),
+    };
+    let board = match composition.board() {
+        Ok(board) => board,
+        Err(error) => return exit::fail_composition(&path, &error),
+    };
+    let note = note.map(crate::domain::RulingText::from);
+    match crate::app::plan::again::plan_again(board.as_ref(), epic, note.as_ref()) {
+        Ok(()) => OK,
+        Err(error) => exit::fail(&path, &error),
     }
 }
 
@@ -95,7 +122,7 @@ fn verify(cli: &Cli, epic: TicketId) -> u8 {
                     .iter()
                     .map(|failure| json!({ "rule": failure.rule().to_string(), "detail": failure.to_string() }))
                     .collect();
-                println!("{}", json!({ "failures": failures }));
+                or_say(print_json(&json!({ "failures": failures })));
             } else {
                 for failure in &failures {
                     println!("{failure}");
@@ -113,6 +140,17 @@ fn verify(cli: &Cli, epic: TicketId) -> u8 {
             REFUSED
         }
     }
+}
+
+/// The run folder of a planning caller: `ZAF_RUN`, when `ZAF_INSTANCE` names the planning role.
+fn planning_run() -> Option<PathBuf> {
+    planning_folder(Caller::from_env().ok()?, std::env::var_os(RUN_VAR))
+}
+
+/// `run` as `caller`'s planning run folder: none for a caller of any other role, or with no run.
+fn planning_folder(caller: Caller, run: Option<OsString>) -> Option<PathBuf> {
+    run.filter(|dir| !dir.is_empty() && caller.role().is_some_and(|r| r.as_str() == PLANNING_ROLE))
+        .map(PathBuf::from)
 }
 
 /// The plan on stdin; one byte past the limit is read, so a plan over it is refused as too
@@ -154,6 +192,7 @@ fn file(cli: &Cli, epic: TicketId) -> u8 {
         Ok(plan) => plan,
         Err(code) => return code,
     };
+    let planner = planning_run();
     let outcome = if plan.iter().all(u8::is_ascii_whitespace) {
         finish::finish(
             composition.root(),
@@ -161,6 +200,7 @@ fn file(cli: &Cli, epic: TicketId) -> u8 {
             board.as_ref(),
             vcs.as_ref(),
             epic,
+            planner.as_deref(),
         )
     } else {
         filing::file(
@@ -170,6 +210,7 @@ fn file(cli: &Cli, epic: TicketId) -> u8 {
             vcs.as_ref(),
             epic,
             &plan,
+            planner.as_deref(),
         )
         .map(|filed| Finished::Filed(Box::new(filed)))
     };
@@ -177,10 +218,9 @@ fn file(cli: &Cli, epic: TicketId) -> u8 {
         Ok(Finished::Nothing) => {
             let said = Finished::Nothing.summary();
             if cli.json {
-                println!(
-                    "{}",
-                    json!({ "epic": epic, "nothing": true, "summary": said })
-                );
+                or_say(print_json(
+                    &json!({ "epic": epic, "nothing": true, "summary": said }),
+                ));
             } else {
                 println!("{said}");
             }
@@ -193,18 +233,15 @@ fn file(cli: &Cli, epic: TicketId) -> u8 {
                     .iter()
                     .map(|(node, ticket)| json!({ "node": node, "ticket": ticket }))
                     .collect();
-                println!(
-                    "{}",
-                    json!({
-                        "epic": epic,
-                        "record": filed.record,
-                        "filed": tickets,
-                        "skipped": filed.skipped,
-                        "dropped": filed.dropped,
-                        "moved": moved_json(&filed.moved),
-                        "summary": filed.summary(),
-                    })
-                );
+                or_say(print_json(&json!({
+                    "epic": epic,
+                    "record": filed.record,
+                    "filed": tickets,
+                    "skipped": filed.skipped,
+                    "dropped": filed.dropped,
+                    "moved": moved_json(&filed.moved),
+                    "summary": filed.summary(),
+                })));
             } else {
                 println!("{}", filed.summary());
                 print!("{}", moved_lines(&filed.moved));
@@ -229,7 +266,7 @@ fn file(cli: &Cli, epic: TicketId) -> u8 {
                     .iter()
                     .map(|(kind, detail)| json!({ "kind": kind, "detail": detail }))
                     .collect();
-                println!("{}", json!({ "refused": refused }));
+                or_say(print_json(&json!({ "refused": refused })));
             } else {
                 for (kind, detail) in &refused {
                     crate::eprintln_zaf!("zaf {path}: {kind}: {detail}");
@@ -317,7 +354,7 @@ fn show(cli: &Cli, epic: TicketId, before: bool) -> u8 {
     if cli.json {
         let mut document = render_json(&view);
         document["moved"] = moved_json(&moved);
-        println!("{document}");
+        or_say(print_json(&document));
     } else {
         print!("{}", render(&view));
         print!("{}", moved_lines(&moved));
@@ -385,6 +422,15 @@ pub fn render(view: &PlanView) -> String {
         measures.critical,
         path.join(" → ")
     ));
+    let lanes = PlanInput::of(Vec::new()).lanes;
+    out.push_str(&format!(
+        "quotient {:.2} (work {}, critical {}, {} lanes)\n",
+        measures.quotient, measures.work, measures.critical, lanes
+    ));
+    if !view.dropped.is_empty() {
+        let dropped: Vec<String> = view.dropped.iter().map(|id| format!("#{id}")).collect();
+        out.push_str(&format!("dropped: {}\n", dropped.join(", ")));
+    }
     out
 }
 
@@ -458,11 +504,12 @@ fn check(cli: &Cli, epic: TicketId) -> u8 {
         vcs.as_ref(),
         epic,
         &plan,
+        planning_run().as_deref(),
     );
     match checked {
         Ok(checked) => {
             if cli.json {
-                println!("{}", json!(checked));
+                or_say(print_json(&json!(checked)));
             } else {
                 println!("before: {}", line(&checked.before, cli.more));
                 println!("after: {}", line(&checked.after, cli.more));
@@ -481,7 +528,7 @@ fn check(cli: &Cli, epic: TicketId) -> u8 {
                     .iter()
                     .map(|(kind, detail)| json!({ "kind": kind, "detail": detail }))
                     .collect();
-                println!("{}", json!({ "refused": refused }));
+                or_say(print_json(&json!({ "refused": refused })));
             } else {
                 for (kind, detail) in &refused {
                     crate::eprintln_zaf!("zaf {path}: {kind}: {detail}");
@@ -498,6 +545,10 @@ fn refusals(error: &CheckError) -> Vec<(String, String)> {
         CheckError::Refused(refusals) => refusals
             .iter()
             .map(|refusal| (refusal.code.to_string(), refusal.detail.clone()))
+            .collect(),
+        CheckError::Unsigned(failures) => failures
+            .iter()
+            .map(|failure| (failure.rule().to_string(), failure.to_string()))
             .collect(),
         CheckError::Unreadable(faults) => faults
             .0

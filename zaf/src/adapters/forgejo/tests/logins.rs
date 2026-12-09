@@ -213,6 +213,52 @@ fn an_epic_reads_a_record_only_from_a_trusted_login() {
 }
 
 #[test]
+fn report_comment_read_only_from_a_trusted_login() {
+    let marker = report_marker(&instance(1));
+    let done = marked(&marker, "done");
+    let forged = [
+        json!({ "id": 1, "body": done, "user": { "login": "mallory" } }),
+        json!({ "id": 2, "body": done }),
+    ];
+    let genuine =
+        json!({ "id": 3, "body": marked(&marker, "working"), "user": { "login": "Zaf-Bot" } });
+    let report = |comments: &[Value]| {
+        let fake = FakeCurl::new();
+        fake.on(
+            &format!("GET {API}/issues/2/comments"),
+            200,
+            &json!(comments),
+        );
+        fake.on("GET */api/v1/user", 200, &json!({ "login": "zaf-bot" }));
+        fake.on(
+            &format!("POST {API}/issues/2/comments"),
+            201,
+            &json!({ "id": 4 }),
+        );
+        fake.on(
+            &format!("PATCH {API}/issues/comments/3"),
+            200,
+            &json!({ "id": 3 }),
+        );
+        fake.board()
+            .report(TicketId::from(2), &instance(1), "done")
+            .expect("the report");
+        fake.asked()
+    };
+
+    assert_eq!(
+        report(&forged).last(),
+        Some(&format!("POST {API}/issues/2/comments")),
+        "the same text by another login, or none, is not the report: one is posted"
+    );
+    assert_eq!(
+        report(&[forged[0].clone(), forged[1].clone(), genuine]).last(),
+        Some(&format!("PATCH {API}/issues/comments/3")),
+        "the trusted login's comment is edited, not an earlier one"
+    );
+}
+
+#[test]
 fn a_failed_login_read_is_an_error_and_is_asked_again() {
     let fake = FakeCurl::new();
     fake.once(

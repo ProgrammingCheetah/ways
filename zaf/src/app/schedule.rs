@@ -30,6 +30,7 @@ pub mod ask;
 pub mod binary;
 pub mod gather;
 pub mod labels;
+pub mod last_message;
 pub mod lock;
 pub mod record;
 pub mod request;

@@ -19,41 +19,47 @@
 //! ([`supervise`]) runs the line through the process runner with the time bound
 //! `[bookkeeper] timeout_minutes`, as planning's launch runs, and records how it ended in the run
 //! folder: the exit code, `timeout` for a run past its bound (its process group is ended, as a
-//! timed-out launch's is), or `error`. It touches no board: the Bookkeeper posts no launch marker
-//! and no exit marker on any ticket, and `prepare` posts none for a lost run of this role.
+//! timed-out launch's is), or `error`. It then asks the running scheduler for a tick
+//! ([`tick_request::bookkeeper_ended`]). It touches no board: the Bookkeeper posts no launch
+//! marker and no exit marker on any ticket, and `prepare` posts none for a lost run of this role.
+//!
+//! A launch that fails once its run folder is reserved, before any model, keeps the folder as an
+//! ended run (`error`) whose last line is the error, so `bookkeeper.failed` reads it as any run
+//! that filed nothing and no tick retries it (design 0.6.3, D10).
 //!
 //! The role's flags (`--tools Read,Grep,Glob` and zaf's MCP server alone, D4) are the launcher's:
 //! `zaf launch` builds the line from `[roles.bookkeeper]` and `bookkeeper.tools`.
 //!
 //! Trust: the workspace is read by a model whose tools only read, from a commit zaf resolved, with
 //! git's hooks and file system monitor off ([`host_git_config_env`]); the papers it is given are
-//! those of the integration branch's head whose signature verifies, staged outside the run
-//! folder's brief and removed once the brief is written.
+//! those of the integration branch's head whose signature verifies, staged in the run folder's
+//! `papers/` ([`stage_papers`]).
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::SystemTime;
 
 use crate::adapters::process;
-use crate::adapters::runner::{ProcessRunner, single_quote};
-use crate::app::bookkeeper::brief::{BatchBrief, Paper, write_brief_ruled};
+use crate::adapters::runner::{ERRORS_FILE, ProcessRunner, single_quote};
+use crate::app::bookkeeper::brief::{BatchBrief, PAPERS_DIR, Paper, write_brief_ruled};
 use crate::app::bookkeeper::runs::{BATCH_FILE, BOOKKEEPER_ROLE};
 use crate::app::chair::ReleaseVersion;
-use crate::app::release::ReleaseFolder;
-use crate::app::schedule::binary;
+use crate::app::launch::stage_papers;
+use crate::app::schedule::{binary, request as tick_request};
 use crate::app::spawn::runs;
 use crate::app::spawn::{BRIEF_FILE, LaunchExit, PlannedLaunch, ROLES_DIR, SpawnError, lock};
 use crate::composition::Composition;
 use crate::domain::{
-    DocumentSignature, Instance, InstanceNumber, Profile, RepoPath, RoleName, SignatureState,
-    TicketId,
+    Instance, InstanceName, InstanceNumber, Profile, RepoPath, RoleName, TicketId,
 };
 use crate::manifest::CommandLine;
 use crate::ports::{
-    Board, INSTANCE_VAR, PortError, RUN_VAR, RunRequest, Runner, host_git_config_env,
+    Board, ContainerRuntime, INSTANCE_VAR, PortError, RUN_VAR, RunRequest, Runner,
+    host_git_config_env,
 };
 
 /// The Bookkeeper's standing brief when the project keeps none of its own (D8).
@@ -67,12 +73,6 @@ const VERSION_VAR: &str = crate::app::actions::VERSION_VAR;
 
 /// The Bookkeeper's workspace, under the state folder: a checkout of the main branch's head.
 pub const WORKSPACE_DIR: &str = "bookkeeper-workspace";
-
-/// The folder, in the run folder, a paper is staged in until the brief is written.
-const STAGED_DIR: &str = "staged";
-
-/// The papers of a version's release folder the brief carries, `objectives.md` and `design.md`.
-const PAPERS: [&str; 2] = ["objectives.md", "design.md"];
 
 /// The refs `main` is read from, in order: the remote's first, since a local branch may be
 /// behind it (the VCS port reads a branch the same way).
@@ -97,7 +97,8 @@ pub struct BookkeeperLaunched {
 ///
 /// [`SpawnError::Port`] for an empty batch, a board that fails, a role or runner the manifest does
 /// not build, or a workspace git cannot make; [`SpawnError::Read`] and [`SpawnError::Write`] for a
-/// state file or the run folder. Nothing is left reserved when it fails.
+/// state file or the run folder. A failure after the run folder is reserved leaves it as an ended
+/// run; an earlier one leaves nothing.
 pub fn launch_batch(
     composition: &Composition,
     version: &ReleaseVersion,
@@ -108,20 +109,23 @@ pub fn launch_batch(
     let runner = match runner_for(composition, &prepared) {
         Ok(runner) => runner,
         Err(error) => {
-            runs::unreserve(&prepared.launched.run_dir);
+            record_failure(&prepared.launched.run_dir, &error.to_string());
             return Err(error);
         }
     };
     let run_dir = prepared.launched.run_dir.clone();
     let request = prepared.request;
+    let runtime = composition.sendable_container_runtime();
     let supervised = thread::Builder::new()
         .name("bookkeeper".to_owned())
-        .spawn(move || supervise(&runner, &run_dir, &request));
+        .spawn(move || {
+            let runtime = runtime
+                .as_deref()
+                .map(|runtime| runtime as &dyn ContainerRuntime);
+            supervise_on(&runner, &run_dir, &request, runtime);
+        });
     if let Err(source) = supervised {
-        let _ = runs::finish(
-            &prepared.launched.run_dir,
-            &LaunchExit::Error(String::new()).status(),
-        );
+        record_failure(&prepared.launched.run_dir, &source.to_string());
         return Err(SpawnError::Write {
             path: prepared.launched.run_dir,
             source,
@@ -137,8 +141,8 @@ struct Prepared {
     workspace: PathBuf,
 }
 
-/// Reserves the run folder and fills it, and refreshes the workspace; starts nothing. On failure
-/// the reservation is taken back.
+/// Reserves the run folder and fills it, and refreshes the workspace; starts nothing. A failure
+/// after the reservation is recorded in the folder ([`record_failure`]).
 fn prepare(
     composition: &Composition,
     version: &ReleaseVersion,
@@ -148,15 +152,8 @@ fn prepare(
     let Some(&lowest) = batch.iter().min() else {
         return Err(refused("a batch holds at least one question"));
     };
-    let manifest = composition.manifest();
     let role = RoleName::from(BOOKKEEPER_ROLE);
-    if !manifest.roles.contains_key(&role) {
-        return Err(refused(
-            "the Bookkeeper has no [roles.bookkeeper]: set its model, effort, turns and profile",
-        ));
-    }
     let state_dir = composition.state_dir();
-    let workspace = main_workspace(composition)?;
     let (instance, run_dir) = {
         let _held = lock(&state_dir)?;
         let (mut state, _) = crate::app::spawn::derive(&state_dir, &process::alive)?;
@@ -179,16 +176,8 @@ fn prepare(
         }
         (instance, run_dir)
     };
-    match fill(
-        composition,
-        version,
-        batch,
-        board,
-        &instance,
-        &run_dir,
-        &workspace,
-    ) {
-        Ok(request) => Ok(Prepared {
+    match fill(composition, version, batch, board, &instance, &run_dir) {
+        Ok((request, workspace)) => Ok(Prepared {
             launched: BookkeeperLaunched {
                 instance: crate::domain::InstanceName::from(instance.to_string()),
                 run_dir,
@@ -198,13 +187,34 @@ fn prepare(
             workspace,
         }),
         Err(error) => {
-            runs::unreserve(&run_dir);
+            record_failure(&run_dir, &error.to_string());
             Err(error)
         }
     }
 }
 
-/// Writes the run folder's `batch`, the brief and the role's brief, and builds the run's request.
+/// Ends the run folder of a launch that never started a model: `why`, on one line, closes its
+/// `errors.log`, and its exit is `error`. A folder that cannot be written is left to its holder to
+/// say it ended.
+fn record_failure(run_dir: &Path, why: &str) {
+    note_error(run_dir, why);
+    let _ = runs::finish(run_dir, &LaunchExit::Error(why.to_owned()).status());
+}
+
+/// Appends `why` to the run's `errors.log`, on a line of its own.
+fn note_error(run_dir: &Path, why: &str) {
+    let line = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run_dir.join(ERRORS_FILE));
+    if let Ok(mut log) = log {
+        let _ = writeln!(log, "\n{line}");
+    }
+}
+
+/// Writes the run folder's `batch`, the brief and the role's brief, refreshes the workspace, and
+/// builds the run's request; the request comes with the workspace.
 fn fill(
     composition: &Composition,
     version: &ReleaseVersion,
@@ -212,24 +222,22 @@ fn fill(
     board: &dyn Board,
     instance: &Instance,
     run_dir: &Path,
-    workspace: &Path,
-) -> Result<RunRequest, SpawnError> {
+) -> Result<(RunRequest, PathBuf), SpawnError> {
+    // First, so a launch that fails below still says which questions it took.
     let mut numbers = String::new();
     for question in batch {
         numbers.push_str(&format!("{}\n", question.get()));
     }
     write(&run_dir.join(BATCH_FILE), &numbers)?;
+    let workspace = main_workspace(composition)?;
 
-    let papers = stage_papers(composition, version, run_dir);
+    let papers = run_papers(composition, version, run_dir)?;
     let brief = batch_brief(composition, batch, board, papers)?;
     // The ruled questions through the rulings cache (D14), never every ruling on the board.
     let state_dir = composition.state_dir();
-    let written = write_brief_ruled(run_dir, &brief, board, &|| {
+    write_brief_ruled(run_dir, &brief, board, &|| {
         crate::app::bookkeeper::rulings::read_cached(board, &state_dir, version)
-    });
-    // Whatever was staged goes, a signed paper's copy being under `papers/` by now.
-    let _ = fs::remove_dir_all(run_dir.join(STAGED_DIR));
-    written?;
+    })?;
 
     let standing = standing_brief(composition, run_dir)?;
     let manifest = composition.manifest();
@@ -256,9 +264,9 @@ fn fill(
     };
     // The role and its runner must build before anything starts (the tool limit included).
     composition
-        .role_launch_in(&request, workspace)
+        .role_launch_in(&request, &workspace)
         .map_err(unbuilt)?;
-    Ok(request)
+    Ok((request, workspace))
 }
 
 /// The brief's facts: the batch, the other open questions, the open escalations, the papers and
@@ -297,49 +305,21 @@ fn batch_brief(
     })
 }
 
-/// The version's papers as the integration branch's head holds them, each staged under the run
-/// folder and read for its signature. A paper the head does not hold is listed unsigned; one whose
-/// text cannot be read is too, never copied.
-fn stage_papers(composition: &Composition, version: &ReleaseVersion, run_dir: &Path) -> Vec<Paper> {
-    let manifest = composition.manifest();
-    let folder = ReleaseFolder::of(Path::new(""), manifest, version.as_ref());
-    let pattern: &str = manifest.branches.integration.as_ref();
-    let branch = (!pattern.contains("{task}") && !pattern.contains("{epic}"))
-        .then(|| pattern.replace("{version}", version.as_ref()));
-    let staged = run_dir.join(STAGED_DIR);
-    PAPERS
-        .iter()
-        .map(|file| {
-            let relative = folder.path().join(file);
-            let text = branch
-                .as_deref()
-                .and_then(|branch| paper_at_head(composition.root(), branch, &relative));
-            let signed = text.as_ref().is_some_and(|text| {
-                matches!(DocumentSignature::read(text), SignatureState::Signed { .. })
-            });
-            let copy = staged.join(file);
-            let name = match &text {
-                Some(text) if signed && fs::create_dir_all(&staged).is_ok() => {
-                    fs::write(&copy, text).map_or(relative, |()| copy)
-                }
-                _ => relative,
-            };
-            // A signed paper whose copy could not be staged is read from a path that is not
-            // there, which refuses the launch rather than leaving it out unseen.
-            Paper {
-                name: RepoPath::from(name.display().to_string()),
-                signed,
-            }
-        })
-        .collect()
-}
-
-/// A paper's text at `branch`'s head, read where the remote has the branch first.
-fn paper_at_head(root: &Path, branch: &str, relative: &Path) -> Option<String> {
-    let path = relative.to_str()?;
-    [format!("origin/{branch}"), branch.to_owned()]
-        .iter()
-        .find_map(|reference| git(root, &["show", &format!("{reference}:{path}")]).ok())
+/// The version's papers staged in the run folder ([`stage_papers`]), each signed one named by its
+/// staged copy, which the brief reads.
+fn run_papers(
+    composition: &Composition,
+    version: &ReleaseVersion,
+    run_dir: &Path,
+) -> Result<Vec<Paper>, SpawnError> {
+    let mut papers = stage_papers(composition, version, run_dir)?;
+    for paper in papers.iter_mut().filter(|paper| paper.signed) {
+        if let Some(file) = Path::new(paper.name.as_str()).file_name() {
+            let copy = run_dir.join(PAPERS_DIR).join(file);
+            paper.name = RepoPath::from(copy.display().to_string());
+        }
+    }
+    Ok(papers)
 }
 
 /// The role's standing brief, written into the run folder: a copy of the project's own, else the
@@ -395,21 +375,56 @@ fn runner_for(composition: &Composition, prepared: &Prepared) -> Result<ProcessR
 
 /// Runs the launch of `request` to its end and records how it ended in `run_dir`: the exit code,
 /// `timeout` for a run past the runner's bound, whose process groups are then ended, or `error`.
-/// It posts nothing on any ticket: no launch marker, no exit marker. A run folder that cannot be
-/// written leaves the run folder's holder to say the run ended, as for any launch.
+/// It then asks the running scheduler for a tick. It posts nothing on any ticket: no launch
+/// marker, no exit marker. A run folder that cannot be written leaves the run folder's holder to
+/// say the run ended, as for any launch.
 pub fn supervise(runner: &dyn Runner, run_dir: &Path, request: &RunRequest) {
+    supervise_on(runner, run_dir, request, None);
+}
+
+/// [`supervise`] with `runtime` as the container runtime, which a run past its bound ends a
+/// containerised instance through.
+pub fn supervise_on(
+    runner: &dyn Runner,
+    run_dir: &Path,
+    request: &RunRequest,
+    runtime: Option<&dyn ContainerRuntime>,
+) {
     let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
     let _ = runs::mark_started(run_dir, &now);
     let exit = match runner.run(request) {
         Ok(output) => LaunchExit::Code(output.exit_code),
         Err(error @ PortError::TimedOut { .. }) => {
             // The bound ended `zaf launch`; the instance it started runs in a group of its own.
-            crate::app::launch::end_recorded(run_dir);
+            crate::app::launch::end_recorded_on(run_dir, runtime);
             LaunchExit::TimedOut(error.to_string())
         }
-        Err(error) => LaunchExit::Error(error.to_string()),
+        Err(error) => {
+            note_error(run_dir, &error.to_string());
+            LaunchExit::Error(error.to_string())
+        }
     };
     let _ = runs::finish(run_dir, &exit.status());
+    ask_for_tick(run_dir, request);
+}
+
+/// Asks the running scheduler for a tick at the end of the run of `request`, whose folder is
+/// `<state>/runs/<slug>/`. A request that cannot be written is said on stderr and changes nothing
+/// else: the scheduler's timer picks the end up.
+fn ask_for_tick(run_dir: &Path, request: &RunRequest) {
+    let Some(state_dir) = run_dir.parent().and_then(Path::parent) else {
+        return;
+    };
+    let Some(instance) = request.env.get(INSTANCE_VAR) else {
+        return;
+    };
+    let instance = InstanceName::from(instance.clone());
+    let now = SystemTime::now();
+    let asked = tick_request::bookkeeper_ended(state_dir, &instance, now, &process::alive);
+    if let Err(not_asked) = asked {
+        let who = tick_request::bookkeeper_end(&instance);
+        crate::eprintln_zaf!("zaf bookkeeper: {}", not_asked.left_to_the_timer(&who));
+    }
 }
 
 /// The Bookkeeper's workspace: a checkout of the main branch at its head, under the state folder.

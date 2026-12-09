@@ -61,3 +61,15 @@ fn the_plain_lint_is_the_problems_text_one_to_a_line() {
         "Tests: x ]52;c;AAAA y (accepts: names)\nGoal: missing\n"
     );
 }
+
+#[test]
+fn board_drop_refused_to_every_instance() {
+    for value in [
+        "team instance 1 on #1",
+        "challenger instance 2 on #5",
+        "not an instance",
+    ] {
+        assert_eq!(refuse_instance("board drop", Some(value)), Some(REFUSED));
+    }
+    assert_eq!(refuse_instance("board drop", None), None);
+}

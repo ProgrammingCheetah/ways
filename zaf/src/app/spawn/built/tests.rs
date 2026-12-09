@@ -26,6 +26,7 @@ fn epic(id: u64, version: &str, standing: Standing) -> Epic {
             closed_at: None,
         }],
         planned_at: None,
+        plan_again: None,
         records: Vec::new(),
         challengers: vec![None],
     }

@@ -51,19 +51,41 @@ pub enum ManifestError {
         /// What the key allows.
         reason: String,
     },
-    /// A task type's list under `[phases]` with no action in it.
-    #[error("[phases] `{task_type}` is an empty list: name at least one action")]
+    /// A list of actions with no action in it: a task type's under `[phases]` or
+    /// `[versions."<v>".phases]`, or a strategy's under `[strategies]`.
+    #[error("{list} is an empty list: name at least one action")]
     EmptyPhaseList {
-        /// The task type.
-        task_type: String,
+        /// Where the list is, as `[phases] `Bug`` or `[strategies] `build``.
+        list: String,
     },
-    /// An action named twice in one task type's list under `[phases]`.
-    #[error("[phases] `{task_type}` lists `{name}` twice")]
+    /// An action named twice in one list of actions.
+    #[error("{list} lists `{name}` twice")]
     PhaseListedTwice {
-        /// The task type.
-        task_type: String,
+        /// Where the list is, as `[phases] `Bug`` or `[strategies] `build``.
+        list: String,
         /// The action named twice.
         name: String,
+    },
+    /// A task type that names a strategy `[strategies]` does not define (release 0.6.3, D60).
+    #[error("{list} names the strategy `{strategy}`, which [strategies] does not define")]
+    UnknownStrategy {
+        /// Where the entry is, as `[phases] `Task``.
+        list: String,
+        /// The strategy named.
+        strategy: String,
+    },
+    /// `pretty` or `fast` listed after the phase that opens the pull request (release 0.6.3,
+    /// D60): Work, Pretty, then the wait for CI.
+    #[error(
+        "{list} lists `{review}` after `{publish}`, which opens the pull request: list it before"
+    )]
+    ReviewAfterPublish {
+        /// Where the list is, as `[strategies] `build``.
+        list: String,
+        /// `pretty` or `fast`.
+        review: String,
+        /// The phase that opens the pull request.
+        publish: String,
     },
     /// An `[env]` value uses `{version}` and no version was given to resolve it with.
     #[error("[env] `{name}` uses `{{version}}`, and no version was given")]

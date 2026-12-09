@@ -15,12 +15,15 @@
 //! launch in its run folder, held by the tick until the instance starts; it keeps the open
 //! questions it read, by the issue each was raised on, for the tick's label sync
 //! ([`crate::app::schedule::labels`]), which sets each open ticket's label from its place.
-//! [`launch`]
-//! then runs one through the Runner port: it records the launch on the epic, runs
-//! the instance's role in `.zaf/runs/<instance slug>/`, where the runner records the
-//! instance's own process, with `ZAF_RUN` naming that folder and `ZAF_SIZE` its size
-//! ([`launch_size`]) in its environment, keeps the instance's output as `report.md` there and
-//! records the exit in the run folder and on the epic. Launch and exit are HTML
+//! [`detach`]
+//! then starts one and returns, never waiting for its end (D52): [`begin`] records the launch on
+//! the epic and writes its brief in `.zaf/runs/<instance slug>/`, and the process the caller
+//! starts, `zaf spawn launch-run <run folder>`, becomes the run folder's holder. That process
+//! runs [`run_begun`] through the Runner port, which is `zaf launch`: the instance's role in
+//! that folder, where the runner records the instance's own process, with `ZAF_RUN` naming it
+//! and `ZAF_SIZE` its size ([`launch_size`]) in its environment; it keeps the instance's output as
+//! `report.md` there and records the exit in the run folder and on the epic, so the tick that
+//! started it is long gone by then. Launch and exit are HTML
 //! comments on the epic: `<!-- zaf:launch <instance> -->` and
 //! `<!-- zaf:exit <instance> <status> -->`, the status being the exit code, `error`
 //! when the runner could not run, `timeout` when the run passed its time bound, or
@@ -34,7 +37,7 @@
 //! `questions` and `asked`. Step 4 ([`waits`])
 //! launches every ready `wait` action detached with `zaf spawn phase`, at no cost and never
 //! waiting for one; the waits it launched fill `waits`, and they are not the tick's one model start.
-//! Step 6 ([`start`]) starts at most one model phase, the longest ready that fits the budget,
+//! Step 6 ([`start`]) starts a model phase for each free slot, each the longest ready that fits the budget,
 //! never waiting for it; it fills `started`. [`crate::app::schedule::tick`] assembles them: it
 //! places every open ticket whose type has a `[phases]` list with the scheduling core, from the
 //! forge and the phase run folders, storing none of it, and runs steps 3 to 6 on the lane in that
@@ -61,6 +64,7 @@ pub mod inline;
 pub mod outcome;
 pub mod phase;
 pub mod post_tick;
+pub mod profile_use;
 pub mod record;
 pub mod replans;
 pub mod runs;
@@ -75,7 +79,7 @@ pub mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub use inline::{run_inline, run_zaf_actions};
 pub use outcome::{PassedOver, Ran, Started, TickOutcome};
@@ -83,7 +87,7 @@ use runs::Run;
 pub use start::{EPIC_SIZE, InUse, PlannedModel, STARVE_AFTER, start_outcome, start_planned};
 pub use state::{SpawnState, bookkeeper_launches, derive, holds_slot, load, save};
 pub use tick::{
-    EpicCandidate, EpicSkip, HalfFinished, NOT_BUILT, PLANNING_ROLE, PastLaunch, Plan,
+    Closing, EpicCandidate, EpicSkip, HalfFinished, NOT_BUILT, PLANNING_ROLE, PastLaunch, Plan,
     PlannedLaunch, ReplanFacts, Settings, SlotCount, Snapshot, Swept, finish_half_filed,
     replan_facts, sweep,
 };
@@ -91,17 +95,21 @@ pub use waits::{launch_outcome, launch_waits};
 
 use super::actions::{PHASES_DIR, SliceRecords, ended_instances, running_tasks};
 use super::guard::{GUARD_FILE, Level};
+use super::plan::again::PlanAgain;
+use super::plan::vocabulary_refused::read_vocabulary_refused;
 use super::schedule::gather::questions_by_issue;
 use super::schedule::{tick as schedule_tick, ticks};
 use crate::domain::plan::read::PlanGraph;
 use crate::domain::plan::record::GraphHash;
+use crate::domain::schedule::ExitCode;
 use crate::domain::{
-    CHALLENGER_ROLE, Epic, EpicStage, Instance, Profile, RoleName, RuledQuestion, TaskSize,
-    TicketId,
+    CHALLENGER_ROLE, Epic, EpicStage, Instance, Profile, ReleaseVersion, RoleName, RuledQuestion,
+    TaskSize, TicketId,
 };
 use crate::manifest::{Manifest, ManifestError};
 use crate::ports::{
-    Board, ClaimRecord, Holder, NewQuestion, PortError, RUN_VAR, RunRequest, Runner, SIZE_VAR,
+    Board, ClaimRecord, ContainerRuntime, Holder, NewQuestion, PortError, RUN_VAR, RunRequest,
+    Runner, SIZE_VAR,
 };
 
 /// The one-line launch prompt of an instance the tick launches (planning, the
@@ -135,11 +143,17 @@ pub fn pack_brief(role: &RoleName) -> &'static str {
 /// The folder under the state folder holding one run folder per instance.
 pub const RUNS_DIR: &str = "runs";
 
+/// The folder under the state folder holding the briefs, which hold no key.
+pub use crate::app::brief::BRIEFS_DIR;
+
 /// The folder under the state folder where a project keeps its own standing briefs.
 pub const ROLES_DIR: &str = "roles";
 
 /// The instance's output inside its run folder.
 pub const REPORT_FILE: &str = "report.md";
+
+/// What the process that supervises a launch writes its own output to, in the run folder.
+pub const LAUNCHER_LOG: &str = "launcher.log";
 
 /// The pack's brief, written into the run folder when the project has none.
 pub const BRIEF_FILE: &str = "brief.md";
@@ -219,6 +233,8 @@ fn read_snapshot(board: &dyn Board, runs: &[Run]) -> Result<(Snapshot, Questions
         .iter()
         .filter_map(|question| NewQuestion::raised_on(question.body.as_str()))
         .collect();
+    let by_issue = questions_by_issue(&questions);
+    let version_holds = version_holds(board, runs, &by_issue)?;
     let snapshot = Snapshot {
         ready,
         open,
@@ -228,20 +244,104 @@ fn read_snapshot(board: &dyn Board, runs: &[Run]) -> Result<(Snapshot, Questions
         questioned,
         launched: runs.iter().filter_map(past_launch).collect(),
         rulings: Vec::new(),
+        version_holds,
     };
-    Ok((snapshot, questions_by_issue(&questions)))
+    Ok((snapshot, by_issue))
+}
+
+/// The releases a planning run's `vocabulary-refused` record holds (0.6.3 design D9): each with
+/// the run's epic and the oldest question in `questions` raised on it at or after the record. A
+/// record with no such open question holds nothing. The board times a question in whole seconds,
+/// so the record's time is cut to its second.
+fn version_holds(
+    board: &dyn Board,
+    runs: &[Run],
+    questions: &Questions,
+) -> Result<BTreeMap<ReleaseVersion, (TicketId, TicketId)>, PortError> {
+    let mut holds = BTreeMap::new();
+    for run in runs {
+        let planner = run
+            .instance()
+            .filter(|instance| instance.role.as_str() == PLANNING_ROLE);
+        let Some(planner) = planner else {
+            continue;
+        };
+        let Some(record) = read_vocabulary_refused(&run.dir) else {
+            continue;
+        };
+        let Ok(since_epoch) = record.at.duration_since(SystemTime::UNIX_EPOCH) else {
+            continue;
+        };
+        let refused_at = SystemTime::UNIX_EPOCH + Duration::from_secs(since_epoch.as_secs());
+        for &question in questions.get(&planner.epic).into_iter().flatten() {
+            let opened = board.opened_at(question)?;
+            if opened.is_some_and(|opened| opened >= refused_at) {
+                holds.insert(record.version, (planner.epic, question));
+                break;
+            }
+        }
+    }
+    Ok(holds)
+}
+
+/// Why each of `epics` is held, as the tick reads it ([`tick::held::read_hold`]), from the open
+/// `questions` and the run folders `runs` already read; `alive` says which runs still run. An
+/// epic that is not held is left out. Nothing is stored: `zaf status`, the hub and the chair read
+/// it each time (0.6.3 design D5). Rulings are not read: a ruling that clears a hold launches
+/// planning at the next tick, and until then the hold shows.
+///
+/// # Errors
+///
+/// A [`PortError`] when the board cannot say when a question that may hold a version opened.
+pub fn epic_holds(
+    board: &dyn Board,
+    runs: &[Run],
+    epics: &[Epic],
+    questions: &[crate::domain::Ticket],
+    alive: &dyn Fn(&Holder) -> bool,
+) -> Result<BTreeMap<TicketId, crate::domain::spawn::hold::EpicHold>, PortError> {
+    let by_issue = questions_by_issue(questions);
+    let snapshot = Snapshot {
+        epics: epics.to_vec(),
+        questioned: by_issue.keys().copied().collect(),
+        launched: runs.iter().filter_map(past_launch).collect(),
+        version_holds: version_holds(board, runs, &by_issue)?,
+        ..Snapshot::default()
+    };
+    let running: Vec<Instance> = runs
+        .iter()
+        .filter(|run| run.running(alive))
+        .filter_map(Run::instance)
+        .collect();
+    Ok(epics
+        .iter()
+        .filter_map(|epic| {
+            let hold = tick::held::read_hold(epic, &snapshot, &by_issue, &running)?;
+            Some((epic.id, hold))
+        })
+        .collect())
 }
 
 /// The open questions by the issue each was raised on.
 pub type Questions = BTreeMap<TicketId, BTreeSet<TicketId>>;
 
-/// A run folder's launch, when it records the instance and a readable reservation time.
+/// A run folder's launch, when it records the instance and a readable reservation time. A run
+/// that failed on the model login is no launch ([`crate::app::login::run_failed_on_login`]).
 fn past_launch(run: &Run) -> Option<PastLaunch> {
+    if crate::app::login::run_failed_on_login(&run.dir) {
+        return None;
+    }
     let record = run.record.as_ref()?;
     Some(PastLaunch {
         instance: record.instance.parse().ok()?,
         reserved_at: humantime::parse_rfc3339_weak(&record.reserved_at).ok()?,
         graph: record.graph_hash(),
+        from_ruling: run.from_ruling(),
+        exit: run.exit.as_deref().map(|status| {
+            status
+                .parse::<i32>()
+                .map_or(ExitCode::FAILURE, ExitCode::from)
+        }),
     })
 }
 
@@ -262,6 +362,9 @@ fn phases_running(state_dir: &Path, alive: &dyn Fn(&Holder) -> bool) -> Result<u
 /// What [`prepare`] did before any launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
+    /// Whether the tick starts no model because a run failed on the model login (D59), as read
+    /// under the lock.
+    pub login_held: bool,
     /// The tick's plan; its launches are reserved in their run folders.
     pub plan: Plan,
     /// Launches that ended with nobody there to record it, each recorded as `lost`.
@@ -277,6 +380,9 @@ pub struct Prepared {
     /// The open epics the snapshot read as done, whose tasks' workspaces the epic sweep cleans
     /// (D15, [`tick::sweep`]).
     pub done: Vec<Epic>,
+    /// What closing each done epic did (D25, [`tick::close_done`]); none in a dry run, which
+    /// writes nothing.
+    pub closed: Vec<Closing>,
     /// The re-plan rulings due on the epics the plan launches planning on, read before the
     /// launches were reserved (D18): what each launch's brief carries ([`LaunchContext::replans`]).
     pub replans: Vec<RuledQuestion>,
@@ -284,6 +390,16 @@ pub struct Prepared {
     /// before the plan was made (D18, [`escalations::escalate_unfiled_replans`]); none in a dry
     /// run, which writes nothing.
     pub escalated: escalations::ReplanEscalations,
+    /// The epics whose challenger ended twice with no report, each raised as a question on its
+    /// epic and escalated before the plan was made (D43,
+    /// [`escalations::escalate_failed_challenges`]).
+    pub failed_challenges: escalations::ChallengeEscalations,
+    /// The epics whose planning failed twice, each raised as a question on its epic and escalated
+    /// before the plan was made (0.6.3 design D9, [`escalations::escalate_failed_planning`]).
+    pub failed_planning: escalations::PlanningEscalations,
+    /// The epics held at the re-plan cap, each raised as a question on its epic and escalated
+    /// before the plan was made (0.6.3 design D7, [`escalations::escalate_replan_caps`]).
+    pub replan_caps: escalations::ReplanCapEscalations,
 }
 
 /// The rulings of `snapshot` due on each epic `plan` launches planning on ([`tick::due_replans`]),
@@ -463,13 +579,23 @@ pub fn prepare_ruled(
     holder: &Holder,
     rulings: Vec<RuledQuestion>,
 ) -> Result<Prepared, SpawnError> {
-    prepare_reading(board, state_dir, manifest, alive, holder, &|| {
-        rulings.clone()
-    })
+    let read_rulings = || rulings.clone();
+    prepare_reading(
+        board,
+        state_dir,
+        manifest,
+        alive,
+        holder,
+        &read_rulings,
+        &|| false,
+    )
 }
 
 /// [`prepare_ruled`], with the rulings read by `read_rulings` once the tick holds the lock: a read
 /// of the board is made under it, never before (a board that lists its rulings asks the forge).
+/// `login_held` is asked under the lock too, since it reads the board's login question (D59); when
+/// it holds, no launch is planned or reserved ([`tick::Plan::hold_for_login`]), and
+/// [`Prepared::login_held`] says so.
 pub fn prepare_reading(
     board: &dyn Board,
     state_dir: &Path,
@@ -477,8 +603,10 @@ pub fn prepare_reading(
     alive: &dyn Fn(&Holder) -> bool,
     holder: &Holder,
     read_rulings: &dyn Fn() -> Vec<RuledQuestion>,
+    login_held: &dyn Fn() -> bool,
 ) -> Result<Prepared, SpawnError> {
     let _held = lock(state_dir)?;
+    let login_held = login_held();
     let rulings = read_rulings();
     let (mut state, found) = state::derive(state_dir, alive)?;
     let mut lost = Vec::new();
@@ -508,6 +636,51 @@ pub fn prepare_reading(
     snapshot
         .questioned
         .extend(escalated.raised.iter().map(|raised| raised.epic));
+    // A challenger that ended twice with no report goes to the Engineer the same way (D43).
+    let failed_challenges = escalations::escalate_failed_challenges(
+        board,
+        &snapshot.epics,
+        &snapshot.launched,
+        &state.running_instances(),
+    );
+    snapshot
+        .questioned
+        .extend(failed_challenges.raised.iter().map(|raised| raised.epic));
+    // Planning that failed twice goes to the Engineer the same way (0.6.3 design D9).
+    let failed_planning = escalations::escalate_failed_planning(
+        board,
+        state_dir,
+        &snapshot.epics,
+        &snapshot.launched,
+        &state.running_instances(),
+    );
+    snapshot
+        .questioned
+        .extend(failed_planning.raised.iter().map(|raised| raised.epic));
+    // Planning from rulings that filed no task three times goes to the Engineer (0.6.3 D7).
+    let replan_caps = escalations::escalate_replan_caps(
+        board,
+        &snapshot.epics,
+        &snapshot.launched,
+        &state.running_instances(),
+    );
+    snapshot
+        .questioned
+        .extend(replan_caps.raised.iter().map(|raised| raised.epic));
+    // The sweep's epics are read first: a closed epic is not listed again, so this tick is theirs.
+    let done = done_epics(&snapshot);
+    let closed = tick::close_done(
+        &snapshot.epics,
+        &snapshot.questioned,
+        &crate::domain::done_epics,
+        &|epic| board.close_epic(epic),
+    );
+    // A closed epic launches nothing.
+    snapshot.epics.retain(|epic| {
+        !closed
+            .iter()
+            .any(|closing| closing.epic == epic.id && closing.outcome.is_ok())
+    });
     let level = read_guard(state_dir)?;
     let owed = owed(state_dir);
     let mut plan = tick::plan_owing(
@@ -517,9 +690,13 @@ pub fn prepare_reading(
         Settings::from(manifest),
         owed.is_some(),
     );
+    if login_held {
+        plan.hold_for_login();
+    }
     plan.phases_running = phases_running(state_dir, alive)?;
     let replans = planned_replans(&snapshot, &plan, &state.running_instances());
     let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+    let running = state.running_instances();
     // A tick that fails here launches nothing, so what it reserved must not go on holding a slot
     // for as long as `holder` lives.
     let mut reserved = Vec::new();
@@ -529,7 +706,10 @@ pub fn prepare_reading(
                 Some(graph) => runs::reserve_challenger(state_dir, planned, holder, &now, &graph)?,
                 None => runs::reserve(state_dir, planned, holder, &now)?,
             };
-            reserved.push(dir);
+            reserved.push(dir.clone());
+            if tick::from_ruling(&snapshot, planned, &running) {
+                runs::mark_from_ruling(&dir)?;
+            }
             state.next_instance = state
                 .next_instance
                 .max(planned.instance.number.get().saturating_add(1));
@@ -543,7 +723,8 @@ pub fn prepare_reading(
         return Err(error);
     }
     Ok(Prepared {
-        done: done_epics(&snapshot),
+        done,
+        closed,
         plan,
         lost,
         released,
@@ -551,6 +732,10 @@ pub fn prepare_reading(
         owed,
         replans,
         escalated,
+        failed_challenges,
+        failed_planning,
+        replan_caps,
+        login_held,
     })
 }
 
@@ -680,6 +865,9 @@ pub struct LaunchContext {
     /// The pack's brief written into the run folder ends with them ([`replans::section`]); a
     /// project's own brief is left as the project keeps it. Empty for a launch with none.
     pub replans: Vec<RuledQuestion>,
+    /// The plan-again mark this planning launch came from, when it did (0.6.3 D8). The pack's
+    /// brief ends with its note ([`replans::plan_again_section`]).
+    pub plan_again: Option<PlanAgain>,
 }
 
 /// The manifest's `[env]` table for a launch: `{root}` is the absolute project root and
@@ -739,31 +927,133 @@ pub struct Launched {
     pub run_dir: PathBuf,
 }
 
-/// Runs one reserved launch to its exit and records how it ended in its run folder.
-///
-/// The standing brief is `<state dir>/roles/<role>.md` when present, else the
-/// pack's, written into the run folder. The runner writes the instance's own
-/// process into the run folder's `pid` once it starts, so the launch is held by
-/// the instance, not by this tick. A runner that cannot run is recorded
-/// as an `error` exit, not returned as an error; a board or file failure is.
-/// A run that timed out is recorded as a `timeout` exit and every task the
-/// instance still held is released; any other exit keeps its claims.
+/// Runs one reserved launch to its exit and records how it ended in its run folder: [`begin`],
+/// then [`run_begun`]. The tick does not run a launch this way: it [`detach`]es it, and the
+/// process that supervises it runs [`run_begun`].
 pub fn launch(
     board: &dyn Board,
     runner: &dyn Runner,
     context: &LaunchContext,
     planned: &PlannedLaunch,
 ) -> Result<Launched, SpawnError> {
-    let instance = planned.instance.to_string();
+    let request = begin(board, context, planned)?;
+    run_begun(board, runner, context, planned, &request)
+}
+
+/// Writes a reserved launch's brief, marks it started and records it on its epic, and gives the
+/// request its instance is started with. The standing brief is `<state dir>/roles/<role>.md` when
+/// present, else the pack's, written into the run folder. A launch that cannot begin is recorded
+/// as an `error` exit, so its slot is free.
+pub fn begin(
+    board: &dyn Board,
+    context: &LaunchContext,
+    planned: &PlannedLaunch,
+) -> Result<RunRequest, SpawnError> {
+    start(board, context, planned).inspect_err(|_| {
+        let _ = runs::finish(
+            &run_dir(context, planned),
+            &LaunchExit::Error(String::new()).status(),
+        );
+    })
+}
+
+/// How a launch is started detached: starts the process that supervises the launch whose run
+/// folder is the argument and gives it back as a holder, without waiting for it.
+pub type DetachFn<'a> = dyn Fn(&Path) -> Result<Holder, String> + 'a;
+
+/// A launch the tick started and left running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Detached {
+    /// The instance.
+    pub instance: Instance,
+    /// Its run folder, which holds its record, its brief and, once it ends, its report.
+    pub run_dir: PathBuf,
+}
+
+/// Starts a reserved launch through `starter` and returns once it is started, never when it ends
+/// (D52): [`begin`], then the supervising process `starter` starts, which becomes the run folder's
+/// holder at once, so the launch reads as running after the tick that reserved it has gone. That
+/// process runs [`run_begun`]. A launch `starter` cannot start is recorded as an `error` exit on
+/// its epic and in its run folder, so its slot is free.
+pub fn detach(
+    board: &dyn Board,
+    context: &LaunchContext,
+    planned: &PlannedLaunch,
+    starter: &DetachFn<'_>,
+) -> Result<Detached, SpawnError> {
+    begin(board, context, planned)?;
     let run_dir = run_dir(context, planned);
-    let request = match start(board, context, planned) {
-        Ok(request) => request,
-        Err(error) => {
-            runs::finish(&run_dir, &LaunchExit::Error(String::new()).status())?;
-            return Err(error);
+    let holder = match starter(&run_dir) {
+        Ok(holder) => holder,
+        Err(why) => {
+            fail(board, context, planned)?;
+            return Err(SpawnError::Port(PortError::Unavailable(why)));
         }
     };
-    let (exit, written) = match runner.run(&request) {
+    if let Err(error) = runs::hold(&run_dir, &holder) {
+        let _ = fail(board, context, planned);
+        return Err(error);
+    }
+    Ok(Detached {
+        instance: planned.instance.clone(),
+        run_dir,
+    })
+}
+
+/// Records a begun launch that could not run as an `error` exit in its run folder and on its
+/// epic, so its slot is free.
+pub fn fail(
+    board: &dyn Board,
+    context: &LaunchContext,
+    planned: &PlannedLaunch,
+) -> Result<(), SpawnError> {
+    let status = LaunchExit::Error(String::new()).status();
+    runs::finish(&run_dir(context, planned), &status)?;
+    if posts_markers(&planned.instance) {
+        board.comment(
+            planned.instance.epic,
+            &exit_marker(&planned.instance.to_string(), &status),
+        )?;
+    }
+    Ok(())
+}
+
+/// The request a begun launch is run with, rebuilt where it is supervised ([`begin`] gave it to
+/// the tick, which does not run it).
+pub fn request(context: &LaunchContext, planned: &PlannedLaunch) -> RunRequest {
+    request_for(context, planned).2
+}
+
+/// Runs a begun launch to its exit and records how it ended in its run folder.
+///
+/// The runner writes the instance's own process into the run folder's `pid` once it starts, so
+/// the launch is held by the instance, not by the tick. A runner that cannot run is recorded
+/// as an `error` exit, not returned as an error; a board or file failure is.
+/// A run that timed out is recorded as a `timeout` exit and every task the
+/// instance still held is released; any other exit keeps its claims.
+pub fn run_begun(
+    board: &dyn Board,
+    runner: &dyn Runner,
+    context: &LaunchContext,
+    planned: &PlannedLaunch,
+    request: &RunRequest,
+) -> Result<Launched, SpawnError> {
+    run_begun_on(board, runner, context, planned, request, None)
+}
+
+/// [`run_begun`] with `runtime` as the container runtime, which a run past its time bound ends a
+/// containerised instance through.
+pub fn run_begun_on(
+    board: &dyn Board,
+    runner: &dyn Runner,
+    context: &LaunchContext,
+    planned: &PlannedLaunch,
+    request: &RunRequest,
+    runtime: Option<&dyn ContainerRuntime>,
+) -> Result<Launched, SpawnError> {
+    let instance = planned.instance.to_string();
+    let run_dir = run_dir(context, planned);
+    let (exit, written) = match runner.run(request) {
         Ok(output) => {
             let report = run_dir.join(REPORT_FILE);
             let written =
@@ -775,7 +1065,7 @@ pub fn launch(
         }
         Err(error @ PortError::TimedOut { .. }) => {
             // The bound ended `zaf launch`; the instance it started runs in a group of its own.
-            crate::app::launch::end_recorded(&run_dir);
+            crate::app::launch::end_recorded_on(&run_dir, runtime);
             (LaunchExit::TimedOut(error.to_string()), Ok(()))
         }
         Err(error) => (LaunchExit::Error(error.to_string()), Ok(())),
@@ -800,62 +1090,22 @@ pub fn launch(
     })
 }
 
-/// A way to get a board and a runner of one's own for a role, for a launch thread.
-pub type PortsFn<'a> = dyn Fn(&RoleName) -> Result<LaunchPorts, PortError> + Sync + 'a;
-
-/// The board and the runner one launch thread works with.
-pub type LaunchPorts = (Box<dyn Board>, Box<dyn Runner>);
-
-/// Runs the planned launches in parallel, one thread each, and joins them all.
-///
-/// Each job is a launch with the context it runs under (its own environment).
-/// A thread builds its own board and runner with `ports`, so the ports need not
-/// be shared; each launch writes only its own run folder. The results come back
-/// in the jobs' order. A thread that cannot get its ports, or that panics,
-/// records an `error` exit in its run folder and reports the failure.
-pub fn launch_all(
-    jobs: &[(&PlannedLaunch, LaunchContext)],
-    ports: &PortsFn<'_>,
-) -> Vec<Result<Launched, SpawnError>> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|(planned, context)| {
-                scope.spawn(move || match ports(&planned.instance.role) {
-                    Ok((board, runner)) => {
-                        launch(board.as_ref(), runner.as_ref(), context, planned)
-                    }
-                    Err(error) => {
-                        let status = LaunchExit::Error(String::new()).status();
-                        runs::finish(&run_dir(context, planned), &status)?;
-                        Err(SpawnError::Port(error))
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .zip(jobs)
-            .map(|(handle, (planned, context))| {
-                handle.join().unwrap_or_else(|_| {
-                    // A panicked launch still records its end, so its slot is free.
-                    let status = LaunchExit::Error(String::new()).status();
-                    runs::finish(&run_dir(context, planned), &status)?;
-                    Err(SpawnError::Port(PortError::Backend(
-                        "a launch thread panicked".to_owned(),
-                    )))
-                })
-            })
-            .collect()
-    })
-}
-
 /// A launch's run folder.
 fn run_dir(context: &LaunchContext, planned: &PlannedLaunch) -> PathBuf {
     context
         .state_dir
         .join(RUNS_DIR)
         .join(slug(&planned.instance))
+}
+
+/// A launch's standing brief: `<state dir>/briefs/<slug>/brief.md`. It holds no key, so the
+/// container may mount it, where the run folder (the launch records) is never mounted.
+pub fn brief_file(context: &LaunchContext, planned: &PlannedLaunch) -> PathBuf {
+    context
+        .state_dir
+        .join(BRIEFS_DIR)
+        .join(slug(&planned.instance))
+        .join(BRIEF_FILE)
 }
 
 /// Writes the brief, marks the launch started and records it on the epic.
@@ -877,8 +1127,20 @@ fn start(
             path: own,
             reason: error.to_string(),
         })?,
-        None => run_brief(&planned.instance, &context.replans),
+        None => run_brief(
+            &planned.instance,
+            &context.replans,
+            context.plan_again.as_ref(),
+        ),
     };
+    if let Some(folder) = brief.parent() {
+        crate::app::brief::ensure_briefs_dir(&context.state_dir)
+            .and_then(|_| std::fs::create_dir_all(folder))
+            .map_err(|source| SpawnError::Write {
+                path: folder.to_owned(),
+                source,
+            })?;
+    }
     std::fs::write(&brief, text).map_err(|source| SpawnError::Write {
         path: brief.clone(),
         source,
@@ -894,10 +1156,15 @@ fn start(
 /// The pack's brief that `instance` gets in its run folder: its role's standing brief, which a
 /// planning instance's ends with the due re-plan rulings on its epic (D18). With none, it is the
 /// standing brief as it is.
-pub fn run_brief(instance: &Instance, replans: &[RuledQuestion]) -> String {
+pub fn run_brief(
+    instance: &Instance,
+    replans: &[RuledQuestion],
+    plan_again: Option<&PlanAgain>,
+) -> String {
     let mut text = pack_brief(&instance.role).to_owned();
     if instance.role.as_str() != CHALLENGER_ROLE {
         text.push_str(&replans::section(instance.epic, replans));
+        text.push_str(&replans::plan_again_section(plan_again));
     }
     text
 }
@@ -919,7 +1186,7 @@ fn own_brief(context: &LaunchContext, role: &RoleName) -> Option<PathBuf> {
 fn request_for(context: &LaunchContext, planned: &PlannedLaunch) -> (PathBuf, PathBuf, RunRequest) {
     let run_dir = run_dir(context, planned);
     let role = &planned.instance.role;
-    let brief = run_dir.join(BRIEF_FILE);
+    let brief = brief_file(context, planned);
     let mut env = context.env.clone();
     env.extend(run_env(&run_dir, role));
     let request = RunRequest {
@@ -984,6 +1251,7 @@ pub fn plan_only(
     plan.phases_running = phases_running(state_dir, alive)?;
     Ok(Prepared {
         done: done_epics(&snapshot),
+        closed: Vec::new(),
         replans: planned_replans(&snapshot, &plan, &state.running_instances()),
         plan,
         lost,
@@ -991,6 +1259,10 @@ pub fn plan_only(
         questions,
         owed,
         escalated: escalations::ReplanEscalations::default(),
+        login_held: false,
+        failed_challenges: escalations::ChallengeEscalations::default(),
+        failed_planning: escalations::PlanningEscalations::default(),
+        replan_caps: escalations::ReplanCapEscalations::default(),
     })
 }
 
@@ -1115,16 +1387,14 @@ impl Plan {
     }
 
     /// The plan as JSON, with the finished launches and the lost instances.
-    pub fn to_json(&self, launched: &[Launched], lost: &[String]) -> serde_json::Value {
+    pub fn to_json(&self, launched: &[Detached], lost: &[String]) -> serde_json::Value {
         let launched: Vec<serde_json::Value> = launched
             .iter()
             .map(|launch| {
-                let error = launch.exit.problem();
                 serde_json::json!({
                     "instance": launch.instance.to_string(),
                     "epic": launch.instance.epic.get(),
-                    "exit": launch.exit.status(),
-                    "error": error,
+                    "run": launch.run_dir,
                     "report": launch.run_dir.join(REPORT_FILE),
                 })
             })
@@ -1170,7 +1440,10 @@ fn epic_reason(skip: EpicSkip) -> &'static str {
         EpicSkip::Unsigned => "not signed (zaf epic sign is the Engineer's)",
         EpicSkip::Questioned => "a question is open on it",
         EpicSkip::PlanningRuns => "a planning instance runs on it",
+        EpicSkip::VersionHeld => "a vocabulary refusal holds its release's planning",
         EpicSkip::PlannedNothing => "planning ran since the signature and filed no task",
+        EpicSkip::PlanningFailed => "planning failed twice and filed no task",
+        EpicSkip::ReplanCap => "planning from rulings filed no task three times",
         EpicSkip::ChallengerRuns => "the challenger runs on it",
         EpicSkip::ChallengerEnded => "the challenger ran and left no report",
         EpicSkip::Done => "every task is finished",
@@ -1180,6 +1453,7 @@ fn epic_reason(skip: EpicSkip) -> &'static str {
             "the free slot is held for an implement phase passed over three ticks"
         }
         EpicSkip::GuardRed => "guard red",
+        EpicSkip::LoginFailed => crate::app::schedule::tick::LOGIN_FAILED,
     }
 }
 

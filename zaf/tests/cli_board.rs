@@ -35,8 +35,13 @@ fn project_escalating(escalated: &str) -> Project {
 /// Engineer.
 fn project_of(manifest: &str, escalated: &str) -> Project {
     let mut project = Project::new(manifest);
+    // The first page of the escalations; the one after it is empty, as every page is unless
+    // given.
+    let page = format!(
+        r#"{{"data":{{"repository":{{"issues":{{"pageInfo":{{"endCursor":"c1"}},"nodes":{escalated}}}}}}}}}"#
+    );
     project
-        .on("issue list --label escalated *", escalated)
+        .on_first("api graphql *-f label=escalated", &page)
         .on("api user", r#"{"login":"zaf-bot","id":5}"#)
         .on(
             "issue list --label task --label ready *",
@@ -161,7 +166,7 @@ fn a_ruling_with_a_gap_is_sent_as_written_when_asked() {
 #[test]
 fn a_ruling_on_an_escalated_question_is_refused_without_a_terminal_and_taken_at_one() {
     let project = project_escalating(
-        r#"[{"number":7,"labels":[{"name":"question"},{"name":"escalated"}],"state":"OPEN","comments":[]}]"#,
+        r#"[{"number":7,"labels":{"nodes":[{"name":"question"},{"name":"escalated"}]},"state":"OPEN","comments":{"nodes":[]}}]"#,
     );
     let (code, stdout, stderr) =
         outcome(&project.zaf(&["board", "ruling", "7", "Title and author."]));

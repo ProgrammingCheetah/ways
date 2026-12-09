@@ -128,6 +128,17 @@ fn task() -> TicketId {
     TicketId::from(12)
 }
 
+/// The keeper's full prompt: the file in the request's run folder, which its one-line prompt names.
+fn prompt_of(request: &RunRequest) -> String {
+    let file = request.dir.join(PROMPT_FILE);
+    assert!(
+        request.prompt.contains(&file.display().to_string()),
+        "the launch prompt names the file: {}",
+        request.prompt
+    );
+    std::fs::read_to_string(&file).expect("the prompt file")
+}
+
 fn noon() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_800_000_000)
 }
@@ -167,7 +178,7 @@ fn a_verified_answer_on_the_first_rung_is_returned() {
             .starts_with(scene.state.path().join(RUNS_DIR).join("programmer-3"))
     );
     assert!(request.dir.is_dir());
-    let prompt = &request.prompt;
+    let prompt = &prompt_of(request);
     assert!(
         prompt.starts_with("# The domain keeper"),
         "the default prompt"
@@ -612,7 +623,7 @@ fn only_the_questions_the_log_cannot_answer_reach_the_keeper() {
 
     let outcome = scene.ask(&[ONE_QUESTION[0], "term: What is a shelf?"]);
 
-    let prompt = &scene.local.requests()[1].prompt;
+    let prompt = &prompt_of(&scene.local.requests()[1]);
     assert!(
         !prompt.contains("q1: rule"),
         "the cached question is not re-asked"
@@ -639,7 +650,7 @@ fn the_keeper_prompt_can_be_overridden() {
 
     scene.ask(ONE_QUESTION);
 
-    let prompt = &scene.local.requests()[0].prompt;
+    let prompt = &prompt_of(&scene.local.requests()[0]);
     assert!(prompt.starts_with("# A project keeper\n\n## The ask"));
 }
 
@@ -905,7 +916,7 @@ fn no_pages_named_reads_the_index_by_keyword() {
     assert_eq!(outcome.lines[0].read.note, note);
     assert_eq!(outcome.lines[0].read.pages, ["1001", "1004"]);
 
-    let prompt = &scene.local.requests()[0].prompt;
+    let prompt = &prompt_of(&scene.local.requests()[0]);
     assert!(prompt.contains("## The index"), "{prompt}");
     for title in [
         "Header row of an exported list",
@@ -951,7 +962,7 @@ fn named_pages_still_go_first() {
 
     let outcome = scene.ask(ONE_QUESTION);
 
-    let prompt = &scene.local.requests()[0].prompt;
+    let prompt = &prompt_of(&scene.local.requests()[0]);
     assert!(!prompt.contains("## The index"), "named pages: no index");
     assert!(prompt.contains("## The task's pages"));
     assert!(prompt.find("## The ask").expect("ask") < prompt.find("### 1001").expect("page"));
@@ -1077,10 +1088,82 @@ fn ask_of_merged_ticket_reads_both_sections_pages() {
         "pages named on the task: 1001, 1002"
     );
     assert_eq!(outcome.lines[0].read.pages, ["1001", "1002"]);
-    let prompt = &scene.local.requests()[0].prompt;
+    let prompt = &prompt_of(&scene.local.requests()[0]);
     assert!(
         prompt.contains("### 1001") && prompt.contains("### 1002"),
         "{prompt}"
     );
     assert!(!prompt.contains("## The index"));
+}
+
+/// The project's pages with the release's papers behind them.
+fn with_papers(scene: &Scene, papers: &Path) -> crate::adapters::design::WithPapers {
+    let project = FakeDesign::default();
+    for (id, ..) in scene.design.index().expect("index") {
+        project.add_page(scene.design.page(&id).expect("page"));
+    }
+    crate::adapters::design::WithPapers::new(
+        Box::new(project),
+        crate::adapters::design::PapersDesign::new(papers),
+    )
+}
+
+#[test]
+fn keeper_cites_the_release_design() {
+    let scene = Scene::new();
+    let papers = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        papers.path().join("design.md"),
+        "# Design\n\nOn export, an empty list exports the header row only.\n",
+    )
+    .expect("paper");
+    let design = with_papers(&scene, papers.path());
+    Scene::record(
+        &scene.local,
+        "q1: settled\n    answer: The header row only.\n    pages: release-design (current)\n    quote: \"an empty list exports the header row only\"\n",
+    );
+    let questions = vec![ONE_QUESTION[0].to_owned()];
+    let query = AskQuery {
+        task: task(),
+        from: "programmer-3",
+        questions: &questions,
+        max: 5,
+        root: Path::new("/project"),
+        state_dir: scene.state.path(),
+        cache_window: Duration::from_secs(DEFAULT_CACHE_HOURS * 3600),
+        now: noon(),
+    };
+    let mut ports = scene.ports();
+    ports.design = Some(&design);
+
+    let outcome = ask(&query, &ports).expect("ask");
+
+    assert_eq!(outcome.lines[0].check, CheckResult::Passed);
+    assert_eq!(outcome.lines[0].pages, ["release-design"]);
+}
+
+#[test]
+fn keeper_names_an_unknown_design_page() {
+    let scene = Scene::new();
+    scene.board.add_ticket(Ticket {
+        id: task(),
+        epic: Some(TicketId::from(10)),
+        title: "Export a reading list".into(),
+        body: BODY
+            .replace("1001 (decided)", "1001 (decided), 9999 (gone)")
+            .into(),
+        state: Some(TicketState::Claimed),
+        url: "".into(),
+        kind: None,
+    });
+    Scene::record(&scene.local, GOOD);
+
+    let outcome = scene.ask(ONE_QUESTION);
+
+    assert_eq!(outcome.unknown_pages, ["9999"]);
+    assert!(
+        outcome.render().starts_with("unknown design page: 9999\n"),
+        "{}",
+        outcome.render()
+    );
 }

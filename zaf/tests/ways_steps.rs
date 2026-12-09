@@ -15,6 +15,9 @@ use zaf::app::actions::{ActionMode, ParsedAction, parse};
 const MANIFEST: &str = r#"[project]
 name = "example"
 
+[runners.claude]
+command = "true"
+
 [board]
 kind = "github-issues"
 repo = "example/tracker"
@@ -51,9 +54,10 @@ turns = 1
 /// can name it. The five phase actions the `[phases]` lists name (§5.1) are here too: the
 /// launcher runs them, and what they call is guarded by the group of each step. So is
 /// `review-epic`, which only raises questions.
-const OPEN: [&str; 12] = [
+const OPEN: [&str; 16] = [
     "ci",
     "ci-wait",
+    "fast",
     "fix",
     "gate",
     "gate-light",
@@ -61,9 +65,12 @@ const OPEN: [&str; 12] = [
     "issue-file",
     "merge",
     "nodes-check",
+    "pretty",
+    "publish",
     "review",
     "review-epic",
     "task-pr",
+    "work",
 ];
 
 /// The phase roles of the ruling on #518: `implement` and `fix` open and publish a slice, `merge`

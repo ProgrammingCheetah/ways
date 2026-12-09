@@ -53,6 +53,27 @@ mod memory_scheduler {
     }
 
     #[test]
+    fn memory_scheduler_records_the_gate_reversal() {
+        let note = note();
+
+        let gate = entry(&note, "- **What lets a task merge");
+        assert!(
+            gate.contains("CI is the only gate") && gate.contains("reversed"),
+            "the note does not name the CI-only gate's reversal: {gate}"
+        );
+        assert!(
+            gate.contains("The reason:") && gate.contains("Pretty"),
+            "the note does not give the reversal's reason: {gate}"
+        );
+
+        let planning = entry(&note, "- **Planning does not hold the tick");
+        assert!(
+            planning.contains("does not wait for planners") && planning.contains("detached"),
+            "the note does not say the tick does not wait for planners: {planning}"
+        );
+    }
+
+    #[test]
     fn scheduler_note_takes_waits_from_the_graph() {
         let note = note();
 

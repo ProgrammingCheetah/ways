@@ -1027,6 +1027,48 @@ fn executable_action(place: &Tiers, name: &str, shebang: &str) -> PathBuf {
 }
 
 #[test]
+fn do_refuses_the_login_action_to_an_instance() {
+    let place = Tiers::new();
+    // A mode that lets every caller run it, in each tier.
+    for actions in [place.root.join(".zaf/actions"), place.home.join("actions")] {
+        for name in ["login", "login.git"] {
+            script(
+                &actions.join(name),
+                "# zaf mode: 777\n",
+                ": > \"$ZAF_ROOT/ran\"",
+            );
+        }
+    }
+    let instance = "programmer instance 1 on #2";
+    let brokered = Caller::Brokered(instance.parse().expect("an instance"));
+    let role = Caller::from_value(Some(instance.as_ref())).expect("a role");
+
+    for caller in [brokered, role] {
+        for name in ["login", "login.git", "LOGIN"] {
+            for only in [None, Some(Tier::Machine)] {
+                for above in [0, 1] {
+                    let mut run = request(&place, name, Terminal::Absent, MINUTE);
+                    run.caller = caller.clone();
+                    run.only = only;
+                    run.nesting.above = above;
+                    let outcome = run_action(&run);
+                    assert_eq!(outcome.exit, NOT_RUN_EXIT, "{outcome:?}");
+                    assert_eq!(
+                        outcome.headline().expect("a refusal prints"),
+                        format!("NOT_RUN {name}: not permitted for programmer")
+                    );
+                }
+            }
+        }
+    }
+    assert!(!place.root.join("ran").exists(), "the body never ran");
+
+    // The Engineer's own run is as any other action's.
+    let outcome = run_project_action(&place, "login");
+    assert_eq!(outcome.result, RunResult::Ok, "{outcome:?}");
+}
+
+#[test]
 fn no_shebang_is_refused_before_spawning() {
     let place = Tiers::new();
     executable_action(&place, "bare", "");
@@ -1427,4 +1469,33 @@ fn environment_actions_clean_keeps_only_keep_env_and_zaf() {
         actions_env_seen("clean = true\nkeep = [\"HOME\"]\n"),
         [home.as_str(), "e", "unset", "probe"]
     );
+}
+
+#[test]
+fn gate_slot_wait_extends_the_runs_time_bound() {
+    let place = Tiers::new();
+    // A body of two seconds under a one-second bound (a "minute" is a second long). One says it
+    // waited three seconds on the gate's slot, so its bound is four and it ends; the other does not.
+    script(
+        &place.root.join(".zaf/actions/waits"),
+        "",
+        "echo 3 >> \"$ZAF_RUN/gate-waits\"\nsleep 2",
+    );
+    script(&place.root.join(".zaf/actions/idles"), "", "sleep 2");
+    let (waits_dir, idles_dir) = (place.root.join("run-waits"), place.root.join("run-idles"));
+    std::fs::create_dir_all(&waits_dir).expect("run folder");
+    std::fs::create_dir_all(&idles_dir).expect("run folder");
+    let second = std::time::Duration::from_secs(1);
+    let told = |_: u32| {};
+    let step = |dir| RunStep {
+        dir,
+        head: None,
+        started: &told,
+    };
+    let mut waits = request(&place, "waits", Terminal::Absent, second);
+    waits.run = Some(step(&waits_dir));
+    assert_eq!(run_action(&waits).result, RunResult::Ok);
+    let mut idles = request(&place, "idles", Terminal::Absent, second);
+    idles.run = Some(step(&idles_dir));
+    assert_eq!(run_action(&idles).result, RunResult::Fail);
 }

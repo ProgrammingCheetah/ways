@@ -4,26 +4,22 @@
 //! rootful runtime warns. A macOS host gets one failing line, naming it unsupported for now,
 //! and is not probed: the zaf binary mounted inside must be Linux's.
 //!
-//! First of them, whatever the probes say, a warning that never fails the report: container mode
-//! is not ready in this version ([`NOT_READY`]). The review of 0.6.1 moved what is left of it to
-//! 0.6.3 (#1848), and the docs' `[container]` say the same sentence.
+//! Container mode needs zaf's own login (D69): without a saved one, or with one that cannot be
+//! read, a last line fails the report on any host; with one, no line. The caller reads it through
+//! [`crate::app::login::status`]; doctor never reads the token (single responsibility).
 //!
 //! Doctor reads through [`ContainerProbe`], never the runtime's command line (dependency
 //! inversion), and takes the host's OS as an argument the command line reads once (ruling #1664).
 
+use crate::app::login::ModelLogin;
 use crate::domain::screen::{Line, Meaning};
 use crate::manifest::ContainerSection;
-use crate::ports::{ContainerProbe, Probes};
+use crate::ports::{ContainerProbe, PortError, Probes};
 
 use super::paint::{bold, piece};
 
 /// The OS name, as `std::env::consts::OS` gives it, of a host containers do not run on yet.
 pub const MACOS: &str = "macos";
-
-/// What the first container line says, and the docs' `[container]` with it: container mode is not
-/// ready in this version.
-pub const NOT_READY: &str =
-    "container mode is not ready in this version and does not isolate yet (#1848)";
 
 /// The container of `[container]`, checked.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -38,16 +34,32 @@ pub struct ContainerCheck {
     /// What the runtime answered; none on an unsupported host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probes: Option<Probes>,
+    /// Why zaf's own login does not serve a container; none with a saved login.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_failure: Option<String>,
 }
 
-/// Checks `section`'s runtime and image through `probe`, on a host whose OS is `os`.
-pub fn check(section: &ContainerSection, probe: &dyn ContainerProbe, os: &str) -> ContainerCheck {
+/// Checks `section`'s runtime and image through `probe`, on a host whose OS is `os`, and that
+/// `login`, what [`crate::app::login::status`] answered, holds a saved one.
+pub fn check(
+    section: &ContainerSection,
+    probe: &dyn ContainerProbe,
+    os: &str,
+    login: Result<Option<ModelLogin>, PortError>,
+) -> ContainerCheck {
     let unsupported = os == MACOS;
     ContainerCheck {
         runtime: section.runtime.to_string(),
         image: section.image.to_string(),
         unsupported_os: unsupported.then(|| os.to_owned()),
         probes: (!unsupported).then(|| probe.probe(&section.image)),
+        login_failure: match login {
+            Ok(Some(_)) => None,
+            Ok(None) => Some("zaf has no login of its own: run `zaf login save`".to_owned()),
+            Err(error) => Some(format!(
+                "zaf's login cannot be read ({error}): run `zaf login save`"
+            )),
+        },
     }
 }
 
@@ -57,11 +69,14 @@ impl ContainerCheck {
         self.painted().iter().all(|(failed, _)| !failed)
     }
 
-    /// Each line, with whether it fails the report: the [`NOT_READY`] warning, then the probes'
-    /// lines in the order they run.
+    /// Each line, with whether it fails the report: the probes' lines in the order they run,
+    /// then the login's when it fails.
     pub(super) fn painted(&self) -> Vec<(bool, Line)> {
-        let mut lines = vec![(false, not_ready())];
-        lines.extend(self.probed());
+        let mut lines = self.probed();
+        lines.extend(self.login_failure.as_ref().map(|why| {
+            let text = format!("container login: {why}");
+            (true, vec![piece(Meaning::Failed, text)])
+        }));
         lines
     }
 
@@ -116,15 +131,6 @@ impl ContainerCheck {
         }
         lines
     }
-}
-
-/// The warning that container mode is not ready in this version ([`NOT_READY`]).
-fn not_ready() -> Line {
-    vec![
-        bold("container mode: "),
-        piece(Meaning::Waiting, "not ready (warning)"),
-        piece(Meaning::Dim, format!(": {NOT_READY}")),
-    ]
 }
 
 /// `<what>: ok (<detail>)`.

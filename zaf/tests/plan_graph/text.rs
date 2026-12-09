@@ -178,6 +178,27 @@ fn plan_text_reads_a_need_on_a_filed_task_by_number() {
     }
 }
 
+/// D34: `Needs behaviour` names the needs whose behaviour the tests call; each is also a need.
+#[test]
+fn plan_text_reads_needs_behaviour() {
+    let parsed = parse_plan(&plan_with("Needs: other\nNeeds behaviour: #1012, deep\n"))
+        .unwrap_or_else(|faults| panic!("{faults}"));
+    let behaviour = &parsed.input.nodes[1].behaviours[0];
+    let names = |set: &std::collections::BTreeSet<zaf::domain::plan::Name>| -> Vec<String> {
+        set.iter().map(|n| n.as_str().to_owned()).collect()
+    };
+    assert_eq!(names(&behaviour.behaviour_needs), ["#1012", "deep"]);
+    assert_eq!(names(&behaviour.needs), ["#1012", "deep", "other"]);
+
+    let faults = parse_plan(&plan_with("Needs behaviour: a#1\n")).expect_err("bad name");
+    assert!(
+        faults
+            .0
+            .iter()
+            .any(|f| matches!(f.kind, FaultKind::BadName { .. }))
+    );
+}
+
 #[test]
 fn plan_text_refuses_blocked_by() {
     let text = plan_with("Blocked by: #12\n");

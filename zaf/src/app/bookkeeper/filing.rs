@@ -12,13 +12,14 @@ use std::path::Path;
 
 use super::rulings;
 use super::runs::{BATCH_FILE, BOOKKEEPER_ROLE};
+use crate::app::board::marker_of;
 use crate::app::chair::ReleaseVersion;
 use crate::composition::Composition;
 use crate::domain::answer_check::{self, AnswerFacts, EpicStanding};
 use crate::domain::answer_set::{self, AnswerEntry};
 use crate::domain::{
-    AnswerRefusal, Caller, CauseMarker, Epic, EpicStage, Escalation, Escalator, InstanceName,
-    QuestionText, RuledQuestion, RulingBy, RulingRecord, RulingText, TicketId,
+    AnswerRefusal, Caller, Epic, EpicStage, Escalation, Escalator, InstanceName, RuledQuestion,
+    RulingBy, RulingRecord, RulingText, TicketId,
 };
 use crate::ports::{Board, NewQuestion, PortError};
 
@@ -248,8 +249,7 @@ fn gather(
             continue;
         }
         let ticket = board.task(question)?;
-        let text = QuestionText::from(NewQuestion::text_of(&ticket));
-        if let Some(marker) = CauseMarker::of(&text) {
+        if let Some(marker) = marker_of(board, &ticket)? {
             markers.push((question, marker));
         }
         if let Some(held) = NewQuestion::raised_on(ticket.body.as_str()) {

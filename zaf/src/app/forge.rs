@@ -6,6 +6,7 @@
 //! stay in the actions.
 
 pub mod pr_templates;
+pub mod record;
 
 use crate::domain::screen::{Line, Meaning, Text, clean};
 use crate::ports::{

@@ -19,6 +19,7 @@ fn project(name: &str) -> ProjectState {
         queue: Vec::new(),
         questions: Vec::new(),
         escalations_unread: false,
+        bookkeeper_failed: false,
         problems: Vec::new(),
         instances: Vec::new(),
         orphaned: Vec::new(),
@@ -66,6 +67,7 @@ fn epic(number: u64, stage: EpicStage, done: u32, total: u32) -> EpicState {
         groups: Vec::new(),
         line_state: LineState::NotStarted,
         line_question: None,
+        hold: None,
         tasks: Vec::new(),
     }
 }
@@ -100,6 +102,45 @@ fn ready(number: u64) -> QueueTask {
 const NOWHERE: &str = "merge got nowhere three times at d962227 (exit codes 1, 1, 1); the last \
                        line of its log: \"conflict\". It is not started again until this is \
                        ruled. Last run: 1789000000000000000.";
+
+/// The hub's state and the chair's inbox each show every held epic with its reason and way out,
+/// both from the one reading (`HoldState`).
+#[test]
+fn hub_and_chair_show_held_epics() {
+    let mut ways = project("ways");
+    let mut held = epic(7, EpicStage::Challenged, 1, 4);
+    held.hold = Some(HoldState {
+        reason: "a question is open".to_owned(),
+        way_out: "rule question #9".to_owned(),
+    });
+    let mut also = epic(8, EpicStage::Challenged, 0, 2);
+    also.hold = Some(HoldState {
+        reason: "two planning runs failed".to_owned(),
+        way_out: "plan again on #8".to_owned(),
+    });
+    ways.epics = vec![held, also, epic(9, EpicStage::Challenged, 0, 1)];
+
+    // The hub: its state carries each hold, and no hold for an epic that is not held.
+    let json = serde_json::to_value(&ways).expect("serializes");
+    let epics = json["epics"].as_array().expect("epics");
+    assert_eq!(epics[0]["hold"]["reason"], "a question is open");
+    assert_eq!(epics[0]["hold"]["way_out"], "rule question #9");
+    assert_eq!(epics[1]["hold"]["way_out"], "plan again on #8");
+    assert!(epics[2]["hold"].is_null());
+
+    // The chair's inbox: one item for each held epic, with the same words.
+    let list = next_for_you(&machine(vec![ways]));
+    let items: Vec<_> = list
+        .iter()
+        .filter(|item| item.kind == NextKind::Held)
+        .collect();
+    assert_eq!(items.len(), 2, "{list:?}");
+    assert_eq!(items[0].number, Some(7));
+    assert!(items[0].title.contains("a question is open"));
+    assert_eq!(items[0].how, "rule question #9");
+    assert_eq!(items[1].number, Some(8));
+    assert_eq!(items[1].how, "plan again on #8");
+}
 
 #[test]
 fn sign_item_command() {

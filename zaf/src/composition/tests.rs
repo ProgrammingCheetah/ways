@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::domain::{Profile, RoleName};
+use crate::domain::{ContainerId, ContainerSpec, Profile, RoleName};
 use crate::manifest::{EnvVarName, ForgeUrl, ModelName, RepoName, RunnerName};
 use crate::ports::{GateVerdict, PortError, RunRequest};
 
@@ -815,7 +815,7 @@ fn challenger_launch_disallows_the_shell_and_the_web() {
             "WebSearch"
         ]
     );
-    assert!(!launch("planning").contains("--disallowedTools"));
+    assert!(launch("planning").ends_with(" --disallowedTools Agent Edit Write NotebookEdit"));
     fs::remove_dir_all(&root).expect("clean up");
 }
 
@@ -906,7 +906,7 @@ fn challenger_launch_is_refused_where_the_tool_limit_might_not_land_on_claude() 
             &root,
             &format!(
                 "{HEAD}[runners.claude]\ncommand = \"{command}\"\n\
-                 [roles.challenger]\n{role}[roles.planning]\n{role}"
+                 [roles.challenger]\n{role}[roles.team]\n{role}"
             ),
         );
         let composition = Composition::load_with_home(&root, None).expect("loads");
@@ -934,8 +934,8 @@ fn challenger_launch_is_refused_where_the_tool_limit_might_not_land_on_claude() 
                 .is_err(),
             "{command}"
         );
-        // Only the challenger carries a limit, so only its launch is refused.
-        assert!(launch("planning").is_ok(), "{command}");
+        // A role with no limit is not refused.
+        assert!(launch("team").is_ok(), "{command}");
         fs::remove_dir_all(&root).expect("clean up");
     }
 }
@@ -1200,7 +1200,12 @@ fn container_program(manifest: &str) -> Option<String> {
             &[],
             &["true".to_owned()],
         );
-        command.get_program().to_string_lossy().into_owned()
+        // The file name only: `exec` resolves the program on zaf's own PATH where it is there.
+        Path::new(command.get_program())
+            .file_name()
+            .expect("a program name")
+            .to_string_lossy()
+            .into_owned()
     })
 }
 
@@ -1221,4 +1226,166 @@ fn container_section_parses_and_takes_effect() {
         "podman when the section names no runtime"
     );
     assert_eq!(container_program(base), None, "no [container], no runtime");
+}
+
+/// A workspace outside the project's `[workspaces]` path holds a manifest of its own: walking
+/// up stops at it, but the root a brokered verb was told is the project's.
+#[test]
+fn brokered_verb_finds_the_root_from_a_workspace_with_its_own_manifest() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().join("repo");
+    let workspace = temp.path().join("elsewhere/slice");
+    write_at(&root, ".zaf.toml", FULL);
+    write_at(&workspace, ".zaf.toml", FULL);
+
+    let walked = Composition::discover_with_home(&workspace, None).expect("a project");
+    assert_eq!(
+        walked.root(),
+        workspace.as_path(),
+        "the walk stops at its own"
+    );
+
+    let told = Composition::discover_told(Some(root.clone().into_os_string())).expect("a project");
+    assert_eq!(told.root(), root.as_path());
+}
+
+/// The fake runtime shared with the test, so it reads the calls after the run.
+struct SharedRuntime(std::rc::Rc<crate::fakes::FakeContainerRuntime>);
+
+impl ContainerRuntime for SharedRuntime {
+    fn signal(
+        &self,
+        id: &ContainerId,
+        group: crate::domain::ProcessGroup,
+        sig: crate::domain::StopSignal,
+    ) -> Result<(), PortError> {
+        self.0.signal(id, group, sig)
+    }
+
+    fn ensure(&self, spec: &ContainerSpec) -> Result<ContainerId, PortError> {
+        self.0.ensure(spec)
+    }
+
+    fn exec(
+        &self,
+        id: &ContainerId,
+        dir: &Path,
+        env: &[(String, String)],
+        argv: &[String],
+    ) -> std::process::Command {
+        self.0.exec(id, dir, env, argv)
+    }
+
+    fn end(&self, id: &ContainerId) -> Result<(), PortError> {
+        self.0.end(id)
+    }
+}
+
+const CONTAINER_VERSION: &str = "0.6.3";
+
+/// A project with `[container]`, and the environment zaf runs in, naming the build's version.
+fn container_project(name: &str) -> (Composition, PathBuf, BTreeMap<String, String>) {
+    let root = scratch_dir(name);
+    write_manifest(
+        &root,
+        &gate_manifest("[container]\nimage = \"zaf-dev:1\"\n"),
+    );
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    // The build's start made the bind sources, which the fake demands as podman does.
+    crate::app::container::prepared_spec(&composition, CONTAINER_VERSION).expect("the sources");
+    let mut own = own_with_tokens();
+    own.insert(VERSION_VAR.to_owned(), CONTAINER_VERSION.to_owned());
+    (composition, root, own)
+}
+
+/// What the runtime saw: the container ensured, then one exec of `sh -c` in `root` whose
+/// environment holds no token.
+fn assert_ran_inside(
+    composition: &Composition,
+    runtime: &crate::fakes::FakeContainerRuntime,
+    root: &Path,
+) {
+    use crate::fakes::ContainerCall;
+    let calls = runtime.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        calls[0],
+        ContainerCall::Ensure(container_spec(composition, CONTAINER_VERSION))
+    );
+    let ContainerCall::Exec { dir, env, argv, .. } = &calls[1] else {
+        panic!("an exec: {calls:?}");
+    };
+    assert_eq!(dir, root);
+    assert_eq!(&argv[..2], ["sh", "-c"].map(str::to_owned));
+    assert!(
+        env.iter()
+            .any(|(name, value)| name == "KEPT" && value == "k")
+    );
+    assert!(
+        env.iter().all(|(name, _)| !name.ends_with("_TOKEN")),
+        "{env:?}"
+    );
+}
+
+#[test]
+fn zaf_test_runs_inside_the_container() {
+    let (composition, root, own) = container_project("tests-in-container");
+    let runtime = std::rc::Rc::new(crate::fakes::FakeContainerRuntime::default());
+    let shell = composition.tests_shell_via(
+        &root,
+        own,
+        &BTreeMap::new(),
+        Some(Box::new(SharedRuntime(runtime.clone()))),
+    );
+
+    let run = shell
+        .run(&CommandLine::from("echo kept=$KEPT"))
+        .expect("the named test runs");
+
+    assert_eq!(run.verdict, GateVerdict::Passed, "{}", run.output);
+    assert!(run.output.contains("kept=k"), "{}", run.output);
+    assert_ran_inside(&composition, &runtime, &root);
+}
+
+#[test]
+fn check_task_gate_runs_inside_the_container() {
+    let (composition, root, own) = container_project("gate-in-container");
+    let runtime = std::rc::Rc::new(crate::fakes::FakeContainerRuntime::default());
+    let gate = composition
+        .gate_in_via(
+            &root,
+            own,
+            &BTreeMap::new(),
+            Some(Box::new(SharedRuntime(runtime.clone()))),
+        )
+        .expect("a gate");
+
+    let run = gate
+        .run(crate::ports::GateLevel::Full)
+        .expect("the gate runs");
+
+    assert_eq!(run.verdict, GateVerdict::Passed, "{}", run.output);
+    assert!(run.output.contains("kept=k"), "{}", run.output);
+    assert_ran_inside(&composition, &runtime, &root);
+}
+
+#[test]
+fn a_container_with_no_build_version_runs_nothing() {
+    let (composition, root, mut own) = container_project("no-version");
+    own.remove(VERSION_VAR);
+    let runtime = std::rc::Rc::new(crate::fakes::FakeContainerRuntime::default());
+    let shell = composition.tests_shell_via(
+        &root,
+        own,
+        &BTreeMap::new(),
+        Some(Box::new(SharedRuntime(runtime.clone()))),
+    );
+
+    let refused = shell.run(&CommandLine::from("true"));
+
+    assert!(
+        matches!(refused, Err(PortError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert!(runtime.calls().is_empty());
 }

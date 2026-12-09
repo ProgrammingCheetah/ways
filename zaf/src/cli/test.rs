@@ -9,6 +9,7 @@ use serde_json::json;
 
 use super::Cli;
 use super::exit::{self, OK, REFUSED};
+use super::json::{or_say, print_json};
 use crate::app::test::{self, TestName};
 use crate::composition::Composition;
 use crate::ports::GateVerdict;
@@ -26,14 +27,11 @@ pub fn run(cli: &Cli, name: &TestName) -> u8 {
     };
     let passed = gate_run.verdict == GateVerdict::Passed;
     if cli.json {
-        println!(
-            "{}",
-            json!({
-                "test": name.as_str(),
-                "passed": passed,
-                "output": gate_run.output,
-            })
-        );
+        or_say(print_json(&json!({
+            "test": name.as_str(),
+            "passed": passed,
+            "output": gate_run.output,
+        })));
     } else {
         print!("{}", gate_run.output);
         if !passed {

@@ -1,0 +1,81 @@
+#!/bin/sh
+# zaf description: phase work: claim the task, open its slice (or take the workspace of the slice an earlier run opened, as it stands), run the programmer on its brief, then commit what the programmer left in the slice with `commit`; nothing is pushed and no pull request is opened
+# zaf 1: refused: the argument is not <task>, or a step refused (the task is not ready or is held, the slice, the launch or the commit was refused)
+# zaf 2: a backend failed (a verb or a step failed, or the programmer exited non-zero)
+# zaf mode: 755
+# zaf target: task
+# zaf kind: model
+# zaf ends: exit
+# changed: new beside `implement`, which is unchanged: the same claim, slice and launch, and it stops at the commit; the pull request is `publish`'s (0.6.3 D61)
+
+# The task as a bare number; the launcher passes it as the one argument.
+task=${1#\#}
+# zaf sets ZAF_SLICE on a `target: task` run.
+if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ] || [ -z "$ZAF_STATE" ] || [ -z "$ZAF_WORKSPACES" ] || [ -z "$ZAF_SLICE" ]; then
+    echo "usage: work <task>, run by zaf with ZAF_ROOT, ZAF_STATE, ZAF_WORKSPACES, ZAF_SLICE and ZAF_INSTANCE set" >&2
+    exit 1
+fi
+case $task in
+    "" | *[!0-9]*)
+        echo "task $1 is not an issue number" >&2
+        exit 1
+        ;;
+esac
+
+# A step ends this action with its own code when it is 1, a refusal; any other code, 125 (a step
+# that never ran) included, is a backend that failed.
+stop() {
+    case $1 in
+        1) exit 1 ;;
+        *) exit 2 ;;
+    esac
+}
+
+cd "$ZAF_ROOT" || exit 2
+
+zaf board claim "$task" || stop $?
+
+# An earlier run may have opened the slice and left it uncommitted: the task is then past `claim`,
+# where `slice-open` is refused, so the open workspace is taken as it stands.
+workspace=$ZAF_WORKSPACES/$ZAF_SLICE
+# A git worktree has a `.git` file, a jj workspace a `.jj` folder; with no ZAF_VCS it is jj's.
+open=
+case $ZAF_VCS in
+    git) [ -f "$workspace/.git" ] && open=1 ;;
+    *) [ -d "$workspace/.jj" ] && open=1 ;;
+esac
+if [ -z "$open" ]; then
+    # A successful `zaf do` prints nothing, so `--more` brings the log back; its last non-empty
+    # line is the workspace path.
+    log=$(zaf do --more slice-open "$task") || stop $?
+    workspace=$(printf '%s\n' "$log" | awk 'NF { line = $0 } END { print line }')
+    if [ -z "$workspace" ]; then
+        echo "slice-open handed back no workspace" >&2
+        exit 2
+    fi
+fi
+
+# The first line `zaf brief` prints is the pack's path, the second its size.
+brief=$(zaf brief "$task" --phase work) || stop $?
+pack=$(printf '%s\n' "$brief" | awk 'NR == 1')
+
+# The programmer starts through zaf's one launcher, one round on the pack, in the workspace, as the
+# `implement` role: Work is the programmer's job, with the same profile, model and effort.
+zaf launch implement --dir "$workspace" \
+    --prompt "Task #$task, round 1. Pack: $pack. Workspace: $workspace." || stop $?
+
+# What the programmer left is committed here and goes no further: no push, no pull request. A
+# programmer that committed everything itself leaves nothing, and `commit` says so with exit 1,
+# which is not a refusal here; any other word with a 1 is.
+title="${ZAF_TASK_TITLE:-task $task} (#$task)"
+log=$(zaf do --more commit "$ZAF_SLICE" "$title" 2>&1)
+code=$?
+if [ "$code" -ne 0 ]; then
+    case $code:$log in
+        1:*"nothing to commit"*) ;;
+        *)
+            printf '%s\n' "$log" >&2
+            stop "$code"
+            ;;
+    esac
+fi

@@ -184,6 +184,18 @@ pub trait Board {
         Ok(None)
     }
 
+    /// The login that opened one issue, open or closed: whose word a mark in a question's own
+    /// text is.
+    ///
+    /// Interface: `Board::opened_by(number: TicketId) -> Result<Option<Login>, PortError>`.
+    ///
+    /// `None` is "the board does not say": a board that does not override this, an issue the
+    /// backend gave no author, or an issue that is not there. A caller trusts no mark then.
+    fn opened_by(&self, number: TicketId) -> Result<Option<Login>, PortError> {
+        let _ = number;
+        Ok(None)
+    }
+
     /// Every open epic, in id order, with its tasks (open and closed, in id order), its body,
     /// its latest signature and whether the challenger's report is on it: everything its
     /// [`stage`](Epic::stage) is derived from.
@@ -202,6 +214,19 @@ pub trait Board {
             .into_iter()
             .find(|epic| epic.id == id)
             .ok_or_else(|| PortError::NotFound(format!("{id} is not an open epic")))
+    }
+
+    /// One closed epic, read as [`Board::epic`] reads an open one, with its tasks: what another
+    /// epic's wait on its name is checked against.
+    ///
+    /// Interface: `Board::closed_epic(id) -> Result<Epic, PortError>`.
+    ///
+    /// [`PortError::NotFound`] when no closed epic has that id; a board that cannot read one
+    /// answers [`PortError::Rejected`] unless it overrides this.
+    fn closed_epic(&self, id: TicketId) -> Result<Epic, PortError> {
+        Err(PortError::Rejected(format!(
+            "this board cannot read the closed epic {id}"
+        )))
     }
 
     /// Records the Engineer's signature on an epic. A later signature replaces an earlier one
@@ -329,7 +354,7 @@ pub trait Board {
     }
 
     /// The logins whose zaf comments (signatures, challenger reports, plan records, filing
-    /// marks) are trusted: the board's own login, the one its token posts as, and beside it the
+    /// marks, and a forge board's rulings) are trusted: the board's own login, the one its token posts as, and beside it the
     /// ones the manifest lists for the board (`[board] trusted_logins`). A comment of those
     /// kinds by any other login, or by none the board knows, is not read.
     ///
@@ -346,10 +371,28 @@ pub trait Board {
         ))
     }
 
+    /// Closes an open epic as completed (0.6.3 design D25), so [`Board::epics`] no longer lists
+    /// it. An epic already closed, however it was closed, is left as it is and the call
+    /// succeeds. A ticket that is no epic is [`PortError::Rejected`] and is left as it is; one
+    /// that is not there is [`PortError::NotFound`]. Whether the epic is done is the caller's to
+    /// decide.
+    ///
+    /// Interface: `Board::close_epic(&self, epic: TicketId) -> Result<(), PortError>`.
+    ///
+    /// A board that cannot close one answers [`PortError::Rejected`], not supported, unless it
+    /// overrides this.
+    fn close_epic(&self, epic: TicketId) -> Result<(), PortError> {
+        Err(PortError::Rejected(format!(
+            "closing {epic} is not supported on this board"
+        )))
+    }
+
     /// Adds a comment to an issue.
     fn comment(&self, issue: TicketId, body: &str) -> Result<(), PortError>;
 
     /// Writes the instance's status comment on a task; a second report replaces the first.
+    /// Only a trusted login's comment ([`Board::trusted_logins`]) is read as the first (D27):
+    /// another login's comment under the same marker is left as it is.
     fn report(&self, task: TicketId, instance: &Instance, body: &str) -> Result<(), PortError>;
 
     /// The open question tickets, in issue order: issues labelled `question` that are not tasks.
@@ -415,8 +458,13 @@ pub trait Board {
     /// one when none is given (design 0.6.2, D14). A question's ruling is its first ruling
     /// comment, as [`Board::record_ruling`] reads it: a marked comment posted after it is never
     /// the ruling, whoever posted it. A ruler and a re-plan are read from a trusted
-    /// login ([`Board::trusted_logins`]) alone; any other login's comment reads as a plain
-    /// ruling, and a ruling with no mark reads as the Engineer's.
+    /// login ([`Board::trusted_logins`]) alone, and a ruling with no mark reads as the
+    /// Engineer's.
+    ///
+    /// On a forge board only a trusted login's comment is a ruling at all (D27), here, in
+    /// [`Board::record_ruling`] and in [`Board::questions_on`]: any other login's is a plain
+    /// comment, and its question stays open. On disk another login's ruling change reads as a
+    /// plain ruling by the Engineer.
     ///
     /// A ruled question's time, [`RuledQuestion::at`], is the time the board last changed its
     /// ruling (ruling #1912): the ruling comment's `updated_at` on a forge, the newest ruling

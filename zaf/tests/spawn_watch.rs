@@ -316,7 +316,7 @@ fn install(project: &Project, name: &str) -> PathBuf {
     let bin = project.temp.path().join("bin");
     fs::create_dir_all(&bin).expect("bin");
     let staged = bin.join(format!("{name}.new"));
-    fs::copy(env!("CARGO_BIN_EXE_zaf"), &staged).expect("copy the binary");
+    fs::copy(common::zaf_binary(), &staged).expect("copy the binary");
     let path = bin.join(name);
     fs::rename(&staged, &path).expect("into place");
     path
@@ -968,4 +968,34 @@ fn piped_watch_says_release_pull_request() {
     running.signal("TERM");
     let mut running = running;
     assert_eq!(running.wait_exit(), Some(0), "{}", running.stderr());
+}
+
+/// A planning or challenger run's end asks the running scheduler for a tick (0.6.3 D52), however
+/// it ended: here its launcher could not be built (no runner), so nothing ran and its slot is
+/// freed, and the scheduler is asked all the same.
+#[test]
+fn a_planner_end_asks_the_running_scheduler_for_a_tick() {
+    let mut project = Project::new(
+        "[project]\nname = \"example\"\n\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n",
+    );
+    project.env("ZAF_VERSION", "0.3.0");
+    let run = project.root.join(".zaf/runs/planning-instance-1-on-2");
+    fs::create_dir_all(&run).expect("the run folder");
+    fs::write(
+        run.join("launch.json"),
+        r#"{"instance":"planning instance 1 on #2","tasks":[],"reserved_at":"2026-12-09T00:00:00Z"}"#,
+    )
+    .expect("the launch record");
+    let _scheduler = scheduler_up(&project);
+
+    let (code, stdout, stderr) =
+        outcome(&project.zaf(&["spawn", "launch-run", run.to_str().expect("utf-8")]));
+
+    assert_ne!(code, 0, "nothing ran: {stdout}{stderr}");
+    let request = fs::read_to_string(project.root.join(".zaf/tick.request")).expect("a request");
+    assert!(
+        request.ends_with(" planner-end planning instance 1 on #2\n"),
+        "{request:?}"
+    );
+    assert_eq!(request.lines().count(), 1, "{request:?}");
 }

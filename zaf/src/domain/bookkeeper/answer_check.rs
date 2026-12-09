@@ -168,6 +168,9 @@ fn ruling_refusals(
     if marker.is_some_and(CauseMarker::lets_work_past_a_check) {
         why.push("a gate question: only the Engineer rules it".to_owned());
     }
+    if matches!(marker, Some(CauseMarker::Pretty(_))) {
+        why.push("a pretty question: only the Engineer rules it".to_owned());
+    }
     if marker == Some(CauseMarker::Nowhere) {
         match facts.raised_on.iter().find(|(asked, _)| *asked == question) {
             None => why.push(
@@ -489,6 +492,18 @@ mod tests {
     }
 
     #[test]
+    fn bookkeeper_may_not_rule_a_pretty_question() {
+        let mut facts = facts(&[QUESTION]);
+        facts
+            .markers
+            .push((id(QUESTION), CauseMarker::Pretty(id(7))));
+        assert_eq!(
+            refusals(vec![rule(QUESTION)], &facts),
+            ["#1850: a pretty question: only the Engineer rules it"]
+        );
+    }
+
+    #[test]
     fn answer_set_refuses_a_gate_question() {
         for marker in [
             CauseMarker::NoCheck,
@@ -721,6 +736,7 @@ mod tests {
             CauseMarker::DeadDependency,
             CauseMarker::Cycle,
             CauseMarker::ChallengeDeadline,
+            CauseMarker::ChallengeFailed,
         ] {
             let mut facts = facts(&[QUESTION]);
             facts.markers.push((id(QUESTION), marker));

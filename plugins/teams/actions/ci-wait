@@ -4,6 +4,7 @@
 # zaf 2: a backend failed (the manifest names no forge, or the forge is unreachable or refused, or reports no head commit)
 # zaf 3: the checks were still running after the minutes given (--minutes, else CI_WAIT_MINUTES, else 20); the head commit is the last line
 # zaf mode: 755
+# changed: a head whose tree already passed the forge's checks is handed back at once, unwaited: it asks `zaf check tree --kind forge` first
 pr=$1
 
 if [ -z "$ZAF_ROOT" ] || [ "$#" -lt 1 ]; then
@@ -72,6 +73,14 @@ while :; do
     if [ "$head" != "$seen" ]; then
         seen=$head
         since=$(date +%s)
+    fi
+
+    # A head whose tree the forge's checks already passed (D78, D79) is not waited on. zaf answers,
+    # never the record file; any other answer, a refusal or a failure, means the wait goes on.
+    if zaf check tree "$head" --kind forge >/dev/null 2>&1; then
+        echo "the tree of $head already passed the forge's checks"
+        echo "$head"
+        exit 0
     fi
 
     # One line per check: its bucket (pass, fail, pending, skipping or cancel), name and link;

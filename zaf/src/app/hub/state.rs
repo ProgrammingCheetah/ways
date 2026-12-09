@@ -18,6 +18,8 @@ use super::gather::{LineState, Places, dollars_by_epic, shown_state, tally};
 use super::reports::last_report;
 use crate::adapters::process;
 use crate::app::actions::{SliceRecords, derive_phase, gather_phase_facts};
+use crate::app::bookkeeper::runs::counts_as_failed;
+use crate::app::chair::ReleaseVersion;
 use crate::app::profile;
 use crate::app::release::{self, DueRelease};
 use crate::app::report::PriceTable;
@@ -26,7 +28,7 @@ use crate::app::schedule::gather::{Gathered, gather_for};
 use crate::app::schedule::shadow;
 use crate::app::spawn::runs::{self, Run};
 use crate::composition::{Composition, zaf_home};
-use crate::domain::schedule::WaitingOn;
+use crate::domain::schedule::{LastTicks, WaitingOn, last_ticks};
 use crate::domain::{Epic, EpicStage, EpicTask, Instance, TaskBody, TicketId, TicketState};
 use crate::ports::{Board, ClaimRecord, Forge, Holder, NewQuestion, PortError, Vcs};
 
@@ -60,6 +62,9 @@ pub struct ProjectState {
     /// Whether the board could not list its escalations (design 0.6.2, D13): which questions were
     /// escalated is then unknown, and [`ProjectState::escalated`] counts every one as escalated.
     pub escalations_unread: bool,
+    /// Whether the Bookkeeper, on, has failed for the scheduler's version (design 0.6.3, D10), or
+    /// that could not be read: [`ProjectState::escalated`] then counts every question.
+    pub bookkeeper_failed: bool,
     /// What keeps the project from running, each with the command that fixes it; empty when
     /// nothing does.
     pub problems: Vec<Problem>,
@@ -89,7 +94,7 @@ impl ProjectState {
     /// question to the Bookkeeper unseen: every view that asks only the escalated questions
     /// (`zaf epic wait`, the watch view) asks this.
     pub fn escalated(&self, question: &QuestionState) -> bool {
-        self.escalations_unread || question.escalation.is_some()
+        self.escalations_unread || self.bookkeeper_failed || question.escalation.is_some()
     }
 }
 
@@ -176,6 +181,28 @@ pub struct EpicState {
     /// Its tasks that count (open or done, never closed as not planned), in id order: what the
     /// page draws its line from.
     pub tasks: Vec<LineTask>,
+    /// Why its planning is held and how to clear it; none when it is not held (design 0.6.3, E2,
+    /// D5). The one reading both the hub and the chair's inbox show.
+    pub hold: Option<HoldState>,
+}
+
+/// An epic's hold as the screens show it: the hold's reason and its way out.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HoldState {
+    /// The hold in words.
+    pub reason: String,
+    /// What to do to clear it.
+    pub way_out: String,
+}
+
+impl HoldState {
+    /// The hold of the epic `epic`, read as the one reading words it.
+    pub fn of(hold: &crate::domain::spawn::hold::EpicHold, epic: u64) -> Self {
+        Self {
+            reason: hold.reason(),
+            way_out: hold.way_out(TicketId::from(epic)),
+        }
+    }
 }
 
 /// A question open on a ticket, as a line shows it.
@@ -413,9 +440,29 @@ pub enum ProblemKind {
     /// An open epic whose every task was dropped: one problem for each such epic. The Engineer
     /// decides whether to file new work or drop what it blocks, so it has no fix and no verb.
     EveryTaskDropped,
+    /// The last tick stopped: one problem, naming its time, the failures in a row and its
+    /// sentence. The project can still be read, so it does not stop the project. No verb fixes it.
+    #[serde(rename = "tick-failed")]
+    TickFailed,
 }
 
 impl Problem {
+    /// The problem of a last tick that failed; none when the last tick ran, or there is none.
+    pub fn tick_failed(last: &LastTicks) -> Option<Self> {
+        let record = last.last.as_ref()?;
+        let failure = record.failure.as_ref()?;
+        Some(Self {
+            kind: ProblemKind::TickFailed,
+            detail: format!(
+                "last tick {} failed ({} in a row): {failure}",
+                humantime::format_rfc3339_seconds(record.at),
+                last.failed_in_a_row,
+            ),
+            fix: None,
+            verb: None,
+        })
+    }
+
     /// The problem of an open epic whose every task was dropped; none for any other epic.
     pub fn every_task_dropped(epic: &Epic) -> Option<Self> {
         epic.every_task_dropped().then(|| Self {
@@ -529,11 +576,30 @@ impl WatchState {
     }
 }
 
-/// The last tick. Its shape is the tick record's, which has not landed.
+/// The last tick: when it ran, why it stopped if it did, and how many failed in a row.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TickState {
     /// When it ran, RFC 3339.
     pub at: String,
+    /// Why it stopped; none when it ran.
+    pub failure: Option<String>,
+    /// The failed ticks in a row, counting back from the last.
+    pub failed_in_a_row: u32,
+}
+
+/// How many of the trace's last ticks the failures in a row are counted in.
+const TICKS_READ: usize = 1000;
+
+impl TickState {
+    /// The state of `ticks`; none when there is no last tick.
+    pub fn of(ticks: &LastTicks) -> Option<Self> {
+        let last = ticks.last.as_ref()?;
+        Some(Self {
+            at: humantime::format_rfc3339_seconds(last.at).to_string(),
+            failure: last.failure.as_ref().map(ToString::to_string),
+            failed_in_a_row: ticks.failed_in_a_row,
+        })
+    }
 }
 
 /// The open epics and the open questions of one board, each read once: [`gather_project`] reads
@@ -677,7 +743,7 @@ fn read_project(
     let forge = composition.forge().ok();
     let vcs = composition.vcs().ok();
     let state_dir = composition.state_dir();
-    let prices = crate::app::guard::read_local(&state_dir)
+    let prices = crate::app::guard::read_local(composition.root())
         .ok()
         .and_then(|local| PriceTable::from_local_toml(&local).ok())
         .unwrap_or_default();
@@ -716,6 +782,11 @@ fn read_project(
             release::is_released(root, manifest, vcs.as_deref(), version)
         })
     };
+    let bookkeeper_board = board
+        .as_ref()
+        .ok()
+        .copied()
+        .filter(|_| composition.bookkeeper_on());
     let mut state = gather_state(&StateInputs {
         lists: lists.as_ref(),
         project: &project,
@@ -734,6 +805,16 @@ fn read_project(
         gathered: gathered.as_ref(),
         releases: Some(&due),
     });
+    let building = state
+        .watch
+        .as_ref()
+        .and_then(|watch| watch.version.as_ref());
+    state.bookkeeper_failed = bookkeeper_board
+        .zip(building)
+        .is_some_and(|(board, version)| {
+            let version = ReleaseVersion::from(version.as_str());
+            counts_as_failed(&state_dir, board, &version, &process::alive)
+        });
     // The faults that stopped the board's read lead; a stale profile follows.
     problems.append(&mut state.problems);
     // One problem for all of the project's stale profiles: one sentence, one fix.
@@ -792,6 +873,7 @@ fn unreadable(root: &Path, now: SystemTime, reason: String) -> ProjectState {
         queue: Vec::new(),
         questions: Vec::new(),
         escalations_unread: false,
+        bookkeeper_failed: false,
         problems: Vec::new(),
         instances: Vec::new(),
         orphaned: Vec::new(),
@@ -810,10 +892,17 @@ pub fn gather_state(inputs: &StateInputs) -> ProjectState {
     state.project = inputs.project.to_owned();
     state.reason = None;
     state.watch = Some(WatchState::read(inputs.state_dir, inputs.alive));
+    let ticks = last_ticks(&crate::app::schedule::ticks::records(
+        inputs.state_dir,
+        TICKS_READ,
+    ));
+    state.last_tick = TickState::of(&ticks);
+    state.problems.extend(Problem::tick_failed(&ticks));
     let mut claims = Vec::new();
     let mut titles = HashMap::new();
+    let runs = runs::read_all(inputs.state_dir);
     match &inputs.board {
-        Ok(board) => match read_board(inputs, *board) {
+        Ok(board) => match read_board(inputs, *board, runs.as_deref().unwrap_or_default()) {
             Ok(read) => {
                 claims = read.claims.clone();
                 titles = read.titles;
@@ -840,7 +929,7 @@ pub fn gather_state(inputs: &StateInputs) -> ProjectState {
         },
         Err(reason) => state.reason = Some(reason.clone()),
     }
-    match runs::read_all(inputs.state_dir) {
+    match runs {
         Ok(runs) => {
             state.instances = instances_of(inputs, &runs, &claims, &titles);
             state.orphaned = orphaned_of(inputs, &runs, &claims);
@@ -895,7 +984,12 @@ fn orphaned_of(inputs: &StateInputs, runs: &[Run], claims: &[ClaimRecord]) -> Ve
         .collect()
 }
 
-fn read_board(inputs: &StateInputs, board: &dyn Board) -> Result<BoardRead, PortError> {
+/// What the board gives, each epic's hold read as the tick reads it from the run folders `runs`.
+fn read_board(
+    inputs: &StateInputs,
+    board: &dyn Board,
+    runs: &[Run],
+) -> Result<BoardRead, PortError> {
     let read;
     let (trees, open_questions): (&[Epic], &[crate::domain::Ticket]) = match inputs.lists {
         Some(lists) => (
@@ -981,6 +1075,8 @@ fn read_board(inputs: &StateInputs, board: &dyn Board) -> Result<BoardRead, Port
             })
         })
         .collect();
+    // The one reading of a hold, the tick's own, so the tick and every screen agree.
+    let holds = crate::app::spawn::epic_holds(board, runs, trees, open_questions, inputs.alive)?;
     let (mut lines, dead_blockers) = line::read(inputs, board, trees, &questions, &titles, ready);
     let cycles = cycles_of(trees, &lines);
     let mut epics = Vec::new();
@@ -992,6 +1088,9 @@ fn read_board(inputs: &StateInputs, board: &dyn Board) -> Result<BoardRead, Port
             epic.line_question = line.question;
             epic.tasks = line.tasks;
         }
+        epic.hold = holds
+            .get(&tree.id)
+            .map(|hold| HoldState::of(hold, tree.id.get()));
         if epic.stage == EpicStage::Unsigned {
             // The link the Engineer signs from; a read that fails shows none.
             epic.url = board
@@ -1091,6 +1190,7 @@ fn epic_state(tree: &Epic, dollars: f64) -> EpicState {
         line_state: LineState::NotStarted,
         line_question: None,
         tasks: Vec::new(),
+        hold: None,
         groups: groups
             .into_iter()
             .map(|(name, tasks)| {

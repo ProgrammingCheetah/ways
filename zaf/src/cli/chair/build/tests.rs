@@ -262,6 +262,69 @@ impl Controls for Recorder {
     fn select(&self, _root: &Path, version: &str) -> Result<String, Failure> {
         Ok(format!("{version} is the current version"))
     }
+
+    fn switch_bookkeeper(&self, _root: &Path, on: bool) -> Result<String, Failure> {
+        self.note(format!("settings.local bookkeeper.enabled={on}"));
+        Ok("switched".to_owned())
+    }
+
+    fn set_slots(&self, _root: &Path, slots: std::num::NonZeroU32) -> Result<String, Failure> {
+        self.note(format!("settings.local spawn.slots={slots}"));
+        Ok("set".to_owned())
+    }
+
+    fn resume_bookkeeper(&self, _root: &Path) -> Result<String, Failure> {
+        self.note("bookkeeper.resume".to_owned());
+        Ok("resumed".to_owned())
+    }
+}
+
+#[test]
+fn chair_switches_the_bookkeeper_on() {
+    let mut state = idle();
+    state.bookkeeper.enabled = false;
+    let Some(Ok(Ask::Confirm { control, .. })) = asked('K', &state, None) else {
+        panic!("K asks to confirm");
+    };
+    assert_eq!(
+        control,
+        Control::SwitchBookkeeper {
+            root: state.root.clone(),
+            on: true
+        }
+    );
+
+    let controls = Recorder::default();
+    carry_out(&controls, &control).expect("the switch runs");
+    assert_eq!(
+        *controls.ran.lock().expect("not poisoned"),
+        ["settings.local bookkeeper.enabled=true"],
+        "the switch asks the settings port to write [bookkeeper] enabled"
+    );
+}
+
+#[test]
+fn chair_resumes_a_failed_bookkeeper() {
+    let mut state = idle();
+    state.bookkeeper.enabled = true;
+    state.bookkeeper.failed = true;
+    let Some(Ok(Ask::Confirm { control, .. })) = asked('K', &state, None) else {
+        panic!("K asks to confirm");
+    };
+    assert_eq!(
+        control,
+        Control::ResumeBookkeeper {
+            root: state.root.clone()
+        }
+    );
+
+    let controls = Recorder::default();
+    carry_out(&controls, &control).expect("the resume runs");
+    assert_eq!(
+        *controls.ran.lock().expect("not poisoned"),
+        ["bookkeeper.resume"],
+        "a failed Bookkeeper is resumed, not rewritten"
+    );
 }
 
 #[test]

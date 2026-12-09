@@ -19,10 +19,15 @@ use std::path::Path;
 use super::Cli;
 use super::exit::{self, BACKEND, OK, REFUSED};
 use crate::app::chair::ReleaseVersion;
+use crate::app::check::base::check_base;
 use crate::app::hub::controls::{Failure, valid_version};
+use crate::app::release::{Design, missing_paths_refusal};
 use crate::app::spawn::scheduler::{Processes, Start, start};
 use crate::app::spawn::stop::mark;
+use crate::cli::json::json_line;
 use crate::composition::{Composition, state_dir_of};
+use crate::manifest::Manifest;
+use crate::ports::{CheckState, PortError, Vcs};
 
 /// What the verb printed and the exit code it ends with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +52,10 @@ pub fn run(cli: &Cli, version: &str) -> u8 {
         Ok(composition) => composition,
         Err(error) => return exit::fail_composition(&path, &error),
     };
+    if let Some(why) = pre_start_refusal(&composition, version) {
+        crate::eprintln_zaf!("zaf {path}: {why}");
+        return REFUSED;
+    }
     let machine = crate::cli::chair::build::machine::Real;
     let said = start_said(composition.root(), version, &machine, cli.json);
     if let Some(out) = &said.out {
@@ -56,6 +65,50 @@ pub fn run(cli: &Cli, version: &str) -> u8 {
         crate::eprintln_zaf!("zaf {path}: {err}");
     }
     said.code
+}
+
+/// The refusals every start of `version`'s build runs before it starts anything, whoever starts
+/// it: this verb, the chair's `b` and the hub's watch. First the design's `existing` paths the
+/// integration branch does not hold ([`start_refusal`], D17), then a red base
+/// ([`red_base_refusal`], D12). `None` when the start may go on; a project with no version control
+/// has no paths checked.
+pub fn pre_start_refusal(composition: &Composition, version: &str) -> Option<String> {
+    if let Ok(vcs) = composition.vcs()
+        && let Some(why) = start_refusal(
+            composition.root(),
+            composition.manifest(),
+            vcs.as_ref(),
+            version,
+        )
+    {
+        return Some(why);
+    }
+    let release = ReleaseVersion::from(version);
+    red_base_refusal(&check_base(composition, &release), version)
+}
+
+/// The refusal of a start whose design names `existing` paths the integration branch does not
+/// hold, every one listed; `None` when all are there. The one check of the release vocabulary,
+/// as the signing of the design runs it.
+pub fn start_refusal(
+    root: &Path,
+    manifest: &Manifest,
+    vcs: &dyn Vcs,
+    version: &str,
+) -> Option<String> {
+    missing_paths_refusal(root, manifest, vcs, version, Design::Signed, None)
+}
+
+/// The refusal of a start whose `check base` came back red; `None` otherwise. The start consults
+/// the check and never runs the gate itself (D12, E4).
+pub fn red_base_refusal(state: &Result<CheckState, PortError>, version: &str) -> Option<String> {
+    match state {
+        Ok(CheckState::Failed) => Some(format!(
+            "red base: the gate fails on the base of {version}; fix it, then start again \
+             (zaf check base --version {version} has the gate's lines)"
+        )),
+        _ => None,
+    }
 }
 
 fn not_valid(version: &str) -> String {
@@ -114,24 +167,24 @@ fn line(root: &Path, start: &Start, json: bool) -> String {
     match start {
         Start::Started { pid, log } => {
             if json {
-                serde_json::json!({
+                json_line(&serde_json::json!({
                     "pid": pid,
                     "started": true,
                     "log": shown(root, log),
-                })
-                .to_string()
+                }))
+                .unwrap_or_default()
             } else {
                 format!("started scheduler pid {pid}; log {}", shown(root, log))
             }
         }
         Start::Running(holding) => {
             if json {
-                serde_json::json!({
+                json_line(&serde_json::json!({
                     "pid": holding.pid,
                     "started": false,
                     "log": serde_json::Value::Null,
-                })
-                .to_string()
+                }))
+                .unwrap_or_default()
             } else {
                 format!(
                     "scheduler already running: pid {}, since {} (zaf {}, --version {})",

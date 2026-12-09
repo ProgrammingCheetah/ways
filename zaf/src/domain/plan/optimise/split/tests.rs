@@ -10,6 +10,8 @@ fn behaviour(text: &str, area: &str) -> Behaviour {
         writes: BTreeSet::from([Area::from(area)]),
         provides: BTreeSet::new(),
         needs: BTreeSet::new(),
+        behaviour_needs: BTreeSet::new(),
+        implements: BTreeSet::new(),
     }
 }
 

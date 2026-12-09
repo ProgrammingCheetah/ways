@@ -26,7 +26,7 @@
 //! When the manifest has `[phases]`, the phase steps run first, before any launch: every open
 //! ticket whose type has a list is placed by the scheduling core from the forge and its phase run
 //! folders, and steps 3 to 6 of docs/zaf-actions.md §5.1 run on the lane through the one gate
-//! ([`crate::app::schedule::tick`]), the waits and the one model phase started with `zaf spawn
+//! ([`crate::app::schedule::tick`]), the waits and each model phase started with `zaf spawn
 //! phase`; what they did prints after the plan (under `tick` with `--json`), and each ticket its
 //! epic or a question holds back is one `skipped` line (`held_tasks` with `--json`). A `zaf`-kind
 //! action run inline leaves a phase run folder, as a launched phase does, and runs with `ZAF_RUN`
@@ -70,6 +70,7 @@ use std::process::{Command, Stdio};
 use super::Cli;
 use super::board::INSTANCE_VAR;
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use super::slice::VERSION_VAR;
 use crate::adapters::{clock, process};
 use crate::app::actions::{
@@ -79,6 +80,7 @@ use crate::app::actions::{
 };
 use crate::app::bookkeeper::due::{BatchLaunched, DueStep};
 use crate::app::chair::ReleaseVersion;
+use crate::app::preflight::{PreflightCheck, PreflightFailure, preflight};
 use crate::app::profile;
 use crate::app::schedule::gather::Gathered;
 use crate::app::schedule::labels::{self, Labelling};
@@ -91,14 +93,11 @@ use crate::app::spawn::phase::{InlineOpened, PhaseError, Ports};
 use crate::app::spawn::stop::mark;
 use crate::app::spawn::watch::{SCHEDULED_BY_VAR, is_scheduled_by};
 use crate::app::spawn::{
-    self, DryLaunch, LaunchContext, LaunchPorts, Launched, PlannedModel, Prepared, SpawnError,
-    TickOutcome,
+    self, DryLaunch, LaunchContext, PlannedModel, Prepared, SpawnError, TickOutcome,
 };
 use crate::composition::Composition;
 use crate::domain::schedule::{GroupBase, Placement};
-use crate::domain::{
-    Budget, CHALLENGER_ROLE, CommitId, Instance, RoleName, RuledQuestion, TicketId,
-};
+use crate::domain::{Budget, CommitId, Instance, RuledQuestion, TicketId};
 use crate::ports::{Board, Holder, PortError, PrNumber, RunRequest, e_is_live, live_use};
 
 /// Runs one tick; refuses without `--once` or `--version`. With `dry_run`, launches
@@ -185,6 +184,7 @@ pub fn one_tick(
             composition,
             &Entry::stopped(began, "the pre-tick hook failed"),
         );
+        escalate_after_tick(path, composition, version);
         return code;
     }
     // What the tick's own steps did (the model phase started, the waits launched, the `zaf` actions
@@ -210,9 +210,10 @@ pub fn one_tick(
         &mut traced,
     );
     // Last of all, idle ticks and failed ones included; the hook's failure changes nothing, so the
-    // code is the tick's own. A dry run is no tick, runs no hook and leaves no trace.
+    // code is the tick's own. A dry run is no tick, runs no hook and leaves no trace; nor does a
+    // tick that waited on a stale profile (D54), which is no failed tick.
     if !dry_run {
-        if !traced.written {
+        if !traced.written && !traced.waited {
             let mut why = traced.stopped.clone().unwrap_or_else(|| {
                 format!("the tick ended with exit {code} before it placed the tickets")
             });
@@ -222,6 +223,7 @@ pub fn one_tick(
             write_trace(path, composition, &Entry::stopped(began, why));
         }
         post_tick(path, composition, version, &outcome);
+        escalate_after_tick(path, composition, version);
     }
     if let Some(scheduled) = scheduled {
         match (traced.placement.take(), &traced.unread) {
@@ -241,6 +243,38 @@ pub fn one_tick(
         }
     }
     code
+}
+
+/// After a tick's trace line, whichever host runs it (`spawn --watch`, the hub's watch, which runs
+/// `spawn --once`, or a hand): three failed ticks in a row raise one escalated question (0.6.3 D4),
+/// and a run that failed on the model login raises its one per version (D59). With no board
+/// nothing is raised: the screens show the failures.
+fn escalate_after_tick(path: &str, composition: &Composition, version: &str) {
+    let board = composition.board().ok();
+    let records = ticks::records(&composition.state_dir(), 8);
+    match spawn::escalations::escalate_failed_ticks(board.as_deref(), version, &records) {
+        Ok(Some(question)) => crate::eprintln_zaf!(
+            "zaf {path}: escalated {question}: the scheduler's ticks keep failing"
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            crate::eprintln_zaf!("zaf {path}: the failed ticks were not escalated: {error}");
+        }
+    }
+    match spawn::escalations::escalate_login_failure(
+        board.as_deref(),
+        version,
+        &composition.state_dir(),
+        &crate::domain::failed_on_login,
+    ) {
+        Ok(Some(question)) => {
+            crate::eprintln_zaf!("zaf {path}: escalated {question}: zaf's model login failed");
+        }
+        Ok(None) => {}
+        Err(error) => {
+            crate::eprintln_zaf!("zaf {path}: the login failure was not escalated: {error}");
+        }
+    }
 }
 
 /// What a tick that could not read the facts did instead, for its block and its trace line: it
@@ -309,17 +343,14 @@ fn defer_to_scheduler(
         Ok(None) => None,
         Ok(Some(holding)) => {
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "asked": {
-                            "pid": holding.pid,
-                            "since": holding.since,
-                            "zaf": holding.zaf,
-                            "version": holding.version,
-                        }
-                    })
-                );
+                or_say(print_json(&serde_json::json!({
+                    "asked": {
+                        "pid": holding.pid,
+                        "since": holding.since,
+                        "zaf": holding.zaf,
+                        "version": holding.version,
+                    }
+                })));
             } else {
                 println!(
                     "asked the running scheduler for a tick: {}",
@@ -343,6 +374,10 @@ struct Traced {
     written: bool,
     /// Why it stopped early, when it says.
     stopped: Option<String>,
+    /// It waited, starting nothing, for a live run to end before a stale profile is regenerated
+    /// (D54): no tick ran and none failed, so it leaves no trace line, as a tick that defers to the
+    /// scheduler leaves none, and the failed ticks in a row (D4) do not count it.
+    waited: bool,
     /// Where it placed every ticket before it acted: none when it stopped before.
     placement: Option<Placement>,
     /// Why the facts could not be read (the board, the forge or the run folders): the tick then
@@ -402,6 +437,77 @@ pub fn watch(cli: &Cli, version: Option<&str>) -> u8 {
     super::scheduler::run(cli, version)
 }
 
+/// What [`regenerate_unused`] did.
+enum Regen {
+    /// The profiles were regenerated.
+    Done,
+    /// Left as they are: the run folders could not be read.
+    Kept,
+    /// A live run uses a stale profile: launches wait until it ends (D54).
+    Waiting,
+}
+
+/// Regenerates the profiles when no live run uses any of the `stale` ones; whether it did. A run
+/// folder that cannot be read leaves the profiles as they are. A failed generation is the sentence
+/// and the exit code the tick ends with.
+fn regenerate_unused(
+    composition: &Composition,
+    state_dir: &Path,
+    stale: &[profile::StaleProfile],
+) -> Result<Regen, (String, u8)> {
+    let manifest = composition.manifest();
+    let Ok(used) = spawn::profile_use::in_use(state_dir, manifest, &process::alive) else {
+        return Ok(Regen::Kept);
+    };
+    if stale.iter().any(|profile| used.contains(&profile.profile)) {
+        return Ok(Regen::Waiting);
+    }
+    let shell = composition.shell();
+    let generated = profile::zaf_has_login(composition).and_then(|zaf_login| {
+        let root = composition.root();
+        profile::init(root, state_dir, manifest, shell.as_ref(), zaf_login)
+    });
+    match generated {
+        Ok(_) => Ok(Regen::Done),
+        Err(error) => {
+            let code = if error.is_refusal() { REFUSED } else { BACKEND };
+            Err((format!("profiles could not be regenerated: {error}"), code))
+        }
+    }
+}
+
+/// Ends a tick that refuses to go on: `why`, the refusal's own sentence, on stderr and in
+/// `traced` for the tick's record, and `code`.
+fn refused(path: &str, traced: &mut Traced, why: String, code: u8) -> u8 {
+    crate::eprintln_zaf!("zaf {path}: {why}");
+    traced.stopped = Some(why);
+    code
+}
+
+/// Ends a tick the preflight failed, as [`refused`] does. The stale profiles are said together in
+/// one line, as doctor and status say them.
+fn stopped_by(
+    path: &str,
+    composition: &Composition,
+    failure: &PreflightFailure,
+    traced: &mut Traced,
+) -> u8 {
+    let detail = failure.detail.to_string();
+    let (line, code) = match failure.check {
+        PreflightCheck::Runner(_) => (detail, BACKEND),
+        PreflightCheck::Profile(_) => {
+            let stale = profile::stale(
+                composition.root(),
+                &composition.state_dir(),
+                composition.manifest(),
+            );
+            (profile::stale_line(&stale).unwrap_or(detail), REFUSED)
+        }
+        PreflightCheck::Environment => (detail, REFUSED),
+    };
+    refused(path, traced, line, code)
+}
+
 /// The tick itself, everything between the `pre-tick` hook and the `post-tick` one, begun at
 /// `when`. What its phase steps did is written to `outcome`; whether it wrote its trace line, and
 /// why it stopped when it did not, the placement it acted on and why it could not read the facts,
@@ -430,41 +536,57 @@ fn tick(
             return exit::fail_composition(&path, &error);
         }
     };
-    // Each launch thread builds its own runner; a missing one stops the tick here, before planning.
-    for role in [spawn::PLANNING_ROLE, CHALLENGER_ROLE] {
-        if let Err(error) = composition.runner_for_role(&RoleName::from(role)) {
-            return exit::fail_composition(&path, &error);
-        }
-    }
     let manifest = composition.manifest();
     let state_dir = composition.state_dir();
     // Before anything is planned or reserved, dry run included: a profile made from an older
     // manifest runs its instances with yesterday's deny list.
+    // The tick owns when a profile is rebuilt, the profile module how: a stale profile that no
+    // live run uses is regenerated here; one a run uses stays stale until the run ends.
     let stale = profile::stale(composition.root(), &state_dir, manifest);
-    if let Some(line) = profile::stale_line(&stale) {
-        crate::eprintln_zaf!("zaf {path}: {line}");
-        if !dry_run {
-            traced.stopped = Some(line);
+    let mut waiting = false;
+    if !stale.is_empty() && !dry_run {
+        match regenerate_unused(composition, &state_dir, &stale) {
+            Ok(Regen::Done | Regen::Kept) => {}
+            Ok(Regen::Waiting) => waiting = true,
+            Err((why, code)) => return refused(&path, traced, why, code),
         }
-        return REFUSED;
+    }
+    // The checks `zaf doctor` runs too (0.6.3 E1 D3): the first failure stops the tick.
+    if let Some(failure) = preflight(composition).into_iter().next() {
+        if waiting && matches!(failure.check, PreflightCheck::Profile(_)) {
+            // A live run holds the profile: nothing launches on it, and the tick tries again.
+            let line = profile::stale_line(&stale).unwrap_or_default();
+            crate::eprintln_zaf!("zaf {path}: launches wait to regenerate: {line}");
+            traced.waited = true;
+            return OK;
+        }
+        return stopped_by(&path, composition, &failure, traced);
     }
     // Resolved before anything is reserved, so a bad table holds no slot.
     let project_env = match spawn::manifest_env(manifest, composition.root(), version) {
         Ok(env) => env,
-        Err(error) => {
-            crate::eprintln_zaf!("zaf {path}: {error}");
-            return REFUSED;
+        Err(error) => return refused(&path, traced, error.to_string(), REFUSED),
+    };
+    // Read once, so the epic launches, the phases and the Bookkeeper agree (0.6.3 D59). The read
+    // asks the board, so a real tick makes it under the lock, inside `prepare_reading`.
+    let read_login_hold = || {
+        let (held, unread) = schedule_tick::login_hold(
+            crate::app::login::latest_login_failure(composition),
+            &|| crate::app::login::status(composition),
+        );
+        if let Some(unread) = unread {
+            crate::eprintln_zaf!("zaf {path}: warning: {unread}");
         }
+        held
     };
     if dry_run {
-        return dry(cli, &path, composition, version, &project_env);
+        let login_held = read_login_hold();
+        return dry(cli, &path, composition, version, &project_env, login_held);
     }
     // This tick holds each launch it reserves until the runner starts the instance.
     let Some(holder) = process::this() else {
-        crate::eprintln_zaf!(
-            "zaf {path}: cannot read this process's start time, so no launch could be held"
-        );
-        return BACKEND;
+        let why = "cannot read this process's start time, so no launch could be held";
+        return refused(&path, traced, why.to_owned(), BACKEND);
     };
     // An epic's half-filed plan is finished before the launches are planned, so a plan that
     // needed only its filing launches no second planning instance.
@@ -485,6 +607,7 @@ fn tick(
         &process::alive,
         &holder,
         &|| tick_rulings(&path, composition, version),
+        &read_login_hold,
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -495,10 +618,15 @@ fn tick(
             return failed(&path, &error);
         }
     };
+    let login_held = prepared.login_held;
     // What a person reads of the tick (`spawn::digest`): its head before the launches run, its
     // tail after. `--json` prints none of it.
     let mut block = spawn::digest::Block::new(began, clock::utc_offset(began));
     block.asked = when.asked.map(Asked::line);
+    if login_held {
+        let line = format!("no model starts: {}", schedule_tick::LOGIN_FAILED);
+        block.warnings.push(line);
+    }
     block
         .did
         .extend(finished.iter().map(spawn::HalfFinished::line));
@@ -526,6 +654,46 @@ fn tick(
     block
         .warnings
         .extend(prepared.escalated.failed.iter().cloned());
+    // A challenge that failed twice, escalated (D43), the same way.
+    block.did.extend(
+        prepared
+            .failed_challenges
+            .raised
+            .iter()
+            .map(spawn::escalations::ChallengeEscalated::line),
+    );
+    block
+        .warnings
+        .extend(prepared.failed_challenges.failed.iter().cloned());
+    // Planning that failed twice, escalated, the same way.
+    block.did.extend(
+        prepared
+            .failed_planning
+            .raised
+            .iter()
+            .map(spawn::escalations::PlanningEscalated::line),
+    );
+    block
+        .warnings
+        .extend(prepared.failed_planning.failed.iter().cloned());
+    // The re-plan cap, escalated, the same way.
+    block.did.extend(
+        prepared
+            .replan_caps
+            .raised
+            .iter()
+            .map(spawn::escalations::ReplanCapEscalated::line),
+    );
+    block
+        .warnings
+        .extend(prepared.replan_caps.failed.iter().cloned());
+    // Each done epic closed (D25); a failed close is named and the next tick tries it again.
+    for closing in &prepared.closed {
+        match closing.outcome {
+            Ok(()) => block.did.push(closing.line()),
+            Err(_) => block.warnings.push(closing.line()),
+        }
+    }
     // The epic sweep (D15): each done epic's merged or dropped tasks whose recorded workspace is
     // still there are cleaned; a failure is named and the tick goes on.
     let records = composition.slice_records();
@@ -556,7 +724,7 @@ fn tick(
         .map(str::to_owned);
     block.skipped = prepared.plan.skipped_lines();
     let mut code = OK;
-    // Steps 3 to 6 run before the launches, which run to their exit. With no `[phases]` there is
+    // Steps 3 to 6 run before the launches, which are started and left running. With no `[phases]` there is
     // no ticket to place, and nothing is read for the trace; the labels are set all the same.
     let mut held: Vec<Held> = Vec::new();
     let (phases, mut observed, labelling) = if manifest.phases.is_empty() {
@@ -575,6 +743,7 @@ fn tick(
             version,
             // Only the scheduler's own tick runs under the broker it serves (0.6.2 D3).
             when.asked.is_some(),
+            login_held,
         );
         code = code.max(phase_code);
         match &observed.seen {
@@ -646,20 +815,16 @@ fn tick(
         print!("{}", block.head());
     }
     let jobs = jobs(composition, &prepared, version, &project_env);
-    let zaf = binary::path_to_start();
-    let ports = |role: &RoleName| launch_ports(composition, zaf.as_deref(), role);
-    let mut launched: Vec<Launched> = Vec::new();
-    for result in spawn::launch_all(&jobs, &ports) {
-        match result {
+    // Every launch is started and left running (D52): the tick returns while its planners and
+    // challengers run, and each one's end is recorded by the process that supervises it.
+    let starter = |run_dir: &Path| detach_launch(composition.root(), run_dir, version);
+    let mut launched: Vec<spawn::Detached> = Vec::new();
+    for (planned, context) in &jobs {
+        match spawn::detach(board.as_ref(), context, planned, &starter) {
             Ok(done) => {
-                if let Some(error) = done.exit.problem() {
-                    crate::eprintln_zaf!("zaf {path}: {}: {error}", done.instance);
-                    code = BACKEND;
-                }
                 block.launched.push(format!(
-                    "launched {}: exit {} ({})",
+                    "started {} (report {})",
                     done.instance,
-                    done.exit.status(),
                     done.run_dir.join(spawn::REPORT_FILE).display()
                 ));
                 launched.push(done);
@@ -694,7 +859,7 @@ fn tick(
         }
         json["moved"] = line.json["moved"].clone();
         json["tickets"] = line.json["tickets"].clone();
-        println!("{json}");
+        or_say(print_json(&json));
     }
     if let Err(message) = super::report::ingest_ledger(composition) {
         crate::eprintln_zaf!("zaf {path}: warning: {message}");
@@ -741,13 +906,18 @@ fn read_block(
         Err(PortError::Rejected(_)) => Ok(Vec::new()),
         Err(error) => Err(error.to_string()),
     };
-    // Who each question waits on (D21): with the Bookkeeper off nothing more is read.
-    let waits = crate::app::bookkeeper::waits::Waits::read(
-        board,
-        composition.bookkeeper_on(),
-        &ReleaseVersion::from(version),
-    )
-    .map_err(|error| error.to_string());
+    // Who each question waits on (D21): with the Bookkeeper off nothing more is read, and a failed
+    // one is as off (0.6.3, D10).
+    let release = ReleaseVersion::from(version);
+    let on = composition.bookkeeper_on()
+        && !crate::app::bookkeeper::runs::counts_as_failed(
+            &composition.state_dir(),
+            board,
+            &release,
+            &process::alive,
+        );
+    let waits = crate::app::bookkeeper::waits::Waits::read(board, on, &release)
+        .map_err(|error| error.to_string());
     block.read_waits(
         questions.as_deref().map_err(Clone::clone),
         waits.as_ref().map_err(Clone::clone),
@@ -762,7 +932,9 @@ fn skip_if_held(cli: &Cli, path: &str, composition: &Composition) -> Option<u8> 
         Ok(false) => None,
         Ok(true) => {
             if cli.json {
-                println!("{}", serde_json::json!({"skipped": "spawn.lock is held"}));
+                or_say(print_json(
+                    &serde_json::json!({"skipped": "spawn.lock is held"}),
+                ));
             } else {
                 let now = std::time::SystemTime::now();
                 println!(
@@ -835,7 +1007,12 @@ impl InlineRecord<'_> {
             }
         }
         let output = record::record_output(run_dir, &text);
-        let head_end = record::head_now(Some(self.ports.forge), self.ports.state_dir, task);
+        let head_end = record::head_now(
+            Some(self.ports.forge),
+            self.ports.vcs,
+            self.ports.state_dir,
+            task,
+        );
         let ended = record::end(run_dir, i32::from(outcome.exit), &head_end, &|| {});
         output.and(ended)
     }
@@ -918,7 +1095,7 @@ pub fn run_zaf_action(
     outcome.exit
 }
 
-/// Starts the tick's one model phase with `zaf spawn phase <task> <action>`: the `start` the tick
+/// Starts one of the tick's model phases with `zaf spawn phase <task> <action>`: the `start` the tick
 /// hands [`spawn::start_planned`]. It waits only for `zaf spawn phase`, which returns once the
 /// phase's launcher is started as its own process, never for the phase itself (#421 ruling 19).
 /// Its refusal or failure is on stderr; a non-zero exit is `Err` naming the code.
@@ -956,6 +1133,7 @@ fn phase_tick(
     prepared: &Prepared,
     version: &str,
     under_broker: bool,
+    login_held: bool,
 ) -> (PhaseTick, u8, Observed, Labelling) {
     let forge = match composition.forge() {
         Ok(forge) => forge,
@@ -1041,6 +1219,10 @@ fn phase_tick(
                 Labelling::default(),
             );
         }
+    };
+    let gathered = Gathered {
+        login_held,
+        ..gathered
     };
     let observed = Observed {
         seen: Ok(Seen::of(&gathered, now)),
@@ -1258,23 +1440,58 @@ fn spawn_phase_with(mut zaf: Command, task: TicketId, action: &ActionName) -> Re
     ))
 }
 
-/// The board and the runner a launch thread of `role` works with: the runner starts the instance
-/// through the one launcher, `zaf launch` of the binary at `zaf` ([`Composition::launcher_for_role`],
-/// 0.6.1 D9), never the role's runner line itself. A binary that cannot be found is the reason no
-/// instance starts.
-fn launch_ports(
+/// Starts `zaf spawn launch-run <run_dir>` as a process of its own: in its own process group, with
+/// no terminal, outliving this tick, its output in the run folder's `launcher.log`. It is the one
+/// path every planning and challenger launch takes (D52): it supervises `zaf launch`, the one
+/// launcher (0.6.1 D9), never the role's runner line itself. Returns it as a holder, without
+/// waiting on it. A binary that cannot be found is the reason no instance starts.
+fn detach_launch(root: &Path, run_dir: &Path, version: &str) -> Result<Holder, String> {
+    let exe = binary::path_to_start().map_err(|why| format!("{why}, to start the launcher"))?;
+    let log = std::fs::File::create(run_dir.join(spawn::LAUNCHER_LOG))
+        .map_err(|error| format!("cannot write {}: {error}", spawn::LAUNCHER_LOG))?;
+    let errors = log
+        .try_clone()
+        .map_err(|error| format!("cannot write {}: {error}", spawn::LAUNCHER_LOG))?;
+    let mut command = Command::new(exe);
+    command
+        .args(["spawn", "launch-run"])
+        .arg(run_dir)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(errors)
+        .env(VERSION_VAR, version)
+        .process_group(0);
+    super::spawn_phase::clear_action_state(&mut command);
+    #[allow(
+        clippy::zombie_processes,
+        reason = "the supervisor outlives this tick on purpose"
+    )]
+    let child = command
+        .spawn()
+        .map_err(|error| format!("cannot start the launcher: {error}"))?;
+    process::holder_of(child.id()).ok_or_else(|| "cannot read the launcher's start time".to_owned())
+}
+
+/// What `instance`'s launch runs under: where its state is, its role's profile and the
+/// environment its verbs get. The brief keeps only the re-plan `replans` on the launch's own epic
+/// (`replans::section`).
+pub(super) fn launch_context(
     composition: &Composition,
-    zaf: Result<&Path, &String>,
-    role: &RoleName,
-) -> Result<LaunchPorts, PortError> {
-    let zaf = zaf.map_err(|why| PortError::Unavailable(format!("{why}, to start the launcher")))?;
-    let board = composition
-        .board()
-        .map_err(|error| PortError::Unavailable(error.to_string()))?;
-    let runner = composition
-        .launcher_for_role(role, zaf)
-        .map_err(|error| PortError::Unavailable(error.to_string()))?;
-    Ok((board, runner))
+    instance: &Instance,
+    version: &str,
+    project_env: &BTreeMap<String, String>,
+    replans: Vec<RuledQuestion>,
+) -> LaunchContext {
+    let manifest = composition.manifest();
+    LaunchContext {
+        state_dir: composition.state_dir(),
+        project: manifest.project.name.to_string(),
+        profile: spawn::role_profile(manifest, &instance.role),
+        env: with_project_env(project_env, launch_env(instance, version)),
+        replans,
+        plan_again: None,
+    }
 }
 
 /// Each planned launch with the context it runs under.
@@ -1284,20 +1501,18 @@ fn jobs<'a>(
     version: &str,
     project_env: &BTreeMap<String, String>,
 ) -> Vec<(&'a spawn::PlannedLaunch, LaunchContext)> {
-    let manifest = composition.manifest();
     prepared
         .plan
         .launches
         .iter()
         .map(|planned| {
-            let context = LaunchContext {
-                state_dir: composition.state_dir(),
-                project: manifest.project.name.to_string(),
-                profile: spawn::role_profile(manifest, &planned.instance.role),
-                env: with_project_env(project_env, launch_env(&planned.instance, version)),
-                // The brief keeps only those on the launch's own epic (`replans::section`).
-                replans: prepared.replans.clone(),
-            };
+            let context = launch_context(
+                composition,
+                &planned.instance,
+                version,
+                project_env,
+                prepared.replans.clone(),
+            );
             (planned, context)
         })
         .collect()
@@ -1305,12 +1520,9 @@ fn jobs<'a>(
 
 /// The ruled questions the tick reads its re-plans from, through `rulings.cached` for `version`
 /// (D18). Rulings that cannot be read launch no re-plan this tick: that is said, and the tick goes
-/// on, its own board reads failing it as before. With the Bookkeeper off, none: only its rulings
-/// ask for a re-plan, and an off Bookkeeper costs the tick no read and no cache (0.6.1's tick).
+/// on, its own board reads failing it as before. Whoever rules, a ruling is a ruling: the read
+/// does not depend on the Bookkeeper's switch.
 fn tick_rulings(path: &str, composition: &Composition, version: &str) -> Vec<RuledQuestion> {
-    if !composition.manifest().bookkeeper.enabled {
-        return Vec::new();
-    }
     crate::app::bookkeeper::rulings::rulings(composition, &ReleaseVersion::from(version))
         .unwrap_or_else(|error| {
             crate::eprintln_zaf!(
@@ -1327,25 +1539,19 @@ fn dry(
     composition: &Composition,
     version: &str,
     project_env: &BTreeMap<String, String>,
+    login_held: bool,
 ) -> u8 {
     let board = match composition.board() {
         Ok(board) => board,
         Err(error) => return exit::fail_composition(path, &error),
     };
     let manifest = composition.manifest();
-    // Read from the board itself, not through the rulings cache, so the dry run writes nothing;
-    // with the Bookkeeper off, not read at all, as the tick reads none.
-    let rulings = if manifest.bookkeeper.enabled {
-        board.rulings(None).unwrap_or_else(|error| {
-            crate::eprintln_zaf!(
-                "zaf {path}: the rulings could not be read, so no re-plan: {error}"
-            );
-            Vec::new()
-        })
-    } else {
+    // Read from the board itself, not through the rulings cache, so the dry run writes nothing.
+    let rulings = board.rulings(None).unwrap_or_else(|error| {
+        crate::eprintln_zaf!("zaf {path}: the rulings could not be read, so no re-plan: {error}");
         Vec::new()
-    };
-    let prepared = match spawn::plan_only(
+    });
+    let mut prepared = match spawn::plan_only(
         board.as_ref(),
         &composition.state_dir(),
         manifest,
@@ -1355,11 +1561,18 @@ fn dry(
         Ok(prepared) => prepared,
         Err(error) => return failed(path, &error),
     };
+    if login_held {
+        prepared.plan.hold_for_login();
+    }
     let jobs = jobs(composition, &prepared, version, project_env);
+    // The lines the tick runs, built by the one launcher: the `zaf launch` line, then the runner
+    // line it runs inside the run folder.
     let describe = |request: &RunRequest| {
-        composition
-            .role_launch(request)
-            .map_err(|error| PortError::Unavailable(error.to_string()))
+        let lines = crate::app::launch::describe_launch(composition, &request.role, &request.dir)?;
+        let (_, env) = composition
+            .role_launch_in(request, &request.dir)
+            .map_err(|error| PortError::Unavailable(error.to_string()))?;
+        Ok((format!("{}\n  runner {}", lines.launch, lines.runner), env))
     };
     let profile_dir = |profile| composition.profile_dir(profile);
     let launches: Vec<DryLaunch> = match spawn::dry_run(&jobs, &profile_dir, &describe) {
@@ -1407,7 +1620,7 @@ fn dry(
         json["unblocked"] = labelling.to_json();
         json["relabelled"] = labelling.relabelled_json();
         json["placement"] = placement;
-        println!("{json}");
+        or_say(print_json(&json));
         return code;
     }
     for instance in &prepared.lost {
@@ -1584,7 +1797,7 @@ pub fn launch_env(instance: &Instance, version: &str) -> BTreeMap<String, String
     ])
 }
 
-fn failed(path: &str, error: &SpawnError) -> u8 {
+pub(super) fn failed(path: &str, error: &SpawnError) -> u8 {
     match error {
         SpawnError::Port(error) => exit::fail(path, error),
         SpawnError::Read { .. } | SpawnError::Write { .. } => {

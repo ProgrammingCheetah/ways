@@ -30,6 +30,9 @@ const CACHE_FILE: &str = "cache/rulings.jsonl";
 /// How far each read reaches back before `read_to`, so a clock that runs slow loses nothing.
 const OVERLAP: Duration = Duration::from_secs(10 * 60);
 
+/// How old a cache may grow before a read rebuilds it whole, so a deleted ruling drops out.
+const MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
 /// The shape of the file; another one rebuilds it.
 const SHAPE: u32 = 1;
 
@@ -62,7 +65,12 @@ pub fn read_cached(
     state_dir: &Path,
     version: &ReleaseVersion,
 ) -> Result<Vec<RuledQuestion>, PortError> {
-    read_through(board, &state_dir.join(CACHE_FILE), version)
+    read_through(
+        board,
+        &state_dir.join(CACHE_FILE),
+        version,
+        SystemTime::now(),
+    )
 }
 
 /// [`rulings`] over `board` with the cache at `file`.
@@ -70,9 +78,10 @@ fn read_through(
     board: &dyn Board,
     file: &Path,
     version: &ReleaseVersion,
+    now: SystemTime,
 ) -> Result<Vec<RuledQuestion>, PortError> {
     let cache = match load(file) {
-        Some(cache) if cache.version == *version => Some(cache),
+        Some(cache) if cache.version == *version && is_fresh(&cache, now) => Some(cache),
         _ => None,
     };
     let since = cache
@@ -84,10 +93,11 @@ fn read_through(
                 .unwrap_or(SystemTime::UNIX_EPOCH)
         });
     let fetched = board.rulings(since)?;
-    let (mut lines, read_to) = match (cache, since) {
-        (Some(cache), Some(_)) => (cache.lines, cache.read_to),
-        // No cache, another version's, or one the board never gave a time: the read was whole.
-        _ => (Vec::new(), None),
+    let (mut lines, read_to, built_at) = match (cache, since) {
+        (Some(cache), Some(_)) => (cache.lines, cache.read_to, cache.built_at),
+        // No cache, another version's, a stale one, or one the board never gave a time: the
+        // read was whole, built now.
+        _ => (Vec::new(), None, Some(now)),
     };
     let read_to = fetched
         .iter()
@@ -107,6 +117,7 @@ fn read_through(
     let cache = Cache {
         version: version.clone(),
         read_to,
+        built_at,
         lines,
     };
     store(file, &cache).map_err(|error| {
@@ -118,10 +129,20 @@ fn read_through(
     Ok(cache.lines)
 }
 
+/// Whether `cache` was built within [`MAX_AGE`] of `now`; one with no `built_at`, or built in
+/// the future, is stale and rebuilt whole.
+fn is_fresh(cache: &Cache, now: SystemTime) -> bool {
+    cache
+        .built_at
+        .and_then(|built_at| now.duration_since(built_at).ok())
+        .is_some_and(|age| age <= MAX_AGE)
+}
+
 /// The cache as it reads.
 struct Cache {
     version: ReleaseVersion,
     read_to: Option<SystemTime>,
+    built_at: Option<SystemTime>,
     lines: Vec<RuledQuestion>,
 }
 
@@ -132,6 +153,9 @@ struct Header {
     shape: u32,
     version: ReleaseVersion,
     read_to: Option<SystemTime>,
+    /// When the cache was last built whole; a header without it reads as stale.
+    #[serde(default)]
+    built_at: Option<SystemTime>,
 }
 
 /// One ruled question's line: the hash of its content, then the content.
@@ -216,6 +240,7 @@ fn load(file: &Path) -> Option<Cache> {
     Some(Cache {
         version: header.version,
         read_to: header.read_to,
+        built_at: header.built_at,
         lines,
     })
 }
@@ -227,6 +252,7 @@ fn store(file: &Path, cache: &Cache) -> io::Result<()> {
         shape: SHAPE,
         version: cache.version.clone(),
         read_to: cache.read_to,
+        built_at: cache.built_at,
     })
     .map_err(invalid)?;
     text.push('\n');
@@ -415,6 +441,7 @@ mod tests {
         _dir: tempfile::TempDir,
         file: PathBuf,
         board: Rulings,
+        now: std::cell::Cell<SystemTime>,
     }
 
     fn scene() -> Scene {
@@ -424,12 +451,18 @@ mod tests {
             _dir: dir,
             file,
             board: Rulings::default(),
+            now: std::cell::Cell::new(time(1_000_000)),
         }
     }
 
     impl Scene {
         fn read(&self, at: &str) -> Vec<RuledQuestion> {
-            read_through(&self.board, &self.file, &version(at)).expect("the rulings read")
+            read_through(&self.board, &self.file, &version(at), self.now.get())
+                .expect("the rulings read")
+        }
+
+        fn pass(&self, secs: u64) {
+            self.now.set(self.now.get() + Duration::from_secs(secs));
         }
     }
 
@@ -527,6 +560,65 @@ mod tests {
         );
         let rulings = scene.read("0.6.3");
         assert_eq!(texts(&rulings), [(3, "three")], "a rebuild drops it");
+    }
+
+    #[test]
+    fn rulings_cache_read_to_is_the_newest_comment() {
+        let scene = scene();
+        scene.board.rule(3, "three", 20_000);
+        scene.board.rule(7, "seven", 30_000);
+        scene.board.rule(9, "nine", 10_000);
+        scene.read("0.6.2");
+        scene.read("0.6.2");
+        assert_eq!(scene.board.last_since(), Some(time(30_000 - 600)));
+        scene.board.rule(5, "five", 25_000);
+        scene.read("0.6.2");
+        scene.read("0.6.2");
+        assert_eq!(
+            scene.board.last_since(),
+            Some(time(30_000 - 600)),
+            "an older comment does not pull read_to back"
+        );
+    }
+
+    #[test]
+    fn rulings_cache_rebuilds_after_ten_minutes_dropping_a_deleted_ruling() {
+        let scene = scene();
+        scene.board.rule(3, "three", 20_000);
+        scene.board.rule(7, "seven", 10_000);
+        scene.read("0.6.2");
+        scene.board.delete(7);
+        scene.pass(600);
+        assert_eq!(
+            texts(&scene.read("0.6.2")).len(),
+            2,
+            "ten minutes is not over"
+        );
+        scene.pass(1);
+        let rulings = scene.read("0.6.2");
+        assert_eq!(
+            scene.board.last_since(),
+            None,
+            "over ten minutes reads whole"
+        );
+        assert_eq!(texts(&rulings), [(3, "three")]);
+        scene.read("0.6.2");
+        assert_eq!(scene.board.last_since(), Some(time(20_000 - 600)));
+    }
+
+    #[test]
+    fn rulings_cache_without_built_at_rebuilds() {
+        let scene = scene();
+        scene.board.rule(3, "three", 20_000);
+        scene.read("0.6.2");
+        let text = fs::read_to_string(&scene.file).expect("the cache is written");
+        let (header, rest) = text.split_once('\n').expect("a header");
+        let (cut, _) = header.split_once(",\"built_at\"").expect("a built_at");
+        fs::write(&scene.file, format!("{cut}}}\n{rest}")).expect("an old cache");
+        scene.board.rule(8, "eight", 100);
+        let rulings = scene.read("0.6.2");
+        assert_eq!(scene.board.last_since(), None, "no built_at reads whole");
+        assert_eq!(texts(&rulings), [(3, "three"), (8, "eight")]);
     }
 
     #[test]

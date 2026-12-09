@@ -185,3 +185,44 @@ fn the_chair_gives_the_bookkeeper_only_the_questions_of_the_version_a_running_sc
         "the running scheduler's version is the Bookkeeper's"
     );
 }
+
+/// A registry that lists these folders, already pruned.
+struct Listed(Vec<PathBuf>);
+
+impl super::Registry for Listed {
+    fn pruned(&self) -> Vec<ProjectEntry> {
+        self.0
+            .iter()
+            .map(|folder| ProjectEntry {
+                folder: folder.clone(),
+                name: folder
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+                missing: false,
+                version: None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn chair_draws_one_tab_per_registered_project() {
+    let listed = Listed(vec![
+        PathBuf::from("/srv/ways"),
+        PathBuf::from("/srv/dapple"),
+        PathBuf::from("/srv/quill"),
+    ]);
+
+    let (found, active) = super::entries_of(None, &listed);
+    let names: Vec<_> = tabs(&found)
+        .iter()
+        .map(|tab| tab.name.as_str().to_owned())
+        .collect();
+    assert_eq!(names, ["ways", "dapple", "quill"]);
+    assert_eq!(active, 0);
+
+    // The project the chair runs in is one of them, not one more.
+    let (found, active) = super::entries_of(Some(Path::new("/srv/dapple")), &listed);
+    assert_eq!(tabs(&found).len(), 3);
+    assert_eq!(active, 1);
+}

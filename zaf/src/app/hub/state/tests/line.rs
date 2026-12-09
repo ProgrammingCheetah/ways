@@ -223,6 +223,7 @@ fn line_task_counts_phases_ended() {
         }),
         questions: Default::default(),
         last_line: None,
+        last_message: None,
     };
     let facts = TicketFacts {
         ticket: TicketId::from(1),
@@ -268,6 +269,76 @@ fn line_task_counts_phases_ended() {
     assert_eq!(task.phase.as_deref(), Some("review"));
     // A phase has ended and nothing runs: it waits for the next tick.
     assert_eq!(task.state, LineState::WaitingTick);
+}
+
+#[test]
+fn hub_shows_the_pretty_phase() {
+    let world = World::new();
+    world.board.add_ticket(task(1, "Read", TicketState::Ready));
+    let phase = |name: &str, end| Phase {
+        name: ActionName::from(name),
+        ends: vec![end],
+        on_fail: None,
+    };
+    // `work` has exited 0, so the first phase whose end fact does not hold is `pretty`.
+    let worked = RunRecord {
+        action: ActionName::from("work"),
+        head: None,
+        head_end: HeadEnd::Left(None),
+        started_at: at(5),
+        alive: false,
+        exit: Some(RunExit {
+            code: ExitCode::from(0),
+            at: at(6),
+        }),
+        questions: Default::default(),
+        last_line: None,
+        last_message: None,
+    };
+    let facts = TicketFacts {
+        ticket: TicketId::from(1),
+        epic: None,
+        open_questions: Default::default(),
+        dependencies: Vec::new(),
+        pull: None,
+        runs: vec![worked],
+        phases: vec![
+            phase("work", PhaseEnd::Exit),
+            phase("pretty", PhaseEnd::Exit),
+            phase("fast", PhaseEnd::Exit),
+            phase("publish", PhaseEnd::PrOpen),
+        ],
+        size: TaskSize::S,
+        priority: None,
+        ruled: Vec::new(),
+        ready_since: None,
+        merging: Default::default(),
+        no_check_ruled: None,
+        trees: Default::default(),
+    };
+    let gathered = Gathered {
+        tickets: vec![facts],
+        ..Gathered::default()
+    };
+    let places: Places = [(
+        TicketId::from(1),
+        Place::InLane {
+            next: ActionName::from("pretty"),
+            since: at(6),
+        },
+    )]
+    .into();
+
+    let state = gather_state(&StateInputs {
+        places: Some(&places),
+        gathered: Some(&gathered),
+        ..world.inputs(at(1_000))
+    });
+
+    // The phase's name is the action's own (D66): no new code names `pretty`.
+    let task = &line_of(&state)[0];
+    assert_eq!(task.phase.as_deref(), Some("pretty"));
+    assert_eq!((task.phases_done, task.phases_total), (1, 4));
 }
 
 #[test]

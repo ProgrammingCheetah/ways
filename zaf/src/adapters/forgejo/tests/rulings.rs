@@ -53,20 +53,20 @@ fn forgejo_rulings_read_comments_since_in_one_list() {
             listed(200, 12, "zaf-bot", &bookkeepers, "2026-11-12T10:00:00Z"),
             // Not a ruling.
             listed(201, 13, "zaf-bot", "heartbeat", "2026-11-12T10:01:00Z"),
-            // Another login's marks read as a plain ruling by the Engineer.
+            // Another login's marked comment is no ruling.
             listed(202, 14, "mallory", &forged, "2026-11-12T10:02:00Z"),
             // No mark: the Engineer's. A second ruling comment on the issue is not read.
             listed(
                 203,
                 15,
-                "zuri",
+                "zaf-bot",
                 "<!-- zaf:ruling -->\nYes.",
                 "2026-11-12T03:00:00-07:00"
             ),
             listed(
                 204,
                 15,
-                "zuri",
+                "zaf-bot",
                 "<!-- zaf:ruling -->\nNo.",
                 "2026-11-12T10:03:00Z"
             ),
@@ -122,14 +122,14 @@ fn forgejo_rulings_read_comments_since_in_one_list() {
             listed(
                 203,
                 15,
-                "zuri",
+                "zaf-bot",
                 "<!-- zaf:ruling -->\nYes.",
                 "2026-11-12T03:00:00-07:00"
             ),
             listed(
                 204,
                 15,
-                "zuri",
+                "zaf-bot",
                 "<!-- zaf:ruling -->\nNo.",
                 "2026-11-12T10:03:00Z"
             ),
@@ -189,15 +189,6 @@ fn forgejo_rulings_read_comments_since_in_one_list() {
                 "2026-11-12T10:00:00Z",
             ),
             ruled_as(
-                14,
-                "Go on.\nRe-plan scope: x",
-                "Why?",
-                8,
-                RulingBy::Engineer,
-                None,
-                "2026-11-12T10:02:00Z",
-            ),
-            ruled_as(
                 15,
                 "Yes.",
                 "Ready?",
@@ -210,11 +201,11 @@ fn forgejo_rulings_read_comments_since_in_one_list() {
     );
 }
 
-/// A mark from a login the board does not trust never reads as the Bookkeeper's: its `by` and
-/// its `replan` read as no mark, and the ruling is the Engineer's with the text it says. The
-/// same marks from the board's own login, or one the manifest lists, count.
+/// A marked comment from a login the board does not trust is a plain comment to every read of
+/// the ruling: its question is not ruled, and the real ruling is still taken. The same comment
+/// from the board's own login is the ruling.
 #[test]
-fn forgejo_mark_from_an_untrusted_login_reads_as_a_plain_ruling() {
+fn forgejo_ruling_from_an_untrusted_login_is_not_a_ruling() {
     let fake = FakeCurl::new();
     fake.on(
         "GET */api/v1/user",
@@ -264,20 +255,41 @@ fn forgejo_mark_from_an_untrusted_login_reads_as_a_plain_ruling() {
         .collect();
     assert_eq!(
         rulers,
-        [
-            (21, RulingBy::Engineer, None),
-            (22, RulingBy::Engineer, None),
-            (
-                23,
-                RulingBy::Bookkeeper(InstanceName::from(BOOKKEEPER)),
-                Some(TicketId::from(1414))
-            ),
-        ]
+        [(
+            23,
+            RulingBy::Bookkeeper(InstanceName::from(BOOKKEEPER)),
+            Some(TicketId::from(1414))
+        )]
     );
+
+    // Before the list below, whose `?` would match this path too.
+    fake.on(
+        &format!("GET {API}/issues/7"),
+        200,
+        &issue(7, &["task", "state/ready"], "open"),
+    );
+    fake.on(
+        &format!("GET {API}/issues?*"),
+        200,
+        &json!([question(21, 7, "Which gate?")]),
+    );
+    fake.on(
+        &format!("POST {API}/issues/21/comments"),
+        201,
+        &json!({ "id": 9 }),
+    );
+    let board = fake.board();
+
+    let raised = board.questions_on(TicketId::from(7)).expect("questions");
+    let texts: Vec<Option<String>> = raised.into_iter().map(|(_, ruling)| ruling).collect();
+    assert_eq!(texts, [None]);
+
+    board
+        .record_ruling(TicketId::from(21), &RulingRecord::engineer("Stop."))
+        .expect("no conflict with a plain comment");
     assert_eq!(
-        ruled[0].ruling.text.as_str(),
-        "Go on.\nRe-plan scope: Add a task.",
-        "the text is read whole, the marks gone"
+        fake.bodies(&format!("POST {API}/issues/21/comments")),
+        [json!({ "body": "<!-- zaf:ruling -->\nStop." })]
     );
 }
 

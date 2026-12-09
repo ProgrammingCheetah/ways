@@ -286,6 +286,43 @@ fn two_fresh_tickets_do_not_wait_on_each_other() {
     }
 }
 
+/// `facts` passed over at its merge `times` ticks in a row.
+fn passed_over(mut facts: TicketFacts, times: usize) -> TicketFacts {
+    facts.merging.passed_over = times;
+    facts
+}
+
+#[test]
+fn ticket_passed_over_three_times_at_its_merge_goes_first() {
+    let tickets = vec![
+        reviewed(fixed(9, 60)),
+        passed_over(at_its_merge(14), PASSED_OVER_LIMIT),
+    ];
+    assert_eq!(merges_first(&tickets), Some(id(14)));
+    let places = placed(tickets);
+    assert_eq!(places[0], on_merge_of(14), "the fresh one now waits");
+    assert_eq!(places[1], in_lane("merge", 85));
+
+    // Below the limit the ticket fresh from a fix still goes first.
+    let tickets = vec![
+        reviewed(fixed(9, 60)),
+        passed_over(at_its_merge(14), PASSED_OVER_LIMIT - 1),
+    ];
+    assert_eq!(merges_first(&tickets), Some(id(9)));
+
+    // Of two passed over, the lower ticket goes first.
+    let tickets = vec![
+        passed_over(at_its_merge(14), PASSED_OVER_LIMIT),
+        passed_over(at_its_merge(12), PASSED_OVER_LIMIT),
+    ];
+    assert_eq!(merges_first(&tickets), Some(id(12)));
+
+    // A passed-over ticket that no longer stands at its merge holds nobody.
+    let mut asked = passed_over(at_its_merge(14), PASSED_OVER_LIMIT);
+    asked.open_questions.insert(id(77));
+    assert_eq!(merges_first(&[reviewed(fixed(9, 60)), asked]), Some(id(9)));
+}
+
 #[test]
 fn once_the_first_fresh_ticket_merges_the_second_goes() {
     let mut merged = reviewed(fixed(12, 50));

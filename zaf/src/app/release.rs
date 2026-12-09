@@ -589,16 +589,15 @@ pub enum VocabularyLoadError {
         /// The parser's refusal.
         error: VocabularyError,
     },
-    /// A name that is `existing` points at a path the integration head does not hold.
+    /// Names that are `existing` point at paths the head does not hold; every one is listed.
     #[error(
-        "name \"{name}\" is existing at `{path}`, which is not in the tree at {revision}: fix the path in the design and sign it again, or drop `existing` from the name"
+        "{}, not in the tree at {revision}: fix the paths in the design and sign it again, or drop `existing` from the names",
+        missing_list(.missing)
     )]
-    MissingPath {
-        /// The name.
-        name: String,
-        /// Its `existing` path.
-        path: String,
-        /// The integration head it was looked for at.
+    MissingPaths {
+        /// Each name with its `existing` path, in the block's order.
+        missing: Vec<(String, String)>,
+        /// The head they were looked for at.
         revision: String,
     },
     /// The integration branch pattern names a ticket, so no one branch is the integration head.
@@ -607,6 +606,24 @@ pub enum VocabularyLoadError {
     /// The version control could not answer.
     #[error("the version control could not say what the integration head holds: {0}")]
     Vcs(String),
+}
+
+/// Each missing name with its path, joined by `;`.
+fn missing_list(missing: &[(String, String)]) -> String {
+    missing
+        .iter()
+        .map(|(name, path)| format!("name \"{name}\" is existing at `{path}`"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Whether the design [`release_vocabulary_of`] reads is signed already, or is about to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Design {
+    /// A signed design: the plan's reading.
+    Signed,
+    /// A design the Engineer is about to sign: its text is read as it stands.
+    ToSign,
 }
 
 /// `release_vocabulary(root, manifest, vcs, epic)`: the vocabulary of the signed design of the
@@ -631,16 +648,32 @@ pub fn release_vocabulary(
         .ok_or_else(|| VocabularyLoadError::NoRelease {
             epic: epic.id.to_string(),
         })?;
+    release_vocabulary_of(root, manifest, vcs, version, Design::Signed, None)
+}
+
+/// [`release_vocabulary`] for the release `version` itself: the one check the plan, the signing of
+/// a design and `spawn start` all run (D17). `design` says whether the design is read signed or as
+/// it stands to be signed. The `existing` paths are looked for at the integration branch; when
+/// that branch is not cut yet and `fallback` names the default branch, there. Every missing path
+/// is named in the one refusal.
+pub fn release_vocabulary_of(
+    root: &Path,
+    manifest: &Manifest,
+    vcs: &dyn Vcs,
+    version: &str,
+    design: Design,
+    fallback: Option<&str>,
+) -> Result<Vocabulary, VocabularyLoadError> {
     let folder = ReleaseFolder::of(root, manifest, version);
-    let design = folder.design_document();
+    let document = folder.design_document();
     let unsigned = || VocabularyLoadError::Unsigned {
         version: version.to_owned(),
-        path: design.display().to_string(),
+        path: document.display().to_string(),
     };
-    if !document_signed(&folder, &design) {
+    if design == Design::Signed && !document_signed(&folder, &document) {
         return Err(unsigned());
     }
-    let text = std::fs::read_to_string(&design).map_err(|_| unsigned())?;
+    let text = std::fs::read_to_string(&document).map_err(|_| unsigned())?;
     let blocks = vocabulary_blocks(&text);
     let block = match blocks.as_slice() {
         [] => return Ok(Vocabulary::default()),
@@ -658,22 +691,45 @@ pub fn release_vocabulary(
     })?;
     let existing = existing_paths(block, &parsed);
     if !existing.is_empty() {
-        let revision = integration_head(manifest, version)?;
+        let mut revision = integration_head(manifest, version)?;
+        let mut fallback = fallback;
+        let mut missing = Vec::new();
         for (name, path) in existing {
-            match vcs.path_at(root, &revision, &path) {
+            let mut held = vcs.path_at(root, &revision, &path);
+            if let (Err(PortError::NotFound(_)), Some(default)) = (&held, fallback.take()) {
+                // The integration branch is not cut yet: the default branch holds the paths.
+                default.clone_into(&mut revision);
+                held = vcs.path_at(root, &revision, &path);
+            }
+            match held {
                 Ok(true) => {}
-                Ok(false) => {
-                    return Err(VocabularyLoadError::MissingPath {
-                        name,
-                        path,
-                        revision,
-                    });
-                }
+                Ok(false) => missing.push((name, path)),
                 Err(error) => return Err(VocabularyLoadError::Vcs(error.to_string())),
             }
         }
+        if !missing.is_empty() {
+            return Err(VocabularyLoadError::MissingPaths { missing, revision });
+        }
     }
     Ok(parsed)
+}
+
+/// The refusal that names every missing `existing` path of `version`'s design, when there is one:
+/// [`release_vocabulary_of`] run for the signing of a design and for `spawn start`, which stop
+/// only for this. Any other answer (an unsigned design, a block that does not read) is left to
+/// the plan's own check and gives `None`.
+pub fn missing_paths_refusal(
+    root: &Path,
+    manifest: &Manifest,
+    vcs: &dyn Vcs,
+    version: &str,
+    design: Design,
+    fallback: Option<&str>,
+) -> Option<String> {
+    match release_vocabulary_of(root, manifest, vcs, version, design, fallback) {
+        Err(error @ VocabularyLoadError::MissingPaths { .. }) => Some(error.to_string()),
+        _ => None,
+    }
 }
 
 /// The design document of `version` as it reads now, whole; `None` when it cannot be read.

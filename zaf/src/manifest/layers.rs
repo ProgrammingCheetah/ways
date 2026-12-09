@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 
+use super::document::Origins;
 use super::{Manifest, ManifestError, StateSection, WorkspacesSection};
 
 /// The manifest at the project root; it wins over [`FOLDER_FILE`].
@@ -123,23 +124,32 @@ pub(super) fn load(root: &Path, machine_home: Option<&Path>) -> Result<Manifest,
     for file in found.layers() {
         let table = read_table(file)?;
         refuse_machine_budget(&table, file)?;
-        project.push(table);
+        project.push((file, table));
     }
-    let home = layered_home(root, &project, machine_home);
+    let tables: Vec<Table> = project.iter().map(|(_, table)| table.clone()).collect();
+    let home = layered_home(root, &tables, machine_home);
     let files = files_read_in(&found, home.as_deref());
     let mut merged = Table::new();
+    let mut origins = Origins::default();
     if let Some(file) = home_file(home.as_deref()) {
-        merge(&mut merged, read_table(&file)?);
+        merge_from(&mut merged, read_table(&file)?, &file, &mut origins);
     }
-    for table in project {
-        merge(&mut merged, table);
+    for (file, table) in project {
+        merge_from(&mut merged, table, file, &mut origins);
     }
     if let Some(local) = &found.local {
-        merge(&mut merged, local_layer(read_table(local)?)?);
+        merge_from(
+            &mut merged,
+            local_layer(read_table(local)?)?,
+            local,
+            &mut origins,
+        );
     }
     // Named highest layer first, the order a reader checks them in.
     let named: Vec<&Path> = files.iter().rev().map(PathBuf::as_path).collect();
-    Manifest::from_table(merged).map_err(|error| error.in_files(&named))
+    Manifest::from_table(merged)
+        .map(|manifest| manifest.with_origins(origins))
+        .map_err(|error| error.in_files(&named))
 }
 
 /// The zaf home whose `config.toml` lies under the project at `root`: the one its own files
@@ -207,6 +217,7 @@ fn local_layer(table: Table) -> Result<Table, ManifestError> {
         let (allowed, own): (&[&str], &[&str]) = match name.as_str() {
             "spawn" => (&["slots"], &[]),
             "gate" => (&["slot"], &[]),
+            "bookkeeper" => (&["enabled"], &[]),
             "report" => (&[], &["prices"]),
             "budget" | "auth" => (&[], &[]),
             _ => return Err(refused(&name, &value)),
@@ -314,6 +325,55 @@ pub(super) fn merge(below: &mut Table, above: Table) {
             (_, value) => {
                 below.insert(key, value);
             }
+        }
+    }
+}
+
+/// [`merge`], and records in `origins` that `file` set each leaf key of `above` (by dotted
+/// path). A key a higher layer replaces moves to that layer; a table replaced by a value, or a
+/// value by a table, drops the keys beneath it.
+pub(super) fn merge_from(below: &mut Table, above: Table, file: &Path, origins: &mut Origins) {
+    merge_under("", below, above, file, origins);
+}
+
+fn merge_under(prefix: &str, below: &mut Table, above: Table, file: &Path, origins: &mut Origins) {
+    for (key, value) in above {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match (below.get_mut(&key), value) {
+            (Some(Value::Table(lower)), Value::Table(upper)) => {
+                merge_under(&path, lower, upper, file, origins);
+            }
+            (_, value) => {
+                forget_under(&path, origins);
+                record_leaves(&path, &value, file, origins);
+                below.insert(key, value);
+            }
+        }
+    }
+}
+
+/// Drops `path` and every key beneath it.
+fn forget_under(path: &str, origins: &mut Origins) {
+    let beneath = format!("{path}.");
+    origins
+        .0
+        .retain(|key, _| key != path && !key.starts_with(&beneath));
+}
+
+/// Records `file` for the leaf at `path`, or for each leaf beneath it when it is a table.
+fn record_leaves(path: &str, value: &Value, file: &Path, origins: &mut Origins) {
+    match value {
+        Value::Table(table) => {
+            for (key, inner) in table {
+                record_leaves(&format!("{path}.{key}"), inner, file, origins);
+            }
+        }
+        _ => {
+            origins.0.insert(path.to_owned(), file.to_owned());
         }
     }
 }

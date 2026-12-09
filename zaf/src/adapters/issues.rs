@@ -65,10 +65,13 @@ pub(super) fn can_wait(epic: bool, states: &[TicketState]) -> bool {
 }
 
 /// Whether a ruling returns the issue in `states` to `ready`: a task that waits on a question
-/// and is not `done`.
-pub(super) fn waits_on_ruling(epic: bool, states: &[TicketState]) -> bool {
-    !epic && !states.contains(&TicketState::Done) && states.contains(&TicketState::Question)
+/// and is not `done`. A closed issue waits on nothing: a ruling on it labels nothing.
+pub(super) fn waits_on_ruling(epic: bool, open: bool, states: &[TicketState]) -> bool {
+    open && !epic && !states.contains(&TicketState::Done) && states.contains(&TicketState::Question)
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Whether a released task in `states` keeps its state instead of returning to `ready`: it
 /// waits on a question or is `done`.

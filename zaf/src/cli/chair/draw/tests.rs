@@ -184,8 +184,8 @@ fn the_palette_lists_the_actions_over_the_panes() {
     assert!(has(&shown, "│ Answer the top question            a │"));
     assert!(has(&shown, "│ Stop the build                     B │"));
     assert!(
-        has(&shown, "└─────────────────────────── ↓ 4 more ─┘"),
-        "at 80×24 the last four wait below: {}",
+        has(&shown, "└─────────────────────────── ↓ 5 more ─┘"),
+        "at 80×24 the last five wait below: {}",
         shown[21]
     );
     assert!(!has(&shown, "Quit (the build goes on)"));
@@ -197,7 +197,7 @@ fn the_palette_lists_the_actions_over_the_panes() {
     chair.key(Key::Char('k'), Instant::now());
     let shown = rows(&frame(&chair, Instant::now()));
     assert!(has(&shown, "│ Quit (the build goes on)           q │"));
-    assert!(has(&shown, "┌─ actions ───────────────── ↑ 4 more ─┐"));
+    assert!(has(&shown, "┌─ actions ───────────────── ↑ 5 more ─┐"));
     assert!(!has(&shown, "Answer the top question"));
 }
 
@@ -780,4 +780,54 @@ fn the_answer_box_shows_itself_when_detail_is_not_laid_out() {
     assert!(has(&shown, "│Change nothing.▏"), "{}", shown.join("\n"));
     chair.key(Key::Esc, now);
     assert_eq!(chair.layout.maximised(), Some(PaneId::Inbox), "as it was");
+}
+
+/// A manifest that names the layer file of each key it was told about, as the real one does once
+/// its layers keep their source.
+struct FakeSettings(std::collections::BTreeMap<&'static str, crate::manifest::Provenance>);
+
+impl crate::app::chair::SettingSource for FakeSettings {
+    fn provenance(&self, key: &str) -> crate::manifest::Provenance {
+        self.0
+            .get(key)
+            .cloned()
+            .unwrap_or(crate::manifest::Provenance::Default)
+    }
+}
+
+/// The chair's rows with the slots value of `ways()` read from `settings`.
+fn rows_with_slots_from(settings: &FakeSettings) -> Vec<String> {
+    let mut state = ways();
+    state.now.due.clear();
+    state.now.slots = Some(crate::app::chair::SlotsView {
+        total: 4,
+        in_use: 1,
+    });
+    state.now.slots_source = Some(crate::app::chair::slots_source(settings, &state.root));
+    let mut chair = chair((100, 30));
+    chair.gathered(
+        0,
+        crate::app::chair::gatherer::GatherEvent::Gathered(Box::new(state)),
+    );
+    rows(&frame(&chair, Instant::now()))
+}
+
+#[test]
+fn slots_show_where_their_value_comes_from() {
+    let local = FakeSettings(
+        [(
+            "spawn.slots",
+            crate::manifest::Provenance::File(ways().root.join(".zaf/local.toml")),
+        )]
+        .into(),
+    );
+    let shown = rows_with_slots_from(&local);
+    assert!(
+        has(&shown, "slots 4 (.zaf/local.toml)"),
+        "{}",
+        shown.join("\n")
+    );
+
+    let shown = rows_with_slots_from(&FakeSettings(std::collections::BTreeMap::new()));
+    assert!(has(&shown, "slots 4 (default)"), "{}", shown.join("\n"));
 }

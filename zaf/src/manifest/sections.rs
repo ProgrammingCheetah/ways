@@ -733,6 +733,26 @@ impl Default for MergeSection {
     }
 }
 
+/// The page Pretty reads its principles from when `[pretty] page` is not set (release 0.6.3, D62).
+pub const DEFAULT_PRETTY_PAGE: &str = "divide";
+
+/// `[pretty] page = "<id>"`: the design page whose `###` headings are the principles Pretty's
+/// review may name. Default: `divide`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrettySection {
+    /// The page's id in the design source.
+    pub page: String,
+}
+
+impl Default for PrettySection {
+    fn default() -> Self {
+        Self {
+            page: DEFAULT_PRETTY_PAGE.to_owned(),
+        }
+    }
+}
+
 /// `[gate]`: the project's own checks. Absent means no gate port.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -749,6 +769,11 @@ pub struct GateSection {
     /// `<slot> sh -c '<line>'`, so every gate level waits for and holds the slot.
     #[serde(default)]
     pub slot: Option<CommandLine>,
+    /// A command whose output joins what a gate pass is keyed on (0.6.3, D76, E14): the
+    /// toolchain's versions, such as `cargo --version && rustc --version`. Absent, the gate's key
+    /// holds no toolchain.
+    #[serde(default)]
+    pub toolchain: Option<CommandLine>,
 }
 
 /// `[runners.<name>]`: a command that runs a role, with `{prompt}`, `{dir}` and `{root}` placeholders (`{model}`, `{effort}` and `{turns}` for a role).
@@ -799,17 +824,61 @@ pub struct RoleSection {
     /// How many tasks one instance takes in a batch, for roles that batch.
     #[serde(default)]
     pub batch: Option<u32>,
+    /// The tools a launch of this role may not use besides the pack's own list for it
+    /// ([`RoleSection::pack_tool_limits`]): a project may tighten a role, never loosen it (release
+    /// 0.6.3, E5 D20).
+    ///
+    /// Interface `role.tool-limits`: `pub struct RoleSection { pub disallowed_tools: Vec<ToolName>
+    /// }`.
+    #[serde(default)]
+    pub disallowed_tools: Vec<ToolName>,
 }
 
 impl RoleSection {
-    /// The pack's roles: a programmer, a team instance, a planning instance and the challenger.
-    pub(crate) fn pack_defaults() -> [(&'static str, Self); 4] {
+    /// The pack's own tool limit for a role, copied from the role's agent file
+    /// (`plugins/teams/agents/<role>.md`, its `disallowedTools`). Empty for a role the pack
+    /// limits nowhere (the designer's agent file names none).
+    pub fn pack_tool_limits(role: &str) -> &'static [&'static str] {
+        match role {
+            "planning" | "release" => &["Agent", "Edit", "Write", "NotebookEdit"],
+            "challenger" => &[
+                "Agent",
+                "Edit",
+                "Write",
+                "NotebookEdit",
+                "Bash",
+                "WebFetch",
+                "WebSearch",
+            ],
+            _ => &[],
+        }
+    }
+
+    /// The tools a launch of `role` may not use: the pack's list, then each of `added`, the
+    /// manifest's, that is not on it yet.
+    pub fn tool_limits(role: &str, added: &[ToolName]) -> Vec<ToolName> {
+        let mut limits: Vec<ToolName> = Self::pack_tool_limits(role)
+            .iter()
+            .map(|tool| ToolName::from(*tool))
+            .collect();
+        for tool in added {
+            if !limits.contains(tool) {
+                limits.push(tool.clone());
+            }
+        }
+        limits
+    }
+
+    /// The pack's roles: a programmer (copied by `pretty` and `fast`), a team instance, a
+    /// planning instance, the challenger and the Bookkeeper.
+    pub(crate) fn pack_defaults() -> [(&'static str, Self); 7] {
         let programmer = Self {
             model: ModelName::from("sonnet"),
             effort: Effort::High,
             profile: Profile::Lean,
             turns: 60,
             batch: None,
+            disallowed_tools: Vec::new(),
         };
         let team = Self {
             model: ModelName::from("opus"),
@@ -817,6 +886,7 @@ impl RoleSection {
             profile: Profile::Build,
             turns: 200,
             batch: Some(4),
+            disallowed_tools: Vec::new(),
         };
         let planning = Self {
             model: ModelName::from("opus"),
@@ -824,16 +894,26 @@ impl RoleSection {
             profile: Profile::Build,
             turns: 80,
             batch: None,
+            disallowed_tools: Vec::new(),
         };
         let challenger = Self {
             turns: 60,
             ..planning.clone()
         };
+        let bookkeeper = Self {
+            model: ModelName::from("fable"),
+            turns: 200,
+            ..planning.clone()
+        };
+        // `pretty` and `fast` copy the programmer's settings until a need differs (D65).
         [
+            ("pretty", programmer.clone()),
+            ("fast", programmer.clone()),
             ("programmer", programmer),
             ("team", team),
             ("planning", planning),
             ("challenger", challenger),
+            ("bookkeeper", bookkeeper),
         ]
     }
 }
@@ -1672,6 +1752,32 @@ impl EnvironmentSet {
     pub fn vars(&self) -> &BTreeMap<String, String> {
         &self.vars
     }
+}
+
+text_newtype! {
+    /// The name of a `[strategies]` entry: `build`.
+    StrategyName
+}
+
+/// What a task type's `[phases]` entry holds (release 0.6.3, D60): the name of a strategy, or an
+/// ordered list of action names, as before.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged)]
+pub enum TypePhases {
+    /// `Task = "build"`.
+    Strategy(StrategyName),
+    /// `Task = ["implement", "ci", "merge"]`.
+    List(Vec<ActionName>),
+}
+
+/// `[versions."<v>"]`: what a release changes for its tasks (release 0.6.3, D60).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionSection {
+    /// `[versions."<v>".phases]`: a type's phases for the tasks of this version, which win over
+    /// `[phases]`.
+    #[serde(default)]
+    pub phases: BTreeMap<String, TypePhases>,
 }
 
 #[cfg(test)]

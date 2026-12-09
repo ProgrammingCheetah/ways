@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::{TaskSize, Units};
+use crate::manifest::Provenance;
 
 fn table(text: &str) -> Table {
     text.parse().expect("toml")
@@ -22,6 +23,19 @@ fn local_toml_sets_the_gate_slot() {
     // The other gate keys stay the project's.
     let refused = local_layer(table("[gate]\nfull = \"true\"\n")).expect_err("not a machine fact");
     assert!(refused.to_string().ends_with("it sets [gate] full"));
+}
+
+#[test]
+fn local_layer_takes_bookkeeper_enabled() {
+    let layer = local_layer(table("[bookkeeper]\nenabled = true\n")).expect("allowed");
+    assert_eq!(layer, table("[bookkeeper]\nenabled = true\n"));
+    let refused =
+        local_layer(table("[bookkeeper]\nstart_at = 3\n")).expect_err("not a machine fact");
+    assert!(
+        refused
+            .to_string()
+            .ends_with("it sets [bookkeeper] start_at")
+    );
 }
 
 #[test]
@@ -220,4 +234,44 @@ fn state_home_replaces_the_machine_config_layer() {
     std::fs::remove_file(own.join(HOME_FILE)).expect("remove");
     assert_eq!(budget(Some(&machine)).units, None);
     assert!(!files_read(&root, Some(&machine)).contains(&machine.join(HOME_FILE)));
+}
+
+#[test]
+fn layers_record_the_file_each_key_came_from() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().join("repo");
+    let home = temp.path().join("zaf-home");
+    std::fs::create_dir_all(&home).expect("home");
+    let write = |file: PathBuf, text: &str| {
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, text).expect("write");
+    };
+    write(
+        home.join(HOME_FILE),
+        "[spawn]\nbudget = 38\ntick_minutes = 7\nslots = 1\n",
+    );
+    write(
+        root.join(FOLDER_FILE),
+        "[spawn]\ntick_minutes = 9\n[merge]\nper_tick = 2\n",
+    );
+    write(
+        root.join(ROOT_FILE),
+        &format!("{PROJECT}[merge]\nper_tick = 3\n"),
+    );
+    write(root.join(LOCAL_FILE), "[spawn]\nslots = 4\n");
+    let manifest = load(&root, Some(&home)).expect("loads");
+    let file = |name: &str| Provenance::File(root.join(name));
+    // Each key reads as the file of the highest layer that set it.
+    assert_eq!(manifest.provenance("spawn.slots"), file(LOCAL_FILE));
+    assert_eq!(manifest.provenance("merge.per_tick"), file(ROOT_FILE));
+    assert_eq!(manifest.provenance("spawn.tick_minutes"), file(FOLDER_FILE));
+    assert_eq!(manifest.provenance("project.name"), file(ROOT_FILE));
+    assert_eq!(
+        manifest.provenance("spawn.budget"),
+        Provenance::File(home.join(HOME_FILE))
+    );
+    // A key no layer set, and a name that is no leaf, read as the default.
+    assert_eq!(manifest.provenance("spawn.guard"), Provenance::Default);
+    assert_eq!(manifest.provenance("spawn"), Provenance::Default);
+    assert_eq!(manifest.provenance("nope.nothing"), Provenance::Default);
 }

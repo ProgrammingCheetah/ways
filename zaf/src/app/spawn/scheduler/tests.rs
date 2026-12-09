@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use clap::CommandFactory;
 
 use super::{Launch, Processes, Start, dropped, serve_broker, start, start_with};
-use crate::app::broker::{BROKER_SOCKET, Broker, LaunchKey, LaunchRecord};
+use crate::app::broker::{Broker, LaunchKey, LaunchRecord, socket_in};
 use crate::app::chair::ReleaseVersion;
 use crate::app::hub::controls::Failure;
 use crate::app::mcp::REFUSED_EXIT;
@@ -227,7 +227,8 @@ fn project() -> (tempfile::TempDir, Composition) {
 
 /// The broker of `composition`'s scheduler, with the binary's own line checker.
 fn broker(composition: &Composition) -> Broker {
-    serve_broker(composition, Arc::new(Catalog::new(Cli::command()))).expect("the broker serves")
+    serve_broker(composition, Arc::new(Catalog::new(Cli::command())), None)
+        .expect("the broker serves")
 }
 
 /// Sends one call under `key` on `socket` and reads the reply.
@@ -252,7 +253,7 @@ fn scheduler_serves_the_broker_while_running() {
     let (_root, composition) = project();
     let state = composition.state_dir();
     let broker = broker(&composition);
-    let socket = state.join(BROKER_SOCKET);
+    let socket = socket_in(&state);
     assert_eq!(broker.socket(), socket);
     let meta = fs::symlink_metadata(&socket).expect("the socket is there");
     assert!(meta.file_type().is_socket());
@@ -295,7 +296,7 @@ fn scheduler_serves_the_broker_while_running() {
 #[test]
 fn scheduler_removes_the_broker_socket_on_exit() {
     let (_root, composition) = project();
-    let socket = composition.state_dir().join(BROKER_SOCKET);
+    let socket = socket_in(&composition.state_dir());
 
     // A normal end, and a stop signal's, which ends the loop and returns the same way.
     drop(broker(&composition));
@@ -320,7 +321,7 @@ fn scheduler_removes_the_broker_socket_on_exit() {
 
     // A socket a broker answers on is not stale: a second scheduler's broker is refused, and the
     // first goes on serving until it ends.
-    let second = serve_broker(&composition, Arc::new(Catalog::new(Cli::command())));
+    let second = serve_broker(&composition, Arc::new(Catalog::new(Cli::command())), None);
     assert!(second.is_err());
     assert!(socket.exists());
     drop(next);

@@ -26,7 +26,7 @@
     },
     {
       "name": "decisions/",
-      "role": "scheduler-rulings.md: the Engineer's scheduler rulings of 2026-11-12",
+      "role": "scheduler-rulings.md: the Engineer's scheduler rulings of 2026-11-12; login-spike.md: the answers of the login spike (0.6.3 D55)",
       "node": false
     },
     {

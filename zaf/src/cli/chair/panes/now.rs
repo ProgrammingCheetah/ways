@@ -95,7 +95,13 @@ pub fn limits(view: &View<'_>, now: &NowView, cells: usize) -> Line<'static> {
         } else {
             Meaning::Dim
         };
-        parts.push((meaning, format!("slots {}/{}", slots.in_use, slots.total)));
+        // With its source known the line says the value and where it comes from (D50); busy
+        // slots stay in the colour and in the running list.
+        let text = match &now.slots_source {
+            Some(source) => format!("slots {} ({source})", slots.total),
+            None => format!("slots {}/{}", slots.in_use, slots.total),
+        };
+        parts.push((meaning, text));
     }
     match &now.guard {
         Some(guard) => parts.push((

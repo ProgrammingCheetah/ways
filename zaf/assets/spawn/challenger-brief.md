@@ -16,6 +16,7 @@ graph. You run once per graph. The launch line names you and your epic;
    `["-t", "<task>", "exists: ...", "where: ..."]`.
 4. Check the graph and each task:
    - a wait the graph does not justify: a ticket waits on one that gives it nothing;
+   - acceptance that does not fit the waits: check each task's acceptance against that task's waits, and raise it when a line rests on something no wait provides;
    - a split that left one behaviour in two tickets;
    - a name used but never provided, or an interface whose signatures are not
      written down, with the task that defines it blocking the one that consumes it;

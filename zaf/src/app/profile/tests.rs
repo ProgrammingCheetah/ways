@@ -3,6 +3,7 @@ use std::fs;
 use std::sync::Mutex;
 
 use super::*;
+use crate::composition::zaf_home;
 use crate::ports::{GateRun, PortError};
 
 /// A shell that records each line and answers with a fixed verdict; it never runs anything.
@@ -1664,6 +1665,66 @@ fn profile_init_links_the_home_credentials() {
     assert!(again.unchanged(), "{:?}", again.lines());
 }
 
+/// `init` with no pack, against `claude_home`, with or without a zaf login.
+fn init_logged(state: &Path, claude_home: &Path, zaf_login: bool) -> Report {
+    let shell = RecordingShell::answering(GateVerdict::Failed).registered(state);
+    let root = state.parent().expect("a parent");
+    let manifest = manifest("");
+    init_for(root, state, &manifest, &shell, Some(claude_home), zaf_login).expect("generates")
+}
+
+#[test]
+fn profile_init_links_no_credentials_when_zaf_has_a_login() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join(".zaf");
+    let claude_home = a_claude_home(dir.path(), Some("kept"));
+    let relative = |profile: &str| {
+        PathBuf::from("profiles")
+            .join(profile)
+            .join(CREDENTIALS_FILE)
+    };
+
+    init_logged(&state, &claude_home, true);
+    for profile in ["lean", "build"] {
+        assert!(fs::symlink_metadata(state.join(relative(profile))).is_err());
+    }
+
+    init_logged(&state, &claude_home, false);
+    let report = init_logged(&state, &claude_home, true);
+    for profile in ["lean", "build"] {
+        assert!(fs::symlink_metadata(state.join(relative(profile))).is_err());
+        let removed = Written {
+            path: relative(profile),
+            change: Change::Removed,
+        };
+        assert!(report.written.contains(&removed), "{:?}", report.written);
+    }
+    assert_eq!(
+        fs::read_to_string(claude_home.join(CREDENTIALS_FILE)).expect("reads"),
+        "kept"
+    );
+
+    let own = state.join(relative("build"));
+    fs::write(&own, "its own").expect("writes");
+    let again = init_logged(&state, &claude_home, true);
+    assert!(again.unchanged(), "{:?}", again.lines());
+    assert_eq!(fs::read_to_string(&own).expect("reads"), "its own");
+}
+
+#[test]
+fn profile_init_keeps_the_link_without_a_login() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join(".zaf");
+    let claude_home = a_claude_home(dir.path(), Some("kept"));
+    init_logged(&state, &claude_home, false);
+    let again = init_logged(&state, &claude_home, false);
+    assert!(again.unchanged(), "{:?}", again.lines());
+    for profile in ["lean", "build"] {
+        let link = state.join("profiles").join(profile).join(CREDENTIALS_FILE);
+        assert!(links_to_claude_home(&link, &claude_home), "{profile}");
+    }
+}
+
 #[test]
 fn profile_init_writes_no_credentials_when_the_home_has_none() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1799,7 +1860,7 @@ fn denies_of(manifest: &Manifest) -> Vec<(&'static str, Vec<String>)> {
     let dir = tempfile::tempdir().expect("temp dir");
     let state = dir.path().join(".zaf");
     init_here(&state, manifest).expect("generates");
-    let boundary = boundary_rules(dir.path(), &state);
+    let boundary = hardened_deny(dir.path(), &state);
     ["lean", "build"]
         .into_iter()
         .map(|profile| {
@@ -2738,13 +2799,13 @@ fn stale_line_of_one_profile_matches_its_line() {
 
 /// The generation and the hash of what `init` writes for [`GUARD_FIXTURE`], fixed together: the
 /// pair that was current when `GENERATION` was last raised. Raising `GENERATION` means updating both.
-const GUARDED_GENERATION: u32 = 15;
-const GUARDED_HASH: &str = "d8a911da8d7fc520e27aea3f39f8bd3284866e1d6105a0d67f1e639c5e591cfc";
+const GUARDED_GENERATION: u32 = 23;
+const GUARDED_HASH: &str = "f47c68820705b5e7d5a02f60c5a5f99068096b90d136efa67013c618f3680741";
 
 /// The generation and the hash of what `init` does for [`PACK_GUARD_FIXTURE`], fixed together as
 /// the first case's pair is: the commands the pack step ran, in order, and every file written.
-const GUARDED_PACK_GENERATION: u32 = 15;
-const GUARDED_PACK_HASH: &str = "db89f2c936c5c5825701e1d3ae1a4402e48b2620d587a6608b64680719faa59d";
+const GUARDED_PACK_GENERATION: u32 = 23;
+const GUARDED_PACK_HASH: &str = "ed9e62d28477f324a7af72ef94b8bca8dc7b7d43b9d3bd4282bfb62fe56eebbd";
 
 /// A fixture manifest with a `[pack]` section, reaching the plugin commands, the pack's tag record
 /// and the settings written after the install.
@@ -2773,8 +2834,8 @@ fn files_under(root: &Path, relative: &Path, found: &mut Vec<PathBuf>) {
 /// A sha256 over `commands` (one per line) and every file `init` wrote under `profiles`, but the
 /// stamp: each file's path relative to the profiles folder (with `/` separators), its length and
 /// its bytes, in sorted order, so the hash is the same on every machine. The project root
-/// (`profiles`' grandparent), which the deny rules name, is written `<root>` in the bytes. With no
-/// commands it is the hash of the files alone.
+/// (`profiles`' grandparent) and the zaf home, which the deny rules name, are written `<root>` and
+/// `<zaf-home>` in the bytes. With no commands it is the hash of the files alone.
 fn hash_of(commands: &[String], profiles: &Path) -> String {
     use sha2::{Digest, Sha256};
     let root = profiles
@@ -2783,6 +2844,7 @@ fn hash_of(commands: &[String], profiles: &Path) -> String {
         .expect("the profiles sit under <root>/<state>")
         .display()
         .to_string();
+    let login = rule_path(&zaf_home().expect("a zaf home").join(LOGIN_DIR));
     let mut files = Vec::new();
     files_under(profiles, Path::new(""), &mut files);
     let mut hasher = Sha256::new();
@@ -2797,7 +2859,10 @@ fn hash_of(commands: &[String], profiles: &Path) -> String {
             .join("/");
         let bytes = fs::read(profiles.join(file)).expect("reads");
         let bytes = match String::from_utf8(bytes) {
-            Ok(text) => text.replace(&root, "<root>").into_bytes(),
+            Ok(text) => text
+                .replace(&root, "<root>")
+                .replace(&login, "/<zaf-home>/login")
+                .into_bytes(),
             Err(binary) => binary.into_bytes(),
         };
         hasher.update(format!("{name}\n{}\n", bytes.len()));
@@ -2938,15 +3003,16 @@ const STAMP_FIXTURE: &str = "[requires]\njj = \"*\"\ngh = \"*\"\n[gate]\nfull = 
 /// The digest of each stamped part of [`STAMP_FIXTURE`] with the project rules `Be brief.`,
 /// fixed. A stamp written by another zaf of the same generation is compared digest by digest, so
 /// the text a part digests must not move from one zaf to the next.
-const STAMP_DIGESTS: [(&str, &str); 8] = [
+const STAMP_DIGESTS: [(&str, &str); 9] = [
     ("requires", "11f7f4bca7145a9a"),
     ("gate", "871f642f32fee599"),
     ("forbidden", "8b7b298afffcb29a"),
-    ("roles", "bd1d02a488152960"),
+    ("roles", "72b8804ef4456a0b"),
     ("pack", "417ec911e22d5a08"),
     ("roles/project.md", "82218ced4e7eff32"),
     ("root", "577ec49d84bf8b44"),
     ("state", "4fd3d01dfb717eae"),
+    ("zaf home", "db4024f9e28a772c"),
 ];
 
 /// The project root [`STAMP_DIGESTS`] are taken for, its state folder `.zaf` under it.
@@ -2960,6 +3026,7 @@ fn stamp_digests_of_a_fixed_manifest_do_not_move() {
         Boundary {
             root: Path::new(STAMP_ROOT),
             state_dir: &Path::new(STAMP_ROOT).join(".zaf"),
+            zaf_home: Some(Path::new("/home/reader/.zaf")),
         },
     );
     let names: Vec<&str> = live.keys().map(String::as_str).collect();
@@ -3048,6 +3115,92 @@ fn profile_denies_printenv_gh_and_credentials() {
     }
 }
 
+/// The machine's login folder under the zaf home, and the token an instance's launch carries,
+/// are closed to every profile (0.6.3 E10, D58).
+#[test]
+fn profiles_deny_the_login_folder() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join(".zaf");
+    init_here(&state, &manifest("")).expect("generates");
+    let zaf_home = zaf_home().expect("a zaf home");
+    let token = zaf_home.join("login").join("token");
+    for profile in ["lean", "build"] {
+        let settings = settings(&state, profile);
+        for path in [&token, &zaf_home.join("login/deeper/file")] {
+            assert!(
+                file_denied(&settings, "Read", path),
+                "{profile} lets Read reach {}",
+                path.display()
+            );
+        }
+        assert!(
+            !file_denied(&settings, "Read", &zaf_home.join("config.toml")),
+            "{profile}: only the login folder"
+        );
+        for line in [
+            "cat ~/.zaf/login/token".to_owned(),
+            format!("head -c 40 {}", token.display()),
+            "rg . login/token".to_owned(),
+            "echo CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+            "grep -a CLAUDE_CODE_OAUTH_TOKEN /proc/self/environ".to_owned(),
+        ] {
+            assert!(!permitted(&settings, &line), "{profile} lets `{line}` run");
+        }
+        assert!(
+            permitted(&settings, "cat login.rs"),
+            "{profile}: other files"
+        );
+    }
+    let hardened = hardened_deny(dir.path(), &state);
+    for rule in [
+        format!("Read({}/**)", rule_path(&zaf_home.join("login"))),
+        "Bash(*login/token*)".to_owned(),
+        "Bash(*CLAUDE_CODE_OAUTH_TOKEN*)".to_owned(),
+    ] {
+        assert!(hardened.contains(&rule), "doctor looks for {rule}");
+    }
+}
+
+#[test]
+fn profile_writes_edit_rules_and_no_write_rules() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let state = root.join("zaf-state");
+    init_here(&state, &manifest("")).expect("generates");
+    let runs = rule_path(&state.join(RUNS_DIR));
+    for profile in ["lean", "build"] {
+        let settings = settings(&state, profile);
+        let deny = strings(&settings["permissions"]["deny"]);
+        assert!(
+            !deny.iter().any(|rule| rule.starts_with("Write(")),
+            "{profile} writes a Write rule: {deny:?}"
+        );
+        let edits: std::collections::BTreeSet<String> = deny
+            .iter()
+            .filter_map(|rule| rule.strip_prefix("Edit(")?.strip_suffix(')'))
+            .map(str::to_owned)
+            .collect();
+        // Every path the Edit and the Write rules covered together stays under an Edit rule.
+        let mut expected: Vec<String> = vec!["**/.git/config".into(), "//**/.git/config".into()];
+        for file in [ROOT_FILE, FOLDER_FILE, LOCAL_FILE, LEGACY_FILE] {
+            expected.push(rule_path(&root.join(file)));
+        }
+        for dir in STATE_DENIED_DIRS {
+            expected.push(format!("{}/**", rule_path(&state.join(dir))));
+        }
+        expected.push(rule_path(&socket_in(&state)));
+        expected.push(format!("{runs}/*/{LAUNCH_RECORD}"));
+        for record in STATE_RECORDS {
+            expected.push(rule_path(&state.join(record)));
+        }
+        for record in RUN_RECORDS {
+            expected.push(format!("{runs}/*/{record}"));
+        }
+        let expected: std::collections::BTreeSet<String> = expected.into_iter().collect();
+        assert_eq!(edits, expected, "{profile} Edit paths differ");
+    }
+}
+
 #[test]
 fn profile_denies_edits_of_profile_manifest_and_git_config() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -3070,13 +3223,11 @@ fn profile_denies_edits_of_profile_manifest_and_git_config() {
             Path::new("/elsewhere/repo/.git/config").to_owned(),
         ]);
         for path in &guarded {
-            for tool in ["Edit", "Write"] {
-                assert!(
-                    file_denied(&settings, tool, path),
-                    "{profile} lets {tool} reach {}",
-                    path.display()
-                );
-            }
+            assert!(
+                file_denied(&settings, "Edit", path),
+                "{profile} lets Edit reach {}",
+                path.display()
+            );
         }
         // The instances' own work stays theirs: a workspace's files and its manifest copy.
         for path in [
@@ -3084,7 +3235,7 @@ fn profile_denies_edits_of_profile_manifest_and_git_config() {
             workspace.join(".git/HEAD"),
             workspace.join(".zaf.toml"),
         ] {
-            for tool in ["Read", "Edit", "Write"] {
+            for tool in ["Read", "Edit"] {
                 assert!(
                     !file_denied(&settings, tool, &path),
                     "{profile} denies {tool} of {}",
@@ -3106,10 +3257,12 @@ fn profile_denies_the_state_folders_named_paths() {
     for profile in ["lean", "build"] {
         let settings = settings(&state, profile);
         let deny = strings(&settings["permissions"]["deny"]);
-        // Only the manifest file inside `.zaf/` may name it; no state path does.
+        // Only the manifest file inside `.zaf/` and the zaf home's login folder may name it; no
+        // state path does.
         let manifest_files = [FOLDER_FILE, LOCAL_FILE].map(|file| format!("{file})"));
         assert!(
             !deny.iter().any(|rule| rule.contains("/.zaf/")
+                && !rule.ends_with("/login/**)")
                 && !manifest_files
                     .iter()
                     .any(|file| rule.ends_with(file.as_str()))),
@@ -3120,11 +3273,11 @@ fn profile_denies_the_state_folders_named_paths() {
             state.join("forge/prs/1.toml"),
             state.join("phases/12/record.toml"),
             state.join("profiles/build/settings.json"),
-            state.join("broker.sock"),
+            state.join("broker/broker.sock"),
             run.join("launch.toml"),
         ];
         for path in &read_write {
-            for tool in ["Read", "Edit", "Write"] {
+            for tool in ["Read", "Edit"] {
                 assert!(
                     file_denied(&settings, tool, path),
                     "{profile} lets {tool} reach {}",
@@ -3136,13 +3289,11 @@ fn profile_denies_the_state_folders_named_paths() {
         }
         for record in ["groups", "stopped", "pid", "launch.json"] {
             let path = run.join(record);
-            for tool in ["Edit", "Write"] {
-                assert!(
-                    file_denied(&settings, tool, &path),
-                    "{profile} lets {tool} reach {}",
-                    path.display()
-                );
-            }
+            assert!(
+                file_denied(&settings, "Edit", &path),
+                "{profile} lets Edit reach {}",
+                path.display()
+            );
         }
         // An instance reads its own pack, and the planner works in its run folder.
         let brief = run.join("brief-12.md");
@@ -3153,23 +3304,52 @@ fn profile_denies_the_state_folders_named_paths() {
         );
         let line = format!("cat {}", brief.display());
         assert!(permitted(&settings, &line), "{profile} denies `{line}`");
-        for tool in ["Edit", "Write"] {
-            let notes = run.join("notes.md");
-            assert!(
-                !file_denied(&settings, tool, &notes),
-                "{profile} denies {tool} of {}",
-                notes.display()
-            );
-        }
+        let notes = run.join("notes.md");
+        assert!(
+            !file_denied(&settings, "Edit", &notes),
+            "{profile} denies Edit of {}",
+            notes.display()
+        );
         // The workspaces are not denied: the instances work there (QA C7).
         let source = state.join("workspaces/feature/0.6.1-1-2/src/lib.rs");
-        for tool in ["Read", "Edit", "Write"] {
+        for tool in ["Read", "Edit"] {
             assert!(
                 !file_denied(&settings, tool, &source),
                 "{profile} denies {tool} of {}",
                 source.display()
             );
         }
+    }
+}
+
+/// 0.6.3 D62, D64: Pretty and Fast write their review where the `pretty` and `fast` actions name
+/// it, `.zaf/review.md` in the slice workspace, which no profile denies; the phase run folder
+/// under `phases/`, where it once lay, stays denied.
+#[test]
+fn the_review_lies_where_pretty_and_fast_may_write() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    // The default layout: the state folder `.zaf`, and the workspaces inside it.
+    let state = root.join(".zaf");
+    init_here(&state, &manifest("")).expect("generates");
+    let review = state.join("workspaces/feature/0.6.3-1-7/.zaf/review.md");
+    let in_the_run = state.join("phases/pretty-1-task-7/review.md");
+    for profile in ["lean", "build"] {
+        let settings = settings(&state, profile);
+        for tool in ["Read", "Edit"] {
+            assert!(
+                !file_denied(&settings, tool, &review),
+                "{profile} denies {tool} of {}",
+                review.display()
+            );
+            assert!(
+                file_denied(&settings, tool, &in_the_run),
+                "{profile} lets {tool} reach {}",
+                in_the_run.display()
+            );
+        }
+        let line = format!("cat {}", review.display());
+        assert!(permitted(&settings, &line), "{profile} denies `{line}`");
     }
 }
 
@@ -3193,13 +3373,11 @@ fn instance_may_not_write_a_runs_batch() {
     let (_dir, state, profiles) = denying_profiles();
     let batch = state.join("runs/bookkeeper-instance-3-on-12/batch");
     for settings in &profiles {
-        for tool in ["Edit", "Write"] {
-            assert!(
-                file_denied(settings, tool, &batch),
-                "{tool} reaches {}",
-                batch.display()
-            );
-        }
+        assert!(
+            file_denied(settings, "Edit", &batch),
+            "Edit reaches {}",
+            batch.display()
+        );
         // `echo` is allowed, so only the batch's own rule stops this line.
         let line = format!("echo 7 > {}", batch.display());
         assert!(!permitted(settings, &line), "`{line}` runs");
@@ -3211,12 +3389,42 @@ fn instance_may_not_write_a_runs_batch() {
     }
 }
 
+/// 0.6.3 D10: the resume record is the Engineer's word, so no instance writes it.
+#[test]
+fn instance_may_not_write_the_resume_record() {
+    let (_dir, state, profiles) = denying_profiles();
+    let record = state.join("bookkeeper.resumed");
+    for settings in &profiles {
+        assert!(file_denied(settings, "Edit", &record));
+        let line = format!("echo now > {}", record.display());
+        assert!(!permitted(settings, &line), "`{line}` runs");
+    }
+}
+
+/// 0.6.3 D9: a run folder's `vocabulary-refused` holds a release's planning, so no instance
+/// writes it.
+#[test]
+fn instance_may_not_write_the_vocabulary_record() {
+    let (_dir, state, profiles) = denying_profiles();
+    let record = state.join("runs/planning-instance-3-on-12/vocabulary-refused");
+    for settings in &profiles {
+        assert!(
+            file_denied(settings, "Edit", &record),
+            "Edit reaches {}",
+            record.display()
+        );
+        // `echo` is allowed, so only the record's own rule stops this line.
+        let line = format!("echo 7 > {}", record.display());
+        assert!(!permitted(settings, &line), "`{line}` runs");
+    }
+}
+
 /// Asserts every profile denies reading and writing each of `paths`, by the file tools and in a
 /// Bash line naming it.
 fn assert_read_write_denied(profiles: &[Value], paths: &[PathBuf]) {
     for settings in profiles {
         for path in paths {
-            for tool in ["Read", "Edit", "Write"] {
+            for tool in ["Read", "Edit"] {
                 assert!(
                     file_denied(settings, tool, path),
                     "{tool} reaches {}",
@@ -3240,6 +3448,13 @@ fn instance_may_not_read_or_write_the_cache() {
             state.join("cache/any/deeper.txt"),
         ],
     );
+}
+
+/// D76: the record of passed trees lives in the `cache` folder, and no instance reads or writes it.
+#[test]
+fn instance_may_not_read_the_gate_passes() {
+    let (_dir, state, profiles) = denying_profiles();
+    assert_read_write_denied(&profiles, &[state.join("cache/gate-passes.jsonl")]);
 }
 
 /// 0.6.2 D16: zaf reads a role's standing brief from `roles/` and writes it into the run folder,
@@ -3383,7 +3598,8 @@ fn profiles_own_home_hides_user_claude_md() {
             None,
             Boundary {
                 root: &root,
-                state_dir: &state
+                state_dir: &state,
+                zaf_home: None
             }
         )
         .contains_key(stamp::HOME_PART),
@@ -3395,7 +3611,8 @@ fn profiles_own_home_hides_user_claude_md() {
             None,
             Boundary {
                 root: &root,
-                state_dir: &state
+                state_dir: &state,
+                zaf_home: None
             }
         )
         .contains_key(stamp::HOME_PART)

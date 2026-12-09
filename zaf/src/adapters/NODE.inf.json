@@ -29,7 +29,7 @@
     },
     {
       "name": "container.rs",
-      "role": "CliRuntime: the ContainerRuntime port over podman or docker; ensure reuses a running container of the name only with the spec's image (its zaf.image label) and exact mounts, else removes it and runs a new one; caches at /caches/<name>; exec under env -i; refuses spec values that would read as options",
+      "role": "CliRuntime: the ContainerRuntime port over podman or docker; ensure reuses a running container of the name only with the spec's image (its zaf.image label) and exact mounts, else removes it and runs a new one; caches at /caches/<name>; exec names variables with --env (values only in the client's environment) and unsets all others inside; signal kills a process group inside through exec; refuses spec values that would read as options",
       "node": false
     },
     {

@@ -2,17 +2,21 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use super::Cli;
 use super::exit::{self, OK, REFUSED};
+use super::json::print_json_pretty;
 use super::screen::Screen;
 
 use crate::adapters::process;
 use crate::app::doctor::{
-    BackendCheck, CommandOutput, Commands, Report, board_checks, container, doctor, forge_checks,
-    home_actions_check, hub, local_board,
+    BackendCheck, CommandOutput, Commands, Report, ZafLoginCheck, board_checks, container, doctor,
+    forge_checks, home_actions_check, hub, local_board, older_actions_check,
 };
 use crate::app::hub::lan_address;
+use crate::app::login;
+use crate::app::preflight::{PreflightCheck, preflight};
 use crate::composition::{Composition, CompositionError, zaf_home};
 use crate::domain::without_deleted;
 use crate::manifest::{BoardKind, CommandLine};
@@ -87,8 +91,8 @@ fn quote(text: &str) -> String {
 /// Fills `report`'s board and forge checks by asking the project's backends; shared by
 /// `zaf doctor` and the doctor run `zaf setup` ends with. A manifest with no `[forge]` asks no
 /// forge. It asks the hub service's unit too, which never fails the report, and with
-/// `[container]` the container runtime, on this host's OS (read here once, ruling #1664). The
-/// project's own lines are [`add_project_checks`]'.
+/// `[container]` the container runtime, on this host's OS (read here once, ruling #1664), and
+/// zaf's own login. The project's own lines are [`add_project_checks`]'.
 pub(super) fn add_backend_checks(report: &mut Report, composition: &Composition) {
     let zaf = std::env::current_exe()
         .map(without_deleted)
@@ -98,7 +102,10 @@ pub(super) fn add_backend_checks(report: &mut Report, composition: &Composition)
         .container
         .as_ref()
         .zip(composition.container_probe(&zaf))
-        .map(|(section, probe)| container::check(section, probe.as_ref(), std::env::consts::OS));
+        .map(|(section, probe)| {
+            let login = login::status(composition);
+            container::check(section, probe.as_ref(), std::env::consts::OS, login)
+        });
     report.hub = Some(hub::check(
         zaf_home().as_deref(),
         &ShellCommands::new(composition.shell()),
@@ -110,13 +117,25 @@ pub(super) fn add_backend_checks(report: &mut Report, composition: &Composition)
 
 /// Fills `report`'s lines that read the project through its composition: the board's and the
 /// forge's backends, a local board's folder and trust (read before the board is opened, which
-/// makes the folder; 0.6.1 D4) and the pack's actions in the project's zaf home (D8). A local
-/// board answers no token and no network check.
+/// makes the folder; 0.6.1 D4), the pack's actions in the project's zaf home (D8) and zaf's own
+/// login (0.6.3 D56). A local board answers no token and no network check.
 pub(crate) fn add_project_checks(report: &mut Report, composition: &Composition) {
     let manifest = composition.manifest();
     report.local_board = (manifest.board.kind == BoardKind::Local)
         .then(|| local_board::check(&composition.board_dir(), manifest.container.is_some()));
     report.home_actions = home_actions_check(composition.root(), manifest, &composition.home_dir());
+    report.older_actions = older_actions_check(composition.root(), manifest);
+    report.zaf_login = Some(ZafLoginCheck::judge(
+        login::status(composition),
+        SystemTime::now(),
+    ));
+    // The tick's own checks (0.6.3 E1 D3). Its profile failures are already `report.stale`'s,
+    // which leaves out a profile never generated: the tick makes that one itself.
+    report.preflight = preflight(composition)
+        .into_iter()
+        .filter(|failure| !matches!(failure.check, PreflightCheck::Profile(_)))
+        .map(|failure| failure.to_string())
+        .collect();
     report.board = match composition.board() {
         Ok(board) => board_checks(board.as_ref()),
         Err(error) => vec![unbuilt(&error)],
@@ -150,12 +169,9 @@ pub fn run(cli: &Cli) -> u8 {
     );
     add_backend_checks(&mut report, &composition);
     if cli.json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(json) => println!("{json}"),
-            Err(error) => {
-                crate::eprintln_zaf!("zaf {path}: {error}");
-                return exit::BACKEND;
-            }
+        if let Err(error) = print_json_pretty(&report) {
+            crate::eprintln_zaf!("zaf {path}: {error}");
+            return exit::BACKEND;
         }
     } else {
         print!("{}", drawn(&Screen::detect(), &report));
@@ -214,6 +230,7 @@ mod tests {
             workspaces: path("workspaces dir", true),
             actions_dir: path("project actions dir", true),
             logins: Vec::new(),
+            zaf_login: None,
             mcp: McpCheck::Ok,
             profile_mcp: Vec::new(),
             profile_gaps: Vec::new(),
@@ -245,6 +262,9 @@ mod tests {
             container: None,
             local_board: None,
             home_actions: None,
+            older_actions: Vec::new(),
+            preflight: Vec::new(),
+            old_guard_file: None,
             repository: None,
             git_version: None,
         }

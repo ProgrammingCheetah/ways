@@ -239,6 +239,7 @@ fn nothing_fits_nothing_starts() {
         exit: None,
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     });
     let (mut done, _) = failed_ci(444, TaskSize::XS, Some("fix"));
     done.pull.as_mut().expect("a pull").merged_at = Some(time(50));
@@ -660,6 +661,7 @@ fn a_starved_phase_lets_zaf_actions_run() {
         }),
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     };
     let at_merge = support::facts(
         441,

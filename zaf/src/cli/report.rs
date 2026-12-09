@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK};
+use super::json::{or_say, print_json_pretty};
 use super::screen::Screen;
 use crate::app::guard;
 use crate::app::report::ledger::{self, LEDGER_FILE, Ledger, LedgerRow};
@@ -132,7 +133,7 @@ fn print_times(cli: &Cli, board: &dyn Board, phases_dir: &Path) -> u8 {
         }
     };
     if cli.json {
-        println!("{}", view.to_json());
+        or_say(print_json_pretty(&view));
     } else {
         print!("{}", Screen::detect().draw(&view.lines()));
     }
@@ -177,7 +178,7 @@ fn print_epics(
         }
     };
     if cli.json {
-        println!("{}", view.to_json());
+        or_say(print_json_pretty(&view.value()));
     } else {
         print!("{}", Screen::detect().draw(&view.lines()));
     }
@@ -186,7 +187,7 @@ fn print_epics(
 
 /// The price table: the defaults with `[report.prices]` of `local.toml` over them.
 fn read_prices(composition: &Composition) -> Result<PriceTable, String> {
-    guard::read_local(&composition.state_dir())
+    guard::read_local(composition.root())
         .map_err(|error| error.to_string())
         .and_then(|local| PriceTable::from_local_toml(&local).map_err(|error| error.to_string()))
 }
@@ -217,7 +218,7 @@ fn print_report(
     };
     let report = report::report(&query);
     if cli.json {
-        println!("{}", report.to_json());
+        or_say(print_json_pretty(&report));
     } else {
         print!("{}", Screen::detect().draw(&report.lines()));
     }

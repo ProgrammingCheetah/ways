@@ -5,16 +5,25 @@
 //! Least privilege decides the list (QA C5): each path is read from the module that owns it,
 //! never derived here, and nothing else of the state folder is mounted. The runtime's own
 //! socket never is, even where a path of the list would hold it: a mount that would is left out.
+//!
+//! A profile's folder is never mounted (0.6.3 D69): at the build's start each profile the build
+//! uses is copied, without its login, into `<state>/container/profiles/<p>/`, and the copy is
+//! what the container mounts, at the profile's own path: the instance's `CLAUDE_CONFIG_DIR` and
+//! own HOME name that path, and the copy is what it finds there. Every bind source exists before
+//! the runtime is asked (D71):
+//! [`prepared_spec`] makes what is missing.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::app::brief::BRIEFS_DIR;
+use crate::app::broker::BROKER_DIR;
 use crate::app::isolate::copied_instructions;
 use crate::app::local_ci::checkouts_dir;
 use crate::app::profile::CREDENTIALS_FILE;
-use crate::app::spawn::scheduler::broker_socket;
 use crate::composition::Composition;
 use crate::domain::{
     ContainerId, ContainerName, ContainerSpec, ImageRef, Mount, Profile, without_deleted,
@@ -28,7 +37,13 @@ const VCS_DIRS: [&str; 2] = [".jj", ".git"];
 /// `core.hooksPath`/`core.fsmonitor` would run on the host.
 const GIT_READ_ONLY: [&str; 2] = ["config", "hooks"];
 
-/// What of a profile's folder code in the container may read but never write.
+/// The folder under the state folder that holds what only the container uses.
+const CONTAINER_DIR: &str = "container";
+
+/// The folder, under [`CONTAINER_DIR`], that holds the copies of the profiles.
+const PROFILE_COPIES_DIR: &str = "profiles";
+
+/// What of a profile's copy code in the container may read but never write.
 const PROFILE_READ_ONLY: [&str; 2] = ["settings.json", "CLAUDE.md"];
 
 /// Where podman and docker serve their API on a Linux host, rootful.
@@ -49,14 +64,144 @@ const RUNTIME_HOST_VARS: [&str; 2] = ["DOCKER_HOST", "CONTAINER_HOST"];
 /// `[container] image` with its caches. It mounts at their host paths the workspaces folder,
 /// the CI checkouts, the repository's VCS folder (`.git/config` and `.git/hooks` read-only), an
 /// isolated project's copied `CLAUDE.md` and `CLAUDE.local.md` (read-only), the broker's
-/// socket, the zaf binary (read-only), the profile folders (`settings.json` and `CLAUDE.md`
-/// read-only) and the Claude login file the profile links to; nothing else of `.zaf/`, and
-/// never the runtime's own socket.
+/// folder (read-only: the socket in it still takes calls, and nothing in the container can put
+/// another in its place), the briefs folder (read-only; `runs/` never), the zaf binary (read-only) and the copies of the profile folders
+/// ([`profile_copy_dir`]; `settings.json` and `CLAUDE.md` read-only), each at its profile's own
+/// path, never the real folders nor the login; nothing else of `.zaf/`, and never the runtime's
+/// own socket.
 ///
 /// A project without `[container]` has no image, so its spec names an empty one, which the
 /// runtime refuses before it runs anything.
 pub fn container_spec(composition: &Composition, version: &str) -> ContainerSpec {
     spec_on(composition, version, &Host::current())
+}
+
+/// [`container_spec`] made ready to ensure: the profiles copied, and every bind source there (D71).
+/// A folder is made as a folder; any other source that is missing is made as an empty file, in a
+/// folder made for it.
+pub fn prepared_spec(composition: &Composition, version: &str) -> io::Result<ContainerSpec> {
+    prepared_on(composition, version, &Host::current())
+}
+
+/// [`prepared_spec`] on `host`.
+fn prepared_on(composition: &Composition, version: &str, host: &Host) -> io::Result<ContainerSpec> {
+    for profile in profiles(composition) {
+        copy_profile(
+            &composition.profile_dir(profile),
+            &profile_copy_dir(composition, profile),
+        )?;
+    }
+    let spec = spec_on(composition, version, host);
+    let folders = mounts(composition, host).folders;
+    for mount in &spec.mounts {
+        make_source(&mount.host, folders.contains(&mount.host))?;
+    }
+    Ok(spec)
+}
+
+/// Where the container's copy of `profile` lies: `<state>/container/profiles/<profile>`.
+pub fn profile_copy_dir(composition: &Composition, profile: Profile) -> PathBuf {
+    composition
+        .state_dir()
+        .join(CONTAINER_DIR)
+        .join(PROFILE_COPIES_DIR)
+        .join(profile.to_string())
+}
+
+/// Brings the copy at `copy` up to the profile at `home`, in place: the folder is never removed,
+/// since a running container holds it. Nothing is copied that links elsewhere, and never a login
+/// (a link to the host's Claude home, or a file of that name): credentials do not reach the
+/// container (D69). A login the copy holds already is taken out.
+///
+/// The copy is mounted writable, so zaf never follows a link in it: a link, or anything that is not
+/// a folder, where a folder goes is taken out first, and so is anything that is not a plain file
+/// where a file goes (a link to a host file planted by code in the container is removed, never
+/// written through). A file is opened without following a link.
+fn copy_profile(home: &Path, copy: &Path) -> io::Result<()> {
+    folder_in_place(copy)?;
+    match fs::remove_file(copy.join(CREDENTIALS_FILE)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let entries = match fs::read_dir(home) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == CREDENTIALS_FILE {
+            continue;
+        }
+        let (from, to) = (entry.path(), copy.join(&name));
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_profile(&from, &to)?;
+        } else if kind.is_file() {
+            copy_file(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes `path` a folder of its own: one there is kept, and anything else there (a link to a
+/// folder elsewhere, a file) is taken out, never followed.
+fn folder_in_place(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(_) => {
+            fs::remove_file(path)?;
+            fs::create_dir(path)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(path),
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes the file `from` to `to`: a plain file there is written over in place, so a container
+/// that binds it sees the new text; anything else there is taken out first, never followed. The
+/// file is opened without following a link, and a new one only when nothing is there, so a link
+/// planted in between fails the copy instead of being written through.
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut open = fs::OpenOptions::new();
+    open.write(true).custom_flags(libc::O_NOFOLLOW);
+    match fs::symlink_metadata(to) {
+        Ok(found) if found.is_file() => open.truncate(true),
+        Ok(found) if found.is_dir() => {
+            fs::remove_dir_all(to)?;
+            open.create_new(true)
+        }
+        Ok(_) => {
+            fs::remove_file(to)?;
+            open.create_new(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => open.create_new(true),
+        Err(error) => return Err(error),
+    };
+    let mut source = fs::File::open(from)?;
+    let mut target = open.open(to)?;
+    io::copy(&mut source, &mut target)?;
+    target.set_permissions(source.metadata()?.permissions())
+}
+
+/// Makes the bind source `path` when it is missing: a folder, or an empty file in its folder.
+fn make_source(path: &Path, folder: bool) -> io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    if folder {
+        return fs::create_dir_all(path);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(drop)
 }
 
 /// What of the host the spec reads besides the composition: where zaf runs from, and where a
@@ -133,6 +278,7 @@ fn spec_on(composition: &Composition, version: &str, host: &Host) -> ContainerSp
     let manifest = composition.manifest();
     let section = manifest.container.as_ref();
     let mounts = mounts(composition, host)
+        .list
         .into_iter()
         .filter(|mount| !holds_a_socket(&mount.host, &host.runtime_sockets))
         .collect();
@@ -146,17 +292,17 @@ fn spec_on(composition: &Composition, version: &str, host: &Host) -> ContainerSp
 
 /// Every mount the instances work in, a folder before what is mounted read-only inside it, each
 /// host path once.
-fn mounts(composition: &Composition, host: &Host) -> Vec<Mount> {
+fn mounts(composition: &Composition, host: &Host) -> Mounts {
     let mut mounts = Mounts::default();
-    mounts.add(composition.workspaces_dir(), false);
-    mounts.add(checkouts_dir(composition), false);
+    mounts.add_folder(composition.workspaces_dir(), false);
+    mounts.add_folder(checkouts_dir(composition), false);
     let root = composition.root();
     for dir in VCS_DIRS
         .map(|name| root.join(name))
         .iter()
         .filter(|d| d.is_dir())
     {
-        mounts.add(dir.clone(), false);
+        mounts.add_folder(dir.clone(), false);
     }
     let git = root.join(".git");
     for name in GIT_READ_ONLY {
@@ -168,21 +314,25 @@ fn mounts(composition: &Composition, host: &Host) -> Vec<Mount> {
     for file in copied_instructions(root) {
         mounts.add(file, true);
     }
-    mounts.add(broker_socket(composition), false);
+    // The briefs hold no key, so they are read-only in the container; `runs/` holds the launch
+    // keys and is never mounted (D72).
+    mounts.add_folder(composition.state_dir().join(BRIEFS_DIR), true);
+    mounts.add_folder(composition.state_dir().join(BROKER_DIR), true);
     mounts.add(host.zaf.clone(), true);
     for profile in profiles(composition) {
-        let dir = composition.profile_dir(profile);
-        mounts.add(dir.clone(), false);
+        let home = composition.profile_dir(profile);
+        let copy = profile_copy_dir(composition, profile);
+        // At the profile's own path: the instance's `CLAUDE_CONFIG_DIR`, its own HOME and every
+        // path the profile's files name (a plugin's `installPath`) are the copy inside (D69).
+        mounts.add_folder_at(copy.clone(), home.clone(), false);
+        // Only what the profile holds: one that was not generated has nothing to mount.
         for name in PROFILE_READ_ONLY {
-            mounts.add(dir.join(name), true);
-        }
-        // The login is shared: the profile's file links to the Claude home's, whose path the
-        // link holds and which Claude in the container follows (D13: a named, accepted risk).
-        if let Some(login) = login_file(&dir) {
-            mounts.add(login, false);
+            if home.join(name).is_file() {
+                mounts.add_at(copy.join(name), home.join(name), true);
+            }
         }
     }
-    mounts.0
+    mounts
 }
 
 /// The profiles a build's instances run with: each role's from `[roles]`, and `build`, the one
@@ -193,14 +343,6 @@ fn profiles(composition: &Composition) -> BTreeSet<Profile> {
         .map(|role| role.profile)
         .chain([Profile::Build])
         .collect()
-}
-
-/// The Claude login file the profile at `dir` links to, as the link names it: the path Claude
-/// follows inside the container. None when the profile has no link to an absolute path.
-fn login_file(dir: &Path) -> Option<PathBuf> {
-    fs::read_link(dir.join(CREDENTIALS_FILE))
-        .ok()
-        .filter(|target| target.is_absolute())
 }
 
 /// Whether mounting `path` would put any of `sockets` in the container: it is one, or a folder
@@ -226,15 +368,43 @@ fn spellings(path: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The mounts gathered so far, in order, each host path once.
+/// The mounts gathered so far, in order, each host path once, and which of them are folders.
 #[derive(Debug, Default)]
-struct Mounts(Vec<Mount>);
+struct Mounts {
+    list: Vec<Mount>,
+    folders: BTreeSet<PathBuf>,
+}
 
 impl Mounts {
-    /// Adds `host`, unless it is there already.
+    /// Adds `host` at its own path, unless it is there already.
     fn add(&mut self, host: PathBuf, read_only: bool) {
-        if !self.0.iter().any(|mount| mount.host == host) {
-            self.0.push(Mount { host, read_only });
+        self.push(host, None, read_only);
+    }
+
+    /// Adds `host`, a folder, at its own path, unless it is there already.
+    fn add_folder(&mut self, host: PathBuf, read_only: bool) {
+        self.folders.insert(host.clone());
+        self.add(host, read_only);
+    }
+
+    /// Adds `host` at `at` inside, unless it is there already.
+    fn add_at(&mut self, host: PathBuf, at: PathBuf, read_only: bool) {
+        self.push(host, Some(at), read_only);
+    }
+
+    /// Adds `host`, a folder, at `at` inside, unless it is there already.
+    fn add_folder_at(&mut self, host: PathBuf, at: PathBuf, read_only: bool) {
+        self.folders.insert(host.clone());
+        self.add_at(host, at, read_only);
+    }
+
+    fn push(&mut self, host: PathBuf, at: Option<PathBuf>, read_only: bool) {
+        if !self.list.iter().any(|mount| mount.host == host) {
+            self.list.push(Mount {
+                host,
+                read_only,
+                at,
+            });
         }
     }
 }

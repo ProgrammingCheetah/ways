@@ -291,7 +291,8 @@ fn forgejo_files_with_existing_labels() {
 
 #[test]
 fn body_carries_tags_and_context() {
-    let version = Command::new(env!("CARGO_BIN_EXE_zaf"))
+    let homes = tempfile::tempdir().expect("temp dir");
+    let version = common::zaf_command(&homes.path().join("zaf-home"), &homes.path().join("home"))
         .arg("--version")
         .output()
         .expect("zaf --version");

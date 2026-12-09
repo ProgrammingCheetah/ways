@@ -6,6 +6,7 @@
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK};
+use super::json::{or_say, print_json_pretty};
 use super::screen::Screen;
 use crate::adapters::{clock, process};
 use crate::app::chair::ReleaseVersion;
@@ -132,8 +133,16 @@ fn print_status(cli: &Cli, composition: &Composition, board: &dyn Board) -> u8 {
                     composition.manifest(),
                 ))
                 .with_unknown_workspaces(unknown);
+            let used: Vec<String> = crate::app::spawn::profile_use::in_use(
+                &state_dir,
+                composition.manifest(),
+                &crate::adapters::process::alive,
+            )
+            .map(|used| used.iter().map(ToString::to_string).collect())
+            .unwrap_or_default();
+            let screen = screen.with_in_use(&used);
             if cli.json {
-                println!("{}", screen.to_json());
+                or_say(print_json_pretty(&screen));
             } else {
                 print!("{}", draw(&Screen::detect(), &screen, cli.more));
             }

@@ -37,12 +37,28 @@ pub fn gate_command(
         .gate
         .as_ref()
         .ok_or_else(|| PortError::Unavailable("the local CI needs [gate] full".to_owned()))?;
+    line_command(
+        composition,
+        version,
+        checkout,
+        inherited,
+        runtime,
+        gate.full.as_ref(),
+    )
+}
+
+/// The command that runs `line` in `checkout` as the gate runs its own: the gate's environment,
+/// and the build's container when `runtime` is given. Built and never started.
+pub(super) fn line_command(
+    composition: &Composition,
+    version: &str,
+    checkout: &Path,
+    inherited: &Env,
+    runtime: Option<&dyn ContainerRuntime>,
+    line: &str,
+) -> Result<Command, PortError> {
     let env = gate_env(composition, version, inherited)?;
-    let argv = [
-        SHELL.to_owned(),
-        "-c".to_owned(),
-        gate.full.as_ref().to_owned(),
-    ];
+    let argv = [SHELL.to_owned(), "-c".to_owned(), line.to_owned()];
     let Some(runtime) = runtime else {
         let mut command = Command::new(&argv[0]);
         command
@@ -59,7 +75,11 @@ pub fn gate_command(
 
 /// The gate's whole environment: `inherited` with `[env]` for `version` over it, shaped by
 /// `[environment.gate]` and with every `token_env` name removed (D12).
-fn gate_env(composition: &Composition, version: &str, inherited: &Env) -> Result<Env, PortError> {
+pub(super) fn gate_env(
+    composition: &Composition,
+    version: &str,
+    inherited: &Env,
+) -> Result<Env, PortError> {
     let project = composition
         .project_env(Some(version))
         .map_err(|error| PortError::Unavailable(format!("[env]: {error}")))?;

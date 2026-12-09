@@ -67,6 +67,7 @@ fn each_place_is_written_with_its_ticket_in_ticket_order() {
             exit: None,
             questions: BTreeSet::new(),
             last_line: None,
+            last_message: None,
         }],
         ..facts(7)
     };

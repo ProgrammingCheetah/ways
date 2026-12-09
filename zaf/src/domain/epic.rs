@@ -6,6 +6,8 @@
 //! and done once every task is finished and at least one is done (an epic whose every task was
 //! dropped is not).
 
+pub mod done;
+
 use std::str::FromStr;
 use std::time::SystemTime;
 
@@ -13,7 +15,9 @@ use sha2::{Digest, Sha256};
 
 use super::plan::read::PlanGraph;
 use super::plan::record::{FilingMark, GraphHash, PlanRecord};
-use super::{Standing, TicketBody, TicketId, TicketState, TicketTitle, TicketType, TicketUrl};
+use super::{
+    RulingText, Standing, TicketBody, TicketId, TicketState, TicketTitle, TicketType, TicketUrl,
+};
 use crate::newtype::text_newtype;
 
 /// The role whose report on an epic means the epic was challenged.
@@ -33,6 +37,11 @@ pub const PLANNING_ROLE: &str = "planning";
 text_newtype! {
     /// The name in a task's `group:<name>` label.
     GroupName
+}
+
+text_newtype! {
+    /// A release's version: `0.5.3`.
+    ReleaseVersion
 }
 
 /// What the first line of an epic's body opens with when the epic is of a release.
@@ -220,6 +229,32 @@ pub struct EpicRecord {
     pub mark: Option<FilingMark>,
 }
 
+/// The line a plan-again comment opens with, followed by the note. A stored format.
+pub const PLAN_AGAIN_MARK: &str = "<!-- zaf:plan-again -->";
+
+/// A plan-again mark as it reads on the board (0.6.3 design D7, I2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanAgain {
+    /// When it was posted.
+    pub at: SystemTime,
+    /// The note after the mark.
+    pub note: Option<RulingText>,
+}
+
+impl PlanAgain {
+    /// What `body`, posted at `at`, reads as, when its first line is [`PLAN_AGAIN_MARK`].
+    /// Whether to believe it is the reader's to settle from its author.
+    pub fn read(body: &str, at: SystemTime) -> Option<Self> {
+        let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+        (first.trim_end() == PLAN_AGAIN_MARK).then(|| Self {
+            at,
+            note: Some(rest.trim())
+                .filter(|note| !note.is_empty())
+                .map(RulingText::from),
+        })
+    }
+}
+
 /// A comment that reads as a plan record or a filing mark. Whether to believe it is the
 /// reader's to settle from its author: a comment anyone can write reads the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +331,9 @@ pub struct Epic {
     ///
     /// Interface: `Epic::records: Vec<EpicRecord>`.
     pub records: Vec<EpicRecord>,
+    /// The newest plan-again mark a trusted login posted on it; `None` with no such mark, or
+    /// when the board does not time it.
+    pub plan_again: Option<PlanAgain>,
 }
 
 impl Epic {

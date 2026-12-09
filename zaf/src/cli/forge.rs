@@ -17,6 +17,7 @@
 use serde_json::json;
 
 use super::exit::{self, OK, REFUSED};
+use super::json::{or_say, print_json};
 use super::screen::Screen;
 use super::{Cli, ForgeAction};
 use crate::app::forge::pr_templates::{self, PrFields};
@@ -78,10 +79,9 @@ pub fn run(cli: &Cli, action: &ForgeAction) -> u8 {
                 }
                 if cli.json {
                     let new = matches!(opened, Opened::New(_));
-                    println!(
-                        "{}",
-                        json!({ "pr": pr.get(), "opened": new, "link": link.as_str() })
-                    );
+                    or_say(print_json(
+                        &json!({ "pr": pr.get(), "opened": new, "link": link.as_str() }),
+                    ));
                 } else if *with_link {
                     println!("{}\n{link}", pr.get());
                 } else {
@@ -102,7 +102,7 @@ pub fn run(cli: &Cli, action: &ForgeAction) -> u8 {
             forge::merge(forge, *pr, strategy, match_head_commit.as_deref()).map(|outcome| {
                 if cli.json {
                     let now = outcome == MergeOutcome::Merged;
-                    println!("{}", json!({ "pr": pr.get(), "merged_now": now }));
+                    or_say(print_json(&json!({ "pr": pr.get(), "merged_now": now })));
                 }
             })
         }
@@ -119,7 +119,7 @@ pub fn run(cli: &Cli, action: &ForgeAction) -> u8 {
                             })
                         })
                         .collect();
-                    println!("{}", json!(rows));
+                    or_say(print_json(&json!(rows)));
                 } else {
                     let lines: Vec<_> = runs.iter().map(forge::check_line).collect();
                     print!("{}", Screen::detect().draw(&lines));
@@ -129,7 +129,7 @@ pub fn run(cli: &Cli, action: &ForgeAction) -> u8 {
         ForgeAction::Head { pr } => forge::head(forge, *pr)
             .map(|head| {
                 if cli.json {
-                    println!("{}", json!({ "pr": pr.get(), "head": head }));
+                    or_say(print_json(&json!({ "pr": pr.get(), "head": head })));
                 } else if let Some(head) = head {
                     println!("{head}");
                 }
@@ -138,7 +138,7 @@ pub fn run(cli: &Cli, action: &ForgeAction) -> u8 {
         ForgeAction::DefaultBranch => forge::default_branch(forge)
             .map(|branch| {
                 if cli.json {
-                    println!("{}", json!({ "default_branch": branch.as_str() }));
+                    or_say(print_json(&json!({ "default_branch": branch.as_str() })));
                 } else {
                     println!("{branch}");
                 }
@@ -151,7 +151,7 @@ pub fn run(cli: &Cli, action: &ForgeAction) -> u8 {
         )
         .map(|text| {
             if cli.json {
-                println!("{}", json!({ "log": text }));
+                or_say(print_json(&json!({ "log": text })));
             } else if let Some(text) = text {
                 print!("{text}");
             }

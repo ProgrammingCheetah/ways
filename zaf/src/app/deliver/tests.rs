@@ -336,6 +336,27 @@ fn delivery_failure_raises_one_question() {
 }
 
 #[test]
+fn a_refused_delivery_waits_while_its_question_is_open() {
+    let project = Isolated::new(&[]);
+    project.land(&[("notes.txt", "ours\n")]);
+    project.team_commits("notes.txt", "theirs\n");
+    let board = board();
+    board
+        .open_question(&NewQuestion {
+            on: TicketId::from(10),
+            text: "Which lock?".to_owned(),
+            door: false,
+        })
+        .expect("another question");
+    assert!(!waits(&board, VERSION), "no delivery has been refused yet");
+
+    project.deliver(Some(&board)).expect_err("refused");
+
+    assert!(waits(&board, VERSION));
+    assert!(!waits(&board, "0.6.0"), "another version's delivery");
+}
+
+#[test]
 fn delivery_of_a_project_not_isolated_is_refused_and_asks_nothing() {
     let project = Isolated::new(&[]);
     write(

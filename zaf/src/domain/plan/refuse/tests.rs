@@ -8,6 +8,8 @@ fn behaviour(size: u32, provides: &[&str], needs: &[&str]) -> Behaviour {
         writes: BTreeSet::new(),
         provides: provides.iter().map(|n| Name::from(*n)).collect(),
         needs: needs.iter().map(|n| Name::from(*n)).collect(),
+        behaviour_needs: BTreeSet::new(),
+        implements: BTreeSet::new(),
     }
 }
 
@@ -134,6 +136,38 @@ fn a_signature_name_from_an_open_filed_task_is_fixed_but_one_without_is_not() {
     assert_eq!(refusals.len(), 1);
     assert_eq!(refusals[0].code, RefusalCode::FixedProvider);
     assert!(refusals[0].detail.contains('q'));
+}
+
+fn implementer(id: &str, name: &str, filed: Option<Filed>) -> Node {
+    let mut behaviour = behaviour(1, &[], &[]);
+    behaviour.implements.insert(Name::from(name));
+    let mut node = node(id, vec![behaviour]);
+    node.filed = filed;
+    node
+}
+
+#[test]
+fn replan_may_replace_a_dropped_implementer() {
+    // The dropped ticket is no node; a done ticket implemented a different name.
+    let mut plan = PlanInput::of(vec![implementer("N", "s", None)]);
+    plan.done_implements.insert(Name::from("other"));
+    plan.existing = Some(BTreeSet::from([Name::from("s")]));
+    assert_eq!(refuse(&plan), Ok(()));
+}
+
+#[test]
+fn replan_refuses_a_second_implementer_while_one_is_open() {
+    let mut plan = PlanInput::of(vec![
+        implementer("P", "s", Some(Filed::Open)),
+        implementer("N", "s", None),
+    ]);
+    plan.existing = Some(BTreeSet::from([Name::from("s")]));
+    let refusals = refuse(&plan).expect_err("refused");
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].code, RefusalCode::SecondImplementer);
+    plan.nodes.remove(0);
+    plan.done_implements.insert(Name::from("s"));
+    assert_eq!(codes(&plan), [RefusalCode::SecondImplementer]);
 }
 
 #[test]

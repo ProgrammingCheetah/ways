@@ -209,6 +209,8 @@ fn base_plan(rng: &mut Rng) -> PlanInput {
                 writes,
                 provides: BTreeSet::from([provides]),
                 needs,
+                behaviour_needs: Default::default(),
+                implements: Default::default(),
             });
         }
         provided.extend(behaviours.iter().flat_map(|b| b.provides.iter().cloned()));
@@ -347,6 +349,8 @@ fn filed_with_blocked_by(rng: &mut Rng) -> PlanInput {
                 writes: BTreeSet::new(),
                 provides: BTreeSet::new(),
                 needs: BTreeSet::new(),
+                behaviour_needs: Default::default(),
+                implements: Default::default(),
             }],
         );
         task.blocked_by = blockers;
@@ -454,6 +458,8 @@ fn replanned(rng: &mut Rng, plan: &PlanInput, options: Options) -> PlanInput {
                 writes,
                 provides: BTreeSet::from([provides.clone()]),
                 needs,
+                behaviour_needs: Default::default(),
+                implements: Default::default(),
             }],
         );
         task.epic = Some(EpicKey::from("7"));

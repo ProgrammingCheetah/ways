@@ -316,15 +316,18 @@ fn the_head_now_is_the_forges_word_on_the_recorded_pull_request() {
     let forge = FakeForge::default();
 
     // No pull request recorded: the run left none, and the forge is not asked.
-    assert_eq!(head_now(None, state.path(), task()), HeadEnd::Left(None));
+    assert_eq!(
+        head_now(None, None, state.path(), task()),
+        HeadEnd::Left(None)
+    );
 
     let slices = state.path().join("slices");
     std::fs::create_dir_all(&slices).expect("slices");
     std::fs::write(slices.join("4.pr"), "12").expect("the record");
     // A forge that cannot be had, or cannot say: unknown, never a guess.
-    assert_eq!(head_now(None, state.path(), task()), HeadEnd::Unknown);
+    assert_eq!(head_now(None, None, state.path(), task()), HeadEnd::Unknown);
     assert_eq!(
-        head_now(Some(&forge), state.path(), task()),
+        head_now(Some(&forge), None, state.path(), task()),
         HeadEnd::Unknown
     );
 
@@ -338,13 +341,72 @@ fn the_head_now_is_the_forges_word_on_the_recorded_pull_request() {
         .expect("open pr");
     std::fs::write(slices.join("4.pr"), pr.get().to_string()).expect("the record");
     assert_eq!(
-        head_now(Some(&forge), state.path(), task()),
+        head_now(Some(&forge), None, state.path(), task()),
         HeadEnd::Left(None),
         "a pull request with no head"
     );
     forge.set_head(pr, Some("abc")).expect("head");
     assert_eq!(
-        head_now(Some(&forge), state.path(), task()),
+        head_now(Some(&forge), None, state.path(), task()),
+        HeadEnd::Left(Some(CommitId::from("abc")))
+    );
+}
+
+/// 0.6.3 D61: before a pull request, a run's head is the slice workspace's latest commit, so two
+/// runs that left different trees are told apart; once one is recorded, the forge's word wins.
+#[test]
+fn the_head_before_a_pull_request_is_the_workspaces_latest_commit() {
+    let state = tempfile::tempdir().expect("temp dir");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let vcs = crate::fakes::FakeVcs::default();
+    let slice = SliceName::from("feature/0.6.3-4");
+    vcs.open(&slice, &BaseName::from("feature/0.6.3"));
+    vcs.place(&slice, workspace.path()).expect("placed");
+
+    // No workspace recorded, as before the first `work`: none, and the VCS is not asked.
+    assert_eq!(
+        head_now(None, Some(&vcs), state.path(), task()),
+        HeadEnd::Left(None)
+    );
+    assert_eq!(
+        workspace_head(Some(&vcs), state.path(), task()),
+        HeadEnd::Left(None)
+    );
+
+    let slices = state.path().join("slices");
+    std::fs::create_dir_all(&slices).expect("slices");
+    std::fs::write(slices.join("4"), workspace.path().display().to_string()).expect("record");
+    vcs.edit(&slice, "src/lib.rs", 1, 0, "+one").expect("edit");
+    let first = vcs.commit(&slice, "one").expect("commit");
+    assert_eq!(
+        head_now(None, Some(&vcs), state.path(), task()),
+        HeadEnd::Left(Some(first.clone()))
+    );
+    vcs.edit(&slice, "src/lib.rs", 1, 0, "+two").expect("edit");
+    let second = vcs.commit(&slice, "two").expect("commit");
+    assert_ne!(first, second);
+    assert_eq!(
+        head_now(None, Some(&vcs), state.path(), task()),
+        HeadEnd::Left(Some(second)),
+        "a run that moved the workspace left its new commit"
+    );
+    // No VCS to ask: unknown, never a guess.
+    assert_eq!(head_now(None, None, state.path(), task()), HeadEnd::Unknown);
+
+    // A pull request recorded: its head, whatever the workspace holds.
+    let forge = FakeForge::default();
+    let pr = forge
+        .open_pr(&PrRequest {
+            slice: slice.clone(),
+            base: BaseName::from("base"),
+            title: "Title".to_owned(),
+            body: String::new(),
+        })
+        .expect("open pr");
+    forge.set_head(pr, Some("abc")).expect("head");
+    std::fs::write(slices.join("4.pr"), pr.get().to_string()).expect("the record");
+    assert_eq!(
+        head_now(Some(&forge), Some(&vcs), state.path(), task()),
         HeadEnd::Left(Some(CommitId::from("abc")))
     );
 }

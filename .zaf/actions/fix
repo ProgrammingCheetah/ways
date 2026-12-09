@@ -1,11 +1,12 @@
 #!/bin/sh
 # zaf description: phase fix, started by a phase that failed on something a programmer answers (a red check, a must-fix, a merge whose base conflicts, a ruled question): CI runs again first, with `ci-rerun`, and when that pushed its empty commit the phase ends there, no programmer started; when `ci-rerun` refuses, run the programmer on the fix brief, whose `Why this run` says which, then publish the slice again with `slice-pr`
-# zaf 1: refused: the argument is not <task>, or a step refused (the slice, the pull request or the launch was refused)
+# zaf 1: refused: the argument is not <task>, the last review exited 3 (the base is red, no round starts), or a step refused (the slice, the pull request or the launch was refused)
 # zaf 2: a backend failed (a verb or a step failed, `ci-rerun` failed, or the programmer exited non-zero)
 # zaf mode: 755
 # zaf target: task
 # zaf kind: model
 # zaf ends: exit
+# changed: starts no round when the task's latest finished review exited 3 (the base is red): it says so and ends 1
 # changed: finds the workspace in ZAF_WORKSPACES and the profile in ZAF_STATE, the folders zaf passes, and refuses without them
 # changed: runs `ci-rerun` before the brief and the programmer, so a red head gets its one fresh CI run first; exit 0 ends the fix with no programmer, exit 1 goes on as before, any other code ends it with 2; no `ci-rerun` follows the programmer's round; the prompt names the findings as a call of the `check` tool, no longer as a `zaf` command line
 # changed: starts the programmer with `zaf launch fix --dir <workspace> --prompt <text>`, never `claude` itself; `[roles.fix]` gives the profile, model and effort, and a refused launch ends this action 1
@@ -28,6 +29,23 @@ stop() {
 }
 
 cd "$ZAF_ROOT" || exit 2
+
+# A review that exited 3 found the base itself red (`verdict.base-fails`): no change of the slice
+# answers it, so no round starts. The exit code of the task's latest finished review run is all
+# this reads.
+last=
+for dir in "$ZAF_STATE"/phases/*/; do
+    [ -f "$dir/exit" ] || continue
+    [ "$(cat "$dir/action" 2>/dev/null)" = review ] || continue
+    [ "$(cat "$dir/task" 2>/dev/null)" = "$task" ] || continue
+    if [ -z "$last" ] || [ "$dir/exit" -nt "$last/exit" ]; then
+        last=$dir
+    fi
+done
+if [ -n "$last" ] && [ "$(cat "$last/exit")" = 3 ]; then
+    echo "fix: no round for #$task: the base is red (the last review exited 3)" >&2
+    exit 1
+fi
 
 # One fresh CI run comes before any programmer, whatever started this fix. 0: `ci-rerun` pushed
 # its empty commit, CI runs again at the new head, and no programmer starts. 1: it refused (no

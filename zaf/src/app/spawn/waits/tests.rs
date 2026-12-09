@@ -54,6 +54,7 @@ fn implemented() -> RunRecord {
         }),
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     }
 }
 
@@ -110,6 +111,7 @@ fn review_run(head: &str, alive: bool, exit: Option<i32>) -> RunRecord {
         }),
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     }
 }
 

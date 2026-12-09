@@ -5,7 +5,7 @@
 //! container is a port ([`crate::ports::ContainerRuntime`]), and what a build's container holds
 //! is the app's (`app::container::container_spec`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::newtype::text_newtype;
 
@@ -30,6 +30,20 @@ text_newtype! {
     VolumeName
 }
 
+/// A process group's number, inside a container or on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProcessGroup(pub i32);
+
+/// The signal a stop sends a process group: the caller chooses, and keeps its own grace between
+/// [`StopSignal::Term`] and [`StopSignal::Kill`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StopSignal {
+    /// SIGTERM: asks the group to end.
+    Term,
+    /// SIGKILL: ends the group.
+    Kill,
+}
+
 /// The container runtimes zaf knows; podman when `[container] runtime` names none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Deserialize, strum::Display)]
 #[serde(rename_all = "kebab-case")]
@@ -43,13 +57,23 @@ pub enum RuntimeKind {
 }
 
 /// A host folder or file mounted into the container at the same path, since jj and git
-/// workspaces point at their repository by path.
+/// workspaces point at their repository by path, unless `at` names another.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Mount {
-    /// The path on the host, and inside the container.
+    /// The path on the host, and inside the container unless `at` names another.
     pub host: PathBuf,
     /// Code in the container may read it but never write it.
     pub read_only: bool,
+    /// Where it sits inside the container when that is not `host`: a profile's copy sits at the
+    /// profile's own path, so every path the profile and its files name holds there (0.6.3 D69).
+    pub at: Option<PathBuf>,
+}
+
+impl Mount {
+    /// Where it sits inside the container: `at`, else its host path.
+    pub fn inside(&self) -> &Path {
+        self.at.as_deref().unwrap_or(&self.host)
+    }
 }
 
 /// What a container is made from: its name, its image, and exactly what it mounts.

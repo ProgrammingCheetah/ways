@@ -1,9 +1,10 @@
 //! The trace of where everything was (R24, docs/zaf-actions.md §5.1): one line of JSON per real
 //! tick, which [`super::ticks`] appends to `.zaf/ticks.jsonl`. zaf reads it back to say what
 //! moved and to show it (`zaf spawn trace`, and the last tick's passed-over phases in `zaf
-//! status`), and for one decision alone: a ready `implement` phase that the last three lines each
-//! name as passed over goes before any launch (D21, [`super::tick::owed`]). That count is derived
-//! from the lines, never stored: a line that cannot be read, or a stopped tick's, breaks the run.
+//! status`), and for one decision alone: a ready phase that starts its ticket's work, the first
+//! model phase of its own list (`first_model`), that the last three lines each name as passed over
+//! goes before any launch (D21, [`super::tick::owed`]). That count is derived from the lines, never
+//! stored: a line that cannot be read, or a stopped tick's, breaks the run.
 //!
 //! One line, its keys in this order:
 //!
@@ -23,7 +24,7 @@
 //!                          "why": "it waits on question #45"}],
 //!          "launched": ["planning instance 3 on #1"],
 //!          "released": [{"task": 4, "instance": "team instance 2 on #1"}], "lost": [],
-//!          "passed_over": [{"task": 8, "phase": "implement",
+//!          "passed_over": [{"task": 8, "phase": "implement", "first_model": true,
 //!                           "reason": "its slot went to a launch"}]},
 //!  "skipped": ["#2 skipped: the challenger runs on it"],
 //!  "moved": [{"ticket": 7, "from": "lane(implement)", "to": "running(implement)"}]}
@@ -54,7 +55,7 @@ use super::shadow::{self, Placed};
 use crate::app::actions::ActionName;
 use crate::app::spawn::outcome::{Asked, Launched, PassedOver};
 use crate::app::spawn::{PlannedLaunch, Ran, Released, Started, TickOutcome};
-use crate::domain::schedule::{Place, WaitingOn};
+use crate::domain::schedule::{Place, TickFailure, WaitingOn};
 use crate::domain::{CommitId, TicketId, TicketState};
 use crate::newtype::text_newtype;
 
@@ -282,6 +283,26 @@ pub struct StartedStep {
     pub units: u32,
 }
 
+impl StartedStep {
+    /// The step of a model phase the outcome names as started.
+    fn of(started: &Started) -> Self {
+        Self {
+            task: started.task,
+            action: started.action.clone(),
+            units: started.units,
+        }
+    }
+
+    /// The step as the tick's outcome holds it.
+    fn started(&self) -> Started {
+        Started {
+            task: self.task,
+            action: self.action.clone(),
+            units: self.units,
+        }
+    }
+}
+
 /// An action a tick launched or ran for a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionStep {
@@ -325,14 +346,18 @@ pub struct RelabelledStep {
 }
 
 /// A ready phase a tick passed over, and why ([`PassedOver`]): what `zaf status` shows of the last
-/// tick, and what the scheduler counts a ready `implement` phase's ticks passed over from
-/// ([`super::tick::owed`]).
+/// tick, and what the scheduler counts the ticks a ticket's first model phase was passed over
+/// from ([`super::tick::owed`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassedOverStep {
     /// The task.
     pub task: TicketId,
     /// The phase it is ready at.
     pub phase: ActionName,
+    /// Whether that phase is the first model phase of the ticket's own list (D21); false in a
+    /// line written before it was kept, which then counts toward no owed slot.
+    #[serde(default)]
+    pub first_model: bool,
     /// Why, in a few words.
     pub reason: String,
 }
@@ -343,6 +368,7 @@ impl PassedOverStep {
         PassedOver {
             task: self.task,
             phase: self.phase.clone(),
+            first_model: self.first_model,
             reason: self.reason.clone(),
         }
     }
@@ -363,8 +389,11 @@ pub struct ReleasedStep {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Did {
-    /// The model phase it started, if any.
+    /// The first model phase it started, if any.
     pub started: Option<StartedStep>,
+    /// The model phases it started after the first; left out of a line that started one or none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_started: Vec<StartedStep>,
     /// The waits it launched.
     pub waits: Vec<ActionStep>,
     /// The `zaf`-kind actions it ran inline, with their exit codes.
@@ -399,11 +428,8 @@ impl Did {
         lost: &[String],
     ) -> Self {
         Self {
-            started: outcome.started.as_ref().map(|started| StartedStep {
-                task: started.task,
-                action: started.action.clone(),
-                units: started.units,
-            }),
+            started: outcome.started.as_ref().map(StartedStep::of),
+            also_started: outcome.also_started.iter().map(StartedStep::of).collect(),
             waits: outcome
                 .waits
                 .iter()
@@ -448,6 +474,7 @@ impl Did {
                 .map(|passed| PassedOverStep {
                     task: passed.task,
                     phase: passed.phase.clone(),
+                    first_model: passed.first_model,
                     reason: passed.reason.clone(),
                 })
                 .collect(),
@@ -511,11 +538,8 @@ impl Did {
     /// The phase steps, as the tick's outcome holds them.
     fn outcome(&self) -> TickOutcome {
         TickOutcome {
-            started: self.started.as_ref().map(|started| Started {
-                task: started.task,
-                action: started.action.clone(),
-                units: started.units,
-            }),
+            started: self.started.as_ref().map(StartedStep::started),
+            also_started: self.also_started.iter().map(StartedStep::started).collect(),
             waits: self
                 .waits
                 .iter()
@@ -719,12 +743,14 @@ impl Line {
     }
 }
 
-/// One line read back: when its tick began, the places it saw (none on a line with an `error`),
-/// its moves and what its tick did.
+/// One line read back: when its tick began, why it stopped when it did, the places it saw (none
+/// on a line with an `error`), its moves and what its tick did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recorded {
     /// When the tick began.
     pub at: SystemTime,
+    /// The line's `error`: why the tick placed nothing; none when it placed the tickets.
+    pub error: Option<TickFailure>,
     /// Where each ticket sat, in short; none on a line that placed nothing.
     pub places: Option<Places>,
     /// The tickets that moved.
@@ -737,6 +763,8 @@ pub struct Recorded {
 #[derive(Deserialize)]
 struct Read {
     at: String,
+    #[serde(default)]
+    error: Option<String>,
     #[serde(default)]
     tickets: Option<Vec<ReadTicket>>,
     #[serde(default)]
@@ -784,6 +812,7 @@ impl Recorded {
         });
         Some(Self {
             at,
+            error: read.error.map(TickFailure::from),
             places,
             moved: read.moved,
             did: read.did,

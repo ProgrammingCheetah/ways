@@ -1,8 +1,8 @@
 //! What one tick did: [`TickOutcome`] (docs/zaf-actions.md §5.1).
 //!
 //! The tick fills it in steps, each a task of its own: the `zaf`-kind actions it ran inline
-//! ([`TickOutcome::ran`], [`super::inline`]), the model phase it started
-//! ([`TickOutcome::started`]), the waits it launched ([`TickOutcome::waits`]), the issues it
+//! ([`TickOutcome::ran`], [`super::inline`]), the model phases it started
+//! ([`TickOutcome::started`], [`TickOutcome::also_started`]), the waits it launched ([`TickOutcome::waits`]), the issues it
 //! raised a question on ([`TickOutcome::questions`]) and each question with its cause
 //! ([`TickOutcome::asked`], [`crate::app::schedule::ask`]). The post-tick step reads the whole. A
 //! tick with nothing in any of them is idle.
@@ -62,6 +62,9 @@ pub struct PassedOver {
     pub task: TicketId,
     /// The phase it is ready at.
     pub phase: ActionName,
+    /// Whether that phase is the first model phase of the ticket's own list, the one whose ticks
+    /// passed over make it owed a slot (D21, [`crate::app::schedule::tick::first_model_phase`]).
+    pub first_model: bool,
     /// Why it was passed over, in a few words: [`SLOT_TO_A_LAUNCH`].
     pub reason: String,
 }
@@ -98,14 +101,17 @@ impl Asked {
 
 /// What one tick did, as the ticket states it (a task's id is [`TicketId`] here):
 ///
-/// TickOutcome { started: Option<Started { task, action, units }>, waits: Vec<Launched { task, action }>, ran: Vec<Ran { task, action, exit }>, questions: Vec<TaskId>, asked: Vec<Asked { task, question, cause }> }
+/// TickOutcome { started: Option<Started { task, action, units }>, also_started: Vec<Started>, waits: Vec<Launched { task, action }>, ran: Vec<Ran { task, action, exit }>, questions: Vec<TaskId>, asked: Vec<Asked { task, question, cause }> }
 ///
 /// It is idle when all of them are empty. Beside them it names the ready phases it passed over
 /// ([`TickOutcome::passed_over`]), which is no act: a tick that only passed one over is idle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickOutcome {
-    /// The model phase it started, if any: at most one.
+    /// The first model phase it started, if any.
     pub started: Option<Started>,
+    /// The model phases it started after the first, in the order they started: a tick starts one
+    /// for each slot that is free and fits the budget. Empty when it started one or none.
+    pub also_started: Vec<Started>,
     /// The waits it launched.
     pub waits: Vec<Launched>,
     /// The `zaf`-kind actions it ran inline, in the order they ran.
@@ -129,22 +135,33 @@ impl TickOutcome {
             && self.asked.is_empty()
     }
 
-    /// The units the tick added to the budget in use: those of the phase it started. A wait and a
+    /// Every model phase the tick started, in the order they started: the first, then the others.
+    pub fn starts(&self) -> impl Iterator<Item = &Started> {
+        self.started.iter().chain(&self.also_started)
+    }
+
+    /// The units the tick added to the budget in use: those of the phases it started. A wait and a
     /// `zaf`-kind action add none.
     pub fn units(&self) -> u32 {
-        self.started.as_ref().map_or(0, |started| started.units)
+        self.starts()
+            .fold(0, |units, started| units.saturating_add(started.units))
     }
 
     /// The outcome as `--json` prints it and the `post-tick` hook reads it. The phases passed over
     /// are not in it: they are in the text and the trace line, and the hook's input keeps its shape.
+    /// `started` stays the first model phase started; `also_started` lists the others, and is left
+    /// out when there are none.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "idle": self.is_idle(),
-            "started": self.started.as_ref().map(|started| serde_json::json!({
+        let started_json = |started: &Started| {
+            serde_json::json!({
                 "task": started.task.get(),
                 "action": started.action.as_str(),
                 "units": started.units,
-            })),
+            })
+        };
+        let mut json = serde_json::json!({
+            "idle": self.is_idle(),
+            "started": self.started.as_ref().map(started_json),
             "waits": self.waits.iter().map(|wait| serde_json::json!({
                 "task": wait.task.get(),
                 "action": wait.action.as_str(),
@@ -160,7 +177,11 @@ impl TickOutcome {
                 "question": asked.question.get(),
                 "cause": asked.cause,
             })).collect::<Vec<_>>(),
-        })
+        });
+        if !self.also_started.is_empty() {
+            json["also_started"] = self.also_started.iter().map(started_json).collect();
+        }
+        json
     }
 
     /// The outcome as text, one line each: what ran, what started, what waits and what was asked,
@@ -175,7 +196,7 @@ impl TickOutcome {
                 ran.action, ran.task, ran.exit
             ));
         }
-        if let Some(started) = &self.started {
+        for started in self.starts() {
             text.push_str(&format!(
                 "started {} {}: {} units\n",
                 started.action, started.task, started.units

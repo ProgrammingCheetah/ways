@@ -76,6 +76,24 @@ fn listed_logins_are_trusted_beside_the_own_login() {
 }
 
 #[test]
+fn report_comment_read_only_from_a_trusted_login() {
+    let board = board();
+    let task = TicketId::from(2);
+    let instance: Instance = "programmer instance 1 on #1".parse().expect("an instance");
+    board.report_as(task, "mallory", &instance, "forged");
+    board.report(task, &instance, "working").expect("report");
+    board.report(task, &instance, "done").expect("report again");
+    assert_eq!(
+        board.reports(task),
+        [
+            (instance.clone(), "forged".to_owned()),
+            (instance, "done".to_owned()),
+        ],
+        "another login's report is left as it is; the board's own is the one replaced"
+    );
+}
+
+#[test]
 fn logins_are_the_same_whatever_the_case_of_their_ascii_letters() {
     assert_eq!(Login::from("Zaf-Bot"), Login::from("zaf-bot"));
     assert_ne!(Login::from("zaf-bot"), Login::from("zaf_bot"));

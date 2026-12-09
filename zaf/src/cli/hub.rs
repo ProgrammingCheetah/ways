@@ -196,19 +196,21 @@ pub fn event_of(verb: &Verb) -> Option<Event> {
             super::BoardAction::Question { on, .. } => Event::done(*on, "question raised"),
             super::BoardAction::Ruling { .. } => Event::done(None, "question ruled"),
             super::BoardAction::File { .. } => Event::done(None, "task filed"),
+            super::BoardAction::Drop { task, .. } => Event::done(*task, "dropped"),
             // A heartbeat on the ticket and a listing change nothing the hub shows.
             super::BoardAction::Ready
             | super::BoardAction::Report { .. }
             | super::BoardAction::Handoff { .. }
+            | super::BoardAction::Review { .. }
             | super::BoardAction::Lint { .. } => None,
         },
         Verb::Slice { action } => match action {
             super::SliceAction::Open { task } => Event::done(*task, "slice opened"),
             super::SliceAction::Pr { task } => Event::done(*task, "pull request opened"),
             super::SliceAction::Merge { task } => Event::done(*task, "merged"),
-            super::SliceAction::Drop { task } => Event::done(*task, "slice dropped"),
+            super::SliceAction::Drop { task, .. } => Event::done(*task, "slice dropped"),
         },
-        Verb::Check { target, status } if !status => match target.parse::<Target>().ok()? {
+        Verb::Check { target, status, .. } if !status => match target.parse::<Target>().ok()? {
             Target::Task(task) => Event::check(Some(task), TESTING),
             Target::Pr { task, .. } => Event::check(task, WAITING_ON_REVIEW),
         },
@@ -452,7 +454,7 @@ fn show(cli: &Cli, port: Option<u16>, read_only: bool) -> u8 {
         .iter()
         .map(|(role, section)| (role.to_string(), section.model.to_string()))
         .collect();
-    let prices = guard::read_local(&state_dir)
+    let prices = guard::read_local(composition.root())
         .ok()
         .and_then(|local| PriceTable::from_local_toml(&local).ok())
         .unwrap_or_default();

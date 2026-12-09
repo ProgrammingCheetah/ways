@@ -125,7 +125,7 @@ impl Bench {
             forbidden: ForbiddenSection::new(["zaf forge merge"]),
             runner_for,
         };
-        let broker = listen(&state.path().join(BROKER_SOCKET), service).expect("serves");
+        let broker = listen(&socket_in(state.path()), service).expect("serves");
         Self {
             state,
             broker,
@@ -477,14 +477,18 @@ fn a_brokered_verbs_group_joins_its_phase_runs_groups() {
     };
 
     let inside = record_of(&instance, Some(&phase));
-    let outcome =
-        verb_runner(process.clone(), &inside).run(leader.clone(), &|_| {}, &Cancel::new());
+    let outcome = verb_runner(process.clone(), Path::new("/"), &inside, None).run(
+        leader.clone(),
+        &|_| {},
+        &Cancel::new(),
+    );
     assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
     let group: u32 = outcome.stdout.trim().parse().expect("a pid");
     assert_eq!(groups(&phase), [Pid::from(group)]);
 
     let gone = record_of(&instance, Some(&dir.path().join("phases/gone")));
-    let outcome = verb_runner(process, &gone).run(leader, &|_| {}, &Cancel::new());
+    let outcome =
+        verb_runner(process, Path::new("/"), &gone, None).run(leader, &|_| {}, &Cancel::new());
     assert_ne!(outcome.exit, 0, "{}", outcome.stdout);
     assert!(
         outcome.stderr.contains("could not be recorded"),
@@ -668,7 +672,7 @@ fn mcp_forwards_a_call_with_its_key() {
 #[test]
 fn mcp_with_no_broker_answering_fails_with_exit_2() {
     let dir = tempfile::tempdir().expect("a folder");
-    let client = BrokerClient::new(dir.path().join(BROKER_SOCKET), TEXT.parse().expect("a key"));
+    let client = BrokerClient::new(socket_in(dir.path()), TEXT.parse().expect("a key"));
     let outcome = client.send("board", vec!["ready".to_owned()], None, &Cancel::new());
     assert_eq!(outcome.exit, USAGE_EXIT);
     assert!(
@@ -706,7 +710,12 @@ fn zaf_run_seen(record: &LaunchRecord) -> String {
         .filter(|(name, _)| name != RUN_VAR)
         .collect();
     scheduler.push((RUN_VAR.into(), "/state/phases/9-scheduler".into()));
-    let outcome = verb_runner(process, record).run_in(&run, scheduler, &|_| {}, &Cancel::new());
+    let outcome = verb_runner(process, Path::new("/"), record, None).run_in(
+        &run,
+        scheduler,
+        &|_| {},
+        &Cancel::new(),
+    );
     assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
     outcome.stdout.trim_end().to_owned()
 }
@@ -718,7 +727,7 @@ fn brokered_verb_of_a_launch_with_no_phase_run_has_no_zaf_run() {
     let instance: Instance = "programmer instance 3 on #7".parse().expect("an instance");
     let outside = record_of(&instance, None);
     assert!(
-        brokered_vars(&outside)
+        brokered_vars(Path::new("/"), &outside, None)
             .iter()
             .all(|(name, _)| name != RUN_VAR)
     );
@@ -735,7 +744,7 @@ fn brokered_verb_of_a_launch_with_no_phase_run_has_no_zaf_run() {
 #[test]
 fn a_brokered_verb_carries_its_instance_and_the_mark() {
     let instance: Instance = "team instance 2 on #7".parse().expect("an instance");
-    let vars = brokered_vars(&record_of(&instance, None));
+    let vars = brokered_vars(Path::new("/"), &record_of(&instance, None), None);
     let caller = crate::app::actions::Caller::from_values(
         vars.iter()
             .find(|(name, _)| name == INSTANCE_VAR)
@@ -745,4 +754,56 @@ fn a_brokered_verb_carries_its_instance_and_the_mark() {
             .map(|(_, value)| value.as_os_str()),
     );
     assert_eq!(caller, Ok(crate::domain::Caller::Brokered(instance)));
+}
+
+/// A brokered verb is told the project root, whatever the scheduler's own `ZAF_ROOT` says and
+/// whatever manifest its workspace holds: the Bookkeeper files from its workspace.
+#[test]
+fn bookkeeper_files_from_its_workspace() {
+    use crate::adapters::verb_process::TICK_INTERVAL;
+    let instance: Instance = "bookkeeper instance 4 on #7".parse().expect("an instance");
+    let workspace = tempfile::tempdir().expect("a workspace");
+    fs::write(
+        workspace.path().join(".zaf.toml"),
+        "[project]\nname = \"w\"\n",
+    )
+    .expect("manifest");
+    let mut record = record_of(&instance, None);
+    record.workspace = workspace.path().to_path_buf();
+    let run = VerbRun {
+        argv: ["zaf", "-c", "echo \"${ZAF_ROOT-unset}\""]
+            .map(String::from)
+            .to_vec(),
+        stdin: None,
+        cwd: record.workspace.clone(),
+    };
+    let scheduler = vec![(ROOT_VAR.into(), "/not/the/root".into())];
+    let process = VerbProcess::standing_in("/bin/sh", TICK_INTERVAL);
+    let outcome = verb_runner(process, Path::new("/the/project"), &record, None).run_in(
+        &run,
+        scheduler,
+        &|_| {},
+        &Cancel::new(),
+    );
+    assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.stdout.trim_end(), "/the/project");
+}
+
+/// A brokered verb runs with the version the scheduler builds, which the scheduler's own
+/// environment does not carry: a fix's `zaf do sync-base` names the integration branch from it.
+/// A broker whose host builds no version sets none.
+#[test]
+fn a_brokered_verb_carries_the_version_the_scheduler_builds() {
+    let instance: Instance = "programmer instance 3 on #7".parse().expect("an instance");
+    let record = record_of(&instance, None);
+    let version = |vars: Vec<(std::ffi::OsString, std::ffi::OsString)>| {
+        vars.into_iter()
+            .find(|(name, _)| name == crate::app::actions::VERSION_VAR)
+            .map(|(_, value)| value)
+    };
+    assert_eq!(
+        version(brokered_vars(Path::new("/"), &record, Some("0.6.3"))),
+        Some("0.6.3".into())
+    );
+    assert_eq!(version(brokered_vars(Path::new("/"), &record, None)), None);
 }

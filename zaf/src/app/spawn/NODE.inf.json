@@ -60,7 +60,7 @@
     },
     {
       "name": "mod.rs",
-      "role": "prepare (lost, orphaned claims, plan, reserve under spawn.lock), release_orphaned (also for one task, as `zaf spawn phase` asks), launch, launch_all, dry run",
+      "role": "prepare (lost, orphaned claims, plan, reserve under spawn.lock), release_orphaned (also for one task, as `zaf spawn phase` asks), begin, detach (starts a launch and returns, D52), run_begun (the supervisor's run to the exit), dry run",
       "node": false
     },
     {

@@ -27,6 +27,7 @@ mod merge;
 mod outcome;
 mod phase;
 mod place;
+mod ticks;
 mod wait;
 
 pub use facts::{
@@ -39,13 +40,16 @@ pub use lane::{
     Lane, LaneEntry, PRIORITY_AGE, PRIORITY_LABEL_PREFIX, Priority, PriorityError, PriorityIgnored,
     Weight, weight,
 };
-pub use merge::{at_merge, fresh_from_fix, merges_first, order_merges};
+pub use merge::{
+    PASSED_OVER_LIMIT, at_merge, fresh_from_fix, merges_first, order_merges, starved_at_merge,
+};
 pub use outcome::{Failure, NOWHERE_LIMIT, Outcome, gets_nowhere, is_machinery, nowhere, outcome};
 pub use phase::{
     ActionName, CurrentPhase, Phase, PhaseEnd, PhaseStatus, current_phase, end_fact_holds,
     latest_counted_run, phase_status,
 };
 pub use place::{Place, Placement, Run, WaitingOn, place};
+pub use ticks::{LastTicks, TickFailure, TickRecord, last_ticks};
 pub use wait::{
     Awaited, CHALLENGE_DEADLINE, CHECK_DEADLINE, DeadDependency, DeadReason, DependencyGraph,
     NO_CHECK_DEADLINE, OverdueChallenge, OverdueCheck, base_clock, check_clock, dead_dependencies,

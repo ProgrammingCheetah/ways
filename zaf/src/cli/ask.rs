@@ -11,9 +11,11 @@ use std::time::{Duration, SystemTime};
 use super::Cli;
 use super::brief::instance;
 use super::exit::{BACKEND, OK, REFUSED, fail, fail_composition, note_design_paths};
+use super::json::json_line;
 
 use crate::app::actions::Caller;
 use crate::app::ask::{AskFailure, AskOutcome, AskPorts, AskQuery, KEEPER_ROLE, LadderRung, ask};
+use crate::app::brief::brief_dir;
 use crate::app::environment::Env;
 use crate::app::launch::{LaunchRequest, launch_captured};
 use crate::composition::Composition;
@@ -40,13 +42,15 @@ pub fn run(cli: &Cli, task: TicketId, questions: &[String]) -> u8 {
         Ok(board) => board,
         Err(error) => return fail_composition(&path, &error),
     };
-    let design = match composition.design() {
+    let from = instance();
+    // The papers the asker's brief staged, in its briefs folder.
+    let own_briefs = brief_dir(&composition.state_dir(), &from);
+    let design = match composition.design_with_papers(&own_briefs) {
         Ok(design) => design,
         Err(error) => return fail_composition(&path, &error),
     };
     let manifest = composition.manifest();
     let ladder = &manifest.ask.ladder;
-    let from = instance();
     let keeper = keeper_instance(&from, task);
     let inherited = Env::from(std::env::vars().collect::<BTreeMap<_, _>>());
     let runners: Vec<Result<Box<dyn Runner>, String>> = ladder
@@ -113,7 +117,8 @@ fn report(outcome: &AskOutcome, json: bool, more: bool) -> (String, u8) {
         OK
     };
     if json {
-        return (format!("{}\n", serde_json::json!(outcome.lines)), code);
+        let line = json_line(&serde_json::json!(outcome.lines)).unwrap_or_default();
+        return (format!("{line}\n"), code);
     }
     let mut text = outcome.render();
     if more {
@@ -424,6 +429,92 @@ token_env = \"BUG_TOKEN\"
         }
     }
 
+    /// A keeper prompt past the longest one argument the OS takes still runs: the line holds
+    /// only the file's name, and the keeper's `{root}` is its ask run's folder and no other.
+    #[test]
+    fn keeper_prompt_over_the_argument_limit_runs() {
+        use crate::app::ask::PROMPT_FILE;
+        use crate::domain::{PageStatus, Ticket, TicketState};
+        use crate::fakes::{FakeBoard, FakeDesign};
+        use crate::ports::Page;
+
+        const BODY: &str = "Goal: Export a list.\nOwned paths: src/**\nInterfaces: none\n\
+            Design pages: 1001 (decided)\nArchitecture: app over ports\nAcceptance:\n  - one\n\
+            Tests: beside\nSecurity trigger: no\nModel: sonnet\nSize: S\nBlocked by: —\n";
+        const ANSWER: &str = "q1: settled\n    answer: Yes.\n    pages: 1001 (decided)\n    \
+            quote: \"the header row only\"\n";
+        // One argument over Linux's 128 KiB limit for a single word of a command line.
+        let page_text = format!("{} the header row only", "x".repeat(300_000));
+
+        let board = FakeBoard::default();
+        board.add_ticket(Ticket {
+            id: TicketId::from(12),
+            epic: Some(TicketId::from(10)),
+            title: "Export".into(),
+            body: BODY.into(),
+            state: Some(TicketState::Claimed),
+            url: "".into(),
+            kind: None,
+        });
+        let design = FakeDesign::default();
+        design.add_page(Page {
+            id: "1001".parse().expect("page id"),
+            title: "Export".to_owned(),
+            status: PageStatus::Decided,
+            text: page_text,
+        });
+        // The line records `{root}`, wants the prompt file to be over the limit and its own
+        // `{prompt}` to be short, then answers from a file beside the run folders.
+        let answer = std::env::temp_dir().join(format!("keeper-answer-{}.txt", std::process::id()));
+        std::fs::write(&answer, ANSWER).expect("answer");
+        let command = format!(
+            "echo {{root}} > root.txt; test \"$(wc -c < {{root}}/{PROMPT_FILE})\" -gt 131072 \
+             && test \"$(printf %s {{prompt}} | wc -c)\" -lt 1000 && cat \"{}\"",
+            answer.display()
+        );
+        let manifest = format!("\n[runners.keeper-line]\ncommand = '''{command}'''\n");
+        let (root, composition) = composed(MANIFEST, &manifest);
+        let env = inherited(&[]);
+        let runner = rung(&composition, "keeper-line", &env);
+        let ports = AskPorts {
+            board: &board,
+            design: Some(&design),
+            ladder: vec![LadderRung {
+                name: Rung::from("keeper-line"),
+                runner: Ok(runner.as_ref()),
+            }],
+        };
+        let state = composition.state_dir();
+        let questions = ["rule: Is the header row the only row?".to_owned()];
+        let query = AskQuery {
+            task: TicketId::from(12),
+            from: "programmer instance 7 on #1415",
+            questions: &questions,
+            max: 5,
+            root: root.path(),
+            state_dir: &state,
+            cache_window: Duration::from_secs(0),
+            now: SystemTime::now(),
+        };
+
+        let outcome = ask(&query, &ports).expect("the keeper ran");
+
+        assert_eq!(outcome.lines[0].rung.as_deref(), Some("keeper-line"));
+        assert_eq!(outcome.lines[0].verdict, "settled");
+        let run = std::fs::read_dir(state.join("runs/programmer-instance-7-on-1415"))
+            .expect("runs")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.join(PROMPT_FILE).is_file())
+            .expect("the ask run's folder holds the prompt file");
+        let granted = std::fs::read_to_string(run.join("root.txt")).expect("root.txt");
+        let _ = std::fs::remove_file(&answer);
+        assert_eq!(
+            granted.trim(),
+            run.display().to_string(),
+            "the keeper's {{root}} is the ask run's folder and no other"
+        );
+    }
+
     #[test]
     fn the_keeper_takes_the_askers_place_or_the_task() {
         assert_eq!(keeper().to_string(), "keeper instance 7 on #1415");
@@ -464,6 +555,7 @@ token_env = \"BUG_TOKEN\"
         AskOutcome {
             answer: Answer { questions },
             lines,
+            unknown_pages: Vec::new(),
         }
     }
 

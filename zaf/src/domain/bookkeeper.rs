@@ -7,6 +7,7 @@ pub mod answer_set;
 mod batch;
 mod cause_marker;
 mod empty_run;
+mod failed;
 mod waits_on;
 
 pub use cause_marker::CauseMarker;
@@ -15,6 +16,7 @@ use std::time::SystemTime;
 
 pub use batch::{BatchDue, BatchRule, StartAt, due};
 pub use empty_run::{BookkeeperRun, did_not_run};
+pub use failed::{BookkeeperFailure, failed, left_twice};
 pub use waits_on::{WaitsOn, waits_on};
 
 /// Where a re-plan a Bookkeeper's ruling asks for stands (design 0.6.2, D18). It is worked out

@@ -1,4 +1,4 @@
-//! Step 6 of the tick: start at most one model, the heaviest that fits
+//! Step 6 of the tick: start the heaviest model that fits, once for each free slot
 //! (docs/zaf-actions.md §5.1).
 //!
 //! The items are the lane entries the tick hands in, each a ticket in the lane at a model action
@@ -52,11 +52,27 @@ pub struct InUse {
     pub slots: usize,
 }
 
+impl InUse {
+    /// What is in use once `started`, a model of `size`, runs too: one more instance of the
+    /// project, its units added to the machine's live use, and an E live when it is one. What the
+    /// next model of the same tick is planned against, since nothing of this start is read back
+    /// before the tick ends.
+    #[must_use]
+    pub fn with(self, started: &Started, size: TaskSize) -> Self {
+        Self {
+            units: self.units + Units::whole(u64::from(started.units)),
+            e_live: self.e_live || size == TaskSize::E,
+            running_here: self.running_here.saturating_add(1),
+            ..self
+        }
+    }
+}
+
 /// The size an epic launch is charged: planning and the challenger are XS (the rulings on #419
 /// and #427).
 pub const EPIC_SIZE: TaskSize = TaskSize::XS;
 
-/// The one model a tick plans to start: a task's phase or an epic's launch,
+/// A model a tick plans to start: a task's phase or an epic's launch,
 /// `PlannedModel { Phase { task, action, units } | Epic { epic, role, units } }`.
 ///
 /// It is what `PlannedPhase` was before the epic launches joined the order: `plan()` returns at

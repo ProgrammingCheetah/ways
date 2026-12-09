@@ -11,6 +11,9 @@ use common::{Project, outcome, write};
 const MANIFEST: &str = r#"[project]
 name = "example"
 
+[runners.claude]
+command = "true"
+
 [board]
 kind = "github-issues"
 repo = "example/tracker"
@@ -109,7 +112,8 @@ fn setup_refuses_both_manifests() {
 #[test]
 fn other_verbs_never_move_the_manifest() {
     for verb in [&["doctor"][..], &["asklog"], &["guard"]] {
-        let project = legacy_project();
+        let mut project = legacy_project();
+        project.own_home();
         // The first run makes the homes and says so; the second says only the warning.
         project.zaf(verb);
         let (code, stdout, stderr) = outcome(&project.zaf(verb));

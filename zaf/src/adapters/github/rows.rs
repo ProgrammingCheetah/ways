@@ -87,6 +87,17 @@ pub(super) struct OpenedRow {
     pub created_at: Option<String>,
 }
 
+/// The fields the login that opened an issue is read from.
+pub(super) const AUTHOR_FIELDS: &str = "number,author";
+
+/// An issue read only for who opened it.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct AuthorRow {
+    /// The login that opened it; none for a deleted account.
+    #[serde(default, deserialize_with = "crate::adapters::issues::author_login")]
+    pub author: Option<Login>,
+}
+
 /// A label, or anything else read only by name.
 #[derive(Debug, Clone, Deserialize)]
 pub struct NameRow {
@@ -318,6 +329,33 @@ pub(super) struct BatchData {
     pub repository: Option<BTreeMap<String, Option<BatchIssue>>>,
 }
 
+/// What one page of a paged list of issues returns.
+#[derive(Debug, Deserialize)]
+pub(super) struct PageData {
+    pub repository: Option<PageRepository>,
+}
+
+/// The repository of a [`PageData`].
+#[derive(Debug, Deserialize)]
+pub(super) struct PageRepository {
+    pub issues: IssuePage,
+}
+
+/// One page of an `issues` connection.
+#[derive(Debug, Deserialize)]
+pub(super) struct IssuePage {
+    pub nodes: Vec<BatchIssue>,
+    #[serde(rename = "pageInfo")]
+    pub page_info: PageInfo,
+}
+
+/// Where a page ended; no cursor for a page that holds nothing.
+#[derive(Debug, Deserialize)]
+pub(super) struct PageInfo {
+    #[serde(rename = "endCursor")]
+    pub end_cursor: Option<String>,
+}
+
 /// A GraphQL connection: its nodes, and how many there are in all when asked.
 #[derive(Debug, Deserialize)]
 pub(super) struct BatchNodes<T> {
@@ -326,10 +364,20 @@ pub(super) struct BatchNodes<T> {
     pub total: Option<usize>,
 }
 
-/// An issue as the batched GraphQL read returns it: [`ISSUE_FIELDS`] in GraphQL's shape.
+impl<T> Default for BatchNodes<T> {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            total: None,
+        }
+    }
+}
+
+/// An issue as a GraphQL read returns it: [`ISSUE_FIELDS`] in GraphQL's shape, or the part of
+/// them the read asked for.
 #[derive(Debug, Deserialize)]
 pub(super) struct BatchIssue {
-    number: u64,
+    pub number: u64,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -341,6 +389,8 @@ pub(super) struct BatchIssue {
     parent: Option<NumberRow>,
     #[serde(default, rename = "issueType")]
     issue_type: Option<NameRow>,
+    /// Absent from a read that did not ask.
+    #[serde(default)]
     comments: BatchNodes<IssueCommentRow>,
 }
 

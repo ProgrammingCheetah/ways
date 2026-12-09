@@ -10,9 +10,9 @@ use super::step::{self, LOGS_DIR, Step, StepContext};
 use super::{CheckedFinding, Shell, Verdict, dedupe};
 use crate::app::actions::RunOutcome;
 use crate::app::brief::RUNS_DIR;
-use crate::domain::{Finding, FindingSource, Severity};
+use crate::domain::{ChangedFiles, Finding, FindingSource, Severity};
 use crate::manifest::RunnerName;
-use crate::ports::{Forge, PortError, PrNumber, Runner};
+use crate::ports::{BranchName, CheckState, Forge, PortError, PrNumber, Runner};
 
 /// How long a step may run before the check gives up on it. The manifest's
 /// step list carries no timeout of its own, so one bound covers every step.
@@ -35,6 +35,24 @@ pub trait StepPorts: Shell + Send + Sync {
 
     /// The runner `[runners.<name>]` declares; an undeclared one is [`PortError::Unavailable`].
     fn runner(&self, name: &RunnerName) -> Result<Box<dyn Runner>, PortError>;
+
+    /// Whether the record of passed trees holds a forge pass for the tree of commit `head`
+    /// (D78). Ports with no record, or a head whose tree they cannot read, answer false: the
+    /// step then waits as it always did.
+    fn forge_passed(&self, _head: &str) -> bool {
+        false
+    }
+
+    /// The branch pull requests build on. Ports that know none answer none, and no failed
+    /// check is then found on the base.
+    fn base_branch(&self) -> Option<BranchName> {
+        None
+    }
+
+    /// How zaf's own gate ends on the base's tree (D12); none when it cannot be run.
+    fn base_gate(&self) -> Option<CheckState> {
+        None
+    }
 
     /// Runs the action `name` through the one action runner, with no arguments. Ports that
     /// reach no actions never run it: the body did not run, and the step fails.
@@ -104,6 +122,10 @@ pub struct CheckReport {
     pub steps: Vec<StepResult>,
     /// The findings, deduplicated, in step order.
     pub findings: Vec<CheckedFinding>,
+    /// The files the pull request changes; none when the forge would not list them.
+    pub changed_files: Option<ChangedFiles>,
+    /// Whether every must-fix is a failed check the base has too (D13).
+    pub base_has_the_failures: bool,
 }
 
 impl CheckReport {
@@ -119,11 +141,40 @@ impl CheckReport {
             .any(|checked| checked.finding.severity == Severity::MustFix);
         if step_failed {
             Verdict::StepFailed
+        } else if self.every_must_fix_is_outside_the_diff() || self.base_has_the_failures {
+            Verdict::BaseFails
         } else if must_fix {
             Verdict::MustFix
         } else {
             Verdict::Clean
         }
+    }
+}
+
+impl CheckReport {
+    /// Whether there is a must-fix and every one names a file the pull request does not change
+    /// (E4, D13): the failure is the base's. An advisory finding blocks nothing, so it never makes
+    /// a clean review the base's; a must-fix that names no file, a failed check, may be the pull
+    /// request's own, so it is never the base's by this rule. A diff list that is missing or cut
+    /// short proves nothing, so it never says so.
+    fn every_must_fix_is_outside_the_diff(&self) -> bool {
+        let Some(changed) = self.changed_files.as_ref().filter(|files| !files.cut_short) else {
+            return false;
+        };
+        let mut must = self
+            .findings
+            .iter()
+            .filter(|checked| checked.finding.severity == Severity::MustFix)
+            .peekable();
+        must.peek().is_some()
+            && must.all(|checked| {
+                checked.finding.location.as_ref().is_some_and(|location| {
+                    !changed
+                        .paths
+                        .iter()
+                        .any(|path| path.to_string() == location.path)
+                })
+            })
     }
 }
 
@@ -208,10 +259,32 @@ impl Engine {
                 status: status.unwrap_or(StepStatus::TimedOut),
             })
             .collect();
+        let findings = dedupe(found.into_iter().flatten().collect());
         CheckReport {
             steps: results,
-            findings: dedupe(found.into_iter().flatten().collect()),
+            base_has_the_failures: self.base_has_the_failures(&findings, pr),
+            findings,
+            changed_files: self
+                .ports
+                .forge()
+                .and_then(|forge| forge.changed_files(pr))
+                .ok(),
         }
+    }
+
+    /// Asked only when there is a must-fix and each one is `ci`'s, so a clean check or a finding
+    /// of the slice's own never costs a gate run on the base.
+    fn base_has_the_failures(&self, findings: &[CheckedFinding], pr: PrNumber) -> bool {
+        let ci = FindingSource::from("ci");
+        let mut must = findings
+            .iter()
+            .filter(|checked| checked.finding.severity == Severity::MustFix)
+            .peekable();
+        must.peek().is_some()
+            && must.all(|checked| checked.finding.source == ci)
+            && self.ports.forge().is_ok_and(|forge| {
+                step::ci::failures_are_the_bases(forge.as_ref(), self.ports.as_ref(), pr)
+            })
     }
 }
 

@@ -43,6 +43,8 @@ struct Fake {
     startup: Vec<&'static str>,
     /// Every epic of the version is done.
     built: bool,
+    /// A refused delivery's question is open.
+    delivery_waits: bool,
     /// What each run of the fake action `release-open` ends in, in turn; the last one repeats.
     release_open: Vec<Result<Opened, String>>,
     /// The batch rule's answer after each tick, by tick number; nothing due otherwise.
@@ -76,6 +78,7 @@ impl Fake {
             stop_at_binary: false,
             startup: Vec::new(),
             built: false,
+            delivery_waits: false,
             release_open: Vec::new(),
             batch: BTreeMap::new(),
             ticked: 0,
@@ -192,6 +195,10 @@ impl Host for Fake {
 
     fn version_built(&mut self) -> bool {
         self.built
+    }
+
+    fn delivery_waits(&mut self) -> bool {
+        self.delivery_waits
     }
 
     fn open_release(&mut self) -> Result<Opened, String> {
@@ -737,6 +744,29 @@ fn open_epic_opens_nothing() {
     assert!(
         fake.log.iter().all(|line| !line.starts_with("zaf built")),
         "{:?}",
+        fake.log
+    );
+}
+
+#[test]
+fn refused_delivery_waits_for_its_question() {
+    let mut fake = three_ticks();
+    fake.built = true;
+    fake.delivery_waits = true;
+    fake.release_open = vec![Ok(pull_request())];
+
+    run(&mut fake, MINUTE * 60, start());
+
+    assert_eq!(fake.ticks().len(), 3);
+    assert_eq!(
+        count(&fake, "release-open"),
+        0,
+        "no delivery while its question is open: {:?}",
+        fake.log
+    );
+    assert!(
+        fake.log.iter().all(|line| !line.starts_with("warn:")),
+        "the wait is quiet: {:?}",
         fake.log
     );
 }

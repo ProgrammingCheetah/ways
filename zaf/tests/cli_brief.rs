@@ -4,8 +4,12 @@
 mod common;
 
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 use common::{Project, outcome, write};
+use zaf::domain::DocumentSignature;
 
 const MANIFEST: &str = r#"[project]
 name = "example"
@@ -46,6 +50,78 @@ fn project() -> Project {
 fn pack(stdout: &str) -> String {
     let path = stdout.lines().next().expect("a path");
     fs::read_to_string(path).expect("pack")
+}
+
+/// A project whose `feature/0.6.3` holds signed objectives and `design` as its design, briefed for
+/// version 0.6.3: the project, the pack and the `papers/` of the instance's briefs folder, which a
+/// build's container mounts (D72).
+fn brief_with_design(design: &str) -> (Project, String, PathBuf) {
+    let mut project = project();
+    let manifest = project.root.join(".zaf.toml");
+    let text = fs::read_to_string(&manifest).expect("manifest");
+    let release = "[branches]\nintegration = \"feature/{version}\"\n\
+                   [release]\nfolder = \"releases/{version}\"\n";
+    fs::write(&manifest, format!("{text}\n{release}")).expect("manifest");
+    let objectives = DocumentSignature::sign("# Objectives\n", UNIX_EPOCH);
+    write(&project.root, "releases/0.6.3/objectives.md", &objectives);
+    write(&project.root, "releases/0.6.3/design.md", design);
+    git(&project.root, &["init", "-q"]);
+    git(&project.root, &["add", "releases"]);
+    git(&project.root, &["commit", "-q", "-m", "The papers"]);
+    git(&project.root, &["branch", "feature/0.6.3"]);
+    // The working copy is not the integration head: what it holds is never staged.
+    write(&project.root, "releases/0.6.3/design.md", "# Edited here\n");
+    project.env("ZAF_VERSION", "0.6.3");
+    let (code, stdout, stderr) = outcome(&project.zaf(&["brief", "4"]));
+    assert_eq!(code, 0, "{stderr}");
+    let text = pack(&stdout);
+    let root = fs::canonicalize(&project.root).expect("the root");
+    let papers = root.join(".zaf/briefs/local/papers");
+    (project, text, papers)
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(root)
+        .args(["-c", "user.name=Test", "-c", "user.email=a@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn brief_carries_the_signed_release_design() {
+    let design = DocumentSignature::sign("# Design\n", UNIX_EPOCH);
+    let (project, text, papers) = brief_with_design(&design);
+    let staged = fs::read_to_string(papers.join("design.md")).expect("the staged design");
+    assert_eq!(staged, design);
+    assert!(papers.join("objectives.md").is_file());
+    // The pack names the copies, which a containerised instance can read; nothing is staged in
+    // `runs/`, which the container never mounts.
+    let listed = format!(
+        "## Release papers\n\n- `{}`: signed\n- `{}`: signed\n",
+        papers.join("objectives.md").display(),
+        papers.join("design.md").display()
+    );
+    assert!(text.contains(&listed), "{text}");
+    assert!(!project.root.join(".zaf/runs/local/papers").exists());
+}
+
+#[test]
+fn brief_leaves_out_an_unsigned_design() {
+    // Signed, then edited: the signature no longer verifies.
+    let edited = DocumentSignature::sign("# Design\n", UNIX_EPOCH) + "One more line.\n";
+    for design in ["# Design\n", edited.as_str()] {
+        let (_project, text, papers) = brief_with_design(design);
+        assert!(!papers.join("design.md").exists(), "{design}");
+        assert!(papers.join("objectives.md").is_file());
+        let listed = "- `releases/0.6.3/design.md`: unsigned, so not copied\n";
+        assert!(text.contains(listed), "{text}");
+        let objectives = format!("- `{}`: signed\n", papers.join("objectives.md").display());
+        assert!(text.contains(&objectives), "{text}");
+    }
 }
 
 #[test]
@@ -111,7 +187,12 @@ fn without_a_zaf_home_only_the_project_actions_are_listed() {
 
 /// A project whose Task type lists two phases, and whose task 4 is of that type.
 fn phased_project() -> Project {
-    let manifest = format!("{MANIFEST}\n[phases]\nTask = [\"build\", \"check\"]\n");
+    project_with_phases(r#"["build", "check"]"#)
+}
+
+/// A project whose Task type lists `list`, and whose task 4 is of that type.
+fn project_with_phases(list: &str) -> Project {
+    let manifest = format!("{MANIFEST}\n[phases]\nTask = {list}\n");
     let mut project = Project::new(&manifest);
     project
         .on(
@@ -151,6 +232,37 @@ fn brief_accepts_an_on_fail_phase() {
     // An action no listed phase names as its on-fail is still refused.
     let (code, _, stderr) = outcome(&project.zaf(&["brief", "4", "--phase", "nonsense"]));
     assert_eq!(code, 1, "{stderr}");
+}
+
+/// 0.6.3 D64: the `fast` phase's pack carries Fast's brief as `## Fast`, from the brief zaf
+/// embeds, and no other phase's pack does.
+#[test]
+fn brief_for_fast_carries_fasts_brief() {
+    let project = project_with_phases(r#"["work", "fast"]"#);
+    let (code, stdout, stderr) = outcome(&project.zaf(&["brief", "4", "--phase", "fast"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let text = pack(&stdout);
+    let fast = text
+        .find("## Fast\n\nYou are the Fast instance")
+        .expect(&text);
+    let rulings = text.find("## Rulings").expect("rulings");
+    assert!(rulings < fast, "after the rulings: {text}");
+    for needle in [
+        "Pick **one measure** before you change anything",
+        "`.zaf/review.md` in the workspace",
+        "tagged `[fast]`",
+    ] {
+        assert!(text.contains(needle), "the pack lacks {needle}: {text}");
+    }
+    assert!(!text.contains("\n# Fast"), "no second title: {text}");
+    assert!(!text.contains("## Pretty"), "{text}");
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&["brief", "4", "--phase", "work"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !pack(&stdout).contains("## Fast"),
+        "only fast's pack has it"
+    );
 }
 
 #[test]

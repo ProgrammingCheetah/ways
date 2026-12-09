@@ -170,6 +170,7 @@ mod behaviours {
             provides: BTreeSet::new(),
             implements: BTreeSet::new(),
             needs: BTreeSet::new(),
+            behaviour_needs: BTreeSet::new(),
         }
     }
 
@@ -212,6 +213,7 @@ mod behaviours {
             tasks: Vec::new(),
             signature: None,
             planned_at: None,
+            plan_again: None,
             challengers: Vec::new(),
             records: Vec::new(),
         }

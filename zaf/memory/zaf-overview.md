@@ -35,6 +35,8 @@ zaf is a process that stays up and schedules tickets. A ticket is a small state 
 - explained_by [[Vocabulary]]
 - explained_by [[The scheduler]]
 - decided_in [[Scheduler rulings]]
+- decided_in [[Login spike]]
 - continues_in [[Open decisions]]
 - shown_in [[The captain's chair]]
 - served_by [[The MCP]]
+- explained_by [[A red base]]

@@ -348,6 +348,7 @@ mod tests {
             groups: Vec::new(),
             line_state: LineState::NotStarted,
             line_question: None,
+            hold: None,
             tasks: Vec::new(),
         }
     }
@@ -454,6 +455,7 @@ mod tests {
             queue: Vec::new(),
             questions: Vec::new(),
             escalations_unread: false,
+            bookkeeper_failed: false,
             problems: Vec::new(),
             instances: Vec::new(),
             watch: Some(WatchState {

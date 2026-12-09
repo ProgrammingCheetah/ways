@@ -2,6 +2,7 @@
 
 use super::Cli;
 use super::exit::{BACKEND, OK, fail_composition};
+use super::json::{or_say, print_json};
 
 use crate::app::ask::ASK_LOG;
 use crate::app::asklog::{AskLogSummary, asklog};
@@ -25,7 +26,7 @@ pub fn run(cli: &Cli) -> u8 {
         }
     };
     if cli.json {
-        println!("{}", serde_json::json!(summary));
+        or_say(print_json(&serde_json::json!(summary)));
         return OK;
     }
     print!("{}", render(&summary, cli.more));

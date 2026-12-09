@@ -38,13 +38,10 @@ pub mod gatherer;
 pub mod look;
 pub mod pending;
 
-pub use build::{build, build_with};
+pub use build::{SettingSource, build, build_with, slots_source};
 pub use facts::BookkeeperFacts;
 
-text_newtype! {
-    /// A release's version as the chair names it: `0.5.3`.
-    ReleaseVersion
-}
+pub use crate::domain::ReleaseVersion;
 
 text_newtype! {
     /// A problem's fix as it reads: `cd /srv/ways && zaf profile init`.
@@ -198,6 +195,10 @@ pub struct BookkeeperView {
     pub due: BatchDue,
     /// Whether a Bookkeeper runs now, with the batch it holds.
     pub running: bool,
+    /// Whether `[bookkeeper] enabled` is on for this project.
+    pub enabled: bool,
+    /// Whether the Bookkeeper's last run failed.
+    pub failed: bool,
 }
 
 impl Default for BookkeeperView {
@@ -207,6 +208,8 @@ impl Default for BookkeeperView {
             questions: Vec::new(),
             due: BatchDue::Nothing,
             running: false,
+            enabled: false,
+            failed: false,
         }
     }
 }
@@ -291,6 +294,9 @@ pub struct NowView {
     pub watch: Option<WatchView>,
     /// The slots and how many are in use; none when they could not be told.
     pub slots: Option<SlotsView>,
+    /// Where the slots value comes from, as `default` or the layer file's path relative to the
+    /// project (release 0.6.3, D50); none until read.
+    pub slots_source: Option<String>,
     /// The guard as `zaf guard` last wrote it; none when it never ran.
     pub guard: Option<GuardView>,
     /// The machine's budget and its use, read by the chair beside the project; none until read.

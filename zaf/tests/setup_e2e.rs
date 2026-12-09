@@ -190,17 +190,13 @@ impl Scene {
             std::iter::once(self.temp.path().join("bin")).chain(std::env::split_paths(&inherited)),
         )
         .expect("search path");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zaf"));
+        let mut command = common::zaf_command(&self.home, &self.temp.path().join("user-home"));
         command
             .args(args)
             .current_dir(&self.root)
             .env("PATH", search)
-            .env("ZAF_HOME", &self.home)
-            .env("HOME", self.temp.path().join("user-home"))
             .env("FAKE_PACK_VERSION", pack_version())
             .env("FAKE_PACK_PATH", ways_root().join("plugins/teams"))
-            .env_remove("ZAF_INSTANCE")
-            .env_remove("ZAF_VERSION")
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(if stdin.is_some() {
                 Stdio::piped()

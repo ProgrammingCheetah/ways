@@ -1,6 +1,8 @@
 //! The Bookkeeper did not run (design 0.6.2, D11): the questions two empty runs took. The
 //! vocabulary's `bookkeeper.did-not-run`.
 
+use std::time::SystemTime;
+
 use crate::domain::schedule::ExitCode;
 use crate::domain::{InstanceName, TicketId};
 
@@ -18,17 +20,23 @@ pub struct BookkeeperRun {
     pub ended: bool,
     /// Whether it filed an answer set at all.
     pub filed: bool,
+    /// Whether it failed on the model login, so it is no run to count (0.6.3, D59).
+    pub failed_on_login: bool,
     /// Its exit code, when one was recorded.
     pub exit: Option<ExitCode>,
+    /// When it ended, when its run folder tells.
+    pub ended_at: Option<SystemTime>,
+    /// The last line of its log, when it left one.
+    pub last_line: Option<String>,
 }
 
 impl BookkeeperRun {
     /// Whether the run is empty: its model started and it ended having filed nothing (D11). A
     /// launch refused before a model started is not a run, and a run that filed anything, even
-    /// short of its batch, is not empty.
+    /// short of its batch, is not empty. Nor is a run that failed on the model login.
     #[must_use]
     pub const fn empty(&self) -> bool {
-        self.model_started && self.ended && !self.filed
+        self.model_started && self.ended && !self.filed && !self.failed_on_login
     }
 }
 

@@ -104,6 +104,8 @@ fn behaviour(writes: &[&str], provides: &[&str], needs: &[&str]) -> Behaviour {
         writes: writes.iter().map(|area| Area::from(*area)).collect(),
         provides: names(provides),
         needs: names(needs),
+        behaviour_needs: Default::default(),
+        implements: Default::default(),
     }
 }
 

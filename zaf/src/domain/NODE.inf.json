@@ -116,6 +116,11 @@
       "node": false
     },
     {
+      "name": "login_failure.rs",
+      "role": "a run that failed on zaf's model login (D59): whether a run's text says so, a line opening with one of the CLI's failures, and the run's name",
+      "node": false
+    },
+    {
       "name": "instance/",
       "role": "tests.rs",
       "node": false
@@ -138,6 +143,11 @@
     {
       "name": "memory/",
       "role": "tests.rs",
+      "node": false
+    },
+    {
+      "name": "pretty.rs",
+      "role": "Pretty's review: a finding names a principle of the division page, fixed or asked",
       "node": false
     },
     {

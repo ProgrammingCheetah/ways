@@ -15,6 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use common::{Project, Running, outcome};
+use zaf::app::schedule::request::{self, Request};
 
 const MANIFEST: &str = "[project]\nname = \"example\"\n\n\
     [board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n\
@@ -373,6 +374,61 @@ fn a_tick_that_cannot_gather_still_leaves_a_line() {
     assert!(error.contains("the board is down"), "{line}");
     assert!(line.get("tickets").is_none(), "{line}");
     assert_eq!(line["moved"], serde_json::json!([]));
+}
+
+#[test]
+fn stopped_tick_records_the_refusal_sentence() {
+    let project = project();
+    // The profiles go stale, and cannot be written again.
+    fs::write(
+        project.root.join(".zaf.toml"),
+        format!("{MANIFEST}\n[profiles]\ndeny = [\"Bash(curl *)\"]\n"),
+    )
+    .expect("manifest");
+    // A folder where a profile's settings belong stops the write, for root too, as CI runs.
+    for profile in fs::read_dir(project.root.join(".zaf/profiles")).expect("profiles") {
+        let settings = profile.expect("a profile").path().join("settings.json");
+        if settings.is_file() {
+            fs::remove_file(&settings).expect("removed");
+            fs::create_dir(&settings).expect("a folder in its place");
+        }
+    }
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&SPAWN));
+
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let lines = trace(&project);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let error = lines[0]["error"].as_str().expect("an error");
+    assert!(
+        error.starts_with("profiles could not be regenerated: "),
+        "{error}"
+    );
+    assert!(stderr.contains(error), "{stderr}");
+}
+
+#[test]
+fn tick_that_cannot_load_the_manifest_writes_a_stopped_line() {
+    let mut project = project();
+    project.ready_to_build("0.1", true);
+    let running = Running::start(
+        project.command_in(&project.root, &["spawn", "--watch", "--version", "0.1"]),
+    );
+    running.wait_for_lines("next tick ", 1);
+
+    fs::write(project.root.join(".zaf.toml"), "[project\n").expect("a broken manifest");
+    let request = Request {
+        at: SystemTime::now(),
+        who: "the test".to_owned(),
+    };
+    request::append(&project.root.join(".zaf"), &request).expect("asked");
+    running.wait_for_lines("next tick ", 2);
+
+    let lines = trace(&project);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let error = lines[1]["error"].as_str().expect("an error");
+    assert!(error.contains(".zaf.toml"), "{error}");
+    assert!(running.stderr().contains(error), "{}", running.stderr());
 }
 
 #[test]

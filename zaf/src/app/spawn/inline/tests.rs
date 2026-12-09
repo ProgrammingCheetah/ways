@@ -68,6 +68,7 @@ fn at_merge(task: u64) -> (TicketFacts, Vec<ListedPhase>) {
         }),
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     };
     let facts = support::facts(
         task,

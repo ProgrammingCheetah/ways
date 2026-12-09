@@ -874,13 +874,17 @@ fn apply_pack_with(
             ));
         }
     };
-    match profile::init_with(
-        root,
-        &composition.state_dir(),
-        composition.manifest(),
-        shell,
-        claude_home,
-    ) {
+    let generated = profile::zaf_has_login(&composition).and_then(|zaf_login| {
+        profile::init_for(
+            root,
+            &composition.state_dir(),
+            composition.manifest(),
+            shell,
+            claude_home,
+            zaf_login,
+        )
+    });
+    match generated {
         Ok(_) => StepOutcome::Done(format!("{}; profiles regenerated", change.new.trim())),
         Err(error) => StepOutcome::Failed(format!(
             "{} is rewritten, but the profiles were refused: {error}",

@@ -98,6 +98,28 @@ impl FakeGh {
     }
 }
 
+/// One page of a paged issue list as `gh api graphql` prints it, ending at `cursor`.
+fn page(nodes: &[serde_json::Value], cursor: Option<&str>) -> String {
+    serde_json::json!({ "data": { "repository": { "issues": {
+        "pageInfo": { "endCursor": cursor },
+        "nodes": nodes,
+    } } } })
+    .to_string()
+}
+
+/// Answers the paged list of `label` issues with `pages` of nodes, then an empty page.
+fn paged(fake: &FakeGh, label: &str, pages: &[Vec<serde_json::Value>]) {
+    let asked = |index: usize| match index {
+        0 => format!("api graphql *-f label={label}"),
+        _ => format!("api graphql *-f label={label} -f after=cursor-{index}"),
+    };
+    for (index, nodes) in pages.iter().enumerate() {
+        let cursor = format!("cursor-{}", index + 1);
+        fake.on(&asked(index), &page(nodes, Some(&cursor)));
+    }
+    fake.on(&asked(pages.len()), &page(&[], None));
+}
+
 fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|word| (*word).to_owned()).collect()
 }
@@ -173,6 +195,15 @@ fn issue_with_body(
         "state": state,
         "comments": comments,
     });
+    issue.to_string()
+}
+
+/// `issue` with each of its comments posted by `login`.
+fn authored(login: &str, issue: &str) -> String {
+    let mut issue: serde_json::Value = serde_json::from_str(issue).expect("an issue");
+    for comment in issue["comments"].as_array_mut().into_iter().flatten() {
+        comment["author"] = serde_json::json!({ "login": login });
+    }
     issue.to_string()
 }
 
@@ -915,13 +946,17 @@ fn report_posts_once_then_edits_its_own_comment() {
     )
     .on(
         "issue view 3 *",
-        &issue(3, &["task", "claimed"], &edited, "OPEN"),
+        &authored("zaf-bot", &issue(3, &["task", "claimed"], &edited, "OPEN")),
     )
     .on(
         "issue view 4 *",
-        &issue(4, &["task", "claimed"], &unchanged, "OPEN"),
+        &authored(
+            "zaf-bot",
+            &issue(4, &["task", "claimed"], &unchanged, "OPEN"),
+        ),
     )
     .on("issue comment *", "")
+    .on("api user", r#"{"login":"zaf-bot","id":5}"#)
     .on("api *", "{}");
     let board = fake.board();
     board
@@ -947,6 +982,7 @@ fn report_posts_once_then_edits_its_own_comment() {
             REPO,
         ]),
         view("3"),
+        argv(&["api", "user"]),
         argv(&[
             "api",
             &format!("repos/{REPO}/issues/comments/101"),
@@ -1144,10 +1180,11 @@ fn questions_on_lists_ruled_and_open_questions_raised_on_the_task_oldest_first()
         question_issue(9, &[], "OPEN", 2),
         question_issue(8, &[], "OPEN", 3),
         issue(2, &["task", "question"], &[], "OPEN"),
-        question_issue(7, &ruled, "CLOSED", 2),
+        authored("zaf-bot", &question_issue(7, &ruled, "CLOSED", 2)),
         issue(5, &["question"], &[], "OPEN"),
     );
-    fake.on("issue list *", &listed);
+    fake.on("issue list *", &listed)
+        .on("api user", r#"{"login":"zaf-bot","id":5}"#);
 
     let raised = fake
         .board()
@@ -1179,7 +1216,7 @@ fn questions_on_lists_ruled_and_open_questions_raised_on_the_task_oldest_first()
         "--repo",
         REPO,
     ]);
-    assert_eq!(fake.calls(), [expected_call]);
+    assert_eq!(fake.calls(), [expected_call, argv(&["api", "user"])]);
 }
 
 #[test]
@@ -1211,7 +1248,11 @@ fn record_ruling_comments_and_closes_once() {
     let fake = FakeGh::new();
     let ruled = ["<!-- zaf:ruling -->\nTitle and author.".to_owned()];
     fake.on("issue view 7 *", &issue(7, &["question"], &[], "OPEN"))
-        .on("issue view 8 *", &issue(8, &["question"], &ruled, "CLOSED"))
+        .on(
+            "issue view 8 *",
+            &authored("zaf-bot", &issue(8, &["question"], &ruled, "CLOSED")),
+        )
+        .on("api user", r#"{"login":"zaf-bot","id":5}"#)
         .on("issue comment *", "")
         .on("issue close *", "");
     let board = fake.board();
@@ -1244,6 +1285,7 @@ fn record_ruling_comments_and_closes_once() {
         ]),
         argv(&["issue", "close", "7", "--repo", REPO]),
         view("8"),
+        argv(&["api", "user"]),
         view("8"),
     ];
     assert_eq!(fake.calls(), expected_calls);
@@ -1322,7 +1364,9 @@ fn a_ruling_returns_the_waiting_task_to_ready() {
 fn a_second_identical_ruling_changes_nothing_and_a_done_task_keeps_its_labels() {
     let ruled = ["<!-- zaf:ruling -->\nTitle and author.".to_owned()];
     let fake = FakeGh::new();
-    fake.on("issue view 8 *", &question_issue(8, &ruled, "CLOSED", 2))
+    let asked = authored("zaf-bot", &question_issue(8, &ruled, "CLOSED", 2));
+    fake.on("issue view 8 *", &asked)
+        .on("api user", r#"{"login":"zaf-bot","id":5}"#)
         .on("issue view 2 *", &issue(2, &["task", "ready"], &[], "OPEN"))
         .on("issue view 9 *", &question_issue(9, &[], "OPEN", 4))
         .on(
@@ -1353,7 +1397,7 @@ fn a_second_identical_ruling_changes_nothing_and_a_done_task_keeps_its_labels() 
         calls.iter().all(|call| call[1] != "edit"),
         "no label changes: {calls:?}"
     );
-    assert_eq!(calls[..2], [view("8"), view("2")]);
+    assert_eq!(calls[..3], [view("8"), argv(&["api", "user"]), view("2")]);
 }
 
 fn edits(fake: &FakeGh) -> Vec<Vec<String>> {
@@ -2262,8 +2306,7 @@ fn an_epic_is_planned_when_the_latest_planning_exit_was_posted() {
         epic: TicketId::from(1),
         number: InstanceNumber::from(number),
     };
-    let comment =
-        |text: String, created: &str| serde_json::json!({"body": text, "createdAt": created});
+    let comment = |text: String, created: &str| serde_json::json!({"body": text, "createdAt": created, "author": {"login": "zaf-bot"}});
     let epics = serde_json::json!([{
         "number": 1,
         "title": "tickets",
@@ -2279,7 +2322,8 @@ fn an_epic_is_planned_when_the_latest_planning_exit_was_posted() {
     }]);
     let fake = FakeGh::new();
     fake.on("issue list --label epic *", &epics.to_string())
-        .on("issue list --label task *", "[]");
+        .on("issue list --label task *", "[]")
+        .on("api user", r#"{"login":"zaf-bot","id":5}"#);
 
     let read = fake.board().epics().expect("epics read");
     assert_eq!(

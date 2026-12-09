@@ -46,7 +46,7 @@ fn setup_adds() {
 }
 
 #[test]
-fn missing_folder_is_marked() {
+fn registry_drops_a_project_whose_folder_is_gone() {
     let dir = tempfile::tempdir().expect("temp");
     let home = dir.path().join("home");
     let root = project(dir.path(), "gone");
@@ -55,9 +55,26 @@ fn missing_folder_is_marked() {
     Projects::add(&home, &kept).expect("add");
     fs::remove_dir_all(&root).expect("remove");
     let entries = Projects::read(&home);
-    assert_eq!(entries.len(), 2);
-    assert!(entries[0].missing);
-    assert!(!entries[1].missing);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].folder, kept);
+    assert!(!entries[0].missing);
+    let written = fs::read_to_string(home.join(PROJECTS_FILE)).expect("list");
+    assert!(!written.contains("gone"), "the pruned list is written back");
+    assert!(written.contains("kept"));
+}
+
+#[test]
+fn prune_names_what_it_dropped_and_leaves_a_clean_list_alone() {
+    let dir = tempfile::tempdir().expect("temp");
+    let home = dir.path().join("home");
+    let root = project(dir.path(), "gone");
+    let kept = project(dir.path(), "kept");
+    Projects::add(&home, &root).expect("add");
+    Projects::add(&home, &kept).expect("add");
+    assert!(super::prune(&home).expect("prune").is_empty());
+    fs::remove_dir_all(&root).expect("remove");
+    assert_eq!(super::prune(&home).expect("prune"), [root]);
+    assert!(super::prune(&home).expect("again").is_empty());
 }
 
 #[test]

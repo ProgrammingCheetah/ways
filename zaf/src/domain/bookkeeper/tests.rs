@@ -143,8 +143,60 @@ fn run(name: &str, batch: &[u64], model_started: bool, ended: bool, filed: bool)
         model_started,
         ended,
         filed,
+        failed_on_login: false,
         exit: None,
+        ended_at: None,
+        last_line: None,
     }
+}
+
+fn at_secs(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+}
+
+#[test]
+fn bookkeeper_failed_after_one_empty_run() {
+    let mut empty = run("bookkeeper 2", &[7], true, true, false);
+    empty.last_line = Some("no token".to_owned());
+    let runs = [run("bookkeeper 1", &[7], true, true, true), empty];
+    let failure = failed(&runs, None).expect("failed");
+    assert_eq!(failure.run, InstanceName::from("bookkeeper 2"));
+    assert_eq!(failure.last_line.as_deref(), Some("no token"));
+    // A launch refused before a model started counts the same.
+    let refused = [run("bookkeeper 3", &[7], false, true, false)];
+    assert!(failed(&refused, None).is_some());
+    // A run that has not ended, or a newest run that filed, is no failure.
+    assert_eq!(
+        failed(&[run("bookkeeper 4", &[7], true, false, false)], None),
+        None
+    );
+    let filed = [
+        run("bookkeeper 1", &[7], true, true, false),
+        run("bookkeeper 2", &[7], true, true, true),
+    ];
+    assert_eq!(failed(&filed, None), None);
+}
+
+#[test]
+fn bookkeeper_not_failed_after_a_newer_resume() {
+    let mut empty = run("bookkeeper 1", &[7], true, true, false);
+    empty.ended_at = Some(at_secs(100));
+    let runs = [empty];
+    assert!(failed(&runs, Some(at_secs(50))).is_some());
+    assert_eq!(failed(&runs, Some(at_secs(100))), None);
+    assert_eq!(failed(&runs, Some(at_secs(200))), None);
+}
+
+#[test]
+fn bookkeeper_left_twice_names_the_question() {
+    let open = [TicketId::from(7), TicketId::from(8)];
+    let runs = [
+        run("bookkeeper 1", &[7, 8], true, true, true),
+        run("bookkeeper 2", &[7], true, true, true),
+        run("bookkeeper 3", &[8], true, true, false),
+    ];
+    assert_eq!(left_twice(&runs, &open), vec![TicketId::from(7)]);
+    assert_eq!(left_twice(&runs, &[]), Vec::new());
 }
 
 #[test]

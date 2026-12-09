@@ -34,6 +34,13 @@ pub(super) struct IssueRow {
     /// When it was closed; `null` while it is open.
     #[serde(default)]
     pub closed_at: Option<String>,
+    /// The login that opened it; none for a deleted account.
+    #[serde(
+        default,
+        rename = "user",
+        deserialize_with = "crate::adapters::issues::author_login"
+    )]
+    pub author: Option<Login>,
 }
 
 impl IssueRow {

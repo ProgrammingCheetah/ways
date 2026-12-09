@@ -81,6 +81,39 @@ fn a_start_runs_a_tick_at_once_and_a_stop_ends_the_watch() {
     assert_eq!(ticks.ran(), 1, "a stop starts no tick");
 }
 
+/// A tick of a project whose manifest does not load.
+struct Unloadable;
+
+impl Tick for Unloadable {
+    fn tick(&self, _asked: &Asked) -> u8 {
+        2
+    }
+
+    fn say(&self, _line: &str) {}
+
+    fn unloadable(&self) -> Option<String> {
+        Some("the manifest does not load".to_owned())
+    }
+}
+
+#[test]
+fn a_hubs_tick_with_no_manifest_leaves_a_stopped_line_in_the_watched_state_folder() {
+    let dir = tempfile::tempdir().expect("state");
+    let watches = Watches::new();
+    watches
+        .handle()
+        .start(dir.path(), "0.4.0", DAY, Arc::new(Unloadable))
+        .expect("started");
+
+    until("the line", || !ticks::records(dir.path(), 1).is_empty());
+
+    let failure = ticks::records(dir.path(), 1)[0].failure.clone();
+    assert_eq!(
+        failure.map(|why| why.to_string()).as_deref(),
+        Some("the manifest does not load")
+    );
+}
+
 #[test]
 fn the_holder_is_the_hub_and_its_line_names_the_version() {
     let dir = tempfile::tempdir().expect("state");

@@ -81,7 +81,7 @@ impl Cursor {
 /// What the chair holds beside the state on screen: what a key asked to read and what came back
 /// (read on the tab's gatherer thread, never where the screen is drawn), and the epics whose
 /// signature waits to be written.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Looks {
     /// The epic Detail reads: the one asked for, and what came back once it has.
     pub epic: Option<(TicketId, Option<EpicRead>)>,

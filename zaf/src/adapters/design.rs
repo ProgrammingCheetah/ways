@@ -22,6 +22,9 @@ use std::str::FromStr;
 use crate::domain::{PageId, PageStatus};
 use crate::ports::{Design, Page, PortError};
 
+mod papers;
+pub use papers::{PapersDesign, WithPapers};
+
 /// The index file's name when the manifest names none.
 pub const DEFAULT_INDEX_FILE: &str = crate::manifest::DEFAULT_DESIGN_INDEX;
 

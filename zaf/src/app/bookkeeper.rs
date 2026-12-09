@@ -7,6 +7,7 @@ pub mod escalations;
 pub mod filing;
 pub mod launch;
 pub mod report;
+pub mod resume;
 pub mod rulings;
 pub mod runs;
 pub mod waits;

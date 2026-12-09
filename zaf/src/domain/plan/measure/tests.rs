@@ -23,6 +23,8 @@ fn node(id: &str, size: u32, provides: &[&str], needs: &[&str]) -> Node {
             writes: BTreeSet::new(),
             provides: names(provides),
             needs: names(needs),
+            behaviour_needs: BTreeSet::new(),
+            implements: BTreeSet::new(),
         }],
     }
 }
@@ -73,6 +75,34 @@ fn layers_chain_width_and_narrow_layers() {
     assert_eq!(m.work, 5);
     assert_eq!(m.critical, 3);
     assert_eq!(measure(&p, 1).narrow_layers, Vec::<usize>::new());
+}
+
+#[test]
+fn quotient_is_one_when_the_lanes_stay_full() {
+    // Four equal independent nodes on two lanes: work 4, best max(1, 2) = 2.
+    let p = plan(
+        vec![
+            node("A", 1, &[], &[]),
+            node("B", 1, &[], &[]),
+            node("C", 1, &[], &[]),
+            node("D", 1, &[], &[]),
+        ],
+        &[],
+    );
+    assert!((measure(&p, 2).quotient - 1.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn quotient_of_a_chain_is_one_over_the_lanes() {
+    let p = plan(
+        vec![
+            node("A", 1, &[], &[]),
+            node("B", 1, &[], &[]),
+            node("C", 1, &[], &[]),
+        ],
+        &[("A", "B"), ("B", "C")],
+    );
+    assert!((measure(&p, 3).quotient - 1.0 / 3.0).abs() < 1e-12);
 }
 
 #[test]

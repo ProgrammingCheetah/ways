@@ -2,30 +2,51 @@
 //! under `.zaf/runs/` for `--status`, and exit by its verdict.
 //!
 //! Exit codes: 0 clean, 1 must-fix present (or a task line failed), 2 a step
-//! failed or timed out, or a backend is missing.
+//! failed or timed out, or a backend is missing, 3 the failure is the base's.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+mod base;
+mod tree;
+
+pub use base::run as base;
+
 use super::Cli;
 use super::exit::{self, BACKEND, REFUSED};
+use super::json::{or_say, print_json};
 use super::screen::Screen;
 use super::slice::{VERSION_VAR, refuse_not_open};
 use crate::app::actions::{RunOutcome, Terminal};
 use crate::app::brief::RUNS_DIR;
+use crate::app::chair::ReleaseVersion;
+use crate::app::check::base::check_base;
 use crate::app::check::{
     CheckRecord, Engine, EngineSettings, Shell, Step, StepPorts, Target, TaskInputs, check_task,
 };
+use crate::app::schedule::gather::integration_branch;
 use crate::composition::{Composition, CompositionError};
 use crate::domain::screen::{Line, Meaning, Text, clean};
 use crate::domain::{SecurityTrigger, TaskBody, TicketId};
 use crate::manifest::{CheckTarget, CommandLine, RunnerName};
-use crate::ports::{Board, Forge, Gate, GateRun, PortError, PrNumber, Runner, Shell as ShellPort};
+use crate::ports::{
+    Board, BranchName, CheckState, Forge, Gate, GateRun, PortError, PrNumber, Runner,
+    Shell as ShellPort,
+};
 
 /// Runs the configured check steps for a target, or reads the last result.
-pub fn run(cli: &Cli, target: &str, status: bool) -> u8 {
+pub fn run(cli: &Cli, target: &str, status: bool, commit: Option<&str>, kind: Option<&str>) -> u8 {
+    if target == "tree" {
+        return tree::run(cli, commit, kind);
+    }
+    if commit.is_some() || kind.is_some() {
+        crate::eprintln_zaf!(
+            "zaf check: a commit and --kind go with `tree`: `check tree <commit>`"
+        );
+        return REFUSED;
+    }
     match target.parse::<Target>() {
         Ok(target) => check(cli, target, status),
         Err(error) => {
@@ -68,7 +89,8 @@ fn check(cli: &Cli, target: Target, status: bool) -> u8 {
             Err(code) => return code,
         },
         Target::Pr { pr, task } => {
-            match check_pr_target(&path, &composition, &target, pr, task, &env) {
+            let version = version.as_deref();
+            match check_pr_target(&path, &composition, &target, pr, task, version, &env) {
                 Ok(record) => (record, None),
                 Err(code) => return code,
             }
@@ -186,6 +208,7 @@ fn check_pr_target(
     target: &Target,
     pr: PrNumber,
     task: Option<TicketId>,
+    version: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> Result<CheckRecord, u8> {
     let configured = composition
@@ -211,6 +234,7 @@ fn check_pr_target(
     let ports: Arc<dyn StepPorts> = Arc::new(LivePorts {
         composition: composition.clone(),
         env: env.clone(),
+        version: version.map(str::to_owned),
     });
     let mut settings = EngineSettings::new(composition.root().to_owned(), composition.state_dir());
     settings.ci_grace = Duration::from_secs(composition.manifest().check.ci_grace_seconds);
@@ -265,6 +289,8 @@ struct LivePorts {
     composition: Composition,
     /// The manifest's `[env]`, resolved, set on every line the shell runs.
     env: BTreeMap<String, String>,
+    /// The release the pull request builds toward; without one the base is not known.
+    version: Option<String>,
 }
 
 impl Shell for LivePorts {
@@ -283,6 +309,35 @@ impl StepPorts for LivePorts {
 
     fn runner(&self, name: &RunnerName) -> Result<Box<dyn Runner>, PortError> {
         self.composition.runner(name).map_err(unavailable)
+    }
+
+    /// The forge pass of `head`'s tree in the record of passed trees; false when the tree cannot
+    /// be read.
+    fn forge_passed(&self, head: &str) -> bool {
+        let Ok(vcs) = self.composition.vcs() else {
+            return false;
+        };
+        let Ok(tree) = vcs.tree_of(self.composition.root(), &crate::ports::CommitId::from(head))
+        else {
+            return false;
+        };
+        crate::app::local_ci::passed_tree(
+            &self.composition.state_dir(),
+            crate::app::local_ci::PassKind::Forge,
+            &tree,
+        )
+    }
+
+    fn base_branch(&self) -> Option<BranchName> {
+        integration_branch(
+            &self.composition.manifest().branches,
+            self.version.as_deref(),
+        )
+    }
+
+    fn base_gate(&self) -> Option<CheckState> {
+        let version = ReleaseVersion::from(self.version.as_deref()?);
+        check_base(&self.composition, &version).ok()
     }
 
     /// Runs the action as `zaf do <name>` would from here: the same tiers, modes and log. A step
@@ -353,12 +408,7 @@ fn show_stored(cli: &Cli, path: &str, stored: &std::path::Path) -> u8 {
 
 fn print(cli: &Cli, record: &CheckRecord) {
     if cli.json {
-        match serde_json::to_string(record) {
-            Ok(text) => println!("{text}"),
-            Err(error) => {
-                crate::eprintln_zaf!("zaf check: cannot print the result as JSON: {error}")
-            }
-        }
+        or_say(print_json(record));
     } else {
         let screen = Screen::detect();
         print!("{}", screen.draw(&record_lines(record, &screen)));
@@ -457,6 +507,7 @@ mod tests {
         let shell = LivePorts {
             composition,
             env: BTreeMap::new(),
+            version: None,
         };
         let passed = shell.run(&CommandLine::from("echo hello")).expect("runs");
         assert_eq!(passed.output, "hello\n");
@@ -477,6 +528,7 @@ mod tests {
         let ports = LivePorts {
             composition,
             env: BTreeMap::new(),
+            version: None,
         };
         assert!(matches!(ports.forge(), Err(PortError::Unavailable(_))));
         let missing = ports.runner(&RunnerName::from("local"));
@@ -775,7 +827,11 @@ HOME = "/overridden"
         let dir = project(ENV_MANIFEST);
         let composition = Composition::load_with_home(dir.path(), None).expect("loads");
         let env = composition.project_env(None).expect("resolves");
-        let shell = LivePorts { composition, env };
+        let shell = LivePorts {
+            composition,
+            env,
+            version: None,
+        };
         let line = CommandLine::from("echo \"$CARGO_TARGET_DIR $HOME\"; test -n \"$PATH\"");
         let ran = shell.run(&line).expect("runs");
         assert_eq!(ran.verdict, crate::ports::GateVerdict::Passed);

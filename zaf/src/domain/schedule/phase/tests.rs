@@ -212,6 +212,83 @@ fn a_fix_push_reopens_the_review_and_neither_the_brief_nor_implement_before_the_
     assert_eq!(current(&facts), Some(name("review")));
 }
 
+/// The default strategy's list (D61): work and pretty end at `exit`, `publish` opens the pull
+/// request.
+fn strategy() -> Vec<Phase> {
+    vec![
+        phase("work", &[PhaseEnd::Exit], None),
+        phase("pretty", &[PhaseEnd::Exit], None),
+        phase("publish", &[PhaseEnd::PrOpen], None),
+        phase("ci", &[PhaseEnd::CiDone], Some("fix")),
+        phase("review", &[PhaseEnd::ReviewPosted], None),
+        phase("merge", &[PhaseEnd::Merged], None),
+    ]
+}
+
+fn current_name(facts: &TicketFacts) -> Option<ActionName> {
+    current_phase(facts).map(|current| current.phase.name.clone())
+}
+
+#[test]
+fn phase_before_publish_is_read_from_the_workspace_head() {
+    let list = strategy();
+    let mut facts = facts(list.clone());
+    assert_eq!(current_name(&facts), Some(name("work")));
+
+    // Work left the workspace at w1, and pretty, started there, at w2: no pull request, so the
+    // head is the one the launcher recorded, and neither phase is reopened by the head moving.
+    facts
+        .runs
+        .push(run("work", None, 2).exits(0, 3).leaves(Some("w1")));
+    facts
+        .runs
+        .push(run("pretty", Some("w1"), 4).exits(0, 5).leaves(Some("w2")));
+    assert!(end_fact_holds(&list[0], &facts), "work stays ended");
+    assert!(end_fact_holds(&list[1], &facts), "pretty is ended");
+    assert_eq!(current_name(&facts), Some(name("publish")));
+
+    // A question never ends it, and a failed run is read at the workspace head it left.
+    let mut failing = self::facts(list.clone());
+    failing
+        .runs
+        .push(run("work", None, 2).exits(0, 3).leaves(Some("w1")));
+    failing
+        .runs
+        .push(run("pretty", Some("w1"), 4).exits(1, 5).leaves(Some("w2")));
+    let current = current_phase(&failing).expect("pretty is current");
+    assert_eq!(current.phase.name, name("pretty"));
+    assert!(
+        matches!(current.status, PhaseStatus::Failed(ref failure)
+            if failure.exit == Some(ExitCode::from(1))),
+        "the run that left w2 is the one the status reads, got {:?}",
+        current.status
+    );
+
+    // The same runs count toward getting nowhere only while they began and ended at the head.
+    let pretty = name("pretty");
+    failing
+        .runs
+        .push(run("pretty", Some("w2"), 6).exits(1, 7).leaves(Some("w2")));
+    assert!(!crate::domain::schedule::gets_nowhere(&failing, &pretty));
+    failing
+        .runs
+        .push(run("pretty", Some("w2"), 8).exits(1, 9).leaves(Some("w2")));
+    assert!(!crate::domain::schedule::gets_nowhere(&failing, &pretty));
+    failing.runs.push(
+        run("pretty", Some("w2"), 10)
+            .exits(1, 11)
+            .leaves(Some("w2")),
+    );
+    assert!(
+        crate::domain::schedule::gets_nowhere(&failing, &pretty),
+        "three failures at w2; the first began at w1 and never counts"
+    );
+
+    // Once the pull request opens, its head is the one every end is read at.
+    facts.pull = Some(pull("h1", 8));
+    assert_eq!(current_name(&facts), Some(name("ci")));
+}
+
 #[test]
 fn an_exit_never_holds_for_a_run_that_raised_a_question_open_or_ruled() {
     let list = briefed();

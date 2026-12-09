@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::adapters::container::CliRuntime;
-use crate::adapters::design::DirDesign;
+use crate::adapters::design::{DirDesign, PapersDesign, WithPapers};
 use crate::adapters::forgejo::{ForgejoApi, ForgejoBoard, ForgejoCiFilter, ForgejoForge, PageSize};
 use crate::adapters::gate::ShellGate;
 use crate::adapters::git::GitVcs;
@@ -22,13 +22,15 @@ use crate::adapters::local_board::LocalBoard;
 use crate::adapters::local_forge::LocalForge;
 use crate::adapters::processes::MachineProcesses;
 use crate::adapters::runner::{ProcessRunner, single_quote};
-use crate::adapters::shell::SystemShell;
+use crate::adapters::shell::{Launcher, SystemShell};
 use crate::adapters::slot::{self, Slot};
-use crate::app::actions::{ActionPlaces, SliceRecords};
+use crate::app::actions::{ActionPlaces, BROKERED_VAR, ROOT_VAR, SliceRecords, VERSION_VAR};
 use crate::app::brief::RUNS_DIR;
+use crate::app::container::container_spec;
 use crate::app::environment::{Consumer, Env, environment_for};
+use crate::app::forge::record::RecordingForge;
 use crate::app::profile::{self, CONFIG_DIR_VAR};
-use crate::domain::{BookkeeperState, CHALLENGER_ROLE, Caller, Profile, RoleName};
+use crate::domain::{BookkeeperState, Caller, Profile, RoleName};
 use crate::manifest::{
     BoardKind, CommandLine, DEFAULT_STATE_FIELD, DEFAULT_STATE_ROOT, DesignKind, Effort,
     FOLDER_FILE, ForgeKind, LEGACY_FILE, Manifest, ManifestError, ModelName, ProjectFiles,
@@ -74,18 +76,6 @@ pub const HOME_FALLBACK_DIR: &str = "home";
 
 /// The runner a role's launch goes through: `[runners.claude]`.
 pub const ROLE_RUNNER: &str = "claude";
-
-/// The tools a challenger's launch takes away (D22). zaf holds the list, not the pack: the
-/// launch has no `--agent`, so the agent file's `disallowedTools` never applies to it.
-const CHALLENGER_DISALLOWED_TOOLS: [&str; 7] = [
-    "Agent",
-    "Edit",
-    "Write",
-    "NotebookEdit",
-    "Bash",
-    "WebFetch",
-    "WebSearch",
-];
 
 /// The role that rules a batch of questions (release 0.6.2, D4).
 const BOOKKEEPER_ROLE: &str = "bookkeeper";
@@ -350,6 +340,19 @@ impl Composition {
     /// [`discover_here`](Self::discover_here) without the legacy warning: `setup`'s, which
     /// is the verb that moves the file.
     pub fn discover_here_quiet() -> Result<Self, CompositionError> {
+        let brokered = std::env::var_os(BROKERED_VAR).is_some();
+        let told = std::env::var_os(ROOT_VAR);
+        Self::discover_told(brokered.then_some(told).flatten())
+    }
+
+    /// [`discover_here_quiet`](Self::discover_here_quiet) with the root a brokered verb was told
+    /// given (`ZAF_ROOT`, read only under the broker): a workspace may hold a manifest of its
+    /// own, so a told root is loaded as it is and the walk up from here is left for a process
+    /// that was told nothing.
+    pub fn discover_told(told: Option<OsString>) -> Result<Self, CompositionError> {
+        if let Some(root) = told.filter(|root| !root.is_empty()) {
+            return Ok(Self::load(Path::new(&root))?);
+        }
         let here = std::env::current_dir().map_err(|source| {
             CompositionError::Manifest(ManifestError::Read {
                 path: PathBuf::from("."),
@@ -396,6 +399,12 @@ impl Composition {
             state: self.state_dir(),
             workspaces: self.workspaces_dir(),
         }
+    }
+
+    /// The machine's zaf home the manifest was loaded with, which `[state] home` does not move:
+    /// where zaf's one model login is. None on a machine with none.
+    pub fn machine_home(&self) -> Option<&Path> {
+        self.machine_home.as_deref()
     }
 
     /// The project's zaf home, from `[state] home`: its `config.toml` layer and its machine-tier
@@ -554,7 +563,7 @@ impl Composition {
                     key: "repo",
                     kind: section.kind.to_string(),
                 })?;
-                Ok(Box::new(GithubForge::from(GhCommand::from(repo))))
+                Ok(self.recording(Box::new(GithubForge::from(GhCommand::from(repo)))))
             }
             ForgeKind::Forgejo => {
                 let missing = |key: &'static str| CompositionError::MissingKey {
@@ -566,9 +575,9 @@ impl Composition {
                 let url = section.url.clone().ok_or_else(|| missing("url"))?;
                 let api = self.paged(ForgejoApi::from_env(url, repo, section.token_env()));
                 if self.board_api().is_some_and(|board| shares(&board, &api)) {
-                    return Ok(Box::new(ForgejoForge::beside_board(api)));
+                    return Ok(self.recording(Box::new(ForgejoForge::beside_board(api))));
                 }
-                Ok(Box::new(ForgejoForge::from(api)))
+                Ok(self.recording(Box::new(ForgejoForge::from(api))))
             }
             ForgeKind::Local => {
                 let forge = LocalForge::open(&self.store_dir(), &self.forge_records_dir())
@@ -578,6 +587,20 @@ impl Composition {
                     })?;
                 Ok(Box::new(forge))
             }
+        }
+    }
+
+    /// `forge` as one that records a `forge` pass for each tree whose checks it reads all green
+    /// (D78); `forge` as it is when the manifest names no `[vcs]` to read trees with.
+    fn recording(&self, forge: Box<dyn Forge>) -> Box<dyn Forge> {
+        match self.vcs() {
+            Ok(vcs) => Box::new(RecordingForge::new(
+                forge,
+                vcs,
+                self.root.clone(),
+                self.state_dir(),
+            )),
+            Err(_) => forge,
         }
     }
 
@@ -666,14 +689,32 @@ impl Composition {
         Ok(Some(Box::new(DirDesign::at(dir, index))))
     }
 
+    /// [`Self::design`] with the release's staged papers (`papers/` of `run_dir`, the folder a
+    /// brief staged them in) behind it as the pages `release-objectives` and `release-design`.
+    pub fn design_with_papers(
+        &self,
+        run_dir: &Path,
+    ) -> Result<Option<Box<dyn Design>>, CompositionError> {
+        let Some(design) = self.design()? else {
+            return Ok(None);
+        };
+        let papers = PapersDesign::new(run_dir.join("papers"));
+        Ok(Some(Box::new(WithPapers::new(design, papers))))
+    }
+
     /// The container runtime `[container] runtime` names (D13), built and never started; `None`
     /// for a project without `[container]`. With the section's parse, the vocabulary's
     /// `section.wired`.
     pub fn container_runtime(&self) -> Option<Box<dyn ContainerRuntime>> {
-        self.manifest
-            .container
-            .as_ref()
-            .map(|section| Box::new(CliRuntime::new(section.runtime)) as Box<dyn ContainerRuntime>)
+        self.sendable_container_runtime()
+            .map(|runtime| runtime as Box<dyn ContainerRuntime>)
+    }
+
+    /// [`Composition::container_runtime`] for a run supervised on a thread of its own.
+    pub fn sendable_container_runtime(&self) -> Option<Box<dyn ContainerRuntime + Send>> {
+        self.manifest.container.as_ref().map(|section| {
+            Box::new(CliRuntime::new(section.runtime)) as Box<dyn ContainerRuntime + Send>
+        })
     }
 
     /// What doctor reads the runtime `[container] runtime` names through (D13): its probe, which
@@ -732,6 +773,18 @@ impl Composition {
         own: BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> Result<Box<dyn Gate>, CompositionError> {
+        self.gate_in_via(dir, own, env, self.container_runtime())
+    }
+
+    /// [`gate_in_from`](Self::gate_in_from) with the container `runtime` handed over (`None`
+    /// runs on the host), so a test stands a fake in for it.
+    fn gate_in_via(
+        &self,
+        dir: &Path,
+        own: BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+        runtime: Option<Box<dyn ContainerRuntime>>,
+    ) -> Result<Box<dyn Gate>, CompositionError> {
         let section = self
             .manifest
             .gate
@@ -740,11 +793,46 @@ impl Composition {
                 port: "Gate",
                 section: "gate",
             })?;
+        let version = build_version(&own);
+        let environment = self.gate_environment(own, env);
         Ok(Box::new(
             ShellGate::new(dir, &self.state_dir().join(RUNS_DIR), section)
-                .with_environment(self.gate_environment(own, env))
+                .with_launcher(self.container_launcher(runtime, version, dir, &environment))
+                .with_environment(environment)
                 .with_slot(self.slot()),
         ))
+    }
+
+    /// With `[container]` set, how a script runs inside the build's container: the container is
+    /// ensured (idempotent by name, ruling #1530) from [`container_spec`] for the build's version
+    /// (`ZAF_VERSION`), then the runtime's `exec` runs `sh -c <script>` in `dir` with exactly
+    /// `environment`. `None` without `[container]`, so the line runs on the host. The shell and the
+    /// gate take it as they take a slot: they never name the runtime.
+    fn container_launcher(
+        &self,
+        runtime: Option<Box<dyn ContainerRuntime>>,
+        version: Option<String>,
+        dir: &Path,
+        environment: &BTreeMap<String, String>,
+    ) -> Option<Launcher> {
+        let runtime = runtime?;
+        let spec = version.map(|version| container_spec(self, &version));
+        let dir = dir.to_owned();
+        let env: Vec<(String, String)> = environment
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        Some(Launcher::new(move |script| {
+            let spec = spec.as_ref().ok_or_else(|| {
+                PortError::Unavailable(format!(
+                    "[container] is set, so the line runs in the build's container, which \
+                     {VERSION_VAR} names; set {VERSION_VAR}"
+                ))
+            })?;
+            let id = runtime.ensure(spec)?;
+            let argv = ["sh".to_owned(), "-c".to_owned(), script.to_owned()];
+            Ok(runtime.exec(&id, &dir, &env, &argv))
+        }))
     }
 
     /// The whole environment of every gate run, its levels and its named tests (release
@@ -796,9 +884,24 @@ impl Composition {
         own: BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> Box<dyn Shell> {
+        self.tests_shell_via(dir, own, env, self.container_runtime())
+    }
+
+    /// [`tests_shell_in_from`](Self::tests_shell_in_from) with the container `runtime` handed
+    /// over (`None` runs on the host), so a test stands a fake in for it.
+    fn tests_shell_via(
+        &self,
+        dir: &Path,
+        own: BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+        runtime: Option<Box<dyn ContainerRuntime>>,
+    ) -> Box<dyn Shell> {
+        let version = build_version(&own);
+        let environment = self.gate_environment(own, env);
         Box::new(
             SystemShell::new(dir, SHELL_TIMEOUT)
-                .with_environment(self.gate_environment(own, env))
+                .with_launcher(self.container_launcher(runtime, version, dir, &environment))
+                .with_environment(environment)
                 .with_slot(self.slot(), "tests"),
         )
     }
@@ -828,7 +931,8 @@ impl Composition {
     }
 
     /// The command line `[runners.<name>]` runs for `request`, with `{model}` set to `model`
-    /// where given, `{root}` the project root and `{prompt}` and `{dir}` filled; nothing is run.
+    /// where given, `{root}` the request's folder (the keeper's ask run, so its `--add-dir`
+    /// grants that folder and no other) and `{prompt}` and `{dir}` filled; nothing is run.
     /// What `zaf ask` hands the launcher for a rung of its ladder.
     pub fn runner_line(
         &self,
@@ -837,7 +941,7 @@ impl Composition {
         request: &RunRequest,
     ) -> Result<String, CompositionError> {
         Ok(self
-            .process_runner(name, model, None)?
+            .process_runner_in(name, model, None, None, &request.dir)?
             .command_line(request))
     }
 
@@ -861,22 +965,29 @@ impl Composition {
         role: &RoleName,
         zaf: &Path,
     ) -> Result<Box<dyn Runner>, CompositionError> {
-        self.role_runner(role)?;
+        let line = self.launch_line(role, zaf)?;
         let section = self
             .manifest
             .runners
             .get(&RunnerName::from(ROLE_RUNNER))
             .ok_or_else(|| CompositionError::NoRunner(RunnerName::from(ROLE_RUNNER)))?;
-        let line = format!(
-            "cd {} && exec {} launch {} --dir {{dir}} --prompt {{prompt}}",
-            single_quote(&self.root.to_string_lossy()),
-            single_quote(&zaf.to_string_lossy()),
-            single_quote(role.as_str()),
-        );
         Ok(Box::new(ProcessRunner::new(
             CommandLine::from(line),
             Duration::from_secs(section.timeout_minutes * 60),
         )))
+    }
+
+    /// The template of the `zaf launch` line the tick runs for `role`, `{dir}` and `{prompt}`
+    /// left for the run to fill: the one place that decides it, which the dry run prints too.
+    /// A role whose own runner cannot be built is refused.
+    pub fn launch_line(&self, role: &RoleName, zaf: &Path) -> Result<String, CompositionError> {
+        self.role_runner(role)?;
+        Ok(format!(
+            "cd {} && exec {} launch {} --dir {{dir}} --prompt {{prompt}}",
+            single_quote(&self.root.to_string_lossy()),
+            single_quote(&zaf.to_string_lossy()),
+            single_quote(role.as_str()),
+        ))
     }
 
     /// What [`runner_for_role`](Self::runner_for_role) would run for `request`, without
@@ -923,7 +1034,7 @@ impl Composition {
             Some(section.turns),
             root,
         )?;
-        if let Some((flag, limit)) = tool_limit(role) {
+        if let Some((flag, limit)) = tool_limit(role, &section.disallowed_tools) {
             // The limit must hold where zaf can test it: a command it might not land on is
             // refused before anything is launched. `process_runner` found the runner above.
             let template = self
@@ -1039,16 +1150,11 @@ impl Composition {
 /// server alone, so no other server starts, the repository's `.mcp.json` included.
 ///
 /// Interface: bookkeeper.tools, the Bookkeeper's launch flags, which its launch carries.
-fn tool_limit(role: &RoleName) -> Option<(&'static str, String)> {
+fn tool_limit(
+    role: &RoleName,
+    manifest_limits: &[crate::manifest::ToolName],
+) -> Option<(&'static str, String)> {
     match role.as_str() {
-        // Last on the line: the flag takes every word after it.
-        CHALLENGER_ROLE => Some((
-            "--disallowedTools",
-            format!(
-                " --disallowedTools {}",
-                CHALLENGER_DISALLOWED_TOOLS.join(" ")
-            ),
-        )),
         BOOKKEEPER_ROLE => {
             let servers = format!(
                 r#"{{"mcpServers":{{"{}":{}}}}}"#,
@@ -1065,8 +1171,27 @@ fn tool_limit(role: &RoleName) -> Option<(&'static str, String)> {
                 ),
             ))
         }
-        _ => None,
+        // Every other role: the pack's list and the manifest's together. Last on the line: the
+        // flag takes every word after it.
+        name => {
+            let tools = crate::manifest::RoleSection::tool_limits(name, manifest_limits);
+            (!tools.is_empty()).then(|| {
+                let names: Vec<&str> = tools.iter().map(AsRef::as_ref).collect();
+                (
+                    "--disallowedTools",
+                    format!(" --disallowedTools {}", names.join(" ")),
+                )
+            })
+        }
     }
+}
+
+/// The release the build builds toward, as zaf's environment `own` names it; none when it
+/// names none.
+fn build_version(own: &BTreeMap<String, String>) -> Option<String> {
+    own.get(VERSION_VAR)
+        .filter(|version| !version.is_empty())
+        .cloned()
 }
 
 /// zaf's own environment, as a child would inherit it: the base [`environment_for`] shapes. A

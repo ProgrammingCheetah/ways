@@ -16,7 +16,10 @@ use crate::domain::screen::{Line, Meaning};
 pub const GUARD_FILE: &str = "guard.json";
 
 /// The local, machine-private overrides under the state folder.
-pub const LOCAL_FILE: &str = "local.toml";
+pub const LOCAL_FILE: &str = crate::manifest::LOCAL_FILE;
+
+/// The file an older zaf kept guard's settings in, under the state folder.
+pub const OLD_LOCAL_FILE: &str = "local.toml";
 
 /// How tight the budget is.
 #[derive(
@@ -126,9 +129,10 @@ pub enum GuardError {
     },
 }
 
-/// The text of `<state dir>/local.toml`; empty when the file is absent.
-pub fn read_local(state_dir: &Path) -> Result<String, GuardError> {
-    let path = state_dir.join(LOCAL_FILE);
+/// The text of `<root>/.zaf/local.toml`, the file the manifest layers read; empty when the
+/// file is absent.
+pub fn read_local(root: &Path) -> Result<String, GuardError> {
+    let path = root.join(LOCAL_FILE);
     match std::fs::read_to_string(&path) {
         Ok(text) => Ok(text),
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -192,11 +196,12 @@ pub fn assess(
 /// `query` selects the transcripts (its prices are replaced by the ones in
 /// `local.toml`); `thresholds` are the manifest's `[spawn] guard`.
 pub fn run(
+    root: &Path,
     state_dir: &Path,
     mut query: report::Query,
     thresholds: &[u8],
 ) -> Result<GuardState, GuardError> {
-    let local = read_local(state_dir)?;
+    let local = read_local(root)?;
     let weekly = weekly_budget(&local)?;
     query.prices = report::PriceTable::from_local_toml(&local)?;
     let spent = report::report(&query).est_usd;

@@ -36,6 +36,7 @@ use crate::app::build::Released;
 use crate::app::schedule::lock::{self, LockError, SchedulerLock};
 use crate::app::schedule::request::{self, Request, Requests};
 use crate::app::schedule::scheduler::{self, Asked, Ended, Found, Host, Memory, Opened};
+use crate::app::schedule::ticks;
 use crate::app::spawn;
 use crate::app::spawn::stop::mark;
 use semver::Version;
@@ -63,8 +64,22 @@ pub trait Tick: Send + Sync {
     fn tick(&self, asked: &Asked) -> u8;
     /// Says a line about the watch, for whoever reads the hub's output.
     fn say(&self, line: &str);
+    /// Why the project's manifest does not load now, when it does not; it loads by default.
+    fn unloadable(&self) -> Option<String> {
+        None
+    }
+    /// How long from now until the batch rule's next deadline, for the tick that began at
+    /// `ticked_at`; none by default, and the timer is then the interval alone.
+    fn next_batch(&self, ticked_at: SystemTime) -> Option<Duration> {
+        let _ = ticked_at;
+        None
+    }
     /// Whether every epic of the watched version is done, read now; not built by default.
     fn version_built(&self) -> bool {
+        false
+    }
+    /// Whether a refused delivery of the watched version has its question open, read now.
+    fn delivery_waits(&self) -> bool {
         false
     }
     /// Runs `release-open` for the watched version and gives its pull request, or why not.
@@ -248,6 +263,7 @@ impl WatchHandle {
             stop: Arc::clone(&stop),
             tick,
             requests: None,
+            ticked_at: None,
         };
         let spawned = thread::Builder::new()
             .name("zaf-hub-watch".to_owned())
@@ -367,6 +383,8 @@ struct HubHost {
     tick: Arc<dyn Tick>,
     /// The request file, once the loop has taken what was left in it.
     requests: Option<Requests>,
+    /// When the last tick began; none before the first.
+    ticked_at: Option<SystemTime>,
 }
 
 impl Host for HubHost {
@@ -428,11 +446,30 @@ impl Host for HubHost {
     }
 
     fn tick(&mut self, _number: u64, asked: &Asked, _memory: &mut Memory) -> u8 {
-        self.tick.tick(asked)
+        self.ticked_at = Some(SystemTime::now());
+        let code = self.tick.tick(asked);
+        // A tick that could not load the manifest knows no state folder, so the watch writes its
+        // line, where it started.
+        if code != 0
+            && let Some(error) = self.tick.unloadable()
+            && let Some(why) = ticks::append_stopped(&self.state_dir, &error)
+        {
+            self.tick
+                .say(&format!("warning: the trace was not written: {why}"));
+        }
+        code
+    }
+
+    fn next_batch(&mut self) -> Option<Duration> {
+        self.tick.next_batch(self.ticked_at?)
     }
 
     fn version_built(&mut self) -> bool {
         self.tick.version_built()
+    }
+
+    fn delivery_waits(&mut self) -> bool {
+        self.tick.delivery_waits()
     }
 
     fn open_release(&mut self) -> Result<Opened, String> {

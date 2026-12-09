@@ -9,9 +9,9 @@ use crate::domain::plan::record::GraphHash;
 use crate::domain::schedule::Priority;
 use crate::domain::{
     CHALLENGER_ROLE, Epic, EpicRecord, EpicTask, Escalated, Escalation, GroupName, Instance,
-    NewEpic, NewTask, OpenTicket, RecordComment, Replan, RuledQuestion, RulingBy, RulingRecord,
-    RulingText, ScopeLine, Signature, Standing, StandingAt, Ticket, TicketId, TicketState,
-    TicketType, report_graph, stale_challenges,
+    NewEpic, NewTask, OpenTicket, PlanAgain, RecordComment, Replan, RuledQuestion, RulingBy,
+    RulingRecord, RulingText, ScopeLine, Signature, Standing, StandingAt, Ticket, TicketId,
+    TicketState, TicketType, report_graph, stale_challenges,
 };
 use crate::ports::{
     AccessCheck, Board, ClaimOutcome, ClaimRecord, IssueTypes, Login, NewQuestion, PortError,
@@ -63,11 +63,15 @@ struct Issue {
     labels: Vec<String>,
     /// When it was opened; none unless told.
     opened_at: Option<SystemTime>,
+    /// Who opened it, for a question; none for any other issue unless told.
+    opened_by: Option<Login>,
     /// When it was closed; none unless told, and none while it is open.
     closed_at: Option<SystemTime>,
     /// Each escalation's comment and who posted it, oldest first; the label `escalated` is kept
     /// in `labels`, as the forge keeps it apart from the comment.
     escalations: Vec<(Login, Escalation)>,
+    /// Each plan-again mark and who posted it, stamped by the board's clock, oldest first.
+    plan_again: Vec<(Login, PlanAgain)>,
 }
 
 impl Issue {
@@ -92,9 +96,22 @@ impl Issue {
             signatures: Vec::new(),
             labels: Vec::new(),
             opened_at: None,
+            opened_by: None,
             closed_at: None,
             escalations: Vec::new(),
+            plan_again: Vec::new(),
         }
+    }
+
+    /// Adds a comment by `author` at `now`, keeping the time of a plan-again mark.
+    fn post(&mut self, author: Login, body: &str, now: SystemTime) {
+        if let Some(mark) = PlanAgain::read(body, now) {
+            self.plan_again.push((author.clone(), mark));
+        }
+        self.comments.push(FakeComment {
+            author,
+            body: body.to_owned(),
+        });
     }
 
     /// Where it stands: `done` by its label, else open, else closed as not planned, else
@@ -338,8 +355,18 @@ impl FakeBoard {
             state: Some(TicketState::Question),
             ..ticket
         });
-        if let Some(issue) = self.state().issues.get_mut(&number) {
+        let mut state = self.state();
+        let own = state.own();
+        if let Some(issue) = state.issues.get_mut(&number) {
             issue.question = true;
+            issue.opened_by = Some(own);
+        }
+    }
+
+    /// Makes `login` the one that opened an issue, as that user would on the forge.
+    pub fn set_opened_by(&self, id: TicketId, login: &str) {
+        if let Some(issue) = self.state().issues.get_mut(&id) {
+            issue.opened_by = Some(Login::from(login));
         }
     }
 
@@ -441,11 +468,10 @@ impl FakeBoard {
     /// Posts a comment on an issue as `author`, as that user would on the forge. A comment the
     /// board posts itself ([`Board::comment`]) is by its own login.
     pub fn comment_as(&self, issue: TicketId, author: &str, body: &str) {
-        if let Some(issue) = self.state().issues.get_mut(&issue) {
-            issue.comments.push(FakeComment {
-                author: Login::from(author),
-                body: body.to_owned(),
-            });
+        let mut state = self.state();
+        let now = state.now();
+        if let Some(issue) = state.issues.get_mut(&issue) {
+            issue.post(Login::from(author), body, now);
         }
     }
 
@@ -543,11 +569,16 @@ impl FakeBoard {
 
     /// Every open epic, as [`Board::epics`] lists it, without counting a call.
     fn open_epics(&self) -> Vec<Epic> {
+        self.epics_where(|issue| issue.epic && !issue.closed)
+    }
+
+    /// The epics whose issue `keep` accepts, with their tasks, without counting a call.
+    fn epics_where(&self, keep: impl Fn(&Issue) -> bool) -> Vec<Epic> {
         let state = self.state();
         state
             .issues
             .values()
-            .filter(|issue| issue.epic && !issue.closed)
+            .filter(|issue| keep(issue))
             .map(|epic| (epic, state.trusted()))
             .map(|(epic, trusted)| Epic {
                 id: epic.ticket.id,
@@ -578,6 +609,11 @@ impl FakeBoard {
                 planned_at: None,
                 challengers: epic_challengers(epic, &trusted),
                 records: epic_records(epic, &trusted),
+                plan_again: epic
+                    .plan_again
+                    .iter()
+                    .rfind(|(author, _)| trusted.contains(author))
+                    .map(|(_, mark)| mark.clone()),
             })
             .collect()
     }
@@ -748,6 +784,14 @@ impl Board for FakeBoard {
             .ok_or_else(|| PortError::NotFound(format!("{id} is not an open epic")))
     }
 
+    fn closed_epic(&self, id: TicketId) -> Result<Epic, PortError> {
+        self.calls.record("closed_epic");
+        self.epics_where(|issue| issue.epic && issue.closed)
+            .into_iter()
+            .find(|epic| epic.id == id)
+            .ok_or_else(|| PortError::NotFound(format!("{id} is not a closed epic")))
+    }
+
     fn issue_types(&self) -> Result<IssueTypes, PortError> {
         self.calls.record("issue_types");
         Ok(self.defined_types())
@@ -823,6 +867,18 @@ impl Board for FakeBoard {
             issue.closed = true;
             issue.not_planned = true;
         }
+        Ok(())
+    }
+
+    fn close_epic(&self, epic: TicketId) -> Result<(), PortError> {
+        self.calls.record("close_epic");
+        let mut state = self.state();
+        let issue = state.issue_mut(epic)?;
+        if !issue.epic {
+            return Err(PortError::Rejected(format!("{epic} is not an epic")));
+        }
+        // A closed one keeps how it was closed: `not_planned` is not touched.
+        issue.closed = true;
         Ok(())
     }
 
@@ -993,12 +1049,18 @@ impl Board for FakeBoard {
     fn comment(&self, issue: TicketId, body: &str) -> Result<(), PortError> {
         self.calls.record("comment");
         let mut state = self.state();
-        let author = state.own();
-        state.issue_mut(issue)?.comments.push(FakeComment {
-            author,
-            body: body.to_owned(),
-        });
+        let (author, now) = (state.own(), state.now());
+        state.issue_mut(issue)?.post(author, body, now);
         Ok(())
+    }
+
+    fn opened_by(&self, number: TicketId) -> Result<Option<Login>, PortError> {
+        self.calls.record("opened_by");
+        Ok(self
+            .state()
+            .issues
+            .get(&number)
+            .and_then(|issue| issue.opened_by.clone()))
     }
 
     fn trusted_logins(&self) -> Result<Vec<Login>, PortError> {
@@ -1009,12 +1071,12 @@ impl Board for FakeBoard {
     fn report(&self, task: TicketId, instance: &Instance, body: &str) -> Result<(), PortError> {
         self.calls.record("report");
         let mut state = self.state();
-        let own = state.own();
+        let (own, trusted) = (state.own(), state.trusted());
         let issue = state.issue_mut(task)?;
         let existing = issue
             .reports
             .iter_mut()
-            .find(|(_, reporter, _, _)| reporter == instance);
+            .find(|(author, reporter, _, _)| reporter == instance && trusted.contains(author));
         match existing {
             Some((_, _, report, _)) => *report = body.to_owned(),
             None => {
@@ -1101,6 +1163,7 @@ impl Board for FakeBoard {
         let issue = Issue {
             door: question.door,
             question: true,
+            opened_by: Some(state.own()),
             ..Issue::of(ticket)
         };
         state.issues.insert(number, issue);

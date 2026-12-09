@@ -1,0 +1,30 @@
+#[test]
+fn check_tree_says_passed_at_tree() {
+    let (project, tree) = project();
+    let head = git(&project.root, &["rev-parse", "HEAD"]);
+    let composition = Composition::load(&project.root).expect("loads");
+    let state = composition.state_dir();
+    let ask = |extra: &[&str]| {
+        let mut args = vec!["check", "tree", head.as_str()];
+        args.extend_from_slice(extra);
+        outcome(&project.zaf(&args))
+    };
+
+    // Nothing recorded: exit 1, nothing printed, and not because the commit was unknown.
+    let (code, stdout, stderr) = ask(&[]);
+    assert_eq!((code, stdout.as_str(), stderr.as_str()), (1, "", ""));
+
+    // A gate pass is the default kind, and a forge pass is not a gate pass.
+    let key = gate_key(&composition, &TreeId::from(tree.as_str())).expect("key");
+    record_pass(&state, &key).expect("recorded");
+    let (code, stdout, stderr) = ask(&[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout.trim(), format!("passed at {tree}"));
+    assert_eq!(ask(&["--kind", "gate"]).0, 0);
+    assert_eq!(ask(&["--kind", "forge"]).0, 1);
+
+    record_pass(&state, &forge_key(&TreeId::from(tree.as_str()), &[])).expect("recorded");
+    let (code, stdout, _) = ask(&["--kind", "forge"]);
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), format!("passed at {tree}"));
+}

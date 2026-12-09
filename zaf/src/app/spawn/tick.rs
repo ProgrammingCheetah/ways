@@ -12,10 +12,18 @@
 //! it newer than the ruling (D18, [`replan_facts`]). Once that launch is made the ruling is no
 //! longer due, so each ruling launches planning once.
 //!
-//! A signed epic whose planning run filed no task launches planning again for a ruling, the
-//! Engineer's or the Bookkeeper's, on a question raised on it or one of its tasks and newer than
+//! A planning run that exited non-zero with nothing filed is retried at the next tick; after a
+//! second in a row the epic is held as planning failed ([`failed_planning`], 0.6.3 design D9).
+//!
+//! A signed epic whose planning run filed no task, or whose planning failed, launches planning
+//! again for a ruling, the Engineer's or the Bookkeeper's, on a question raised on it or one of its tasks and newer than
 //! that run's end ([`plan_again_rulings`], D18, bug #1849); a ruling with a `replan` line is the
 //! re-plan launch's alone. The same test as the re-plan's makes it once per ruling.
+//!
+//! A plan-again mark from a trusted login, newer than the epic's last planning launch, launches
+//! planning for it where its stage calls for nothing, past [`EpicSkip::PlannedNothing`]
+//! ([`marked_again`], 0.6.3 design D7). That launch is newer than the mark, so each mark launches
+//! planning once.
 //!
 //! An epic whose last plan record has no filing mark is finished from its record, once a tick
 //! and only when no planning instance runs on it and no question is open on it ([`half_filed`],
@@ -24,6 +32,8 @@
 //!
 //! An epic read as done has its tasks' recorded workspaces cleaned by [`sweep`], through the
 //! `clean` it is handed (D15).
+//!
+//! Each epic the selection it is handed names as done is closed by [`close_done`] (D25).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -38,9 +48,11 @@ use crate::app::plan::file::FileError;
 use crate::app::plan::finish::{Finished, finish};
 use crate::domain::plan::read::PlanGraph;
 use crate::domain::plan::record::GraphHash;
+use crate::domain::schedule::ExitCode;
+use crate::domain::spawn::hold::{EpicFacts, EpicHold, PlanningRun, epic_hold};
 use crate::domain::{
-    CHALLENGER_ROLE, Epic, EpicStage, Instance, InstanceNumber, ReplanState, RoleName,
-    RuledQuestion, RulingBy, Ticket, TicketId, replan_state,
+    CHALLENGER_ROLE, Epic, EpicStage, EpicTasks, Instance, InstanceNumber, ReleaseVersion,
+    ReplanState, RoleName, RuledQuestion, RulingBy, Standing, Ticket, TicketId, replan_state,
 };
 use crate::manifest::Manifest;
 use crate::ports::{Board, NewQuestion, PortError, Vcs};
@@ -74,6 +86,9 @@ pub struct Snapshot {
     /// launches read (D18). Only a ruling the board adapters read as the Bookkeeper's, from a
     /// trusted login, counts (D12); any other is passed over.
     pub rulings: Vec<RuledQuestion>,
+    /// The releases whose planning a vocabulary refusal holds, each with the refusing epic and
+    /// the open question that holds it (0.6.3 design D9).
+    pub version_holds: BTreeMap<ReleaseVersion, (TicketId, TicketId)>,
 }
 
 /// A launch as its run folder records it: the instance and when the tick reserved it.
@@ -86,6 +101,11 @@ pub struct PastLaunch {
     /// `LaunchRecord.graph`: the epic's graph hash at a challenger's launch (I14); `None` for
     /// any other role's launch and for a record written before the field.
     pub graph: Option<GraphHash>,
+    /// How it ended; none while it runs, or when nobody recorded the end. A run that ended with
+    /// no code of its own (an error, a timeout, a lost run) reads as [`ExitCode::FAILURE`].
+    pub exit: Option<ExitCode>,
+    /// A ruling launched this planning run ([`from_ruling`]).
+    pub from_ruling: bool,
 }
 
 /// What the tick reads from the manifest.
@@ -139,13 +159,23 @@ pub enum EpicSkip {
     Questioned,
     /// A planning instance runs on it.
     PlanningRuns,
-    /// A planning instance ran on it since it was signed and filed no task, and no ruling since
-    /// its end lets it plan again.
+    /// Planning of its release waits on the open question of another epic's vocabulary refusal
+    /// (0.6.3 design D9).
+    VersionHeld,
+    /// A planning instance ran on it since it was signed, exited 0 and filed no task, and no
+    /// ruling since its end lets it plan again.
     PlannedNothing,
+    /// Planning failed twice in a row since it was signed, and no ruling since lets it plan
+    /// again.
+    PlanningFailed,
+    /// Planning from rulings filed no task three times since it was signed: no ruling launches
+    /// another (0.6.3 design D7).
+    ReplanCap,
     /// The challenger runs on it.
     ChallengerRuns,
-    /// The challenger ran on it and left no report: it runs once per graph hash, or once ever
-    /// for an epic with no plan record.
+    /// The challenger ran on it and left a report, or left none twice: it runs once per graph
+    /// hash, or once ever for an epic with no plan record, and again once after a run that
+    /// ended with no report (D43).
     ChallengerEnded,
     /// Every task is finished.
     Done,
@@ -158,6 +188,8 @@ pub enum EpicSkip {
     PhaseOwed,
     /// The guard is red: the spawner launches nothing.
     GuardRed,
+    /// A run failed on the model login and no newer one is saved (0.6.3 D59).
+    LoginFailed,
 }
 
 /// What one tick decided.
@@ -179,6 +211,15 @@ pub struct Plan {
     pub phases_running: u32,
 }
 
+impl Plan {
+    /// Drops every launch, each epic skipped as [`EpicSkip::LoginFailed`] (0.6.3 D59).
+    pub fn hold_for_login(&mut self) {
+        let held = self.launches.drain(..);
+        self.epics
+            .extend(held.map(|planned| (planned.instance.epic, EpicSkip::LoginFailed)));
+    }
+}
+
 /// The slots the guard allows: yellow halves them (at least one), orange allows one, red none.
 pub fn allowed_slots(total: u32, level: Level) -> u32 {
     match level {
@@ -189,18 +230,73 @@ pub fn allowed_slots(total: u32, level: Level) -> u32 {
     }
 }
 
+/// The challenger launches on the epic for its graph as it reads now (D22, M14, Q13), oldest
+/// first: those whose launch record holds the graph's current hash. An epic with no plan record
+/// has no graph to hash, so every challenger launch on it answers.
+fn challenger_launches<'a>(
+    epic: &Epic,
+    epics: &[Epic],
+    launched: &'a [PastLaunch],
+) -> Vec<&'a PastLaunch> {
+    let now = (!epic.records.is_empty()).then(|| PlanGraph::read(epic, epics).hash());
+    let mut launches: Vec<&PastLaunch> = launched
+        .iter()
+        .filter(|past| {
+            past.instance.epic == epic.id
+                && past.instance.role.as_str() == CHALLENGER_ROLE
+                && now
+                    .as_ref()
+                    .is_none_or(|now| past.graph.as_ref() == Some(now))
+        })
+        .collect();
+    launches.sort_by_key(|past| past.reserved_at);
+    launches
+}
+
+/// Whether `past` ended with no report (D43): it no longer runs, and no challenger report on the
+/// epic answers its graph as it reads now ([`Epic::challenged`]). A report left from before a
+/// re-plan answers an older graph, so it does not count.
+fn ended_without_report(epic: &Epic, past: &PastLaunch, running: &[Instance]) -> bool {
+    !epic.challenged() && !running.contains(&past.instance)
+}
+
 /// Whether a challenger was already launched on the epic for its graph as it reads now (D22,
-/// M14, Q13): an earlier challenger launch record holds the graph's current hash. An epic with
-/// no plan record has no graph to hash, so any challenger launch ever answers it.
-fn challenger_launched(epic: &Epic, snapshot: &Snapshot) -> bool {
-    let mut launches = snapshot.launched.iter().filter(|past| {
-        past.instance.epic == epic.id && past.instance.role.as_str() == CHALLENGER_ROLE
-    });
-    if epic.records.is_empty() {
-        return launches.next().is_some();
+/// M14, Q13, D43): a launch counts only when it runs or ended with a report. A run that ended
+/// with no report is launched again once; after a second one the epic is not launched on again
+/// ([`failed_challenge`] raises the question).
+fn challenger_launched(epic: &Epic, snapshot: &Snapshot, running: &[Instance]) -> bool {
+    let launches = challenger_launches(epic, &snapshot.epics, &snapshot.launched);
+    let reportless = launches
+        .iter()
+        .filter(|past| ended_without_report(epic, past, running))
+        .count();
+    reportless < launches.len() || reportless >= SECOND_RUN
+}
+
+/// The number of runs with no report after which the challenge failed (D43).
+const SECOND_RUN: usize = 2;
+
+/// The second challenger run on the epic that ended with no report, for its graph as it reads now
+/// (D43): the run whose failure the epic's question names. None while fewer ended so, and for an
+/// epic whose stage is not planned or that a challenger run is on.
+pub fn failed_challenge<'a>(
+    epic: &Epic,
+    epics: &[Epic],
+    launched: &'a [PastLaunch],
+    running: &[Instance],
+) -> Option<&'a PastLaunch> {
+    if epic.stage() != EpicStage::Planned {
+        return None;
     }
-    let now = PlanGraph::read(epic, &snapshot.epics).hash();
-    launches.any(|past| past.graph.as_ref() == Some(&now))
+    let launches = challenger_launches(epic, epics, launched);
+    if launches.iter().any(|past| running.contains(&past.instance)) {
+        return None;
+    }
+    let reportless: Vec<&PastLaunch> = launches
+        .into_iter()
+        .filter(|past| ended_without_report(epic, past, running))
+        .collect();
+    reportless.get(SECOND_RUN - 1).copied()
 }
 
 /// The facts [`replan_state`] reads for the re-plan one ruling asks of one epic (D18): when it
@@ -367,6 +463,170 @@ pub fn plan_again_rulings<'a>(
         .collect()
 }
 
+/// When the plan-again mark on `epic` was posted, while it is due: no planning launch on the
+/// epic is as new as it. The board reads the mark from a trusted login alone.
+pub fn marked_again(epic: &Epic, launched: &[PastLaunch]) -> Option<SystemTime> {
+    let marked_at = epic.plan_again.as_ref()?.at;
+    let answered = launched.iter().any(|past| {
+        past.instance.epic == epic.id
+            && past.instance.role.as_str() == PLANNING_ROLE
+            && past.reserved_at >= marked_at
+    });
+    (!answered).then_some(marked_at)
+}
+
+/// The planning launches on `epic` since `signed_at`, oldest first.
+fn planning_since<'a>(
+    epic: &Epic,
+    launched: &'a [PastLaunch],
+    signed_at: SystemTime,
+) -> Vec<&'a PastLaunch> {
+    let mut planning: Vec<&PastLaunch> = launched
+        .iter()
+        .filter(|past| {
+            past.instance.epic == epic.id
+                && past.instance.role.as_str() == PLANNING_ROLE
+                && past.reserved_at >= signed_at
+        })
+        .collect();
+    planning.sort_by_key(|past| past.reserved_at);
+    planning
+}
+
+/// Whether the planning run launched at `from`, the next one at `until`, filed: a plan record
+/// was posted between them.
+fn filed_between(epic: &Epic, from: SystemTime, until: Option<SystemTime>) -> bool {
+    epic.records
+        .iter()
+        .filter_map(|record| record.posted_at)
+        .any(|at| at >= from && until.is_none_or(|until| at < until))
+}
+
+/// What the hold reads of `epic`: its open question in `questioned`, and, when `planned` (the
+/// epic is signed with no tasks and no planning instance runs on it), the planning launches since
+/// its signature, each as a run that ended. One with no recorded end was lost, so it failed. A
+/// signed epic has no task, so none of its runs filed one; past that stage a run filed when a plan
+/// record followed it.
+fn hold_facts(
+    epic: &Epic,
+    questioned: &BTreeSet<TicketId>,
+    launched: &[PastLaunch],
+    planned: bool,
+) -> EpicFacts {
+    let signed_at = epic.signature.as_ref().map(|signature| signature.at);
+    let planning = match signed_at.filter(|_| planned) {
+        Some(signed_at) => {
+            let since = planning_since(epic, launched, signed_at);
+            let taskless = epic.stage() == EpicStage::Signed;
+            since
+                .iter()
+                .enumerate()
+                .map(|(index, past)| {
+                    let next = since.get(index + 1).map(|next| next.reserved_at);
+                    PlanningRun {
+                        ended_at: Some(past.reserved_at),
+                        exit: Some(past.exit.unwrap_or(ExitCode::FAILURE)),
+                        filed: !taskless && filed_between(epic, past.reserved_at, next),
+                        vocabulary_refused: false,
+                        from_ruling: past.from_ruling,
+                    }
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    EpicFacts {
+        epic: epic.id,
+        open_questions: if questioned.contains(&epic.id) {
+            vec![epic.id]
+        } else {
+            Vec::new()
+        },
+        planning,
+        newer_trigger: false,
+        plan_again: marked_again(epic, launched).is_some(),
+        version_held_by: None,
+    }
+}
+
+/// The newest planning run of an epic whose planning failed ([`EpicHold::PlanningFailed`]): the
+/// run the epic's question names. None for an epic that is not signed with no tasks or that a
+/// planning instance runs on. A question open on the epic is not read here: the escalation looks
+/// for its own.
+pub fn failed_planning<'a>(
+    epic: &Epic,
+    launched: &'a [PastLaunch],
+    running: &[Instance],
+) -> Option<&'a PastLaunch> {
+    let runs = running
+        .iter()
+        .any(|instance| instance.epic == epic.id && instance.role.as_str() == PLANNING_ROLE);
+    if epic.stage() != EpicStage::Signed || runs {
+        return None;
+    }
+    let facts = hold_facts(epic, &BTreeSet::new(), launched, true);
+    if !matches!(epic_hold(&facts), Some(EpicHold::PlanningFailed { .. })) {
+        return None;
+    }
+    let signed_at = epic.signature.as_ref()?.at;
+    planning_since(epic, launched, signed_at).pop()
+}
+
+/// The run that brought `epic` to the re-plan cap ([`EpicHold::ReplanCap`]), the newest a ruling
+/// launched, and the runs counted. None for an epic that is unsigned or done, that a planning
+/// instance runs on, or that is under the cap. A question open on the epic is not read here.
+pub fn replan_capped<'a>(
+    epic: &Epic,
+    launched: &'a [PastLaunch],
+    running: &[Instance],
+) -> Option<(&'a PastLaunch, u32)> {
+    let runs = running
+        .iter()
+        .any(|instance| instance.epic == epic.id && instance.role.as_str() == PLANNING_ROLE);
+    if matches!(epic.stage(), EpicStage::Unsigned | EpicStage::Done) || runs {
+        return None;
+    }
+    let facts = hold_facts(epic, &BTreeSet::new(), launched, true);
+    let Some(EpicHold::ReplanCap { runs }) = epic_hold(&facts) else {
+        return None;
+    };
+    let signed_at = epic.signature.as_ref()?.at;
+    let last = planning_since(epic, launched, signed_at)
+        .into_iter()
+        .rfind(|past| past.from_ruling)?;
+    Some((last, runs))
+}
+
+/// Whether a ruling launches `planned`: a planning launch with a due re-plan ruling, or, on an
+/// epic with no task, a ruling that lets it plan again. A due plan-again mark is the Engineer's
+/// own launch, never a ruling's.
+pub fn from_ruling(snapshot: &Snapshot, planned: &PlannedLaunch, running: &[Instance]) -> bool {
+    let epic = snapshot
+        .epics
+        .iter()
+        .find(|epic| epic.id == planned.instance.epic);
+    let Some(epic) = epic.filter(|_| planned.instance.role.as_str() == PLANNING_ROLE) else {
+        return false;
+    };
+    if marked_again(epic, &snapshot.launched).is_some() {
+        return false;
+    }
+    let again = || {
+        epic.signature.as_ref().is_some_and(|signature| {
+            epic.stage() == EpicStage::Signed
+                && !plan_again_rulings(
+                    epic,
+                    signature.at,
+                    &snapshot.rulings,
+                    &snapshot.launched,
+                    running,
+                )
+                .is_empty()
+        })
+    };
+    !due_replans(epic, &snapshot.rulings, &snapshot.launched, running).is_empty() || again()
+}
+
 /// An epic's launch this tick: the role, and since when it has waited.
 struct NextLaunch {
     role: &'static str,
@@ -377,11 +637,35 @@ struct NextLaunch {
 /// its signature, or the challenger from planning's exit (or the signature, with none). A
 /// challenged epic calls for none, its tasks being built by their phases.
 ///
-/// When its stage calls for none, a due re-plan ruling on it calls for planning, waiting since its
+/// When its stage calls for none, a due plan-again mark ([`marked_again`]) calls for planning, as
+/// a due re-plan ruling on it calls for planning, waiting since its
 /// oldest such ruling (D18); one whose planning ran and filed no task also counts the rulings that
 /// let it plan again ([`plan_again_rulings`]). The stage's own launches go first and are left as they were; a running
 /// challenger holds the re-plan, as a running planning instance holds the challenger.
 fn next_launch(
+    epic: &Epic,
+    snapshot: &Snapshot,
+    running: &[Instance],
+) -> Result<NextLaunch, EpicSkip> {
+    let next = staged_launch(epic, snapshot, running)?;
+    if next.role != PLANNING_ROLE {
+        return Ok(next);
+    }
+    let held = epic
+        .release()
+        .and_then(|release| snapshot.version_holds.get(&ReleaseVersion::from(release)));
+    let facts = EpicFacts {
+        version_held_by: held.copied(),
+        ..hold_facts(epic, &snapshot.questioned, &snapshot.launched, false)
+    };
+    match epic_hold(&facts) {
+        Some(EpicHold::VersionHeld { .. }) => Err(EpicSkip::VersionHeld),
+        _ => Ok(next),
+    }
+}
+
+/// [`next_launch`] before the version's hold is read.
+fn staged_launch(
     epic: &Epic,
     snapshot: &Snapshot,
     running: &[Instance],
@@ -391,18 +675,22 @@ fn next_launch(
             .iter()
             .any(|instance| instance.epic == epic.id && instance.role.as_str() == role)
     };
-    let launched_since = |role: &str, since: Option<SystemTime>| {
-        snapshot.launched.iter().any(|past| {
-            past.instance.epic == epic.id
-                && past.instance.role.as_str() == role
-                && since.is_none_or(|since| past.reserved_at >= since)
-        })
-    };
     let stage = epic.stage();
     match stage {
         EpicStage::Unsigned => return Err(EpicSkip::Unsigned),
         EpicStage::Done => return Err(EpicSkip::Done),
-        _ if snapshot.questioned.contains(&epic.id) => return Err(EpicSkip::Questioned),
+        _ if matches!(
+            epic_hold(&hold_facts(
+                epic,
+                &snapshot.questioned,
+                &snapshot.launched,
+                false
+            )),
+            Some(EpicHold::Questioned(_))
+        ) =>
+        {
+            return Err(EpicSkip::Questioned);
+        }
         // A planning instance may still be filing: the epic waits for it whatever its stage.
         _ if runs(PLANNING_ROLE) => return Err(EpicSkip::PlanningRuns),
         _ => {}
@@ -412,22 +700,33 @@ fn next_launch(
     };
     let launch = |role, since| Ok(NextLaunch { role, since });
     let staged = match stage {
-        EpicStage::Signed if launched_since(PLANNING_ROLE, Some(signed_at)) => {
-            Err(EpicSkip::PlannedNothing)
+        EpicStage::Signed => {
+            let facts = hold_facts(epic, &snapshot.questioned, &snapshot.launched, true);
+            match epic_hold(&facts) {
+                Some(EpicHold::PlannedNothing { .. }) => Err(EpicSkip::PlannedNothing),
+                Some(EpicHold::PlanningFailed { .. }) => Err(EpicSkip::PlanningFailed),
+                Some(EpicHold::ReplanCap { .. }) => Err(EpicSkip::ReplanCap),
+                _ => launch(PLANNING_ROLE, signed_at),
+            }
         }
-        EpicStage::Signed => launch(PLANNING_ROLE, signed_at),
         EpicStage::Planned if runs(CHALLENGER_ROLE) => Err(EpicSkip::ChallengerRuns),
-        EpicStage::Planned if challenger_launched(epic, snapshot) => Err(EpicSkip::ChallengerEnded),
+        EpicStage::Planned if challenger_launched(epic, snapshot, running) => {
+            Err(EpicSkip::ChallengerEnded)
+        }
         EpicStage::Planned => launch(CHALLENGER_ROLE, epic.planned_at.unwrap_or(signed_at)),
         _ => Err(EpicSkip::BuiltByPhases),
     };
     match staged {
         Err(
-            skip @ (EpicSkip::PlannedNothing | EpicSkip::ChallengerEnded | EpicSkip::BuiltByPhases),
+            skip @ (EpicSkip::PlannedNothing
+            | EpicSkip::PlanningFailed
+            | EpicSkip::ReplanCap
+            | EpicSkip::ChallengerEnded
+            | EpicSkip::BuiltByPhases),
         ) => {
-            let replans = due_replans(epic, &snapshot.rulings, &snapshot.launched, running);
-            let again = match skip {
-                EpicSkip::PlannedNothing => plan_again_rulings(
+            let mut replans = due_replans(epic, &snapshot.rulings, &snapshot.launched, running);
+            let mut again = match skip {
+                EpicSkip::PlannedNothing | EpicSkip::PlanningFailed => plan_again_rulings(
                     epic,
                     signed_at,
                     &snapshot.rulings,
@@ -436,12 +735,22 @@ fn next_launch(
                 ),
                 _ => Vec::new(),
             };
+            // Past the cap no ruling launches planning; the plan-again mark still does.
+            let mut skip = skip;
+            if replan_capped(epic, &snapshot.launched, running).is_some() {
+                if !replans.is_empty() {
+                    skip = EpicSkip::ReplanCap;
+                }
+                replans.clear();
+                again.clear();
+            }
             replans
                 .iter()
                 .chain(&again)
                 .filter_map(|ruled| ruled.at)
+                .chain(marked_again(epic, &snapshot.launched))
                 .min()
-                .map_or(Err(skip), |ruled_at| launch(PLANNING_ROLE, ruled_at))
+                .map_or(Err(skip), |since| launch(PLANNING_ROLE, since))
         }
         staged => staged,
     }
@@ -547,7 +856,7 @@ pub fn finish_half_filed(
         .into_iter()
         .map(|epic| HalfFinished {
             epic,
-            outcome: finish(root, manifest, board, vcs, epic),
+            outcome: finish(root, manifest, board, vcs, epic, None),
         })
         .collect())
 }
@@ -620,6 +929,70 @@ pub fn sweep(
         .collect()
 }
 
+/// What the tick's close did for one done epic (D25).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Closing {
+    /// The epic.
+    pub epic: TicketId,
+    /// Whether it closed, or why it did not.
+    pub outcome: Result<(), String>,
+}
+
+impl Closing {
+    /// The line the tick's block says of it.
+    pub fn line(&self) -> String {
+        match &self.outcome {
+            Ok(()) => format!("closed epic {}: every task done", self.epic),
+            Err(error) => format!("could not close epic {}: {error}", self.epic),
+        }
+    }
+}
+
+/// Counts each epic's tasks by standing, and whether a question in `questioned` is open on it or
+/// on one of them.
+fn epic_tasks(epics: &[Epic], questioned: &BTreeSet<TicketId>) -> Vec<EpicTasks> {
+    epics
+        .iter()
+        .map(|epic| {
+            let mut counted = EpicTasks {
+                epic: epic.id,
+                done: 0,
+                dropped: 0,
+                open: 0,
+                questions_open: questioned.contains(&epic.id),
+            };
+            for task in &epic.tasks {
+                match task.standing {
+                    Standing::Done => counted.done += 1,
+                    Standing::Open => counted.open += 1,
+                    Standing::ClosedNotPlanned | Standing::Missing => counted.dropped += 1,
+                }
+                counted.questions_open |= questioned.contains(&task.number);
+            }
+            counted
+        })
+        .collect()
+}
+
+/// Closes, through `close`, each epic of `epics` that `select` names as done (D25). A failure is
+/// that epic's own result and stops no other; the epic stays open, so the next tick tries it again.
+///
+/// The tick passes `done_epics` as `select` and `Board::close_epic` as `close`.
+pub fn close_done(
+    epics: &[Epic],
+    questioned: &BTreeSet<TicketId>,
+    select: &dyn Fn(&[EpicTasks]) -> Vec<TicketId>,
+    close: &dyn Fn(TicketId) -> Result<(), PortError>,
+) -> Vec<Closing> {
+    select(&epic_tasks(epics, questioned))
+        .into_iter()
+        .map(|epic| Closing {
+            epic,
+            outcome: close(epic).map_err(|error| error.to_string()),
+        })
+        .collect()
+}
+
 /// Plans one tick: at most one launch per open epic, by its stage.
 pub fn plan(snapshot: &Snapshot, state: &SpawnState, level: Level, settings: Settings) -> Plan {
     plan_owing(snapshot, state, level, settings, false)
@@ -688,6 +1061,8 @@ pub fn plan_owing(
         phases_running: 0,
     }
 }
+
+pub mod held;
 
 #[cfg(test)]
 mod tests;

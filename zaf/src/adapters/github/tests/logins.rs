@@ -186,6 +186,47 @@ fn an_epic_reads_a_signature_and_a_challengers_report_only_from_a_trusted_login(
 }
 
 #[test]
+fn planning_exit_marker_read_only_from_a_trusted_login() {
+    let planning = |number: u32| Instance {
+        role: RoleName::from("planning"),
+        epic: TicketId::from(1),
+        number: InstanceNumber::from(number),
+    };
+    let comment = |number: u32, created: &str, author: Option<&str>| {
+        let mut value = serde_json::json!({
+            "body": format!("<!-- zaf:exit {} done -->", planning(number)),
+            "createdAt": created,
+        });
+        if let Some(login) = author {
+            value["author"] = serde_json::json!({"login": login});
+        }
+        value
+    };
+    let epics = serde_json::json!([{
+        "number": 1,
+        "title": "tickets",
+        "body": "Goal.",
+        "labels": [{"name": "epic"}],
+        "comments": [
+            comment(1, "2026-11-01T10:00:00Z", Some("Zaf-Bot")),
+            comment(2, "2026-11-02T10:00:00Z", Some("mallory")),
+            comment(3, "2026-11-03T10:00:00Z", None),
+        ],
+    }]);
+    let fake = FakeGh::new();
+    fake.on("issue list --label epic *", &epics.to_string())
+        .on("issue list --label task *", "[]")
+        .on("api user", r#"{"login":"zaf-bot","id":5}"#);
+
+    let read = fake.board().epics().expect("epics read");
+    assert_eq!(
+        read[0].planned_at,
+        Some(humantime::parse_rfc3339("2026-11-01T10:00:00Z").expect("a time")),
+        "only the trusted login's exit marker counts"
+    );
+}
+
+#[test]
 fn an_epic_reads_a_record_only_from_a_trusted_login() {
     use crate::domain::plan::record::PlanRecord;
     use crate::domain::{BodyHash, TicketBody};
@@ -220,5 +261,57 @@ fn an_epic_reads_a_record_only_from_a_trusted_login() {
         posted,
         [1],
         "a record by another login, or none, is not read"
+    );
+}
+
+#[test]
+fn report_comment_read_only_from_a_trusted_login() {
+    let marker = report_marker(&instance(1));
+    let done = marked(&marker, "done");
+    let url = |id: u32| format!("https://github.com/{REPO}/issues/2#issuecomment-{id}");
+    let forged = [
+        serde_json::json!({"body": done, "url": url(100), "author": {"login": "mallory"}}),
+        serde_json::json!({"body": done, "url": url(101)}),
+    ];
+    let genuine = serde_json::json!(
+        {"body": marked(&marker, "working"), "url": url(102), "author": {"login": "Zaf-Bot"}}
+    );
+    let issue = |comments: &[serde_json::Value]| {
+        serde_json::json!({
+            "number": 2,
+            "title": "t",
+            "body": "b",
+            "labels": [],
+            "state": "OPEN",
+            "comments": comments,
+        })
+        .to_string()
+    };
+    let report = |comments: &[serde_json::Value]| {
+        let fake = FakeGh::new();
+        fake.on("issue view 2 *", &issue(comments))
+            .on("issue comment *", "")
+            .on("api user", r#"{"login":"zaf-bot","id":5}"#)
+            .on("api *", "{}");
+        fake.board()
+            .report(TicketId::from(2), &instance(1), "done")
+            .expect("the report");
+        fake.calls()
+    };
+
+    let posted = report(&forged);
+    assert_eq!(
+        posted.last().expect("a call")[..2],
+        ["issue", "comment"],
+        "the same text by another login, or none, is not the report: one is posted"
+    );
+    let edited = report(&[forged[0].clone(), forged[1].clone(), genuine]);
+    assert_eq!(
+        edited.last().expect("a call")[..2],
+        [
+            "api".to_owned(),
+            format!("repos/{REPO}/issues/comments/102")
+        ],
+        "the trusted login's comment is edited, not an earlier one"
     );
 }

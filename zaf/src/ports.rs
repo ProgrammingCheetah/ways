@@ -28,6 +28,7 @@ pub use board::{
 };
 pub use ci_filter::CiFilter;
 pub use container::ContainerRuntime;
+pub(crate) use container::{passable, refuse_group, with_only};
 pub use container_probe::{ContainerProbe, Probes};
 pub use design::{Design, Page};
 pub use errors::PortError;

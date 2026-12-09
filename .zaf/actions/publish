@@ -1,0 +1,49 @@
+#!/bin/sh
+# zaf description: phase publish, with no model (0.6.3 D61): publish the task's slice with `slice-pr`, which pushes it and opens the pull request, handing back its number
+# zaf 1: refused: the argument is not <task>, or a step refused (the slice has nothing to publish, or the push or the pull request was refused)
+# zaf 2: a backend failed (a verb or a step failed)
+# zaf 3: the pull request is open and a later check failed; what is left to verify is printed
+# zaf mode: 755
+# zaf target: task
+# zaf kind: zaf
+# zaf ends: pr-open
+
+# The task as a bare number; zaf has already read it as one.
+task=${1#\#}
+if [ "$#" -ne 1 ] || [ -z "$ZAF_ROOT" ]; then
+    echo "usage: publish <task>, run by zaf with ZAF_ROOT set" >&2
+    exit 1
+fi
+case $task in
+    "" | *[!0-9]*)
+        echo "task $1 is not an issue number" >&2
+        exit 1
+        ;;
+esac
+
+cd "$ZAF_ROOT" || exit 2
+
+# The pull request opens here, and zaf keeps the number `slice-pr` hands back. `--more` brings its
+# log back whether it passed or failed; a pass prints none of it. A refusal (1) ends this action 1;
+# any other code, 125 (a step that never ran) included, is a backend that failed.
+log=$(zaf do --more slice-pr "$task")
+code=$?
+case $code in
+    0) ;;
+    3)
+        # The pull request is open and only a check after it failed: not a backend that failed,
+        # so this run ends 3, not 2. The number is the log's last non-empty line.
+        printf '%s\n' "$log" >&2
+        number=$(printf '%s\n' "$log" | awk 'NF { line = $0 } END { print line }')
+        echo "publish: pull request #$number is open; left to verify: the head slice-pr pushed, which its check after the pull request opened did not confirm" >&2
+        exit 3
+        ;;
+    1)
+        printf '%s\n' "$log" >&2
+        exit 1
+        ;;
+    *)
+        printf '%s\n' "$log" >&2
+        exit 2
+        ;;
+esac

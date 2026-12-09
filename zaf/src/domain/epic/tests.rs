@@ -26,6 +26,7 @@ fn epic() -> Epic {
         tasks: Vec::new(),
         signature: None,
         planned_at: None,
+        plan_again: None,
         records: Vec::new(),
         challengers: Vec::new(),
     }
@@ -248,6 +249,7 @@ fn graph_task(number: u64, node: &str, goal: &str) -> EpicTask {
             provides: BTreeSet::new(),
             implements: BTreeSet::new(),
             needs: BTreeSet::new(),
+            behaviour_needs: BTreeSet::new(),
         }],
     }
     .to_string();
@@ -267,6 +269,40 @@ fn graph_epic() -> Epic {
         records: vec![record_of(1, true)],
         ..signed(epic())
     }
+}
+
+/// A graph ticket `node` that takes its turn on the area `docs` after the node `after`.
+fn turn_task(number: u64, node: &str, after: &str) -> EpicTask {
+    use crate::domain::plan::body::PlannedTicket;
+    use crate::domain::plan::{Area, NodeId, Turn};
+    let task = graph_task(number, node, "a goal");
+    let mut body: PlannedTicket = task.body.as_str().parse().expect("the body parses");
+    body.turns = vec![Turn(NodeId::from(after), Area::from("docs"))];
+    EpicTask {
+        body: body.to_string().into(),
+        ..task
+    }
+}
+
+#[test]
+fn turn_after_a_dropped_ticket_is_not_a_wait() {
+    let waits = |standing: Standing| {
+        let mut first = graph_task(2, "a", "the first goal");
+        first.standing = standing;
+        let epic = Epic {
+            tasks: vec![first, turn_task(3, "b", "a")],
+            records: vec![record_of(1, true)],
+            ..signed(epic())
+        };
+        PlanGraph::read(&epic, &[]).orders.len()
+    };
+    assert_eq!(waits(Standing::Open), 1, "a turn after a live ticket waits");
+    assert_eq!(waits(Standing::Done), 1, "and after a done one");
+    assert_eq!(
+        waits(Standing::ClosedNotPlanned),
+        0,
+        "not after a dropped one"
+    );
 }
 
 /// `epic` with a challenger report ending in the hash its graph has now.

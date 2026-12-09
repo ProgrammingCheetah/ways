@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use crate::adapters::process::{self, Signal as Sent};
 use crate::app::actions::VERSION_VAR;
 use crate::app::container::{BuildContainer, container_name};
@@ -75,12 +76,14 @@ pub fn stop_in(root: &Path, home: Option<&Path>, task: TicketId) -> Result<stop:
     let board = composition
         .board()
         .map_err(|error| Failure::Failed(error.to_string()))?;
-    stop::stop(
+    let runtime = composition.container_runtime();
+    stop::stop_on(
         task,
         &composition.state_dir(),
         board.as_ref(),
         &Machine,
         GRACE,
+        runtime.as_deref(),
     )
     .map_err(Failure::from)
 }
@@ -134,27 +137,24 @@ pub fn run_build(cli: &Cli) -> u8 {
         }
     };
     if cli.json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "stopped": stopped.runs.iter().map(|run| serde_json::json!({
-                    "instance": run.instance,
-                    "pid": run.pid,
-                    "run": run.run_dir,
-                    "killed": run.killed,
-                })).collect::<Vec<_>>(),
-                "scheduler": stopped.scheduler.as_ref().map(|scheduler| serde_json::json!({
-                    "pid": scheduler.pid,
-                    "killed": scheduler.killed,
-                    "hub": scheduler.hub,
-                })),
-                "released": stopped.released.iter().map(|released| serde_json::json!({
-                    "task": released.task.get(),
-                    "instance": released.instance.to_string(),
-                })).collect::<Vec<_>>(),
-                "failures": stopped.failures.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            })
-        );
+        or_say(print_json(&serde_json::json!({
+            "stopped": stopped.runs.iter().map(|run| serde_json::json!({
+                "instance": run.instance,
+                "pid": run.pid,
+                "run": run.run_dir,
+                "killed": run.killed,
+            })).collect::<Vec<_>>(),
+            "scheduler": stopped.scheduler.as_ref().map(|scheduler| serde_json::json!({
+                "pid": scheduler.pid,
+                "killed": scheduler.killed,
+                "hub": scheduler.hub,
+            })),
+            "released": stopped.released.iter().map(|released| serde_json::json!({
+                "task": released.task.get(),
+                "instance": released.instance.to_string(),
+            })).collect::<Vec<_>>(),
+            "failures": stopped.failures.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        })));
     } else {
         for run in &stopped.runs {
             let how = if run.killed { ", killed" } else { "" };
@@ -208,30 +208,29 @@ pub fn run(cli: &Cli, task: TicketId) -> u8 {
         Ok(board) => board,
         Err(error) => return exit::fail_composition(&path, &error),
     };
-    match stop::stop(
+    let runtime = composition.container_runtime();
+    match stop::stop_on(
         task,
         &composition.state_dir(),
         board.as_ref(),
         &Machine,
         GRACE,
+        runtime.as_deref(),
     ) {
         Ok(stopped) => {
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "task": task.get(),
-                        "stopped": stopped.runs.iter().map(|run| serde_json::json!({
-                            "instance": run.instance,
-                            "pid": run.pid,
-                            "run": run.run_dir,
-                            "killed": run.killed,
-                        })).collect::<Vec<_>>(),
-                        "released": stopped.released.iter().map(|released| {
-                            released.instance.to_string()
-                        }).collect::<Vec<_>>(),
-                    })
-                );
+                or_say(print_json(&serde_json::json!({
+                    "task": task.get(),
+                    "stopped": stopped.runs.iter().map(|run| serde_json::json!({
+                        "instance": run.instance,
+                        "pid": run.pid,
+                        "run": run.run_dir,
+                        "killed": run.killed,
+                    })).collect::<Vec<_>>(),
+                    "released": stopped.released.iter().map(|released| {
+                        released.instance.to_string()
+                    }).collect::<Vec<_>>(),
+                })));
             } else {
                 for run in &stopped.runs {
                     let how = if run.killed { ", killed" } else { "" };

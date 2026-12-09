@@ -2,6 +2,7 @@
 //!
 //! The pack holds, in order: the ticket body, the questions raised on the task
 //! with their rulings (`## Rulings`, newest last, so a settled question is not asked again),
+//! the release's papers, signed or not (`## Release papers`),
 //! each design page the ticket names
 //! in full, for a planned ticket `## Areas` (each area it writes with its vocabulary note, D19),
 //! `nodes chain <path>` for each owned path (or, when the cli passes no
@@ -18,8 +19,9 @@
 //! exiting model left); a task with no recorded pull request gets today's pack. An `on-fail`
 //! phase's pack ([`brief_for_run`]) also gains, straight after the ticket, `## Why this run`
 //! ([`WhyThisRun`]): the phase that failed and how, and every ruling since the last model run.
-//! It is written to `.zaf/runs/<instance slug>/brief-<task>.md`, the slug being
-//! [`Instance::slug_of`] of the instance's name.
+//! It is written to `.zaf/briefs/<instance slug>/brief-<task>.md`, the slug being
+//! [`Instance::slug_of`] of the instance's name: the briefs folder holds no key, so the
+//! container mounts it read-only, while `runs/` (launch keys) is never mounted.
 
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
@@ -28,22 +30,42 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::actions::{Caller, ListedAction, ResolveError, list_actions};
+use super::launch::Paper;
+use super::plan::tickets::page_entries;
 use crate::domain::plan::{Area, Name, PlannedTicket, Vocabulary};
 use crate::domain::{Instance, PageId, TaskBody, Ticket, TicketId};
 use crate::manifest::{VcsKind, project_dir};
 use crate::ports::{Board, Design, NewQuestion, Page, PortError};
 
+mod fast;
 mod phase;
+mod pretty;
 mod why;
 
+pub use fast::FAST_BRIEF;
 pub use phase::PhaseView;
-pub use why::{Conflict, FailedRun, Ruling, WHY_HEADING, WhyThisRun, why_this_run};
+pub use pretty::{PRETTY_BRIEF, PrettyView};
+
+/// The brief of a model phase that has one of its own, added after the rulings (0.6.3 D62, D64).
+#[derive(Clone, Copy)]
+pub enum PhaseBrief<'a> {
+    /// `pretty`: `## Pretty`, `## Diff` (the slice's change, written to a file beside the pack)
+    /// and `## Division page`.
+    Pretty(&'a PrettyView<'a>),
+    /// `fast`: `## Fast`.
+    Fast,
+}
+pub use why::{CheckLogFile, Conflict, FailedRun, Ruling, WHY_HEADING, WhyThisRun, why_this_run};
 
 /// The interface help page every brief ends with.
 pub const INTERFACE_PAGE: &str = include_str!("../../../assets/interface.md");
 
 /// The runs folder under the state folder, shared with the gate's logs.
 pub const RUNS_DIR: &str = "runs";
+
+/// The briefs folder under the state folder: packs and role briefs, which hold no key, so the
+/// container mounts it read-only (0.6.3 D72).
+pub const BRIEFS_DIR: &str = "briefs";
 
 /// What the runs folder's `.gitignore` holds: everything in it is local.
 const IGNORE_ALL: &str = "*\n";
@@ -94,6 +116,9 @@ pub struct BriefQuery<'a> {
     /// The release's vocabulary, whose notes the `## Areas` section of a planned ticket gives
     /// (D19); `None` when the release's design cannot be read, and each area is listed bare.
     pub vocabulary: Option<&'a Vocabulary>,
+    /// The release's papers as [`stage_papers`](super::launch::stage_papers) returned them, listed
+    /// in `## Release papers`; empty with no release, and the section is left out.
+    pub papers: &'a [Paper],
 }
 
 /// What the use case reads through.
@@ -116,6 +141,10 @@ pub struct Brief {
     pub chars: usize,
     /// The token estimate: characters over four.
     pub tokens: usize,
+    /// The design page ids the ticket names that no page holds, each written in the pack as
+    /// `unknown design page: <id>`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unknown_pages: Vec<String>,
 }
 
 /// Why no pack was written.
@@ -160,7 +189,7 @@ pub enum BriefActionsError {
 
 /// Builds the task's pack with no `## Actions` section, writes it and returns where, with its size.
 pub fn brief(query: &BriefQuery<'_>, ports: &BriefPorts<'_>) -> Result<Brief, BriefError> {
-    build(query, ports, &[], None, None)
+    build(query, ports, &[], None, None, None)
 }
 
 /// Builds the task's pack, writes it and returns where, with its size.
@@ -186,18 +215,21 @@ pub fn brief_for_phase(
     view: ActionsView<'_>,
     phase: Option<&PhaseView<'_>>,
 ) -> Result<Brief, BriefActionsError> {
-    brief_for_run(query, ports, view, phase, None)
+    brief_for_run(query, ports, view, phase, None, None)
 }
 
 /// [`brief_for_phase`] for an `on-fail` run: `why`, the rendered `## Why this run`
 /// ([`WhyThisRun::render`]), stands straight after the ticket. With `None` it is
-/// [`brief_for_phase`]'s pack, byte for byte.
+/// [`brief_for_phase`]'s pack, byte for byte. With a [`PhaseBrief`] the pack gains that phase's
+/// own sections after the rulings: for `pretty`, `## Pretty`, `## Diff` (the slice's change,
+/// written to a file beside the pack) and `## Division page`; for `fast`, `## Fast`.
 pub fn brief_for_run(
     query: &BriefQuery<'_>,
     ports: &BriefPorts<'_>,
     view: ActionsView<'_>,
     phase: Option<&PhaseView<'_>>,
     why: Option<&str>,
+    own: Option<PhaseBrief<'_>>,
 ) -> Result<Brief, BriefActionsError> {
     // No machine home: the machine tier is pointed at the project's own folder, whose
     // `actions/` is the project tier. Every name then resolves to the project, so none is listed
@@ -206,7 +238,7 @@ pub fn brief_for_run(
     let home = view.home.unwrap_or(&project_folder);
     let actions = list_actions(view.vcs, Some(view.project_root), home, view.caller)
         .map_err(BriefActionsError::Actions)?;
-    Ok(build(query, ports, &actions, phase, why)?)
+    Ok(build(query, ports, &actions, phase, why, own)?)
 }
 
 fn build(
@@ -215,6 +247,7 @@ fn build(
     actions: &[ListedAction],
     phase: Option<&PhaseView<'_>>,
     why: Option<&str>,
+    own: Option<PhaseBrief<'_>>,
 ) -> Result<Brief, BriefError> {
     if !is_path_segment(query.instance) {
         return Err(BriefError::Instance(query.instance.to_owned()));
@@ -227,12 +260,29 @@ fn build(
         }
         _ => Vec::new(),
     };
+    let unknown = match (&template, ports.design) {
+        (Some(body), Some(design)) => {
+            unknown_pages(design, &body.design_pages()).map_err(BriefError::Design)?
+        }
+        _ => Vec::new(),
+    };
     let questions = ports
         .board
         .questions_on(query.task)
         .map_err(BriefError::Board)?;
     // Read before anything is written, so a forge that fails leaves no half pack.
     let resumed = phase.map(phase::sections).transpose()?;
+    ensure_briefs_dir(query.state_dir)
+        .map_err(|source| write_error(&query.state_dir.join(BRIEFS_DIR), source))?;
+    let dir = brief_dir(query.state_dir, query.instance);
+    fs::create_dir_all(&dir).map_err(|source| write_error(&dir, source))?;
+    let own_text = match own {
+        None => None,
+        Some(PhaseBrief::Pretty(view)) => {
+            Some(pretty::sections(view, ports.design, &dir, query.task)?)
+        }
+        Some(PhaseBrief::Fast) => Some(fast::section()),
+    };
     let parts = Parts {
         ticket: &ticket,
         questions: &questions,
@@ -241,13 +291,11 @@ fn build(
         actions,
         resumed: resumed.as_deref(),
         why,
+        unknown: &unknown,
+        own: own_text.as_deref(),
     };
     let text = render(query, ports, &parts).expect("writing to a String cannot fail");
 
-    let runs = ensure_runs_dir(query.state_dir)
-        .map_err(|source| write_error(&query.state_dir.join(RUNS_DIR), source))?;
-    let dir = runs.join(Instance::slug_of(query.instance));
-    fs::create_dir_all(&dir).map_err(|source| write_error(&dir, source))?;
     let path = dir.join(format!("brief-{}.md", query.task.get()));
     fs::write(&path, &text).map_err(|source| write_error(&path, source))?;
     let chars = text.chars().count();
@@ -255,6 +303,7 @@ fn build(
         path,
         chars,
         tokens: chars.div_ceil(CHARS_PER_TOKEN),
+        unknown_pages: unknown,
     })
 }
 
@@ -348,6 +397,24 @@ pub(crate) fn ensure_runs_dir(state_dir: &Path) -> io::Result<PathBuf> {
     Ok(runs)
 }
 
+/// The folder of `instance`'s packs, `<state>/briefs/<slug>`, which also holds the release papers
+/// its brief staged (`papers/`): the briefs folder is mounted read-only in a build's container,
+/// and `runs/` never is (0.6.3 D72, D19).
+pub fn brief_dir(state_dir: &Path, instance: &str) -> PathBuf {
+    state_dir.join(BRIEFS_DIR).join(Instance::slug_of(instance))
+}
+
+/// Creates `<state>/briefs` with its ignore-everything `.gitignore`.
+pub(crate) fn ensure_briefs_dir(state_dir: &Path) -> io::Result<PathBuf> {
+    let briefs = state_dir.join(BRIEFS_DIR);
+    fs::create_dir_all(&briefs)?;
+    let ignore = briefs.join(".gitignore");
+    if !ignore.exists() {
+        fs::write(&ignore, IGNORE_ALL)?;
+    }
+    Ok(briefs)
+}
+
 fn write_error(path: &Path, source: io::Error) -> BriefError {
     BriefError::Write {
         path: path.to_owned(),
@@ -407,6 +474,53 @@ struct Parts<'a> {
     resumed: Option<&'a str>,
     /// An `on-fail` run's `## Why this run`, rendered.
     why: Option<&'a str>,
+    /// The page ids the ticket names that no page holds.
+    unknown: &'a [String],
+    /// The phase's own sections ([`PhaseBrief`]): Pretty's `## Pretty`, `## Diff` and
+    /// `## Division page`, or Fast's `## Fast`.
+    own: Option<&'a str>,
+}
+
+/// The line that names a design page id no page holds, in the pack, on stderr and in the keeper's
+/// answer.
+pub fn unknown_page_line(id: &str) -> String {
+    format!("unknown design page: {id}")
+}
+
+/// The page ids the `Design pages` fields name that no page of the design source holds, each once,
+/// in the order named. An entry's first word is its id, unless it is `none` or does not open with a
+/// letter or digit (the rule `zaf board lint` applies).
+pub(crate) fn unknown_pages(
+    design: &dyn Design,
+    fields: &[&str],
+) -> Result<Vec<String>, PortError> {
+    let mut unknown: Vec<String> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for field in fields {
+        for entry in page_entries(field) {
+            let Some(word) = entry.split_whitespace().next() else {
+                continue;
+            };
+            let id = word.trim_end_matches(['.', ':']);
+            let is_id = id.starts_with(|c: char| c.is_alphanumeric()) && id != "none";
+            if !is_id || seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let held = match id.parse::<PageId>() {
+                Ok(page) => match design.page(&page) {
+                    Ok(_) => true,
+                    Err(PortError::NotFound(_)) => false,
+                    Err(other) => return Err(other),
+                },
+                Err(_) => false,
+            };
+            if !held {
+                unknown.push(id.to_owned());
+            }
+        }
+    }
+    Ok(unknown)
 }
 
 /// `## Areas`: each area a planned ticket writes, with its note from the vocabulary
@@ -431,6 +545,22 @@ fn write_areas(
     writeln!(text)
 }
 
+/// `## Release papers`: each of the release's papers, signed or not. Only a signed one was staged
+/// into the instance's briefs folder ([`brief_dir`]), where the design source reads it, and it is
+/// named by that copy.
+fn write_papers(text: &mut String, papers: &[Paper]) -> fmt::Result {
+    writeln!(text, "## Release papers\n")?;
+    for paper in papers {
+        let state = if paper.signed {
+            "signed"
+        } else {
+            "unsigned, so not copied"
+        };
+        writeln!(text, "- `{}`: {state}", paper.name.as_str())?;
+    }
+    writeln!(text)
+}
+
 fn render(
     query: &BriefQuery<'_>,
     ports: &BriefPorts<'_>,
@@ -444,6 +574,8 @@ fn render(
         actions,
         resumed,
         why,
+        unknown,
+        own,
     } = *parts;
     let mut text = String::new();
     writeln!(text, "# Brief: {} {}\n", ticket.id, ticket.title)?;
@@ -476,6 +608,14 @@ fn render(
         write!(text, "{resumed}")?;
     }
 
+    if let Some(own) = own {
+        write!(text, "{own}")?;
+    }
+
+    if !query.papers.is_empty() {
+        write_papers(&mut text, query.papers)?;
+    }
+
     writeln!(text, "## Design pages\n")?;
     if ports.design.is_none() {
         writeln!(
@@ -484,6 +624,12 @@ fn render(
         )?;
     } else if pages.is_empty() {
         writeln!(text, "The ticket names no page the design source holds.\n")?;
+    }
+    for id in unknown {
+        writeln!(text, "{}", unknown_page_line(id))?;
+    }
+    if !unknown.is_empty() {
+        writeln!(text)?;
     }
     for page in pages {
         writeln!(

@@ -10,7 +10,8 @@
 //!
 //! The run is synchronous (the server runs it on a blocking task): stdout and stderr are read on
 //! threads of their own, and the calling thread polls the child, raises a [`Tick`] each interval
-//! and watches the [`Cancel`] flag. A run it could not start, one a signal ended and one a cancel
+//! and watches the [`Cancel`] flag. It ends when the child has ended and both pipes have been read
+//! to their end, so nothing a descendant still writes is lost; a cancel ends it at once. A run it could not start, one a signal ended and one a cancel
 //! stopped are outcomes with exit 2 and their reason on `stderr`.
 
 use std::ffi::OsString;
@@ -42,9 +43,9 @@ pub const TICK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How often the run looks at the child and the cancel flag.
 const POLL: Duration = Duration::from_millis(10);
-/// How long the output of a child that ended is waited for, when something it left behind still
-/// holds the pipe open.
-const DRAIN: Duration = Duration::from_millis(500);
+/// How long the output of a cancelled child is waited for, when a process that left its group
+/// still holds a pipe open.
+const CANCEL_DRAIN: Duration = Duration::from_millis(500);
 /// What the outcome says of a call that was cancelled.
 const CANCELLED: &str = "cancelled";
 
@@ -260,9 +261,27 @@ impl VerbProcess {
             }
             thread::sleep(POLL);
         };
-        // What a descendant of the child left holding a pipe open is not waited for.
-        let _ = stdout_done.recv_timeout(DRAIN);
-        let _ = stderr_done.recv_timeout(DRAIN);
+        // The pipes are read to their end, also when a descendant of the child holds them open
+        // after the child ended; a cancel (its group killed) stops the wait.
+        let mut cancelled = cancelled;
+        while !(ended(&stdout_done) && ended(&stderr_done)) {
+            if cancelled || cancel.is_cancelled() {
+                kill_group(group);
+                cancelled = true;
+                // What a process that left the group holds open is not waited for.
+                let _ = stdout_done.recv_timeout(CANCEL_DRAIN);
+                let _ = stderr_done.recv_timeout(CANCEL_DRAIN);
+                break;
+            }
+            if last_tick.elapsed() >= self.interval {
+                last_tick = Instant::now();
+                tick(Tick {
+                    elapsed: started.elapsed(),
+                    last_stderr: last_line(&text_of(&stderr)),
+                });
+            }
+            thread::sleep(POLL);
+        }
         let mut outcome = VerbOutcome {
             stdout: text_of(&stdout),
             stderr: text_of(&stderr),
@@ -370,6 +389,11 @@ fn collect(pipe: Option<impl Read + Send + 'static>) -> (Shared, Receiver<()>) {
         let _ = done.send(());
     }
     (buffer, ended)
+}
+
+/// Whether the reader behind `done` has reached its pipe's end.
+fn ended(done: &Receiver<()>) -> bool {
+    !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty))
 }
 
 /// The text of what was read so far.

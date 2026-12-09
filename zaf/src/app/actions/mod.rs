@@ -25,6 +25,7 @@ pub use phase::{
     LivePhase, PHASES_DIR, Phase, PhaseFacts, PhaseUnreadable, PrFacts, WorkspaceFacts,
     derive_phase, ended_instances, gather_phase_facts, live_phases, running_tasks,
 };
+pub(crate) use records::write_whole;
 pub use records::{Ending, RecordUnreadable, SliceRecords, hand_back};
 pub use resolve::{
     ACTIONS_DIR, GIT_SUFFIX, HOOK_EVENTS, HOOKS_DIR, ResolveError, Resolved, Tier, can_shadow,

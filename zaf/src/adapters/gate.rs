@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::shell::Launcher;
 use super::slot::Slot;
 use crate::manifest::{CommandLine, GateSection};
 use crate::ports::{Gate, GateLevel, GateRun, GateVerdict, PortError};
@@ -36,6 +37,7 @@ pub struct ShellGate {
     /// The whole environment each run gets; `None` inherits zaf's own.
     environment: Option<BTreeMap<String, String>>,
     slot: Option<Slot>,
+    launcher: Option<Launcher>,
 }
 
 impl ShellGate {
@@ -50,7 +52,17 @@ impl ShellGate {
             gate: gate.clone(),
             environment: None,
             slot: None,
+            launcher: None,
         }
+    }
+
+    /// The same gate with every line started through `launcher` (inside the build's container),
+    /// which then owns the folder and the environment; with none, lines run on the host. A slot
+    /// still records the run, but its prefix wraps nothing: it names a host command.
+    #[must_use]
+    pub fn with_launcher(mut self, launcher: Option<Launcher>) -> Self {
+        self.launcher = launcher;
+        self
     }
 
     /// The same gate with every line run inside `slot`; without one, lines run as they are.
@@ -83,17 +95,34 @@ impl ShellGate {
             .map_err(|error| file_error(&path, &error))?;
         // The record lives as long as the run: it drops when this function returns.
         let (_held, script) = match &self.slot {
+            Some(slot) if self.launcher.is_some() => (
+                Some(slot.hold(&level.to_string())?),
+                command_line.as_ref().to_owned(),
+            ),
             Some(slot) => (
                 Some(slot.hold(&level.to_string())?),
-                slot.command(command_line.as_ref()),
+                // A run inside a phase's run folder records its wait there (D46).
+                match std::env::var_os(crate::ports::RUN_VAR).filter(|dir| !dir.is_empty()) {
+                    Some(run) => slot.command_recording(
+                        command_line.as_ref(),
+                        &Path::new(&run).join(crate::domain::GATE_WAITS_FILE),
+                        SystemTime::now(),
+                    ),
+                    None => slot.command(command_line.as_ref()),
+                },
             ),
             None => (None, command_line.as_ref().to_owned()),
         };
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(script).current_dir(&self.dir);
-        if let Some(environment) = &self.environment {
-            command.env_clear().envs(environment);
-        }
+        let mut command = if let Some(launcher) = &self.launcher {
+            launcher.command(&script)?
+        } else {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(script).current_dir(&self.dir);
+            if let Some(environment) = &self.environment {
+                command.env_clear().envs(environment);
+            }
+            command
+        };
         let status = command
             .stdin(Stdio::null())
             .stdout(stdout)

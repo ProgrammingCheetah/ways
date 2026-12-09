@@ -289,6 +289,27 @@ fn local_board_escalation_is_a_marked_comment() {
 }
 
 #[test]
+fn plan_again_posts_its_mark_and_note_on_the_epic_of_a_local_board() {
+    let (dir, board) = new_board();
+    let (epic, _) = epic_and_task(&board);
+    crate::app::plan::again::plan_again(
+        &board,
+        epic,
+        Some(&crate::domain::RulingText::from("The scope grew.")),
+    )
+    .expect("posted");
+    let store = TicketStore::open(dir.path()).expect("the store");
+    let comments: Vec<String> = store
+        .replay(number(epic))
+        .expect("the epic replays")
+        .into_iter()
+        .filter(|change| change.kind.name() == "comment")
+        .map(|change| change.body)
+        .collect();
+    assert_eq!(comments, ["<!-- zaf:plan-again -->\nThe scope grew."]);
+}
+
+#[test]
 fn local_board_escalation_from_an_untrusted_login_is_not_read() {
     let (dir, board) = new_board();
     let question = question_on_a_task(&board);
@@ -458,5 +479,49 @@ fn local_board_bookkeeper_ruling_names_its_instance() {
     assert_eq!(
         asked[0].1.as_deref(),
         Some("Go on.\nRe-plan scope: Add a task.")
+    );
+}
+
+#[test]
+fn report_comment_read_only_from_a_trusted_login() {
+    let (dir, board) = new_board();
+    let (_, task) = epic_and_task(&board);
+    let holder = instance();
+    let forge = || {
+        let forged = Change {
+            authored: Authored {
+                login: Login::from("mallory"),
+                instance: None,
+            },
+            at: SystemTime::now(),
+            kind: ChangeKind::Report {
+                reporter: instance(),
+            },
+            body: "done".to_owned(),
+        };
+        TicketStore::open(dir.path())
+            .expect("the store")
+            .add(number(task), &forged)
+            .expect("the report is written");
+    };
+    let own = [Login::from("zuri")];
+    let read = |trusted: &[Login]| {
+        let ticket = board.read(task).expect("the task");
+        ticket.report_of(&holder, trusted).map(str::to_owned)
+    };
+
+    forge();
+    assert_eq!(read(&own), None);
+    board.report(task, &holder, "done").expect("the report");
+    assert_eq!(
+        read(&own).as_deref(),
+        Some("done"),
+        "the same text by another login is not the report: one is written"
+    );
+    forge();
+    assert_eq!(
+        read(&own).as_deref(),
+        Some("done"),
+        "another login's report replaces nothing"
     );
 }

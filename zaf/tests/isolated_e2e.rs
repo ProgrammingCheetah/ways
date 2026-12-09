@@ -171,18 +171,13 @@ impl Scene {
     /// The built `zaf` in `dir`, with the scene's homes, a search path of the built binary's
     /// folder and the scene's tools, and no caller's zaf state.
     fn zaf(&self, dir: &Path, args: &[&str]) -> Command {
-        let built = Path::new(env!("CARGO_BIN_EXE_zaf"))
-            .parent()
-            .expect("the binary's folder")
-            .to_owned();
-        let search = std::env::join_paths([built, self.bin.clone()]).expect("search path");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zaf"));
+        let search =
+            std::env::join_paths([common::zaf_folder(), self.bin.clone()]).expect("search path");
+        let mut command = common::zaf_command(&self.home, &self.user);
         command
             .args(args)
             .current_dir(dir)
             .env("PATH", search)
-            .env("HOME", &self.user)
-            .env("ZAF_HOME", &self.home)
             .env("CLAUDE_CONFIG_DIR", self.user.join(".claude"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
         for var in [
@@ -263,7 +258,7 @@ impl Scene {
             format!(
                 "{made}\n\
                  [branches]\nintegration = \"feature/{{version}}\"\ntask = \"feature/{{version}}-{{epic}}-{{task}}\"\n\n\
-                 [gate]\nfull = \"grep -q \\\"the programmer's change\\\" feature.txt\"\n\n\
+                 [gate]\nfull = \"grep -qx first feature.txt\"\n\n\
                  [phases]\nTask = [\"implement\", \"ci\", \"review\", \"merge\"]\n\n\
                  [spawn]\ntick_minutes = 1\n\n\
                  [runners.claude]\ncommand = {runner}\n\n\

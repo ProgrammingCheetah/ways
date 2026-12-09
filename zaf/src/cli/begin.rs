@@ -37,6 +37,7 @@ use super::Cli;
 use super::do_action::{print_outcome, run_named_phase, this_terminal};
 use super::epic::{build_question, exec_spawn_watch};
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use super::screen::{DefaultAnswer, Screen, ask_yes};
 use crate::adapters::process;
 use crate::app::actions::READY_VAR;
@@ -45,7 +46,9 @@ use crate::app::begin::{
 };
 use crate::app::build::{BuildError, ReleasePullRequest, Released, open_release};
 use crate::app::epic::{EpicError, SignGuard};
-use crate::app::release::{EpicToSign, Phase, ReleaseFolder, Stage, next_version, stage};
+use crate::app::release::{
+    Design, EpicToSign, Phase, ReleaseFolder, Stage, missing_paths_refusal, next_version, stage,
+};
 use crate::composition::Composition;
 use crate::domain::screen::{Meaning, clean};
 use crate::manifest::Manifest;
@@ -121,13 +124,13 @@ pub fn ready(cli: &Cli) -> u8 {
     match begin::mark_ready(named.as_deref(), SystemTime::now()) {
         Ok(file) => {
             if cli.json {
-                println!("{}", json!({ "ready": file }));
+                or_say(print_json(&json!({ "ready": file })));
             }
             OK
         }
         Err(error @ (ReadyError::Unset | ReadyError::NotReadyFile(_))) => {
             if cli.json {
-                println!("{}", json!({ "refused": error.to_string() }));
+                or_say(print_json(&json!({ "refused": error.to_string() })));
             }
             crate::eprintln_zaf!("zaf {path}: {error}");
             REFUSED
@@ -145,6 +148,25 @@ enum Pass {
     Over(u8),
     /// The phase ran, passed its check and its document is signed: work out what is due next.
     Signed(Phase),
+}
+
+/// The refusal that stops the signing of `version`'s design: the `existing` paths of its
+/// vocabulary that the integration branch (the forge's default branch before it exists) does not
+/// hold. `None` when all are there, or the project has no version control to ask.
+pub fn design_refusal(composition: &Composition, version: &str) -> Option<String> {
+    let vcs = composition.vcs().ok()?;
+    let default = composition
+        .forge()
+        .ok()
+        .and_then(|forge| forge.default_branch().ok());
+    missing_paths_refusal(
+        composition.root(),
+        composition.manifest(),
+        vcs.as_ref(),
+        version,
+        Design::ToSign,
+        default.as_ref().map(AsRef::as_ref),
+    )
 }
 
 /// Reads one line from the terminal after printing `prompt`.
@@ -172,7 +194,7 @@ fn pass(
     let code = match begin::begin(board, request) {
         Ok(BeginOutcome::Refused(refusal)) => {
             if cli.json {
-                println!("{}", json!({ "refused": refusal.to_string() }));
+                or_say(print_json(&json!({ "refused": refusal.to_string() })));
             }
             crate::eprintln_zaf!("zaf {path}: {refusal}");
             BACKEND
@@ -226,12 +248,13 @@ fn pass(
                         let yes = sign_it(&screen, &file, &mut io::stdin().lock(), &mut out)?;
                         Ok(if yes { "y\n" } else { "n\n" }.to_owned())
                     };
-                    let completion = begin::complete_phase(
+                    let completion = begin::complete_phase_checked(
                         board,
                         folder,
                         version,
                         phase,
                         SystemTime::now(),
+                        &|| design_refusal(place.composition, version),
                         &ask_sign,
                     );
                     match completion {
@@ -243,10 +266,9 @@ fn pass(
                         }
                         Ok(Completion::NotSigned(document)) => {
                             if cli.json {
-                                println!(
-                                    "{}",
-                                    json!({ "version": version, "phase": word, "result": "not signed" })
-                                );
+                                or_say(print_json(
+                                    &json!({ "version": version, "phase": word, "result": "not signed" }),
+                                ));
                                 crate::eprintln_zaf!(
                                     "zaf {path}: {} is not signed",
                                     document.display()
@@ -258,10 +280,9 @@ fn pass(
                         }
                         Ok(Completion::Changed(document)) => {
                             if cli.json {
-                                println!(
-                                    "{}",
-                                    json!({ "version": version, "phase": word, "result": "changed" })
-                                );
+                                or_say(print_json(
+                                    &json!({ "version": version, "phase": word, "result": "changed" }),
+                                ));
                             }
                             crate::eprintln_zaf!(
                                 "zaf {path}: {} changed while it asked; running zaf begin again asks again",
@@ -271,10 +292,9 @@ fn pass(
                         }
                         Ok(Completion::Missing(missing)) => {
                             if cli.json {
-                                println!(
-                                    "{}",
-                                    json!({ "version": version, "phase": word, "result": "missing", "missing": missing })
-                                );
+                                or_say(print_json(
+                                    &json!({ "version": version, "phase": word, "result": "missing", "missing": missing }),
+                                ));
                             }
                             for line in &missing {
                                 crate::eprintln_zaf!("zaf {path}: {line}");
@@ -319,7 +339,7 @@ fn pass(
                 return Pass::Over(build_stage(&Screen::detect(), version));
             }
             if cli.json {
-                println!("{}", nothing_due_json(version, &epics));
+                or_say(print_json(&nothing_due_json(version, &epics)));
             } else if epics.iter().any(|epic| epic.unsigned) {
                 let screen = Screen::detect();
                 let here = stage_index(

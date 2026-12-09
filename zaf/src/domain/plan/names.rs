@@ -106,6 +106,11 @@ pub fn normalise(plan: &PlanInput) -> Result<PlanInput, Vec<Refusal>> {
         .flat_map(|node| &node.behaviours)
         .flat_map(|behaviour| behaviour.provides.iter().cloned())
         .collect();
+    plan.done_implements = done
+        .iter()
+        .flat_map(|node| &node.behaviours)
+        .flat_map(|behaviour| behaviour.implements.iter().cloned())
+        .collect();
     plan.existing = Some(existing.union(&plan.done_names).cloned().collect());
     plan.no_signature = Some(no_signature);
     plan.nodes = kept;

@@ -6,6 +6,7 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
 
 use common::{Project, outcome};
 
@@ -50,6 +51,41 @@ fn launched(root: &Path) -> bool {
     root.join(".zaf/spawn.state").exists()
 }
 
+/// A child process that is killed and reaped when it goes out of scope.
+struct RunGuard(Child);
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A live launch of the `team` role, which runs under the `build` profile: a run that uses it.
+/// Held by a long-lived child, which the guard kills and reaps when it drops.
+fn run_using_build(project: &Project) -> RunGuard {
+    let child = RunGuard(
+        Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("child"),
+    );
+    let run = project.root.join(".zaf/runs/team-instance-1-on-1");
+    fs::create_dir_all(&run).expect("run folder");
+    let holder = zaf::adapters::process::holder_of(child.0.id()).expect("the child runs");
+    let record = serde_json::json!({
+        "instance": "team instance 1 on #1",
+        "tasks": [],
+        "reserved_at": "2026-12-06T10:00:00Z",
+    });
+    fs::write(run.join("launch.json"), record.to_string()).expect("record");
+    fs::write(run.join("pid"), holder.to_string()).expect("pid");
+    child
+}
+
 /// A project with two roles, so two generated profiles, both stamped from the `PUSH` manifest and
 /// then made stale by the `MERGE` one.
 fn generated_two() -> Project {
@@ -77,8 +113,9 @@ fn count(text: &str, needle: &str) -> usize {
 #[test]
 fn spawn_refuses_with_one_line_for_stale_profiles() {
     let project = generated_two();
+    let _run = run_using_build(&project);
     let (code, stdout, stderr) = outcome(&project.zaf(&SPAWN));
-    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert_eq!(code, 0, "{stdout}{stderr}");
     assert_eq!(count(&stderr, "older than"), 1, "{stderr}");
     assert!(stderr.contains(BOTH), "{stderr}");
     assert!(!launched(&project.root), "nothing was launched");
@@ -110,14 +147,23 @@ fn a_current_profile_spawns() {
 }
 
 #[test]
-fn spawn_refuses_a_stale_profile() {
+fn tick_waits_to_regenerate_a_profile_in_use() {
     let project = generated();
+    let _run = run_using_build(&project);
     edit_forbidden(&project);
 
     let (code, stdout, stderr) = outcome(&project.zaf(&SPAWN));
-    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stderr.contains("launches wait to regenerate"), "{stderr}");
     assert!(stderr.contains(STALE_FORBIDDEN), "{stderr}");
     assert!(!launched(&project.root), "nothing was launched");
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&["status"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("launches wait: a live run uses stale build"),
+        "{stdout}"
+    );
 
     let dry = ["spawn", "--once", "--version", "0.2.1", "--dry-run"];
     let (code, stdout, stderr) = outcome(&project.zaf(&dry));
@@ -133,8 +179,31 @@ fn spawn_refuses_a_stale_profile() {
 }
 
 #[test]
+fn tick_regenerates_a_stale_profile_no_run_uses() {
+    let project = generated();
+    edit_forbidden(&project);
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&SPAWN));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!stderr.contains("older than"), "{stderr}");
+    let (code, stdout, stderr) = outcome(&project.zaf(&["doctor"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+}
+
+#[test]
+fn a_dry_run_regenerates_nothing() {
+    let project = generated();
+    edit_forbidden(&project);
+    let dry = ["spawn", "--once", "--version", "0.2.1", "--dry-run"];
+    let (code, _, stderr) = outcome(&project.zaf(&dry));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains(STALE_FORBIDDEN), "{stderr}");
+}
+
+#[test]
 fn spawn_refuses_a_profile_with_no_stamp_or_written_by_another_zaf() {
     let project = generated();
+    let _run = run_using_build(&project);
     let text = fs::read_to_string(stamp(&project)).expect("stamp");
 
     let other_zaf = text.replace(env!("CARGO_PKG_VERSION"), "0.0.1");
@@ -150,7 +219,7 @@ fn spawn_refuses_a_profile_with_no_stamp_or_written_by_another_zaf() {
     )
     .expect("old");
     let (code, _, stderr) = outcome(&project.zaf(&SPAWN));
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(code, 0, "{stderr}");
     assert!(
         stderr.contains("profile build is of another profile generation (written by zaf 0.0.1)"),
         "{stderr}"
@@ -158,16 +227,17 @@ fn spawn_refuses_a_profile_with_no_stamp_or_written_by_another_zaf() {
 
     fs::remove_file(stamp(&project)).expect("remove");
     let (code, _, stderr) = outcome(&project.zaf(&SPAWN));
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains(NO_STAMP), "{stderr}");
 }
 
 #[test]
 fn spawn_refuses_a_profile_that_was_never_generated() {
     let project = generated();
+    let _run = run_using_build(&project);
     fs::remove_dir_all(project.root.join(".zaf/profiles/build")).expect("remove");
     let (code, _, stderr) = outcome(&project.zaf(&SPAWN));
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains(NO_STAMP), "{stderr}");
 }
 
@@ -441,4 +511,29 @@ fn jj_profile_unchanged_by_git_rules() {
             "Bash(zaf)",
         ]
     );
+}
+
+/// A tick that waits for a live run to end before it regenerates a stale profile is no failed
+/// tick (0.6.3 D54): it leaves no stopped line in the trace, so three of them are no three failed
+/// ticks in a row (D4).
+#[test]
+fn a_tick_that_waits_on_a_stale_profile_is_no_failed_tick() {
+    let project = generated();
+    let _run = run_using_build(&project);
+    edit_forbidden(&project);
+
+    for _ in 0..3 {
+        let (code, stdout, stderr) = outcome(&project.zaf(&SPAWN));
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        assert!(stderr.contains("launches wait to regenerate"), "{stderr}");
+    }
+
+    let trace = fs::read_to_string(project.root.join(".zaf/ticks.jsonl")).unwrap_or_default();
+    assert!(
+        !trace.lines().any(|line| line.contains("\"error\"")),
+        "a wait is written as a failed tick: {trace}"
+    );
+    let (code, stdout, stderr) = outcome(&project.zaf(&["status"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!stdout.contains("failed (3 in a row)"), "{stdout}");
 }

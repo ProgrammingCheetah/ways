@@ -135,6 +135,8 @@ pub struct RunRecord {
     pub questions: BTreeSet<TicketId>,
     /// The last non-empty line of its output; none when it printed none.
     pub last_line: Option<OutputLine>,
+    /// The run's last message (D14), read from its run folder; none when it left none.
+    pub last_message: Option<String>,
 }
 
 impl RunRecord {
@@ -427,6 +429,11 @@ pub struct MergeFacts {
     /// out across the tickets and writes it here); none when no other ticket is, or when this
     /// ticket is the one that goes first.
     pub first: Option<TicketId>,
+    /// How many ticks in a row, as far back as [`super::PASSED_OVER_LIMIT`] counts, this ticket
+    /// was passed over at its merge: held back there by the ticket that merges first. The gather
+    /// derives it from the trace; a ticket at the limit goes before any fresh from a fix
+    /// ([`super::merges_first`], D42).
+    pub passed_over: usize,
     /// The head of the integration branch the Engineer ruled this ticket through: the question
     /// its overdue wait on the checks there raised is ruled ([`super::overdue`]), so those checks
     /// no longer hold it at that commit. None when no such question is ruled; a head the branch

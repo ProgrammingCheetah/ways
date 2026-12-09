@@ -2150,6 +2150,46 @@ fn board_contract_a_door_reads_as_one_closed_too(arrange: &dyn Arrange) {
     ));
 }
 
+/// An open epic closes as completed and is listed no more; closing it again, or one closed as
+/// not planned, changes nothing; a task is refused and a missing ticket is not found.
+fn board_contract_close_epic(arrange: &dyn Arrange) {
+    let epic = arrange.epic("contract epic to close");
+    let task = arrange.task(epic, "unfinished", BODY, TicketState::Ready);
+    let given_up = arrange.epic("contract epic given up");
+    let board = arrange.board();
+
+    let refused = board.close_epic(task);
+    assert!(
+        matches!(refused, Err(PortError::Rejected(_))),
+        "got {refused:?}"
+    );
+    assert_eq!(arrange.closed(task), None, "the task stays open");
+    let missing = board.close_epic(arrange.missing());
+    assert!(
+        matches!(missing, Err(PortError::NotFound(_))),
+        "got {missing:?}"
+    );
+
+    // Forgejo closes no issue while one it depends on is open.
+    board
+        .set_state(task, TicketState::Done)
+        .expect("done is set");
+    board.close_epic(epic).expect("the epic closes");
+    assert_eq!(arrange.closed(epic), Some(true), "closed as completed");
+    let read = settled(
+        arrange,
+        || board.epic(epic),
+        |read| matches!(read, Err(PortError::NotFound(_))),
+    );
+    assert!(matches!(read, Err(PortError::NotFound(_))), "got {read:?}");
+    board.close_epic(epic).expect("closing it again");
+    assert_eq!(arrange.closed(epic), Some(true));
+
+    arrange.close(given_up, false);
+    board.close_epic(given_up).expect("a closed epic is left");
+    assert_eq!(arrange.closed(given_up), Some(false), "not planned still");
+}
+
 /// One test per check and backend:`fake::<check>` always, `github::<check>` when
 /// `ZAF_CONTRACT_REPO` is set, `projects::<check>` when `ZAF_CONTRACT_PROJECT` is set too,
 /// `forgejo::<check>` when the three `ZAF_CONTRACT_FORGEJO_*` variables are set.
@@ -2250,4 +2290,5 @@ contract![
     board_contract_a_half_written_ruling_is_finished_by_the_same_ruling,
     board_contract_a_replan_without_its_scope_is_none,
     board_contract_a_door_reads_as_one_closed_too,
+    board_contract_close_epic,
 ];

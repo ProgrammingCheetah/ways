@@ -177,3 +177,45 @@ fn no_pre_tick_runs() {
         logs(&project.root)
     );
 }
+
+/// Three ticks in a row that `spawn --once` ran and the pre-tick hook failed raise one escalated
+/// question on the version's lowest open epic (0.6.3 D4). The tick itself raises it, not the
+/// scheduler's loop: the hub's watch runs its ticks as `spawn --once`.
+#[test]
+fn three_failed_ticks_escalate_from_the_tick_itself() {
+    let project = Project::new(
+        "[project]\nname = \"example\"\n\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n",
+    );
+    let epic = project.root.join(".zaf/board/tickets/1");
+    fs::create_dir_all(&epic).expect("the epic's folder");
+    fs::write(
+        epic.join("0001-open.md"),
+        "+++\nauthor = \"zuri\"\nat = 2026-11-26T10:00:00Z\ntype = \"Epic\"\n\
+         title = \"The epic\"\nlabels = [\"epic\"]\n+++\nRelease: 0.3.0\n\nGoal.\n",
+    )
+    .expect("the epic");
+    pre_tick(&project, "exit 1");
+
+    for _ in 0..2 {
+        let (code, stdout, stderr) = outcome(&project.zaf(&SPAWN));
+        assert_eq!(code, 2, "{stdout}{stderr}");
+        assert!(!stderr.contains("escalated"), "{stderr}");
+    }
+    let (code, stdout, stderr) = outcome(&project.zaf(&SPAWN));
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("escalated #2: the scheduler's ticks keep failing"),
+        "{stderr}"
+    );
+    let question = project.root.join(".zaf/board/tickets/2");
+    let text: String = fs::read_dir(&question)
+        .expect("the question's folder")
+        .map(|entry| fs::read_to_string(entry.expect("entry").path()).expect("a change"))
+        .collect();
+    assert!(text.contains("Ticks failed: 3."), "{text}");
+
+    // While it is open, a fourth failed tick raises no second.
+    let (_, _, stderr) = outcome(&project.zaf(&SPAWN));
+    assert!(!stderr.contains("escalated"), "{stderr}");
+    assert!(!project.root.join(".zaf/board/tickets/3").exists());
+}

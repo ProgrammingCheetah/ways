@@ -31,6 +31,7 @@ pub fn refuse(plan: &PlanInput) -> Result<(), Vec<Refusal>> {
     let provider = providers(plan, &mut refusals);
     unprovided(plan, &provider, &mut refusals);
     fixed_providers(plan, &provider, &mut refusals);
+    second_implementers(plan, &mut refusals);
     cycle(plan, &mut refusals);
     if refusals.0.is_empty() {
         Ok(())
@@ -184,6 +185,36 @@ fn fixed_providers(plan: &PlanInput, provider: &BTreeMap<&Name, &NodeId>, refusa
                 refusals.push(
                     RefusalCode::FixedProvider,
                     format!("{} needs {name} from {}", node.id, owner.id),
+                );
+            }
+        }
+    }
+}
+
+/// D35: a new task may implement a lifted name only when no open or done ticket still implements
+/// it. A dropped ticket is no node, so its name is free to implement again.
+fn second_implementers(plan: &PlanInput, refusals: &mut Refusals) {
+    let open = |node: &Node| node.filed == Some(Filed::Open);
+    for node in plan.nodes.iter().filter(|node| node.filed.is_none()) {
+        for name in node.behaviours.iter().flat_map(|b| &b.implements) {
+            let holder = plan.nodes.iter().find(|other| {
+                open(other) && other.behaviours.iter().any(|b| b.implements.contains(name))
+            });
+            if let Some(holder) = holder {
+                refusals.push(
+                    RefusalCode::SecondImplementer,
+                    format!(
+                        "{} implements {name}, which {} implements still",
+                        node.id, holder.id
+                    ),
+                );
+            } else if plan.done_implements.contains(name) {
+                refusals.push(
+                    RefusalCode::SecondImplementer,
+                    format!(
+                        "{} implements {name}, which a done ticket implemented",
+                        node.id
+                    ),
                 );
             }
         }

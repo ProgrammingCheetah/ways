@@ -104,6 +104,15 @@ pub(super) fn prepare(
     Ok(())
 }
 
+/// The tree `commit` holds in the bare `store`; none when the store does not have the commit.
+pub(super) fn tree_in_store(store: &Path, commit: &CommitId) -> Option<TreeId> {
+    let spec = format!("{}^{{tree}}", commit.as_str());
+    let output = git(store, &["rev-parse", "--verify", "--quiet", &spec]).ok()?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let tree = printed.trim();
+    (!tree.is_empty()).then(|| TreeId::from(tree))
+}
+
 /// Runs git in `dir` with no hook and no prompt; its failure names the command and what git said.
 fn git(dir: &Path, args: &[&str]) -> Result<Output, PortError> {
     let output = Command::new("git")

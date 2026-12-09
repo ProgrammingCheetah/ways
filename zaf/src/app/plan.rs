@@ -17,6 +17,7 @@
 //! and posts the filing mark. [`finish`] is `plan file` with empty stdin: it finishes the last
 //! record that has no mark, from the record.
 
+pub mod again;
 pub mod check;
 pub mod file;
 pub mod finish;
@@ -25,5 +26,6 @@ pub mod replan;
 pub mod show;
 pub mod tickets;
 pub mod verify;
+pub mod vocabulary_refused;
 
 pub use tickets::{TicketError, TicketToFile, tickets};

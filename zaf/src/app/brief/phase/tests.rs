@@ -115,6 +115,7 @@ impl Scene {
             state_dir: state.path(),
             style: None,
             vocabulary: None,
+            papers: &[],
         };
         let ports = BriefPorts {
             board: &self.board,

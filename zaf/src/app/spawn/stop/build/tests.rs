@@ -261,6 +261,27 @@ fn runs_then_scheduler_then_marks_and_releases() {
 }
 
 #[test]
+fn build_stop_releases_a_phase_started_at_the_read() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = run(state.path(), 13, 7, &[]);
+    std::fs::remove_file(dir.join("pid")).expect("no holder yet");
+    let board = FakeBoard::default();
+    board.add_ticket(ticket(13));
+    board
+        .claim(TicketId::from(13), &instance(7))
+        .expect("claim");
+    let table = Table::with(&[]).scheduling(state.path());
+
+    let stopped = stop_build(state.path(), &at(), &board, &table, graces(), None).expect("stops");
+
+    assert!(stopped.failures.is_empty(), "{:?}", stopped.failures);
+    assert_eq!(stopped.runs.len(), 1);
+    assert!(run_stopped(&dir));
+    assert_eq!(stopped.released.len(), 1);
+    assert!(board.claims().expect("claims").is_empty());
+}
+
+#[test]
 fn an_idle_build_is_only_marked() {
     let state = tempfile::tempdir().expect("state");
     let board = FakeBoard::default();

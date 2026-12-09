@@ -8,6 +8,7 @@
 //!   starts, and the tick removes the file when the run ends.
 //! - `exit`: how it ended: the exit code, `error`, `timeout`, or `lost` for a launch that
 //!   ended with nobody there to record it.
+//! - `from-ruling`: there when a ruling launched this planning run.
 //!
 //! Nothing here is a count to keep in step. Whether a launch still runs is read from the
 //! process table on every read ([`Run::running`]), so a process that dies frees its slot at
@@ -30,6 +31,9 @@ pub const HOLDER_FILE: &str = "pid";
 
 /// How a launch ended, inside its run folder.
 pub const EXIT_FILE: &str = "exit";
+
+/// The mark, inside a run folder, of a planning launch a ruling caused.
+pub const FROM_RULING_FILE: &str = "from-ruling";
 
 /// The exit status of a launch that ended with nobody there to record it.
 pub const LOST: &str = "lost";
@@ -87,6 +91,11 @@ pub struct Run {
 }
 
 impl Run {
+    /// Whether a ruling launched it ([`mark_from_ruling`]).
+    pub fn from_ruling(&self) -> bool {
+        self.dir.join(FROM_RULING_FILE).exists()
+    }
+
     /// Whether the launch still runs: no exit is recorded and its holder is alive.
     pub fn running(&self, alive: &dyn Fn(&Holder) -> bool) -> bool {
         self.exit.is_none() && self.holder.as_ref().is_some_and(alive)
@@ -175,9 +184,15 @@ pub fn read_launch(
         })
 }
 
+/// Hands a reserved run folder to `holder`, the process that now runs the launch, replacing the
+/// tick that reserved it: the launch is read as running for as long as `holder` lives.
+pub fn hold(dir: &Path, holder: &Holder) -> Result<(), SpawnError> {
+    write(&dir.join(HOLDER_FILE), &format!("{holder}\n"))
+}
+
 /// Reads one run folder. A garbled launch record is an error naming it; a garbled holder
 /// reads as none, so it holds nothing.
-fn read_one(dir: &Path) -> Result<Run, SpawnError> {
+pub fn read_one(dir: &Path) -> Result<Run, SpawnError> {
     let record = match read_text(&dir.join(LAUNCH_FILE))? {
         Some(text) => Some(
             serde_json::from_str(&text).map_err(|error| SpawnError::Read {
@@ -277,6 +292,11 @@ fn reserve_record(
         return Err(error);
     }
     Ok(dir)
+}
+
+/// Records in the run folder that a ruling launched it.
+pub fn mark_from_ruling(dir: &Path) -> Result<(), SpawnError> {
+    write(&dir.join(FROM_RULING_FILE), "")
 }
 
 /// Takes back a reservation whose launch never started: removes its run folder, so it holds no

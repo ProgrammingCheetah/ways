@@ -26,7 +26,8 @@ fn one_missing_project(reads: &Arc<AtomicUsize>) -> Arc<StateReader> {
     let folder = home.path().join("gone");
     std::fs::create_dir(&folder).expect("folder");
     Projects::add(home.path(), &folder).expect("listed");
-    std::fs::remove_dir(&folder).expect("removed");
+    // A gone folder is dropped from the list on read (D49); a folder with no manifest stays, as
+    // missing.
     let reads = Arc::clone(reads);
     Arc::new(move || {
         reads.fetch_add(1, Ordering::SeqCst);

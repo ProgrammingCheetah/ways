@@ -7,6 +7,9 @@
 //! - **The Bookkeeper did not run** (D11): every open question not escalated that two empty
 //!   Bookkeeper runs took ([`did_not_run`], over the runs [`bookkeeper_runs`] reads) is escalated,
 //!   its reason naming the runs and quoting the last one's end and output.
+//! - **The Bookkeeper failed** (0.6.3, D10): every other open question of the failed run's batch
+//!   ([`failure_of`]), and each two runs took and both left ([`left_twice`]), through
+//!   [`failure_escalations`].
 //!
 //! A question already escalated is passed over, so escalating again writes nothing; and the board
 //! is asked for its escalations only when there is something to escalate. Nothing is stored.
@@ -14,13 +17,15 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::app::board::marker_of;
+use crate::app::bookkeeper::runs::failure_of;
 use crate::app::bookkeeper::{RunRead, bookkeeper_runs_ruled};
 use crate::domain::{
-    CauseMarker, Escalation, EscalationReason, Escalator, InstanceName, QuestionText,
-    RuledQuestion, RulingText, Ticket, TicketId, did_not_run,
+    BookkeeperFailure, CauseMarker, Escalation, EscalationReason, Escalator, InstanceName,
+    RuledQuestion, RulingText, Ticket, TicketId, did_not_run, left_twice,
 };
 use crate::manifest::BookkeeperSection;
-use crate::ports::{Board, Holder, NewQuestion, PortError};
+use crate::ports::{Board, Holder, PortError};
 
 /// Why a `No check:` question is escalated (D9).
 pub const NO_CHECK_REASON: &str =
@@ -46,6 +51,12 @@ pub const BASE_DEADLINE_REASON: &str =
 pub const BASE_DEADLINE_RECOMMENDED: &str = "Look at the runner and the base's checks first; \
      rule it only if this change truly need not wait for them.";
 
+/// Why a `Pretty:` question is escalated (0.6.3, D63).
+pub const PRETTY_REASON: &str = "A pretty run raised this question: only the Engineer rules it.";
+
+/// The recommended answer to a `Pretty:` question (D63).
+pub const PRETTY_RECOMMENDED: &str = "Look at the pretty run's findings first, then rule it.";
+
 /// The recommended answer to a question the Bookkeeper did not run on (D11).
 pub const DID_NOT_RUN_RECOMMENDED: &str = "none: the Bookkeeper did not run";
 
@@ -69,6 +80,13 @@ pub fn gate_escalation(marker: CauseMarker) -> Option<Escalation> {
         _ => return None,
     };
     Some(zaf_escalation(reason.to_owned(), recommended))
+}
+
+/// zaf's escalation of a question with the marker `marker` when it is a `Pretty:` one, whatever
+/// the Bookkeeper's setting (0.6.3, D63); none for any other marker.
+pub fn pretty_escalation(marker: CauseMarker) -> Option<Escalation> {
+    matches!(marker, CauseMarker::Pretty(_))
+        .then(|| zaf_escalation(PRETTY_REASON.to_owned(), PRETTY_RECOMMENDED))
 }
 
 /// D11's reason for a question the runs `took` took, the last of them quoted from `runs`:
@@ -109,18 +127,25 @@ pub fn escalate_on_sight(
     rulings: &dyn Fn() -> Result<Vec<RuledQuestion>, PortError>,
 ) -> OnSight {
     let mut done = OnSight::default();
-    let gates: Vec<(TicketId, Escalation)> = if section.enabled {
-        questions
-            .iter()
-            .filter_map(|ticket| {
-                let text = QuestionText::from(NewQuestion::text_of(ticket));
-                let escalation = gate_escalation(CauseMarker::of(&text)?)?;
-                Some((ticket.id, escalation))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut gates: Vec<(TicketId, Escalation, &str)> = Vec::new();
+    for ticket in questions {
+        let marker = match marker_of(board, ticket) {
+            Ok(Some(marker)) => marker,
+            Ok(None) => continue,
+            Err(error) => {
+                done.failed.push(format!(
+                    "{}'s opener could not be read, so it was not escalated on sight: {error}",
+                    ticket.id
+                ));
+                continue;
+            }
+        };
+        if let Some(escalation) = pretty_escalation(marker) {
+            gates.push((ticket.id, escalation, "a pretty question"));
+        } else if let Some(escalation) = gate_escalation(marker).filter(|_| section.enabled) {
+            gates.push((ticket.id, escalation, "a gate question"));
+        }
+    }
     let runs = match bookkeeper_runs_ruled(state_dir, board, alive, rulings) {
         Ok(runs) => runs,
         Err(error) => {
@@ -130,7 +155,24 @@ pub fn escalate_on_sight(
             Vec::new()
         }
     };
-    if gates.is_empty() && !runs.iter().any(|read| read.run.empty()) {
+    // D10: the failed run's batch and the questions two runs left, from the one derivation.
+    let failure = match failure_of(state_dir, &runs) {
+        Ok(failure) => failure,
+        Err(error) => {
+            done.failed.push(format!(
+                "the Bookkeeper's resume could not be read, so no failure was escalated: {error}"
+            ));
+            None
+        }
+    };
+    let all: Vec<_> = runs.iter().map(|read| read.run.clone()).collect();
+    let ids: Vec<TicketId> = questions.iter().map(|ticket| ticket.id).collect();
+    let left = left_twice(&all, &ids);
+    if gates.is_empty()
+        && failure.is_none()
+        && left.is_empty()
+        && !runs.iter().any(|read| read.run.empty())
+    {
         return done;
     }
     let escalated: BTreeSet<TicketId> = match board.escalations() {
@@ -143,19 +185,18 @@ pub fn escalate_on_sight(
         }
     };
     let mut passed: BTreeSet<TicketId> = escalated;
-    for (question, escalation) in gates {
+    for (question, escalation, why) in gates {
         if !passed.insert(question) {
             continue;
         }
-        escalate(board, question, &escalation, "a gate question", &mut done);
+        escalate(board, question, &escalation, why, &mut done);
     }
-    let open: Vec<TicketId> = questions
-        .iter()
-        .map(|ticket| ticket.id)
+    let open: Vec<TicketId> = ids
+        .into_iter()
         .filter(|question| !passed.contains(question))
         .collect();
-    let all: Vec<_> = runs.iter().map(|read| read.run.clone()).collect();
     for (question, took) in did_not_run(&all, &open) {
+        passed.insert(question);
         let escalation = zaf_escalation(did_not_run_reason(&took, &runs), DID_NOT_RUN_RECOMMENDED);
         escalate(
             board,
@@ -165,7 +206,72 @@ pub fn escalate_on_sight(
             &mut done,
         );
     }
+    let open: Vec<TicketId> = open
+        .into_iter()
+        .filter(|question| !passed.contains(question))
+        .collect();
+    for (question, escalation) in failure_escalations(failure.as_ref(), &left, &open) {
+        let why = if escalation.reason.as_str() == LEFT_TWICE_REASON {
+            LEFT_TWICE_REASON
+        } else {
+            "the Bookkeeper failed"
+        };
+        escalate(board, question, &escalation, why, &mut done);
+    }
     done
+}
+
+/// The recommended answer to a question the Bookkeeper left twice (D10).
+pub const LEFT_TWICE_RECOMMENDED: &str = "none: the Bookkeeper left it twice";
+
+/// The reason a question is escalated at once when the Bookkeeper failed (D10): 0.6.2's "did not
+/// run", now after one run, naming the run and quoting its last line.
+pub fn failed_reason(failure: &BookkeeperFailure) -> String {
+    let line = failure
+        .last_line
+        .as_deref()
+        .unwrap_or(crate::app::bookkeeper::runs::NO_OUTPUT);
+    one_line(&format!(
+        "the Bookkeeper did not run: run {} failed (\"{line}\")",
+        failure.run.as_str()
+    ))
+}
+
+/// The reason for a question two Bookkeeper runs took and both left (D10).
+pub const LEFT_TWICE_REASON: &str = "the Bookkeeper left it twice";
+
+/// The escalations a failed Bookkeeper makes (D10), from the answers of `bookkeeper.failed` and
+/// `bookkeeper.left_twice` taken as values: each of `open` (the still-open questions) that the
+/// failed run's batch holds is escalated as "did not run", and each that `left_twice` names as
+/// "left it twice". Questions outside `open` (ruled, or already escalated) and outside both sets
+/// are left alone, and a question is escalated once. [`escalate_on_sight`] calls it at every
+/// gather.
+pub fn failure_escalations(
+    failure: Option<&BookkeeperFailure>,
+    left_twice: &[TicketId],
+    open: &[TicketId],
+) -> Vec<(TicketId, Escalation)> {
+    let mut seen = BTreeSet::new();
+    let mut made = Vec::new();
+    if let Some(failure) = failure {
+        for question in open.iter().filter(|q| failure.batch.contains(q)) {
+            if seen.insert(*question) {
+                made.push((
+                    *question,
+                    zaf_escalation(failed_reason(failure), DID_NOT_RUN_RECOMMENDED),
+                ));
+            }
+        }
+    }
+    for question in open.iter().filter(|q| left_twice.contains(q)) {
+        if seen.insert(*question) {
+            made.push((
+                *question,
+                zaf_escalation(LEFT_TWICE_REASON.to_owned(), LEFT_TWICE_RECOMMENDED),
+            ));
+        }
+    }
+    made
 }
 
 /// Escalates `question` with `escalation`, its line in `done` saying `why`.

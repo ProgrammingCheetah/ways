@@ -52,8 +52,22 @@ fn hold(codes: &[i32], last_line: Option<&str>) -> Hold {
         has_pull: true,
         codes: codes.to_vec(),
         last_line: last_line.map(str::to_owned),
+        last_message: None,
         last_run: "1700".to_owned(),
     }
+}
+
+#[test]
+fn nowhere_question_carries_the_runs_last_message() {
+    let mut held = hold(&[1, 2, 3], Some("no such file"));
+    held.last_message = Some("the runner is down".to_owned());
+    assert_eq!(
+        nowhere_text(&held),
+        "fix got nowhere three times at h1 (exit codes 1, 2, 3); the last line of its log: \
+         \"no such file\". It is not started again until this is ruled. Its last message: \
+         \"the runner is down\". Last run: 1700."
+    );
+    assert!(is_nowhere(&nowhere_text(&held)));
 }
 
 #[test]
@@ -63,6 +77,42 @@ fn the_question_names_the_phase_the_codes_and_the_last_line() {
         "fix got nowhere three times at h1 (exit codes 1, 2, 3); the last line of its log: \
          \"no such file\". It is not started again until this is ruled. Last run: 1700."
     );
+}
+
+#[test]
+fn pretty_nowhere_question_is_escalated() {
+    use crate::app::spawn::escalations::escalate_on_sight;
+    use crate::domain::{QuestionText, TicketId};
+
+    let board = FakeBoard::default();
+    board.add_challenged_epic(id(3), "Issue 3");
+    let mut held = hold(&[1, 2, 3], None);
+    held.action = name("pretty");
+    let raised = ask_alone(&board, &[Cause::Nowhere(held)]).expect("asked");
+    let questions = board.questions().expect("lists");
+    let text = NewQuestion::text_of(&questions[0]);
+    assert!(text.ends_with("Last run: 1700. Pretty: #3."), "{text}");
+    assert_eq!(
+        CauseMarker::of(&QuestionText::from(text)),
+        Some(CauseMarker::Pretty(TicketId::from(3)))
+    );
+    // The count still starts again from its run once it is ruled.
+    assert!(is_nowhere(text));
+    assert_eq!(marked_run(text, &name("pretty")), Some("1700"));
+
+    let state = tempfile::tempdir().expect("tempdir");
+    let done = escalate_on_sight(
+        &board,
+        &crate::manifest::BookkeeperSection::default(),
+        &questions,
+        state.path(),
+        &|_| false,
+        &|| board.rulings(None),
+    );
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    let escalated = board.escalations().expect("escalations");
+    assert_eq!(escalated.len(), 1);
+    assert_eq!(escalated[0].question, raised[0].question);
 }
 
 #[test]
@@ -162,6 +212,7 @@ fn implemented() -> RunRecord {
         }),
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     }
 }
 
@@ -245,6 +296,7 @@ fn ci_exited(task: u64) -> (TicketFacts, Vec<ListedPhase>) {
         }),
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     });
     ran
 }
@@ -527,6 +579,7 @@ fn left(head: &str, at: u64) -> RunRecord {
         }),
         questions: BTreeSet::new(),
         last_line: None,
+        last_message: None,
     }
 }
 
@@ -1092,6 +1145,7 @@ fn epic(signed: Option<u64>, planned: Option<u64>, challenged: bool) -> Epic {
             closed_at: None,
         }],
         planned_at: planned.map(time),
+        plan_again: None,
         records: Vec::new(),
         challengers: vec![None; usize::from(challenged)],
     }

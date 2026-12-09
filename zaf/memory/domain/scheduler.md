@@ -54,6 +54,9 @@ What the tick does besides placing (0.6.1):
 - **A stopped build:** while the mark `<state>/build.stopped` is there, no tick runs: the phase launcher's tick request, `spawn --once`, the hub's watch and the chair's `b` read the mark and say why, and `spawn phase` and `zaf launch` refuse. A run marked `stopped` does not count, so after `zaf spawn start` its phase is open again, and a finished phase keeps its end fact (0.6.1 D14; `tests/spawn_stop_build.rs`).
 - **The local CI's runs:** on a local forge the tick starts the gate, when a CI checkout is free, at each open pull request's head that has no record and no running run, and at the integration branch's head after each merge. A run never starts twice for one head; a pending record whose run is dead reads as none, so the run starts again (0.6.1 D6).
 - **The epic sweep:** when the tick sees an epic done, it runs `zaf clean` for each merged or dropped task whose recorded workspace is still there. It warns, in its output and in `zaf status`, of every folder under the workspaces folder that no record names, and never removes one (0.6.1 D15; `epic_sweep_*` in `app/spawn/tick/tests.rs`).
+- **Closing done epics (0.6.3, D25):** at each gather the tick closes every done epic through `Board::close_epic`. A failed close is warned of, stops nothing, and is tried again at the next tick (ruling on #2369; `tick_goes_on_when_close_epic_fails`).
+- **Planning does not hold the tick (0.6.3, D52):** planning and challenger launches run detached through `zaf launch`, as model phases and the Bookkeeper do, and their end asks for a tick. The tick does not wait for planners, so a raised slot count fills the free slots at the next tick. It still starts at most one model.
+- **What lets a task merge (0.6.3, O5, D60 to D63):** the 2026-11-05 ruling that CI is the only gate, so a task merges on CI alone, is reversed on the Engineer's word (2026-12-05). The reason: every task is to be reviewed against how code is divided, so Pretty, a model phase before the push, holds the merge; its questions hold the ticket and are escalated, never ruled by the Bookkeeper. The merge still comes after CI.
 
 ## A turn
 
@@ -104,6 +107,8 @@ Every tick appends one line to `.zaf/ticks.jsonl`: where every ticket sits and w
 - [rule] While the build is stopped no tick runs and nothing starts; a stopped run does not count #stop
 - [rule] On a local forge the tick drives the CI: one gate run per head, with no model #local-ci
 - [rule] A done epic is swept: its tasks' recorded workspaces are cleaned, and an unrecorded folder is only warned of #sweep
+- [rule] The tick does not wait for planners: planning and challenger launches run detached #detached-planning
+- [rule] The CI-only gate is reversed: Pretty holds a task's merge before the push, and the merge comes after CI #gate-reversal
 - [status] Built by 2026-11-13 on feature/0.4.0, in seven slices with a trace; not released #status
 
 ## Relations

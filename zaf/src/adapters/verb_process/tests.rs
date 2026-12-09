@@ -185,6 +185,24 @@ fn exit_code_and_both_streams_are_captured() {
 }
 
 #[test]
+fn verb_process_reads_its_pipes_to_the_end() {
+    // The child ends at once; a descendant holds both pipes and writes well after the old
+    // half-second wait would have given up.
+    let outcome = stand_in(TICK_INTERVAL).run_in(
+        &sh(
+            "echo early; (sleep 1.2; echo late; echo late >&2) & exit 0",
+            None,
+        ),
+        here(),
+        &|_| {},
+        &Cancel::new(),
+    );
+    assert_eq!(outcome.exit, 0);
+    assert_eq!(outcome.stdout, "early\nlate\n");
+    assert_eq!(outcome.stderr, "late\n");
+}
+
+#[test]
 fn a_program_that_cannot_start_is_exit_2() {
     let outcome = VerbProcess::standing_in("/nonexistent/zaf", TICK_INTERVAL).run_in(
         &sh("true", None),

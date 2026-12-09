@@ -1,6 +1,6 @@
 [package]
 name = "zaf"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 description = "The verb set of the AI framework: one project-blind binary over a board, a VCS, a forge, a design source, runners and a gate."
 publish = false
@@ -35,6 +35,7 @@ strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time"] }
 toml = "1.1"
+toml_edit = "0.25"
 tui-term = "0.3.4"
 unicode-width = "0.2.3"
 

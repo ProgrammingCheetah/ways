@@ -12,7 +12,7 @@
 //! [`super::watch_view`]: the lines it says and warns, and each tick's block, go to
 //! `.zaf/logs/scheduler.log`, and the view draws. Anywhere else it streams as it always did.
 //!
-//! Once it holds the lock it serves the broker on `.zaf/broker.sock`
+//! Once it holds the lock it serves the broker on `.zaf/broker/broker.sock`
 //! ([`crate::app::spawn::scheduler::serve_broker`]) until it returns, on any path, and says `broker
 //! on <socket>`; a broker that cannot serve is said on stderr, the lock let go and exit `2`.
 //!
@@ -41,11 +41,13 @@ use clap::CommandFactory;
 
 use super::Cli;
 use super::exit::{self, BACKEND, OK, REFUSED};
+use super::json::{or_say, print_json};
 use super::mcp::Catalog;
 use super::spawn::{Scheduled, one_tick};
 use super::watch_view::{self, End, WatchView};
 use crate::adapters::{clock, process};
 use crate::app::actions::MINUTE;
+use crate::app::bookkeeper::due;
 use crate::app::broker::{Broker, BrokerError};
 use crate::app::build::Released;
 use crate::app::build::{self, BuildError, Started};
@@ -54,6 +56,7 @@ use crate::app::schedule::binary::{self, Binary, Identity, Look, VersionError};
 use crate::app::schedule::lock::{LOCK_FILE, LockError, SchedulerLock, Taken};
 use crate::app::schedule::request::{self, Request, Requests};
 use crate::app::schedule::scheduler::{self, Asked, Ended, Found, Host, Memory, Opened};
+use crate::app::schedule::ticks;
 use crate::app::spawn::{self, built};
 use crate::composition::Composition;
 use crate::domain::BookkeeperState;
@@ -121,7 +124,7 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
     // The broker serves from here to the end of this function: every return drops it, and with it
     // the socket, before the lock is let go, so a successor never finds this broker answering. A
     // stop signal ends the loop, so it returns here too.
-    let broker = match scheduler_broker(&composition) {
+    let broker = match scheduler_broker(&composition, version) {
         Ok(broker) => broker,
         Err(error) => {
             host.warn(&format!("the broker does not serve: {error}"));
@@ -206,9 +209,9 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
 /// Its threads start with SIGINT and SIGTERM held back for good, so a stop always reaches this
 /// thread, which holds them across a restart: one taken by a broker's thread would be recorded in
 /// the image the `exec` throws away.
-fn scheduler_broker(composition: &Composition) -> Result<Broker, String> {
+fn scheduler_broker(composition: &Composition, version: &str) -> Result<Broker, String> {
     let checker = Arc::new(Catalog::new(Cli::command()));
-    process::with_stop_held(|| spawn::scheduler::serve_broker(composition, checker))?
+    process::with_stop_held(|| spawn::scheduler::serve_broker(composition, checker, Some(version)))?
         .map_err(|error: BrokerError| error.to_string())
 }
 
@@ -250,6 +253,8 @@ struct CliHost<'a> {
     ended: bool,
     /// The line that says the scheduler is up.
     greeting: String,
+    /// When the last tick began; none before the first.
+    ticked_at: Option<SystemTime>,
 }
 
 impl<'a> CliHost<'a> {
@@ -277,6 +282,7 @@ impl<'a> CliHost<'a> {
             view: None,
             ended: false,
             greeting,
+            ticked_at: None,
         }
     }
 
@@ -441,8 +447,11 @@ impl Host for CliHost<'_> {
     }
 
     fn tick(&mut self, number: u64, asked: &Asked, memory: &mut Memory) -> u8 {
+        self.ticked_at = Some(SystemTime::now());
         // Discovered again each tick: the manifest the tick acts on is the one on disk now.
         let code = match Composition::discover_here() {
+            // The tick itself raises the failed-ticks and login escalations (D4, D59), so the
+            // hub's watch, which runs `spawn --once`, raises them too.
             Ok(composition) => one_tick(
                 self.cli,
                 &self.path,
@@ -451,7 +460,14 @@ impl Host for CliHost<'_> {
                 false,
                 Some(Scheduled { asked, memory }),
             ),
-            Err(error) => exit::fail_composition(&self.path, &error),
+            // No tick runs, so the scheduler writes its line, where it started.
+            Err(error) => {
+                let code = exit::fail_composition(&self.path, &error);
+                if let Some(why) = ticks::append_stopped(&self.state_dir, &error.to_string()) {
+                    self.warn(&format!("warning: the trace was not written: {why}"));
+                }
+                code
+            }
         };
         if let Some(view) = &self.view {
             view.ticked(number, code);
@@ -459,9 +475,20 @@ impl Host for CliHost<'_> {
         code
     }
 
+    fn next_batch(&mut self) -> Option<Duration> {
+        let ticked_at = self.ticked_at?;
+        let composition = Composition::discover(&self.root).ok()?;
+        due::next_batch(&composition, self.version, ticked_at)
+    }
+
     fn version_built(&mut self) -> bool {
         Composition::discover_here_quiet()
             .is_ok_and(|composition| built::version_built(&composition, self.version))
+    }
+
+    fn delivery_waits(&mut self) -> bool {
+        Composition::discover_here_quiet()
+            .is_ok_and(|composition| built::delivery_waits(&composition, self.version))
     }
 
     fn open_release(&mut self) -> Result<Opened, String> {
@@ -525,7 +552,7 @@ impl Host for CliHost<'_> {
 
     fn say(&mut self, line: &str) {
         if self.cli.json {
-            println!("{}", serde_json::json!({ "scheduler": line }));
+            or_say(print_json(&serde_json::json!({ "scheduler": line })));
         } else {
             println!("{line}");
         }
@@ -541,6 +568,8 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+    use crate::domain::{NewEpic, TicketTitle};
+    use crate::ports::NewQuestion;
 
     const PROJECT: &str =
         "[project]\nname = \"p\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n";
@@ -564,5 +593,45 @@ mod tests {
             let host = CliHost::new(&cli, "0.6.2", &composition, None, String::new());
             assert_eq!(host.bookkeeper, state);
         }
+    }
+
+    /// With one question waiting, the host's timer wakes when the question has waited its longest
+    /// (20 minutes by default); with the Bookkeeper off it names no time.
+    #[test]
+    fn scheduler_host_wakes_at_the_batch_deadline() {
+        let cli =
+            Cli::try_parse_from(["zaf", "spawn", "--watch", "--version", "0.6.3"]).expect("parses");
+        let local = "[project]\nname = \"p\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manifest = dir.path().join(".zaf.toml");
+        std::fs::write(&manifest, format!("{local}{BOOKKEEPER_ON}")).expect("manifest");
+        let composition = Composition::load_with_home(dir.path(), None).expect("loads");
+        let board = composition.board().expect("the board on disk");
+        let epic = board
+            .file_epic(&NewEpic {
+                title: TicketTitle::from("an epic"),
+                body: "Release: 0.6.3".into(),
+            })
+            .expect("the epic is filed");
+        board
+            .open_question(&NewQuestion {
+                on: epic,
+                text: "Which way?".to_owned(),
+                door: false,
+            })
+            .expect("the question");
+        let mut host = CliHost::new(&cli, "0.6.3", &composition, None, String::new());
+        assert_eq!(host.next_batch(), None, "no tick has run");
+        host.ticked_at = Some(SystemTime::now());
+
+        let until = host.next_batch().expect("a deadline");
+
+        let longest = Duration::from_secs(20 * 60);
+        assert!(
+            until <= longest && until > longest - Duration::from_secs(60),
+            "{until:?}"
+        );
+        std::fs::write(&manifest, local).expect("manifest");
+        assert_eq!(host.next_batch(), None, "the Bookkeeper is off");
     }
 }

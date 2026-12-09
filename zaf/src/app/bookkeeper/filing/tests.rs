@@ -1,7 +1,7 @@
 use std::fs;
 
 use super::*;
-use crate::domain::{Instance, Ticket, TicketState};
+use crate::domain::{Instance, QuestionText, Ticket, TicketState};
 use crate::fakes::FakeBoard;
 
 fn ticket(number: u64) -> TicketId {

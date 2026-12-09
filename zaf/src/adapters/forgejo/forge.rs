@@ -3,10 +3,10 @@
 //! Pull requests, their reviews and the hand-off comment are read and written over the REST API
 //! through [`ForgejoApi`]. A check is a commit status of the pull request's head: Forgejo Actions
 //! posts one per job, and a context's latest status is where that check stands; a branch's checks
-//! are the statuses of the commit the branch is at. Forgejo has no
-//! code scanning, so a pull request has no scanning alerts, and no API for a job's log, so a
-//! failed check's log is its link. The hand-off is the GitHub forge's comment, written and read
-//! by the same shared code.
+//! are the statuses of the commit the branch is at. Forgejo has no code scanning, so a pull
+//! request has no scanning alerts, and no API for a job's log: it is read from the web route (see
+//! `check_log`), and is the link where that answers no 200. The hand-off is the GitHub forge's
+//! comment, written and read by the same shared code.
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -23,7 +23,7 @@ use crate::adapters::notes::{HANDOFF_MARKER, marked, unmarked};
 use crate::domain::Location;
 use crate::ports::{
     AccessCheck, Author, BranchChecks, BranchName, ChangedFiles, Check, CheckBucket, CheckLink,
-    CheckLog, CheckName, CheckRun, CheckState, CommitId, Forge, MergeOutcome, MergeStrategy,
+    CheckLog, CheckName, CheckRun, CheckState, CommitId, Forge, JobId, MergeOutcome, MergeStrategy,
     NewPullRequest, Opened, PortError, PrNumber, PrRef, PullRequest, ReviewComment, ScanningAlert,
 };
 
@@ -107,6 +107,27 @@ impl ForgejoForge {
         comments.sort_by_key(|comment| comment.id);
         Ok(comments)
     }
+}
+
+/// The run, job and attempt a Forgejo Actions status link names:
+/// `.../actions/runs/<run>/jobs/<job>[/attempt/<n>]`; attempt 1 when it names none.
+fn job_of(link: &str) -> Option<(String, String, String)> {
+    let rest = link.split_once("/actions/runs/")?.1;
+    let mut parts = rest.split('/');
+    let run = parts.next().filter(|run| is_number(run))?;
+    if parts.next()? != "jobs" {
+        return None;
+    }
+    let job = parts.next().filter(|job| is_number(job))?;
+    let attempt = match (parts.next(), parts.next()) {
+        (Some("attempt"), Some(n)) if is_number(n) => n,
+        _ => "1",
+    };
+    Some((run.to_owned(), job.to_owned(), attempt.to_owned()))
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// The error for a pull request Forgejo gave no head for.
@@ -508,12 +529,30 @@ impl Forge for ForgejoForge {
             .collect()
     }
 
-    /// Forgejo has no API for a job's log: a check with a link is read there.
+    /// Forgejo 15's API description (swagger.v1.json) has no endpoint for a job's log: under
+    /// `actions` it lists only runners, runs, secrets, tasks, variables and dispatches (checked
+    /// on the server, ruled on #2325). The log is served by the web route `GET
+    /// /{owner}/{repo}/actions/runs/{run}/jobs/{job}/attempt/{n}/logs`, which answers the plain
+    /// log to the same `Authorization: token` header. It is read there, attempt 1 unless the
+    /// link names one; any answer but 200, or none, leaves the link as the log, as before.
     fn check_log(&self, link: &CheckLink) -> Result<CheckLog, PortError> {
         if link.as_str().trim().is_empty() {
             return Ok(CheckLog::NoJob);
         }
-        Ok(CheckLog::AtLink)
+        let Some((run, job, attempt)) = job_of(link.as_str()) else {
+            return Ok(CheckLog::AtLink);
+        };
+        let path = format!(
+            "/{}/actions/runs/{run}/jobs/{job}/attempt/{attempt}/logs",
+            self.api.repo()
+        );
+        match self.api.web(&path) {
+            Ok(reply) if reply.status == 200 => Ok(CheckLog::Failed {
+                job: JobId::from(job),
+                lines: reply.body,
+            }),
+            _ => Ok(CheckLog::AtLink),
+        }
     }
 
     /// The instance's version, then the token: whether it reads the repository and may write

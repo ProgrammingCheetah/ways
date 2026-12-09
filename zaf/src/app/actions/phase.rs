@@ -183,7 +183,7 @@ pub fn derive_phase(facts: &PhaseFacts) -> Phase {
     if let Some(result) = facts.current_result() {
         return match result.verdict {
             Verdict::Clean if facts.workspace_at_head() => Phase::Land,
-            Verdict::StepFailed => Phase::Review,
+            Verdict::StepFailed | Verdict::BaseFails => Phase::Review,
             Verdict::Clean | Verdict::MustFix => {
                 if facts.clean_task_check_newer_than(began(result)) {
                     Phase::Check

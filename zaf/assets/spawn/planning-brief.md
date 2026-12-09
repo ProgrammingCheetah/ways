@@ -33,6 +33,9 @@ zaf's refusals are that check.
      orders any two writers of one area.
    - `Provides`: the names the task makes exist.
    - `Needs`: the names the task uses that another task provides.
+   - `Needs behaviour:`: instead of `Needs` for a name when the task's
+     acceptance runs another task's behaviour, not only its signature. The task
+     then waits for that behaviour to be built, not only its stand-in.
    - `Group` and `Type`, each optional. `Type` names the issue type and defaults
      to `Task`.
 

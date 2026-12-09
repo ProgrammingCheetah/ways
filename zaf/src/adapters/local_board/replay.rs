@@ -37,6 +37,8 @@ pub(super) struct Replayed {
     pub body: String,
     /// When it opened.
     pub opened_at: SystemTime,
+    /// Who opened it.
+    pub opened_by: Login,
     /// How and when it closed; the first `close` stands.
     closed: Option<(CloseReason, SystemTime)>,
     /// Who holds its claim and when they last touched it.
@@ -93,6 +95,7 @@ impl Replayed {
             labels: Vec::new(),
             body: first.body,
             opened_at: first.at,
+            opened_by: first.authored.login,
             closed: None,
             holder: None,
             ruling: None,
@@ -118,8 +121,10 @@ impl Replayed {
             ChangeKind::Comment | ChangeKind::Sign => self.note(change.body, at, login, None),
             ChangeKind::Report { reporter } => {
                 // The latest of a reporter stands, as an issue board edits its one comment.
-                self.notes
-                    .retain(|note| note.reporter.as_ref() != Some(&reporter));
+                // Another login's report under the same name replaces nothing (D27).
+                self.notes.retain(|note| {
+                    note.reporter.as_ref() != Some(&reporter) || note.login != login
+                });
                 let text = marked(&report_marker(&reporter), &change.body);
                 self.note(text, at, login, Some(reporter));
             }
@@ -256,12 +261,15 @@ impl Replayed {
             })
     }
 
-    /// The body of `reporter`'s latest report on it.
-    pub fn report_of(&self, reporter: &Instance) -> Option<&str> {
+    /// The body of `reporter`'s latest report on it by one of the `trusted` logins.
+    pub fn report_of(&self, reporter: &Instance, trusted: &[Login]) -> Option<&str> {
         let marker = report_marker(reporter);
         self.notes
             .iter()
-            .filter(|note| note.reporter.as_ref() == Some(reporter))
+            .rev()
+            .filter(|note| {
+                note.reporter.as_ref() == Some(reporter) && trusted.contains(&note.login)
+            })
             .find_map(|note| unmarked(&marker, &note.text))
     }
 }

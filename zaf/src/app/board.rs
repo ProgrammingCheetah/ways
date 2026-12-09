@@ -6,13 +6,18 @@ use std::path::Path;
 use crate::app::actions::{
     Phase, PhaseUnreadable, RecordUnreadable, SliceRecords, derive_phase, gather_phase_facts,
 };
+use crate::app::plan::tickets::page_entries;
 use crate::app::spawn::runs;
 use crate::domain::plan::read::PlanGraph;
-use crate::domain::{
-    CHALLENGER_ROLE, Instance, NewTask, RulingRecord, TaskBody, TaskProblem, TaskTemplateError,
-    Ticket, TicketId, TicketState, TicketType, holds_a_zaf_line,
+use crate::domain::pretty::{
+    PrettyReview, PrincipleName, ReviewPhase, parse_review, principles, review_comment,
 };
-use crate::ports::{Board, ClaimOutcome, Forge, NewQuestion, PortError, PrNumber, Vcs};
+use crate::domain::{
+    CHALLENGER_ROLE, CauseMarker, Instance, NewTask, PageId, QuestionText, RoleName, RulingRecord,
+    TaskBody, TaskField, TaskProblem, TaskTemplateError, Ticket, TicketId, TicketState, TicketType,
+    holds_a_zaf_line,
+};
+use crate::ports::{Board, ClaimOutcome, Design, Forge, NewQuestion, PortError, PrNumber, Vcs};
 
 /// Why a board verb stopped.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,6 +98,19 @@ pub enum BoardError {
         "the Bookkeeper is on, so no ruling is taken inside Claude Code or with no terminal; rule in zaf's chair or a terminal of your own; nothing was written"
     )]
     BookkeeperOn,
+    /// `board review` was given text that is not a review, one line per refusal; nothing was
+    /// posted.
+    #[error("the review is refused; nothing was posted:\n{}", .0.join("\n"))]
+    BadReview(Vec<String>),
+    /// `board review` could not read principles from its page: the project has no design source,
+    /// or the page is missing or has no `###` heading; nothing was posted.
+    #[error("the review's page `{page}` gives no principles: {reason}; nothing was posted")]
+    NoPrinciples {
+        /// The page, from `[pretty] page`.
+        page: String,
+        /// Why it gives none.
+        reason: String,
+    },
     /// The board refused or failed.
     #[error(transparent)]
     Port(#[from] PortError),
@@ -119,9 +137,60 @@ pub fn ready(board: &dyn Board) -> Result<Vec<Ticket>, BoardError> {
 /// `zaf board lint`: every problem the body of a task has, a planned body against I2 and an
 /// older one against the template; none when it parses. A task the board cannot read is an
 /// error, not a clean body.
-pub fn lint(board: &dyn Board, issue: TicketId) -> Result<Vec<TaskProblem>, BoardError> {
+///
+/// With a design source, an entry of `Design pages` whose first word is not an id in the design
+/// index is one more problem, naming that id.
+pub fn lint(
+    board: &dyn Board,
+    design: Option<&dyn Design>,
+    issue: TicketId,
+) -> Result<Vec<TaskProblem>, BoardError> {
     let ticket = board.task(issue)?;
-    Ok(TaskBody::problems(ticket.body.as_str()))
+    let mut problems = TaskBody::problems(ticket.body.as_str());
+    if let (Some(design), Ok(body)) = (design, TaskBody::parse(ticket.body.as_str())) {
+        problems.extend(unknown_pages(design, &body)?);
+    }
+    Ok(problems)
+}
+
+/// One problem for each page id a body's `Design pages` names that the design index lacks.
+///
+/// The field is prose after its first word: an entry's first word is its id, unless it is `none`
+/// or does not open with a letter or digit.
+fn unknown_pages(design: &dyn Design, body: &TaskBody) -> Result<Vec<TaskProblem>, PortError> {
+    let known: Vec<PageId> = design.index()?.into_iter().map(|(id, ..)| id).collect();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut problems = Vec::new();
+    for field in body.design_pages() {
+        for entry in page_entries(field) {
+            let Some(word) = entry.split_whitespace().next() else {
+                continue;
+            };
+            let id = word.trim_end_matches(['.', ':']);
+            let is_id = id.starts_with(|c: char| c.is_alphanumeric()) && id != "none";
+            if !is_id || seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            if !id.parse::<PageId>().is_ok_and(|id| known.contains(&id)) {
+                problems.push(TaskProblem::Bad {
+                    field: TaskField::DesignPages,
+                    value: id.to_owned(),
+                    accepts: "a page id in the design index".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(problems)
+}
+
+/// `zaf board drop`: posts `reason` on the task, then closes it as not planned
+/// ([`Board::drop_task`]). The reason goes first, so a comment that fails leaves the task open
+/// and the verb can be run again.
+pub fn drop_task(board: &dyn Board, task: TicketId, reason: &str) -> Result<(), BoardError> {
+    board.comment(task, &format!("Dropped: {reason}"))?;
+    board.drop_task(task)?;
+    Ok(())
 }
 
 /// The command `zaf board claim` runs.
@@ -260,6 +329,42 @@ pub fn handoff(
     let pr = records.pr(task)?.ok_or(BoardError::NoPullRequest(task))?;
     forge.set_handoff(pr, text)?;
     Ok(pr)
+}
+
+/// The role whose questions are marked as Pretty's (0.6.3, D63).
+const PRETTY_ROLE: &str = "pretty";
+
+/// `command` as the instance of `role` raises it: a `pretty` run's question ends with
+/// `Pretty: #<task>.`, the task being the issue it is raised on; any other role's, and one asked
+/// by hand, is left as it is.
+pub fn marked_for(role: Option<&RoleName>, command: NewQuestion) -> NewQuestion {
+    if role != Some(&RoleName::from(PRETTY_ROLE)) {
+        return command;
+    }
+    NewQuestion {
+        text: CauseMarker::with_pretty(&command.text, command.on),
+        ..command
+    }
+}
+
+/// The cause marker of the question `question`, as zaf honours it: a `Pretty:` marker counts only
+/// on a question a trusted login opened ([`Board::opened_by`], [`Board::trusted_logins`]). Any
+/// other is read as though it did not end with it. The board is asked only for a `Pretty:` one.
+pub fn marker_of(board: &dyn Board, question: &Ticket) -> Result<Option<CauseMarker>, PortError> {
+    let text = NewQuestion::text_of(question);
+    let marker = CauseMarker::of(&QuestionText::from(text));
+    if !matches!(marker, Some(CauseMarker::Pretty(_))) {
+        return Ok(marker);
+    }
+    let trusted = match board.opened_by(question.id)? {
+        Some(login) => board.trusted_logins()?.contains(&login),
+        None => false,
+    };
+    if trusted {
+        return Ok(marker);
+    }
+    let unmarked = CauseMarker::without_pretty(text);
+    Ok(CauseMarker::of(&QuestionText::from(unmarked)))
 }
 
 /// `zaf board question`: opens a question ticket for the Engineer and labels
@@ -444,4 +549,48 @@ pub fn file(board: &dyn Board, task: &NewTask) -> Result<FileOutcome, BoardError
         return Ok(FileOutcome::AlreadyFiled(filed.number));
     }
     Ok(FileOutcome::Filed(board.file_task(task)?))
+}
+
+/// `zaf board review`: parses `text` as a review for `phase` and, only when it parses, posts it on
+/// `task` under its mark (D62, D64). Pretty's findings name a principle of `page`; Fast's are
+/// tagged `fast`. The review is parsed once, here, before anything is posted.
+pub fn review(
+    board: &dyn Board,
+    design: Option<&dyn Design>,
+    page: &str,
+    task: TicketId,
+    phase: ReviewPhase,
+    text: &str,
+) -> Result<PrettyReview, BoardError> {
+    let tags = match phase {
+        ReviewPhase::Fast => phase.tags(&[]),
+        ReviewPhase::Pretty => phase.tags(&page_principles(design, page)?),
+    };
+    let review = parse_review(text, &tags).map_err(BoardError::BadReview)?;
+    board.comment(task, &review_comment(phase, text))?;
+    Ok(review)
+}
+
+/// The principles of the design page `page`.
+fn page_principles(
+    design: Option<&dyn Design>,
+    page: &str,
+) -> Result<Vec<PrincipleName>, BoardError> {
+    let none = |reason: String| BoardError::NoPrinciples {
+        page: page.to_owned(),
+        reason,
+    };
+    let design = design.ok_or_else(|| none("the project has no design source".to_owned()))?;
+    let id: PageId = page
+        .parse()
+        .map_err(|error: crate::domain::IdError| none(error.to_string()))?;
+    let text = design
+        .page(&id)
+        .map_err(|error| none(error.to_string()))?
+        .text;
+    let found = principles(&text);
+    if found.is_empty() {
+        return Err(none("it has no `###` heading".to_owned()));
+    }
+    Ok(found)
 }

@@ -128,15 +128,35 @@ pub fn outcome(report: &Report, phase: &Phase, facts: &TicketFacts) -> Outcome {
     })
 }
 
+/// The head a run's end is read at: the pull request's head once there is a pull request; before
+/// one (a phase listed before `publish`, D61), the slice workspace's head, which is the head the
+/// launcher recorded when the latest run to end left it (nothing else moves the workspace between
+/// runs). None when there is no pull request and no run has ended, and for a pull request with no
+/// head. This is the one place that knows where an end is read from.
+#[must_use]
+pub(super) fn read_head(facts: &TicketFacts) -> Option<&CommitId> {
+    if facts.pull.is_some() {
+        return facts.head();
+    }
+    facts
+        .runs
+        .iter()
+        .filter(|run| !run.live())
+        .filter_map(|run| run.exit.map(|exit| (exit.at, run)))
+        .max_by_key(|(at, _)| *at)
+        .and_then(|(_, run)| run.left())
+}
+
 /// The runs that make `action` getting nowhere, oldest first: its runs that ended, not by the
-/// machinery, began and ended at the pull request's current head (none when there is no pull
-/// request head) and started after the last ruled marker for it. "At the head" is at the head's
+/// machinery, began and ended at the head the ticket is read at ([`read_head`]: the pull request's,
+/// or before one the workspace's; none when neither is known) and started after the last ruled
+/// marker for it. "At the head" is at the head's
 /// tree ([`RunRecord::stayed_at_tree`]), so an empty commit cannot dodge the count; a head whose
 /// tree was not read counts by its commit id. A run whose end head is unknown never counts. It is getting nowhere once there are [`NOWHERE_LIMIT`] of them; done, failed,
 /// done, failed at one head counts four.
 #[must_use]
 pub fn nowhere<'a>(facts: &'a TicketFacts, action: &ActionName) -> Vec<&'a RunRecord> {
-    let head = facts.head();
+    let head = read_head(facts);
     let after = facts.ruled_through(action);
     let mut runs: Vec<&RunRecord> = facts
         .runs

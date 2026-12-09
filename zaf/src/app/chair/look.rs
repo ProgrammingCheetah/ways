@@ -56,7 +56,7 @@ pub enum Look {
 }
 
 /// What a look read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Looked {
     /// An epic's body and its release's documents.
     Epic(EpicRead),
@@ -68,7 +68,7 @@ pub enum Looked {
 
 /// An epic's graph as `d` reads it (D23): the view of its tickets and the shape check beside it.
 /// Each half fails on its own, with the words of why.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GraphRead {
     /// The epic.
     pub epic: TicketId,

@@ -1,0 +1,182 @@
+{
+ "name": "21-replan-replaces-a-dropped-implementer",
+ "why": "A re-plan of epic #1004, its second plan. I@1004.1 is filed and open and gives q; A is filed and open and uses q. P, the task that implemented q, was dropped, so it is no longer in the plan, and no open or done ticket implements q. N implements q in its place: it carries `implements` apart from `needs`, so it waits on I@1004.1 for the signature as a need would, but q is none of its needs, and the signature stays in the filed interface ticket (D35). A second implementer of q, while one is open or done, is refused (two-implementers).",
+ "options": {
+  "lift": "all",
+  "interfaces": "one"
+ },
+ "plan": {
+  "record": 2,
+  "nodes": [
+   {
+    "id": "I@1004.1",
+    "kind": "interface",
+    "filed": "open",
+    "epic": "1004",
+    "behaviours": [
+     {
+      "text": "the signature of q",
+      "size": 1,
+      "writes": [
+       "sig:q"
+      ],
+      "provides": [
+       "q"
+      ],
+      "needs": []
+     }
+    ]
+   },
+   {
+    "id": "A",
+    "filed": "open",
+    "epic": "1004",
+    "behaviours": [
+     {
+      "text": "a uses q",
+      "size": 1,
+      "writes": [
+       "cli"
+      ],
+      "provides": [],
+      "needs": [
+       "q"
+      ]
+     }
+    ]
+   },
+   {
+    "id": "N",
+    "epic": "1004",
+    "behaviours": [
+     {
+      "text": "n implements q again",
+      "size": 1,
+      "writes": [
+       "store"
+      ],
+      "provides": [],
+      "needs": [],
+      "implements": [
+       "q"
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "before": {
+   "nodes": 3,
+   "interfaces": 1,
+   "chain": 2,
+   "width": [
+    1,
+    2
+   ],
+   "narrow_layers": [
+    0,
+    1
+   ],
+   "work": 3,
+   "critical": 2,
+   "critical_path": [
+    "I@1004.1",
+    "A"
+   ]
+  },
+  "after": {
+   "nodes": 3,
+   "interfaces": 1,
+   "chain": 2,
+   "width": [
+    1,
+    2
+   ],
+   "narrow_layers": [
+    0,
+    1
+   ],
+   "work": 3,
+   "critical": 2,
+   "critical_path": [
+    "I@1004.1",
+    "A"
+   ]
+  },
+  "plan": {
+   "nodes": [
+    {
+     "id": "A",
+     "filed": "open",
+     "epic": "1004",
+     "behaviours": [
+      {
+       "text": "a uses q",
+       "size": 1,
+       "writes": [
+        "cli"
+       ],
+       "provides": [],
+       "needs": [
+        "q"
+       ]
+      }
+     ],
+     "kind": "body"
+    },
+    {
+     "id": "I@1004.1",
+     "kind": "interface",
+     "filed": "open",
+     "epic": "1004",
+     "behaviours": [
+      {
+       "text": "the signature of q",
+       "size": 1,
+       "writes": [
+        "sig:q"
+       ],
+       "provides": [
+        "q"
+       ],
+       "needs": []
+      }
+     ]
+    },
+    {
+     "id": "N",
+     "epic": "1004",
+     "behaviours": [
+      {
+       "text": "n implements q again",
+       "size": 1,
+       "writes": [
+        "store"
+       ],
+       "provides": [],
+       "needs": [],
+       "implements": [
+        "q"
+       ]
+      }
+     ],
+     "kind": "body"
+    }
+   ],
+   "orders": [
+    {
+     "from": "I@1004.1",
+     "to": "A",
+     "needs": "q"
+    },
+    {
+     "from": "I@1004.1",
+     "to": "N",
+     "needs": "q"
+    }
+   ],
+   "kept": []
+  }
+ }
+}

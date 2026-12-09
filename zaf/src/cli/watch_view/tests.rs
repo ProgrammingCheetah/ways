@@ -144,6 +144,7 @@ fn state_with(questions: Vec<QuestionState>) -> ProjectState {
         queue: Vec::new(),
         questions,
         escalations_unread: false,
+        bookkeeper_failed: false,
         problems: Vec::new(),
         instances: Vec::new(),
         watch: None,

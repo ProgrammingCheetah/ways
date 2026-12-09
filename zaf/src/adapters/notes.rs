@@ -14,8 +14,8 @@ use std::time::SystemTime;
 use crate::domain::plan::record::GraphHash;
 use crate::domain::{
     CHALLENGER_ROLE, EpicRecord, Escalation, EscalationReason, Escalator, Instance, InstanceName,
-    PLANNING_ROLE, RecordComment, Replan, RulingBy, RulingRecord, RulingText, ScopeLine, Signature,
-    TicketId, report_graph, stale_challenges,
+    PLANNING_ROLE, PlanAgain, RecordComment, Replan, RulingBy, RulingRecord, RulingText, ScopeLine,
+    Signature, TicketId, report_graph, stale_challenges,
 };
 use crate::ports::{ClaimRecord, Login, PortError};
 
@@ -109,6 +109,36 @@ pub(super) fn report_marker(instance: &Instance) -> String {
     format!("<!-- zaf:report {instance} -->")
 }
 
+/// The comment a report under `marker` replaces: the first that opens with it and is by one of
+/// `trusted`'s logins. Any other login's comment, or one whose author the board does not know,
+/// is not the report (D27). `trusted` is asked at most once, and only when a comment with an
+/// author opens with the marker.
+pub(super) fn existing_report<'a, C>(
+    marker: &str,
+    comments: impl IntoIterator<Item = (C, &'a str, Option<&'a Login>)>,
+    trusted: impl FnOnce() -> Result<Vec<Login>, PortError>,
+) -> Result<Option<C>, PortError> {
+    first_trusted(marker, comments, trusted)
+}
+
+/// The first comment that opens with `marker` and is by one of `trusted`'s logins.
+fn first_trusted<'a, C>(
+    marker: &str,
+    comments: impl IntoIterator<Item = (C, &'a str, Option<&'a Login>)>,
+    trusted: impl FnOnce() -> Result<Vec<Login>, PortError>,
+) -> Result<Option<C>, PortError> {
+    let mut trust = Trust {
+        ask: Some(trusted),
+        logins: Vec::new(),
+    };
+    for (comment, body, author) in comments {
+        if unmarked(marker, body).is_some() && trust.holds(author)? {
+            return Ok(Some(comment));
+        }
+    }
+    Ok(None)
+}
+
 /// The instance whose status report a comment is, when it opens with a report marker.
 pub(super) fn report_author(comment: &str) -> Option<Instance> {
     let first_line = comment.lines().next()?.trim_end();
@@ -172,13 +202,29 @@ pub(super) fn unmarked<'a>(marker: &str, comment: &'a str) -> Option<&'a str> {
     (first_line.trim_end() == marker).then_some(rest)
 }
 
-/// The text of the ruling among a question's comments, when one was recorded: what follows its
-/// machine lines, so a second mark never makes a ruling differ from itself.
-pub(super) fn recorded_ruling<'a>(comments: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    comments
+/// A forge board's ruling on a question: the first comment that opens with [`RULING_MARKER`] and
+/// is by one of `trusted`'s logins. Any other login's comment, or one whose author the board does
+/// not know, is a plain comment (D27). `trusted` is asked at most once, and only when a comment
+/// with an author opens with the marker.
+pub(super) fn trusted_ruling<'a, C>(
+    comments: impl IntoIterator<Item = (C, &'a str, Option<&'a Login>)>,
+    trusted: impl FnOnce() -> Result<Vec<Login>, PortError>,
+) -> Result<Option<C>, PortError> {
+    first_trusted(RULING_MARKER, comments, trusted)
+}
+
+/// The text of the ruling among a forge question's comments (see [`trusted_ruling`]), when one
+/// was recorded: what follows its machine lines, so a second mark never makes a ruling differ
+/// from itself.
+pub(super) fn recorded_ruling<'a>(
+    comments: impl IntoIterator<Item = (&'a str, Option<&'a Login>)>,
+    trusted: impl FnOnce() -> Result<Vec<Login>, PortError>,
+) -> Result<Option<String>, PortError> {
+    let comments = comments
         .into_iter()
-        .find_map(read_ruling_comment)
-        .map(|read| read.text)
+        .map(|(body, author)| (body, body, author));
+    let ruling = trusted_ruling(comments, trusted)?;
+    Ok(ruling.and_then(read_ruling_comment).map(|read| read.text))
 }
 
 /// The opening of the machine line that names who ruled (design 0.6.2, I2).
@@ -545,7 +591,7 @@ pub(super) fn held_by(
 pub(super) struct EpicNotes {
     /// The signature of the latest signature comment a trusted login posted.
     pub signature: Option<Signature>,
-    /// When the latest planning instance's exit marker was posted.
+    /// When the latest planning instance's exit marker that a trusted login posted was posted.
     pub planned_at: Option<SystemTime>,
     /// Each challenger instance's status report on it that a trusted login posted, oldest
     /// first, as its last line's hash: none for a report with no `graph sha256:<hex>` last
@@ -553,6 +599,8 @@ pub(super) struct EpicNotes {
     pub challengers: Vec<Option<GraphHash>>,
     /// The plan records a trusted login posted, in posting order, each with its filing mark.
     pub records: Vec<EpicRecord>,
+    /// The latest plan-again mark a trusted login posted.
+    pub plan_again: Option<PlanAgain>,
 }
 
 /// A comment on an epic as the notes read it: its text, when it was posted and who posted it,
@@ -583,10 +631,11 @@ impl EpicNotes {
     /// Reads an epic's comments, oldest first, each with when it was posted and by whom, when
     /// the board tells.
     ///
-    /// A signature, a challenger's report, a plan record or a filing mark counts only when its
-    /// author is one of `trusted`'s logins: a comment that reads as one but has another author,
-    /// or none the board knows, is ignored (M9, I8). `trusted` is asked at most once, and only
-    /// when a comment with an author reads as one of those.
+    /// A signature, a planning exit marker, a challenger's report, a plan record, a filing mark or
+    /// a plan-again mark counts only when its author is one of `trusted`'s logins: a comment that
+    /// reads as one but has another author, or none the board knows, is ignored (M9, I8).
+    /// `trusted` is asked at most once, and only when a comment with an author reads as one of
+    /// those.
     pub(super) fn read<'a>(
         comments: impl IntoIterator<Item = EpicComment<'a>>,
         trusted: impl FnOnce() -> Result<Vec<Login>, PortError>,
@@ -596,6 +645,7 @@ impl EpicNotes {
             planned_at: None,
             challengers: Vec::new(),
             records: Vec::new(),
+            plan_again: None,
         };
         let mut trust = Trust {
             ask: Some(trusted),
@@ -615,9 +665,17 @@ impl EpicNotes {
                 }
                 comment.file_into(&mut notes.records, posted);
             }
+            if let Some(mark) = posted.and_then(|posted| PlanAgain::read(body, posted))
+                && trust.holds(author)?
+            {
+                notes.plan_again = Some(mark);
+            }
             let planned =
                 exit_author(body).is_some_and(|author| author.role.as_str() == PLANNING_ROLE);
-            if planned && let Some(posted) = posted {
+            if planned
+                && let Some(posted) = posted
+                && trust.holds(author)?
+            {
                 notes.planned_at = Some(posted);
             }
             let challenged =

@@ -21,15 +21,19 @@ fn bookkeeper_comment() -> String {
     escalation_comment(TicketId::from(7), &by_the_bookkeeper()).expect("the text")
 }
 
-/// An issue as `gh issue list --json number,labels,state,comments` prints it, each comment by
-/// its login.
+/// An issue as a page of the list prints it, each comment by its login.
 fn listed(number: u64, labels: &[&str], state: &str, comments: &[(&str, &str)]) -> Value {
     let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
     let comments: Vec<Value> = comments
         .iter()
         .map(|(login, body)| json!({ "body": body, "author": { "login": login } }))
         .collect();
-    json!({ "number": number, "labels": labels, "state": state, "comments": comments })
+    json!({
+        "number": number,
+        "labels": { "nodes": labels },
+        "state": state,
+        "comments": { "totalCount": comments.len(), "nodes": comments },
+    })
 }
 
 #[test]
@@ -96,24 +100,24 @@ fn github_escalation_again_writes_nothing() {
 
 #[test]
 fn github_escalations_read_the_label_and_a_trusted_comment_alone() {
-    let rows = json!([
+    let rows = vec![
         listed(
             9,
             &["question", "escalated"],
             "OPEN",
-            &[("mallory", &bookkeeper_comment())]
+            &[("mallory", &bookkeeper_comment())],
         ),
         listed(8, &["question", "escalated"], "OPEN", &[]),
         listed(
             7,
             &["question", "escalated"],
             "CLOSED",
-            &[("zaf-bot", &bookkeeper_comment())]
+            &[("zaf-bot", &bookkeeper_comment())],
         ),
-    ]);
+    ];
     let fake = FakeGh::new();
-    fake.on("issue list --label escalated *", &rows.to_string())
-        .on("api user", r#"{"login":"zaf-bot","id":5}"#);
+    fake.on("api user", r#"{"login":"zaf-bot","id":5}"#);
+    paged(&fake, "escalated", &[rows]);
     assert_eq!(
         fake.board().escalations().expect("the escalations"),
         [
@@ -134,4 +138,33 @@ fn github_escalations_read_the_label_and_a_trusted_comment_alone() {
             },
         ]
     );
+}
+
+#[test]
+fn github_escalations_read_past_a_thousand_questions() {
+    let fake = FakeGh::new();
+    fake.on("api user", r#"{"login":"zaf-bot","id":5}"#);
+    let escalated: Vec<Value> = (1..=1001)
+        .map(|number| listed(number, &["question", "escalated"], "OPEN", &[]))
+        .collect();
+    let pages: Vec<Vec<Value>> = escalated.chunks(100).map(<[Value]>::to_vec).collect();
+    paged(&fake, "escalated", &pages);
+    let mut open: Vec<Value> = (1..=1000)
+        .map(|number| listed(number, &["question"], "OPEN", &[]))
+        .collect();
+    let comment = bookkeeper_comment();
+    let last = listed(1001, &["question"], "OPEN", &[("zaf-bot", &comment)]);
+    open.push(last);
+    let pages: Vec<Vec<Value>> = open.chunks(100).map(<[Value]>::to_vec).collect();
+    paged(&fake, "question", &pages);
+
+    let escalations = fake.board().escalations().expect("the escalations");
+    let unlabelled = fake
+        .board()
+        .unlabelled_escalations()
+        .expect("the unlabelled escalations");
+
+    assert_eq!(escalations.len(), 1001);
+    assert_eq!(escalations[1000].question, TicketId::from(1001));
+    assert_eq!(unlabelled, [(TicketId::from(1001), by_the_bookkeeper())]);
 }

@@ -38,6 +38,8 @@
 //! file in the Claude home, so a rotated refresh token reaches every profile at once. The
 //! Claude home is `$HOME/.claude` and never `CLAUDE_CONFIG_DIR`, which in a spawned instance
 //! names a profile. A file already at the profile's path is left alone for doctor to report.
+//! When zaf has a login of its own (0.6.3 D56), no link is made and a symlink already at the
+//! profile's path is removed.
 //!
 //! With `[profiles] home = "own"`, each generated profile also gets its own HOME under its folder
 //! (see `own_home.rs`), which the runner sets for its instances.
@@ -67,23 +69,27 @@ pub use stamp::write_stamps;
 pub use stamp::{PARTS, Reason, STAMP_FILE, StaleProfile, stale, stale_homes, stale_line};
 
 use crate::app::actions::forbidden_action;
+use crate::app::bookkeeper::resume::RESUMED_FILE;
+use crate::app::bookkeeper::runs::BOOKKEEPER_ROLE;
 use crate::app::brief::INTERFACE_PAGE;
-use crate::app::broker::{BROKER_SOCKET, LAUNCH_RECORD};
+use crate::app::broker::{LAUNCH_RECORD, socket_in};
+use crate::app::login;
+use crate::app::plan::vocabulary_refused;
 use crate::app::schedule::record::PHASES_DIR;
 use crate::app::spawn::runs::{HOLDER_FILE, LAUNCH_FILE};
 use crate::app::spawn::{ROLES_DIR, RUNS_DIR};
-use crate::composition::HOME_VAR;
+use crate::composition::{Composition, HOME_VAR, zaf_home};
 use crate::domain::Profile;
 use crate::manifest::{
-    CommandLine, Effort, FOLDER_FILE, LEGACY_FILE, LOCAL_FILE, Manifest, PackSection, ROOT_FILE,
-    RoleSection, ToolName, VcsKind,
+    CommandLine, Effort, FOLDER_FILE, LEGACY_FILE, LOCAL_FILE, Manifest, PackSection, Provenance,
+    ROOT_FILE, RoleSection, ToolName, VcsKind,
 };
-use crate::ports::{GateVerdict, Shell};
+use crate::ports::{GateVerdict, PortError, Shell};
 
 /// The generation of what `zaf profile init` writes: raised by hand, and only when that changes
 /// (the settings, the denies, the pack step). Each stamp records it, and a stamp of another
 /// generation, or of none, is stale; a new zaf with the same number leaves profiles current.
-pub const GENERATION: u32 = 15;
+pub const GENERATION: u32 = 23;
 
 /// The folder under the state folder that holds the profiles.
 pub const PROFILES_DIR: &str = "profiles";
@@ -127,9 +133,11 @@ pub enum Change {
     Created,
     /// The file was there with other bytes.
     Rewritten,
+    /// The file was there and is gone.
+    Removed,
 }
 
-/// One file that was written.
+/// One file that was written or removed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Written {
     /// The file, relative to the state folder.
@@ -166,6 +174,7 @@ impl Report {
                 let verb = match file.change {
                     Change::Created => "created",
                     Change::Rewritten => "rewritten",
+                    Change::Removed => "removed",
                 };
                 format!("{verb} {}", file.path.display())
             })
@@ -214,6 +223,9 @@ pub enum ProfileError {
         /// What is wrong with it.
         reason: String,
     },
+    /// Whether zaf has a login of its own could not be told.
+    #[error("zaf's login: {0}")]
+    Login(#[source] PortError),
     /// A `claude plugin` or `claude mcp` command failed.
     #[error("`{line}` failed: {output}")]
     Install {
@@ -246,21 +258,41 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ProfileError {
     move |source| ProfileError::Io { path, source }
 }
 
+/// Whether zaf has a login of its own, which [`init`] takes: with one, a profile links no
+/// login of the Claude home.
+pub fn zaf_has_login(composition: &Composition) -> Result<bool, ProfileError> {
+    login::status(composition)
+        .map(|login| login.is_some())
+        .map_err(ProfileError::Login)
+}
+
 /// Generates every profile the manifest's roles name under `<state_dir>/profiles/`.
 ///
 /// `root` is the project root, which `[pack] path` is relative to and which is added as the
 /// marketplace; `shell` runs the `claude plugin` commands that register the pack and the
-/// `claude mcp` commands that register zaf's MCP server, nothing else. Each profile's login is linked to the Claude home's, see [`link_credentials`].
+/// `claude mcp` commands that register zaf's MCP server, nothing else. Without a `zaf_login` (see [`zaf_has_login`]) each profile's login is linked to
+/// the Claude home's, see [`link_credentials`]; with one, no link is made and an existing one is
+/// removed.
 pub fn init(
     root: &Path,
     state_dir: &Path,
     manifest: &Manifest,
     shell: &dyn Shell,
+    zaf_login: bool,
 ) -> Result<Report, ProfileError> {
-    init_with(root, state_dir, manifest, shell, claude_home().as_deref())
+    let claude_home = claude_home();
+    init_for(
+        root,
+        state_dir,
+        manifest,
+        shell,
+        claude_home.as_deref(),
+        zaf_login,
+    )
 }
 
-/// [`init`] against a given Claude home; `None`, when there is none, links nothing.
+/// [`init_for`] with no zaf login.
+#[cfg(test)]
 pub(super) fn init_with(
     root: &Path,
     state_dir: &Path,
@@ -268,9 +300,22 @@ pub(super) fn init_with(
     shell: &dyn Shell,
     claude_home: Option<&Path>,
 ) -> Result<Report, ProfileError> {
+    init_for(root, state_dir, manifest, shell, claude_home, false)
+}
+
+/// [`init`] against a given Claude home; `None`, when there is none, links nothing.
+pub(super) fn init_for(
+    root: &Path,
+    state_dir: &Path,
+    manifest: &Manifest,
+    shell: &dyn Shell,
+    claude_home: Option<&Path>,
+    zaf_login: bool,
+) -> Result<Report, ProfileError> {
     let mut report = Report::default();
     let project = read_project_rules(state_dir)?;
     let project_servers = project_mcp_servers(root)?;
+    let zaf_home = zaf_home();
     let pack_ref = match &manifest.pack {
         Some(pack) => pack_ref(root, pack)?,
         None => None,
@@ -286,17 +331,30 @@ pub(super) fn init_with(
             fs::create_dir_all(&dir).map_err(io_error(&dir))?;
         }
         // Before the pack: `claude plugin` runs inside this profile, under its login.
-        if let Some(claude_home) = claude_home {
-            let link = home.join(CREDENTIALS_FILE);
-            if link_credentials(&home, claude_home).map_err(io_error(&link))? {
-                report.written.push(Written {
-                    path: relative(state_dir, &link),
-                    change: Change::Created,
-                });
-            }
+        let link = home.join(CREDENTIALS_FILE);
+        let change = if zaf_login {
+            unlink_credentials(&home)
+                .map_err(io_error(&link))?
+                .then_some(Change::Removed)
+        } else if let Some(claude_home) = claude_home {
+            link_credentials(&home, claude_home)
+                .map_err(io_error(&link))?
+                .then_some(Change::Created)
+        } else {
+            None
+        };
+        if let Some(change) = change {
+            report.written.push(Written {
+                path: relative(state_dir, &link),
+                change,
+            });
         }
         let pack = pack_ref.as_ref().filter(|_| carries_pack(profile));
-        let boundary = Boundary { root, state_dir };
+        let boundary = Boundary {
+            root,
+            state_dir,
+            zaf_home: zaf_home.as_deref(),
+        };
         let settings = settings_for(
             profile,
             template,
@@ -402,6 +460,18 @@ pub fn link_credentials(home: &Path, claude_home: &Path) -> io::Result<bool> {
     match symlink(&source, home.join(CREDENTIALS_FILE)) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Removes the `.credentials.json` of the profile at `home` when it is a symlink, wherever it
+/// leads, and says whether it did. A file there is left alone, as is the link's target.
+fn unlink_credentials(home: &Path) -> io::Result<bool> {
+    let link = home.join(CREDENTIALS_FILE);
+    match fs::symlink_metadata(&link) {
+        Ok(found) if found.is_symlink() => fs::remove_file(&link).map(|()| true),
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -843,12 +913,34 @@ const STATE_DENIED_DIRS: [&str; 6] = [
 
 /// The records zaf keeps in a run folder and later acts on, which an instance may not write: a
 /// forged one would make zaf signal a process it did not make (ruling on #1505). `groups` and
-/// `stopped` are 0.6.1 D14's; `batch`, the Bookkeeper's question numbers, is 0.6.2 D16's.
-const RUN_RECORDS: [&str; 5] = ["groups", "stopped", "batch", HOLDER_FILE, LAUNCH_FILE];
+/// `stopped` are 0.6.1 D14's; `batch`, the Bookkeeper's question numbers, is 0.6.2 D16's;
+/// `vocabulary-refused`, which holds a release's planning, is 0.6.3 D9's.
+const RUN_RECORDS: [&str; 6] = [
+    "groups",
+    "stopped",
+    "batch",
+    vocabulary_refused::FILE,
+    HOLDER_FILE,
+    LAUNCH_FILE,
+];
 
-/// The file tools a read deny names, and the ones an edit or a write deny names.
+/// The folder under the zaf home that holds the machine's login, which no profile may read
+/// (0.6.3 E10, D58).
+const LOGIN_DIR: &str = "login";
+
+/// The state folder's files an instance may not write: the Bookkeeper's resume record (0.6.3
+/// D10), which only the Engineer's word makes.
+const STATE_RECORDS: [&str; 1] = [RESUMED_FILE];
+
+/// The words no Bash line of a profile may name (0.6.3 E10, D58): the login's token file, however
+/// the zaf home before it is spelled, and the variable that carries the token.
+const LOGIN_WORDS: [&str; 2] = ["login/token", "CLAUDE_CODE_OAUTH_TOKEN"];
+
+/// The file tools a read deny names, and the one an edit or a write deny names: Claude Code reads
+/// no `Write(...)` rule as a file rule, and an `Edit(...)` rule covers every file-editing tool
+/// (0.6.3 D21).
 const READ_TOOLS: [&str; 1] = ["Read"];
-const WRITE_TOOLS: [&str; 2] = ["Edit", "Write"];
+const WRITE_TOOLS: [&str; 1] = ["Edit"];
 
 /// A path as a file rule names it: absolute, with the extra leading `/` Claude Code reads as
 /// "from the file system's root" (`//abs/path`).
@@ -866,15 +958,22 @@ fn file_rules(tools: &[&str], pattern: &str) -> impl Iterator<Item = String> {
 ///
 /// - the secret words ([`SECRET_WORDS`]) bare and with arguments, `echo` of a variable, and every
 ///   read of the credentials file, by any tool or in any Bash line naming it;
+/// - reads of the login folder under the zaf home ([`LOGIN_DIR`]), when there is a zaf home, and
+///   every Bash line naming one of [`LOGIN_WORDS`];
 /// - edits and writes of the profiles, the manifest files under `root` and any `.git/config`;
 /// - reads and writes of the state folder's named paths under `state_dir` (the folders of
 ///   [`STATE_DENIED_DIRS`], the cache and the role briefs among them, and the broker's socket) and of every run's launch record, which holds
-///   its key, and writes of the run records zaf acts on ([`RUN_RECORDS`]).
+///   its key, and writes of the records zaf acts on ([`STATE_RECORDS`], [`RUN_RECORDS`]).
 ///
-/// Every path comes from `root` and `state_dir`, so a moved state folder moves its rules. A Bash
-/// rule naming a path is a text match on the absolute path only: these rules guard the tools a
+/// Every path comes from `boundary`, so a moved state folder or zaf home moves its rules. A Bash
+/// rule naming a path is a text match on that spelling only: these rules guard the tools a
 /// model calls, and the container is the boundary (D11).
-fn boundary_rules(root: &Path, state_dir: &Path) -> Vec<String> {
+fn boundary_rules(boundary: Boundary<'_>) -> Vec<String> {
+    let Boundary {
+        root,
+        state_dir,
+        zaf_home,
+    } = boundary;
     let mut rules: Vec<String> = Vec::new();
     for word in SECRET_WORDS {
         rules.push(format!("Bash({word})"));
@@ -890,6 +989,11 @@ fn boundary_rules(root: &Path, state_dir: &Path) -> Vec<String> {
         rules.extend(file_rules(&READ_TOOLS, &pattern));
     }
     rules.push(format!("Bash(*{CREDENTIALS_FILE}*)"));
+    if let Some(zaf_home) = zaf_home {
+        let login = rule_path(&zaf_home.join(LOGIN_DIR));
+        rules.extend(file_rules(&READ_TOOLS, &format!("{login}/**")));
+    }
+    rules.extend(LOGIN_WORDS.iter().map(|word| format!("Bash(*{word}*)")));
     for pattern in ["**/.git/config", "//**/.git/config"] {
         rules.extend(file_rules(&WRITE_TOOLS, pattern));
     }
@@ -902,13 +1006,18 @@ fn boundary_rules(root: &Path, state_dir: &Path) -> Vec<String> {
         rules.extend(file_rules(&both, &format!("{path}/**")));
         rules.push(format!("Bash(*{}*)", &path[1..]));
     }
-    let socket = rule_path(&state_dir.join(BROKER_SOCKET));
+    let socket = rule_path(&socket_in(state_dir));
     rules.extend(file_rules(&both, &socket));
     rules.push(format!("Bash(*{}*)", &socket[1..]));
     let runs = rule_path(&state_dir.join(RUNS_DIR));
     let launch = format!("{runs}/*/{LAUNCH_RECORD}");
     rules.extend(file_rules(&both, &launch));
     rules.push(format!("Bash(*{}*)", &launch[1..]));
+    for record in STATE_RECORDS {
+        let record = rule_path(&state_dir.join(record));
+        rules.extend(file_rules(&WRITE_TOOLS, &record));
+        rules.push(format!("Bash(*{}*)", &record[1..]));
+    }
     for record in RUN_RECORDS {
         let record = format!("{runs}/*/{record}");
         rules.extend(file_rules(&WRITE_TOOLS, &record));
@@ -1009,13 +1118,15 @@ fn read_only_rules(manifest: &Manifest) -> Vec<String> {
     rules
 }
 
-/// Where the project's own files lie, which a profile's [`boundary_rules`] are drawn round.
+/// Where the project's own files and the machine's zaf home lie, which a profile's [`boundary_rules`] are drawn round.
 #[derive(Debug, Clone, Copy)]
 struct Boundary<'a> {
     /// The project root, which holds the manifest files.
     root: &'a Path,
     /// The state folder, as `Composition::state_dir()` gives it.
     state_dir: &'a Path,
+    /// The zaf home, which holds the login folder; `None` when the machine has none.
+    zaf_home: Option<&'a Path>,
 }
 
 /// The template with the manifest's parts merged in: `zaf` and the exact gate lines as allows
@@ -1116,7 +1227,15 @@ pub(crate) fn project_mcp_servers(root: &Path) -> Result<Vec<String>, ProfileErr
 /// The role whose model and effort the profile carries: the first by name among the
 /// roles that use it (the spawner still passes each role's own model and effort).
 fn lead_role(profile: Profile, manifest: &Manifest) -> Option<&RoleSection> {
-    manifest.roles.values().find(|role| role.profile == profile)
+    // A Bookkeeper no file writes leads no profile: its pack default is first by name, and would
+    // move the build profile's model for every project that never named the role.
+    let unwritten = manifest.provenance("roles.bookkeeper.model") == Provenance::Default;
+    manifest
+        .roles
+        .iter()
+        .filter(|(name, _)| !(unwritten && AsRef::<str>::as_ref(*name) == BOOKKEEPER_ROLE))
+        .map(|(_, role)| role)
+        .find(|role| role.profile == profile)
 }
 
 /// `effortLevel` takes no `max`: the highest value it holds is `xhigh`.
@@ -1345,7 +1464,7 @@ fn allowed_tools(manifest: &Manifest) -> Vec<String> {
 /// project's own files and secrets ([`boundary_rules`]). Last, unsorted, each rule of
 /// `[profiles] deny` that zaf's own do not already hold.
 fn deny_rules(manifest: &Manifest, boundary: Boundary<'_>) -> Vec<String> {
-    let mut rules: Vec<String> = boundary_rules(boundary.root, boundary.state_dir);
+    let mut rules: Vec<String> = boundary_rules(boundary);
     for command in &manifest.forbidden.commands {
         let bare = allow_rule(command);
         let with_args = format!("{} *)", bare.trim_end_matches(')'));
@@ -1407,11 +1526,15 @@ fn deny_rules(manifest: &Manifest, boundary: Boundary<'_>) -> Vec<String> {
 
 /// The deny rules every written profile must hold whatever the manifest says (0.6.1 D11): the
 /// secrets, the credentials file, the edits of the profiles, the manifest files and any
-/// `.git/config`, and the state folder's named paths, for a project at `root` whose state folder
-/// is `state_dir`. The one list: `profile init` writes it, and `zaf doctor` names each rule a
+/// `.git/config`, the state folder's named paths, for a project at `root` whose state folder
+/// is `state_dir`, and the login folder and token of this process's zaf home. The one list: `profile init` writes it, and `zaf doctor` names each rule a
 /// profile lacks.
 pub fn hardened_deny(root: &Path, state_dir: &Path) -> Vec<String> {
-    boundary_rules(root, state_dir)
+    boundary_rules(Boundary {
+        root,
+        state_dir,
+        zaf_home: zaf_home().as_deref(),
+    })
 }
 
 /// The rules of `allow` that are `Bash(<word> *)`, one word and then anything, other than the

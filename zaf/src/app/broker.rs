@@ -1,5 +1,5 @@
 //! The broker (D10 of 0.6.1): while the scheduler runs, it serves zaf's tools to the instances
-//! on `<state>/broker.sock` (mode 600), so an instance's environment holds no token.
+//! on `<state>/broker/broker.sock` (mode 600), so an instance's environment holds no token.
 //!
 //! The wire (I8) is one JSON line each way: `{key, tool, args, stdin}` in, `{exit, stdout,
 //! stderr}` out. The broker refuses an unknown key, applies the policy table to the role the
@@ -51,7 +51,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::adapters::verb_process::VerbProcess;
-use crate::app::actions::{BROKERED, BROKERED_VAR, INSTANCE_VAR};
+use crate::app::actions::{BROKERED, BROKERED_VAR, INSTANCE_VAR, ROOT_VAR, VERSION_VAR};
 use crate::app::mcp::{LineChecker, PROGRAM, REFUSED_EXIT, USAGE_EXIT};
 use crate::app::schedule::record::record_led_group;
 use crate::composition::Composition;
@@ -61,8 +61,18 @@ use crate::domain::{
 };
 use crate::ports::{RUN_VAR, VerbOutcome, VerbRun, VerbRunner};
 
-/// The broker's socket, under the state folder.
-pub const BROKER_SOCKET: &str = "broker.sock";
+/// The folder under the state folder that holds the broker's socket and nothing else (0.6.3
+/// D73). The container mounts the folder, not the socket, so the socket a restarted scheduler
+/// binds is the one the container sees.
+pub const BROKER_DIR: &str = "broker";
+
+/// The broker's socket, in [`BROKER_DIR`].
+const BROKER_SOCKET: &str = "broker.sock";
+
+/// The broker's socket under the state folder `state`: `<state>/broker/broker.sock`.
+pub fn socket_in(state: &Path) -> PathBuf {
+    state.join(BROKER_DIR).join(BROKER_SOCKET)
+}
 
 /// A launch's record, in its run folder under `<state>/runs/`.
 pub const LAUNCH_RECORD: &str = "launch.toml";
@@ -745,14 +755,24 @@ impl Drop for Broker {
 /// `composition`'s `[forbidden]` and the scheduler's environment. `checker` parses a call's line
 /// as the binary would, for the policy to read.
 ///
+/// `version` is the version the host builds, which every brokered verb runs with as `ZAF_VERSION`.
+///
 /// A socket another broker answers on is an error; one left by a broker that is gone is replaced.
 pub fn serve(
     composition: &Composition,
     socket: &Path,
     keys: Keys,
     checker: Arc<dyn LineChecker>,
+    version: Option<&str>,
 ) -> Result<Broker, BrokerError> {
-    serve_running(composition, socket, keys, checker, VerbProcess::new())
+    serve_running(
+        composition,
+        socket,
+        keys,
+        checker,
+        VerbProcess::new(),
+        version,
+    )
 }
 
 /// [`serve`], with each launch's verbs run by `process` in place of this binary: a broker served
@@ -763,14 +783,22 @@ pub fn serve_running(
     keys: Keys,
     checker: Arc<dyn LineChecker>,
     process: VerbProcess,
+    version: Option<&str>,
 ) -> Result<Broker, BrokerError> {
     let commands = &composition.manifest().forbidden.commands;
+    let version = version.map(str::to_owned);
+    let root = composition.root().to_path_buf();
     let service = Service {
         keys,
         checker,
         forbidden: ForbiddenSection::new(commands.iter().map(AsRef::as_ref)),
         runner_for: Box::new(move |record: &LaunchRecord| -> Box<dyn VerbRunner> {
-            Box::new(verb_runner(process.clone(), record))
+            Box::new(verb_runner(
+                process.clone(),
+                &root,
+                record,
+                version.as_deref(),
+            ))
         }),
     };
     listen(socket, service)
@@ -780,10 +808,15 @@ pub fn serve_running(
 /// environment, whose own `ZAF_RUN`, if it has one, no verb inherits, so a verb's phase run is
 /// the record's alone. Each verb's process group is appended to that phase run's `groups`, so a
 /// stop that ends the phase run ends the verb too (D14).
-fn verb_runner(process: VerbProcess, record: &LaunchRecord) -> VerbProcess {
+fn verb_runner(
+    process: VerbProcess,
+    root: &Path,
+    record: &LaunchRecord,
+    version: Option<&str>,
+) -> VerbProcess {
     let process = process
         .without(vec![RUN_VAR.into()])
-        .brokered(brokered_vars(record));
+        .brokered(brokered_vars(root, record, version));
     match record.phase_run.clone() {
         Some(run) => process.on_start(move |group| {
             let leader = crate::adapters::process::holder_of(group.get());
@@ -795,12 +828,24 @@ fn verb_runner(process: VerbProcess, record: &LaunchRecord) -> VerbProcess {
 }
 
 /// The variables a brokered verb runs with: its instance, marked as come through the broker, and
-/// the phase run its launch inherited as `ZAF_RUN`, when it had one.
-fn brokered_vars(record: &LaunchRecord) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+/// the project root as `ZAF_ROOT` (a workspace may hold a manifest of its own, so discovery reads
+/// the root and does not walk to it), the version the scheduler builds as `ZAF_VERSION`, when the
+/// broker's host builds one, and the phase run its launch inherited as `ZAF_RUN`, when it had
+/// one. The scheduler's own environment carries no `ZAF_VERSION`, so without it a brokered `zaf
+/// do sync-base` could not name the integration branch, whose pattern holds `{version}`.
+fn brokered_vars(
+    root: &Path,
+    record: &LaunchRecord,
+    version: Option<&str>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut vars = vec![
+        (ROOT_VAR.into(), root.as_os_str().to_owned()),
         (INSTANCE_VAR.into(), record.instance.to_string().into()),
         (BROKERED_VAR.into(), BROKERED.into()),
     ];
+    if let Some(version) = version {
+        vars.push((VERSION_VAR.into(), version.into()));
+    }
     if let Some(run) = &record.phase_run {
         vars.push((RUN_VAR.into(), run.clone().into_os_string()));
     }
@@ -810,15 +855,21 @@ fn brokered_vars(record: &LaunchRecord) -> Vec<(std::ffi::OsString, std::ffi::Os
 /// Binds `socket`, mode 600 from the first moment it can be reached, and serves `service` on a
 /// thread of its own, each connection on a thread of its own.
 fn listen(socket: &Path, service: Service) -> Result<Broker, BrokerError> {
+    let folder = socket.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(folder)?;
     clear(socket)?;
     // Bound under a name of its own, made 600, then moved into place, so the path the
     // instances are given is never open wider. A call that reaches the binding first still
-    // needs a key.
+    // needs a key. The binding is beside the socket's folder, not in it: that folder holds
+    // the socket alone, and a socket's path has little room to grow.
     let name = socket
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| BROKER_SOCKET.to_owned());
-    let binding = socket.with_file_name(format!(".{name}.{}", std::process::id()));
+    let binding = folder
+        .parent()
+        .unwrap_or(folder)
+        .join(format!(".{name}.{}", std::process::id()));
     let _ = fs::remove_file(&binding);
     let listener = UnixListener::bind(&binding)?;
     let placed = fs::set_permissions(&binding, fs::Permissions::from_mode(0o600))

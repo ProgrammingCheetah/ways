@@ -13,7 +13,7 @@
 //! with `CLAUDE`, is dropped from what it inherits ([`dropped`]). The rule is the manifest's
 //! `scheduler_drops`, which also refuses a `token_env` it would drop.
 //!
-//! While it runs, the scheduler serves the broker (D10 of 0.6.1) on `<state>/broker.sock`
+//! While it runs, the scheduler serves the broker (D10 of 0.6.1) on `<state>/broker/broker.sock`
 //! ([`serve_broker`]): the scheduler holds the [`Broker`] from its start to its end, and dropping
 //! it removes the socket, so a normal end, a stop on SIGINT or SIGTERM and an end on an error all
 //! leave none. A socket left by a scheduler that is gone (killed, or `exec`ed into a new image) is
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::app::broker::{self, BROKER_SOCKET, Broker, BrokerError, Keys};
+use crate::app::broker::{self, Broker, BrokerError, Keys};
 use crate::app::chair::ReleaseVersion;
 use crate::app::hub::controls::Failure;
 use crate::app::mcp::LineChecker;
@@ -166,10 +166,10 @@ fn start_with(
     })
 }
 
-/// Serves the broker of the scheduler of `composition`'s project on `<state>/broker.sock`, with
+/// Serves the broker of the scheduler of `composition`'s project on [`broker_socket`], with
 /// the keys of the launches recorded under the state folder: each key is read from its launch's
 /// record there, none is held in memory alone (#1574). `checker` parses a call's line as the
-/// binary would.
+/// binary would. `version` is the version the scheduler builds, handed to every brokered verb.
 ///
 /// The scheduler holds what this hands back for as long as it runs; dropping it stops the broker
 /// and removes the socket. A stale socket, which no broker answers on, is replaced; one a broker
@@ -177,16 +177,23 @@ fn start_with(
 pub fn serve_broker(
     composition: &Composition,
     checker: Arc<dyn LineChecker>,
+    version: Option<&str>,
 ) -> Result<Broker, BrokerError> {
     let state_dir = composition.state_dir();
     std::fs::create_dir_all(&state_dir)?;
     let keys = Keys::load(&state_dir)?;
-    broker::serve(composition, &broker_socket(composition), keys, checker)
+    broker::serve(
+        composition,
+        &broker_socket(composition),
+        keys,
+        checker,
+        version,
+    )
 }
 
-/// The socket the broker of `composition`'s scheduler serves on, `<state>/broker.sock`.
+/// The socket the broker of `composition`'s scheduler serves on, `<state>/broker/broker.sock`.
 pub fn broker_socket(composition: &Composition) -> PathBuf {
-    composition.state_dir().join(BROKER_SOCKET)
+    broker::socket_in(&composition.state_dir())
 }
 
 #[cfg(test)]

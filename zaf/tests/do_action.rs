@@ -19,6 +19,9 @@ use zaf::app::actions::{
 const MANIFEST: &str = r#"[project]
 name = "example"
 
+[runners.claude]
+command = "true"
+
 [board]
 kind = "github-issues"
 repo = "example/tracker"
@@ -61,20 +64,11 @@ fn set_up(project: &Project) {
 
 /// The built `zaf` in `dir`, itself first on PATH so a body can say `zaf do`.
 fn zaf_command(project: &Project, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
-    let bin = Path::new(env!("CARGO_BIN_EXE_zaf"))
-        .parent()
-        .expect("the binary's folder");
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let search_path = std::env::join_paths(
-        std::iter::once(bin.to_owned()).chain(std::env::split_paths(&inherited)),
-    )
-    .expect("search path");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zaf"));
+    let mut command = common::zaf_command(&project.home, &project.user_home);
     command
         .args(args)
         .current_dir(dir)
-        .env("PATH", search_path)
-        .env("ZAF_HOME", &project.home);
+        .env("PATH", common::path_zaf_first(&[]));
     for var in CALLER_VARS {
         command.env_remove(var);
     }
@@ -254,12 +248,11 @@ fn an_action_finds_the_running_zaf_first_on_path() {
         std::iter::once(fake.clone()).chain(std::env::split_paths(&inherited)),
     )
     .expect("search path");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zaf"));
+    let mut command = common::zaf_command(&project.home, &project.user_home);
     command
         .args(["do", "which-zaf"])
         .current_dir(&project.root)
-        .env("PATH", &given)
-        .env("ZAF_HOME", &project.home);
+        .env("PATH", &given);
     for var in CALLER_VARS {
         command.env_remove(var);
     }
@@ -267,7 +260,7 @@ fn an_action_finds_the_running_zaf_first_on_path() {
     assert_eq!(outcome(&run).0, 0, "{}", said(&run));
 
     let found = PathBuf::from(read(&project.root.join("which")).trim());
-    assert_eq!(real(&found), real(Path::new(env!("CARGO_BIN_EXE_zaf"))));
+    assert_eq!(real(&found), real(common::zaf_binary()));
 
     // The rest of PATH follows the prepended folder unchanged.
     let path = read(&project.root.join("path"));
@@ -284,11 +277,8 @@ fn path_seen_by_an_action(project: &Project, given: Option<&str>) -> Vec<String>
         "",
         "echo \"$PATH\" > \"$ZAF_ROOT/path\"",
     );
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zaf"));
-    command
-        .args(["do", "show-path"])
-        .current_dir(&project.root)
-        .env("ZAF_HOME", &project.home);
+    let mut command = common::zaf_command(&project.home, &project.user_home);
+    command.args(["do", "show-path"]).current_dir(&project.root);
     match given {
         Some(value) => command.env("PATH", value),
         None => command.env_remove("PATH"),
@@ -324,7 +314,7 @@ fn an_empty_manifest_path_gives_no_empty_entry() {
 fn copy_of_zaf(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir).expect("folder");
     let copy = dir.join("zaf");
-    fs::copy(env!("CARGO_BIN_EXE_zaf"), &copy).expect("copy the binary");
+    fs::copy(common::zaf_binary(), &copy).expect("copy the binary");
     real(&copy)
 }
 
@@ -337,12 +327,11 @@ fn run_show(project: &Project, exe: &Path, given: &std::ffi::OsStr) {
         "",
         "command -v zaf > \"$ZAF_ROOT/which\"\ncommand -v foo > \"$ZAF_ROOT/which-foo\" || true",
     );
-    let mut command = Command::new(exe);
+    let mut command = common::zaf_command_of(exe, &project.home, &project.user_home);
     command
         .args(["do", "show"])
         .current_dir(&project.root)
-        .env("PATH", given)
-        .env("ZAF_HOME", &project.home);
+        .env("PATH", given);
     for var in CALLER_VARS {
         command.env_remove(var);
     }
@@ -1014,7 +1003,7 @@ fn a_run_outside_a_project_gets_the_homes_settings() {
 #[test]
 fn do_times_out_with_children() {
     let project = project();
-    let zaf_bin = env!("CARGO_BIN_EXE_zaf");
+    let zaf_bin = common::zaf_binary().display();
     // The outer body leaves a child behind in its own group and calls a nested run, whose
     // body sits in a group of its own with a child of its own. Every one of them would leave a
     // mark once the sleep ends, so a mark proves a survivor.

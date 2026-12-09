@@ -45,8 +45,9 @@ impl TickRecord {
     pub fn started_task(&self, task: TicketId) -> bool {
         self.did
             .started
-            .as_ref()
-            .is_some_and(|started| started.task == task)
+            .iter()
+            .chain(&self.did.also_started)
+            .any(|started| started.task == task)
             || self.did.waits.iter().any(|wait| wait.task == task)
             || self.did.ran.iter().any(|ran| ran.task == task)
     }

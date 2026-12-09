@@ -72,20 +72,10 @@ impl Gated {
         write(&workspace, ".zaf.toml", &manifest);
         write(&project.root, ".zaf/slices/2", &workspace.to_string_lossy());
         // `zaf` first on PATH, so a gate line can say `zaf do`; the fake gh stays reachable.
-        let bin = Path::new(env!("CARGO_BIN_EXE_zaf"))
-            .parent()
-            .expect("the binary's folder");
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let search_path = std::env::join_paths(
-            [bin.to_owned(), fixtures]
-                .into_iter()
-                .chain(std::env::split_paths(&inherited)),
-        )
-        .expect("search path");
         project
             .on("issue view 2 *", &ticket(tests))
-            .env("PATH", &search_path.to_string_lossy());
+            .env("PATH", &common::path_zaf_first(&[&fixtures]));
         Self { project, workspace }
     }
 
@@ -317,7 +307,7 @@ fn gate_line_is_allowed_for_a_programmer() {
     let manifest: Manifest = manifest.parse().expect("a valid manifest");
     let dir = tempfile::tempdir().expect("temp dir");
     let state = dir.path().join(".zaf");
-    profile::init(dir.path(), &state, &manifest, &NoShell).expect("profiles generate");
+    profile::init(dir.path(), &state, &manifest, &NoShell, false).expect("profiles generate");
     let text = fs::read_to_string(state.join("profiles/lean/settings.json")).expect("settings");
     let settings: serde_json::Value = serde_json::from_str(&text).expect("settings parse");
     let rules = |kind: &str| -> Vec<String> {

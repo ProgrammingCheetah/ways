@@ -41,7 +41,7 @@ fn hub_running() {
             "--user",
             "show",
             HUB_UNIT,
-            "--property=LoadState,ActiveState"
+            "--property=LoadState,ActiveState,NRestarts"
         ]]
     );
 }

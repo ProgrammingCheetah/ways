@@ -138,13 +138,14 @@ impl Default for BookkeeperLine {
             next_batch: None,
             unread: None,
             escalated: Vec::new(),
-            text: "off".to_owned(),
+            text: "off (switch it on in the chair, or set [bookkeeper] enabled = true)".to_owned(),
         }
     }
 }
 
 impl BookkeeperLine {
-    /// The line's words: `off`, `on, 4 questions wait, next batch by 14:52`, `on, nothing waits`.
+    /// The line's words: `off (switch it on …)`, `on, 4 questions wait, next batch by 14:52`,
+    /// `on, nothing waits`.
     pub fn text(&self) -> &str {
         &self.text
     }
