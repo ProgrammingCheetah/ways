@@ -1410,15 +1410,21 @@ fn the_ready_file_reaches_the_action_when_someone_watches() {
     assert_eq!(Path::new(&seen[4]), ready, "{seen:?}");
 }
 
+/// A run with no phase sets no phase variable: its body sees what the caller had, which is
+/// `unset` by hand and the build's own phase when a build start runs these tests as its CI.
 #[test]
 fn plain_run_has_no_phase_env() {
     let place = Tiers::new();
     let seen = phase_env_seen(&place, None);
-    assert_eq!(
-        &seen[1..],
-        ["unset", "unset", "unset", "unset", "unset"],
-        "{seen:?}"
-    );
+    let callers = [
+        PHASE_VAR,
+        RELEASE_DIR_VAR,
+        PHASE_INPUT_VAR,
+        READY_VAR,
+        DELIVERABLE_VAR,
+    ]
+    .map(|name| std::env::var(name).unwrap_or_else(|_| "unset".to_owned()));
+    assert_eq!(&seen[1..], callers, "{seen:?}");
 }
 
 #[test]
