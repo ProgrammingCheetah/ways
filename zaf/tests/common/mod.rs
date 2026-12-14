@@ -266,6 +266,11 @@ impl Project {
             "ZAF_ACTION_CHAIN",
             "ZAF_ACTION_LOG",
             "ZAF_RUN",
+            // The caller's `[vcs] program`: a git action run by a jj project's gate would
+            // call jj under git's name.
+            "ZAF_VCS_PROGRAM",
+            "ZAF_VCS_RETRIES",
+            "ZAF_VCS_RETRY_WAIT",
             // A brokered caller's mark: it demands a `ZAF_INSTANCE` the suite removed.
             "ZAF_BROKERED",
             // `zaf mcp` finds its project here when `ZAF_ROOT` is not set, so a suite run
