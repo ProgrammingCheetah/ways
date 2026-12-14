@@ -212,17 +212,17 @@ fn budget() -> BudgetView {
 /// under way; a ticket's reports and log, which are the state folder's files only, on a thread of
 /// its own, so Live does not wait the length of a board read for them.
 pub fn look(gatherer: &Gatherer, index: usize, root: PathBuf, look: Look, updates: Sender<Update>) {
+    let on_gatherer = !matches!(look, Look::Ticket(_));
     let job = move || {
         let looked = look::read(&root, &state_dir_of(&root), look, &process::alive);
         let _ = updates.send(Update::Looked(index, looked));
     };
-    match look {
-        Look::Epic(_) | Look::Graph(_) => gatherer.run(Box::new(job)),
-        Look::Ticket(_) => {
-            let _ = std::thread::Builder::new()
-                .name("zaf chair look".to_owned())
-                .spawn(job);
-        }
+    if on_gatherer {
+        gatherer.run(Box::new(job));
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("zaf chair look".to_owned())
+            .spawn(job);
     }
 }
 

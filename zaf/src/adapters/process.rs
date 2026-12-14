@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::domain::{Mebibytes, TaskSize};
 use crate::ports::{Holder, INSTANCE_VAR, MachineInstance, RUN_VAR, SIZE_VAR};
@@ -183,11 +183,14 @@ pub enum Signal {
     Terminate,
     /// `SIGKILL`: ends it.
     Kill,
+    /// `SIGHUP`: hangs it up, as a closed terminal would.
+    Hangup,
 }
 
 impl Signal {
     fn number(self) -> libc::c_int {
         match self {
+            Self::Hangup => libc::SIGHUP,
             Self::Terminate => libc::SIGTERM,
             Self::Kill => libc::SIGKILL,
         }
@@ -223,6 +226,41 @@ pub fn catch_stop() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Set by SIGHUP and SIGTERM once [`catch_closing`] is in place.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// What SIGHUP and SIGTERM run once [`catch_closing`] is in place: it records that the window is
+/// closing, the one thing a handler may safely do.
+extern "C" fn record_closing(_: libc::c_int) {
+    CLOSING.store(true, Ordering::SeqCst);
+}
+
+/// From now on SIGHUP and SIGTERM, the signals a closed window sends, end nothing at once: they
+/// are recorded, for [`closing`] to read, so a window can hang its session up and write the end.
+/// A signal the process was started ignoring stays ignored. An `exec` puts both back to the
+/// default, so a child never inherits the handler.
+pub fn catch_closing() -> Result<(), String> {
+    let handler = record_closing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for (signal, name) in [(libc::SIGHUP, "SIGHUP"), (libc::SIGTERM, "SIGTERM")] {
+        // SAFETY: the handler only stores into an atomic, which is async-signal-safe; the call
+        // only changes how this process takes `signal`.
+        let before = unsafe { libc::signal(signal, handler) };
+        if before == libc::SIG_ERR {
+            return Err(format!("cannot catch {name}"));
+        }
+        if before == libc::SIG_IGN {
+            // SAFETY: as above; `SIG_IGN` runs no code at all.
+            unsafe { libc::signal(signal, libc::SIG_IGN) };
+        }
+    }
+    Ok(())
+}
+
+/// Whether a SIGHUP or SIGTERM arrived since [`catch_closing`].
+pub fn closing() -> bool {
+    CLOSING.load(Ordering::SeqCst)
 }
 
 /// SIGINT and SIGTERM, the stop signals, as a set.

@@ -1170,6 +1170,8 @@ fn release_project(signed: bool, design: bool) -> (tempfile::TempDir, Manifest) 
         "The objectives.\n".to_owned()
     };
     std::fs::write(folder.join("objectives.md"), objectives).expect("objectives");
+    let understanding = DocumentSignature::sign("The understanding.\n", UNIX_EPOCH);
+    std::fs::write(folder.join("understanding.md"), understanding).expect("understanding");
     if design {
         let text = DocumentSignature::sign("The design.\n", UNIX_EPOCH);
         std::fs::write(folder.join("design.md"), text).expect("design");
@@ -1213,6 +1215,37 @@ fn status_due_release_points_to_chair() {
     assert!(!text.contains("zaf begin"), "{text}");
 }
 
+/// A project whose release folder holds unsigned objectives and no `understanding.md`.
+fn understanding_project() -> (tempfile::TempDir, Manifest) {
+    let (dir, manifest) = release_project(false, false);
+    std::fs::remove_file(dir.path().join(".teams/releases/0.6.0/understanding.md")).expect("rm");
+    (dir, manifest)
+}
+
+#[test]
+fn status_says_understanding_due() {
+    let (dir, manifest) = understanding_project();
+    let text = releases_screen(dir.path(), &manifest, &[]).render_text();
+    let wanted = format!(
+        "release 0.6.0: understanding due\n{}\n",
+        crate::app::release::WAY_ON
+    );
+    assert!(text.contains(&wanted), "{text}");
+}
+
+#[test]
+fn status_json_phase_is_understanding() {
+    let (dir, manifest) = understanding_project();
+    let json = releases_screen(dir.path(), &manifest, &[]).to_json();
+    let json: serde_json::Value = serde_json::from_str(&json).expect("json");
+    assert_eq!(json["releases"][0]["phase"], "understanding");
+}
+
+#[test]
+fn way_on_names_understanding() {
+    assert!(crate::app::release::WAY_ON.contains("Understanding"));
+}
+
 #[test]
 fn status_names_a_release_with_design_due() {
     let (dir, manifest) = release_project(true, false);
@@ -1222,6 +1255,28 @@ fn status_names_a_release_with_design_due() {
         crate::app::release::WAY_ON
     );
     assert!(text.contains(&wanted), "{text}");
+}
+
+#[test]
+fn status_lists_an_unclear_deliverable_with_the_way_on() {
+    let (dir, manifest) = release_project(false, false);
+    let folder = dir.path().join(".teams/releases/0.6.0");
+    std::fs::write(
+        folder.join("design.md"),
+        "The design.\nUnclear: DL2: no way to tell done\n",
+    )
+    .expect("design");
+    let text = releases_screen(dir.path(), &manifest, &[]).render_text();
+    assert!(
+        text.contains(
+            "release 0.6.0: the design flags DL2 as unclear\nReopen Understanding on DL2"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("--phase understanding --deliverable DL2"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1437,6 +1492,7 @@ fn the_lines_joined_are_the_rendered_text() {
         phase: "design".to_owned(),
         command: "zaf begin --version 0.5.3".to_owned(),
         way_on: crate::app::release::WAY_ON.to_owned(),
+        unclear: Vec::new(),
     });
     status.phases.push(PhaseLine {
         task: 5,
@@ -1589,6 +1645,7 @@ fn reordering_keeps_every_line() {
         phase: "design".to_owned(),
         command: "zaf begin --version 0.5.3".to_owned(),
         way_on: crate::app::release::WAY_ON.to_owned(),
+        unclear: Vec::new(),
     });
     screen.unparsed.push(UnparsedLine {
         number: 4,

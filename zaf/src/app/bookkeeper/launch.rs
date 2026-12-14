@@ -343,6 +343,25 @@ fn standing_brief(composition: &Composition, run_dir: &Path) -> Result<PathBuf, 
     Ok(std::path::absolute(&file).unwrap_or(file))
 }
 
+/// What the Bookkeeper's launch may read in its own run folder `run_dir`, each where it is there:
+/// the standing brief, the batch's brief, and the folders `batch`, `papers`, `questions` and
+/// `rulings` it reads from. The launch records beside them (`launch.toml`, `launch.json`) are not
+/// listed, so they stay closed.
+pub fn readable_in(run_dir: &Path) -> Vec<PathBuf> {
+    [
+        BRIEF_FILE,
+        crate::app::bookkeeper::brief::BRIEF_FILE,
+        BATCH_FILE,
+        PAPERS_DIR,
+        crate::app::bookkeeper::brief::QUESTIONS_DIR,
+        crate::app::bookkeeper::brief::RULINGS_DIR,
+    ]
+    .iter()
+    .map(|name| run_dir.join(name))
+    .filter(|path| path.exists())
+    .collect()
+}
+
 /// The launch prompt: one line naming the instance and the batch's lowest question, pointing at
 /// the standing brief and the batch's brief.
 fn prompt(instance: &Instance, project: &str, standing: &Path, batch_brief: &Path) -> String {

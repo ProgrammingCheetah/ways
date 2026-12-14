@@ -235,3 +235,29 @@ fn the_pane_draws_the_sessions_screen_over_detail_and_live() {
     );
     assert!(shown[29].contains("go to Claude"), "{}", shown[29]);
 }
+
+#[test]
+fn phase_pane_shows_a_session_in_its_window() {
+    use crate::cli::chair::model::Command;
+    use crate::cli::chair::panes::phase::PhaseEvent;
+    let now = Instant::now();
+    let mut chair = crate::cli::chair::support::chair((100, 30));
+    chair.key(Key::Char('o'), now);
+    chair.phase_event(PhaseEvent::Started("design".to_owned()), now);
+    chair.phase_event(PhaseEvent::InWindow(Some(4242)), now);
+
+    let shown = drawn(&chair, now);
+    assert!(
+        shown
+            .iter()
+            .any(|row| row.contains("running in its own window, pid 4242")),
+        "{shown:#?}"
+    );
+    let typed = chair.key(Key::Char('a'), now);
+    assert!(
+        !typed
+            .iter()
+            .any(|command| matches!(command, Command::Phase(PhaseCommand::Type(_)))),
+        "no key is typed to Claude: {typed:?}"
+    );
+}

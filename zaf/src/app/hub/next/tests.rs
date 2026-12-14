@@ -695,11 +695,13 @@ fn a_release_phase_that_is_due() {
         version: "0.5.3".to_owned(),
         phase: "design".to_owned(),
         command: "zaf begin --version 0.5.3".to_owned(),
+        unclear: Vec::new(),
     });
     ways.releases_due.push(ReleaseDueState {
         version: "0.6.0".to_owned(),
         phase: "objectives".to_owned(),
         command: "zaf begin --version 0.6.0".to_owned(),
+        unclear: Vec::new(),
     });
 
     let list = next_for_project(&ways);
@@ -730,6 +732,55 @@ fn a_release_phase_that_is_due() {
         next_for_project(&gone).is_empty(),
         "a missing project shows its problem only"
     );
+}
+
+#[test]
+fn hub_next_lists_an_unclear_deliverable() {
+    use crate::app::hub::state::ReleaseDueState;
+    use crate::app::release::UnclearFlag;
+    let mut ways = project("ways");
+    ways.releases_due.push(ReleaseDueState {
+        version: "0.6.4".to_owned(),
+        phase: "objectives".to_owned(),
+        command: "zaf begin --version 0.6.4".to_owned(),
+        unclear: vec![UnclearFlag {
+            document: "design".to_owned(),
+            id: "DL2".to_owned(),
+            why: "no way to tell done".to_owned(),
+        }],
+    });
+
+    let list = next_for_project(&ways);
+
+    let titles: Vec<&str> = list.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Release 0.6.4: its objectives are due",
+            "Release 0.6.4: the design flags DL2 as unclear"
+        ]
+    );
+    assert!(list[1].how.contains("Reopen Understanding on DL2"));
+    assert!(
+        list[1]
+            .command
+            .as_deref()
+            .is_some_and(|c| c.ends_with("--phase understanding --deliverable DL2"))
+    );
+}
+
+#[test]
+fn hub_next_says_its_understanding_is_due() {
+    use crate::app::hub::state::ReleaseDueState;
+    let mut ways = project("ways");
+    ways.releases_due.push(ReleaseDueState {
+        version: "0.6.4".to_owned(),
+        phase: "understanding".to_owned(),
+        command: "zaf begin --version 0.6.4".to_owned(),
+        unclear: Vec::new(),
+    });
+    let list = next_for_project(&ways);
+    assert_eq!(list[0].title, "Release 0.6.4: its Understanding is due");
 }
 
 #[test]
@@ -813,6 +864,7 @@ fn the_same_board_gives_the_chair_and_status_the_same_items() {
         vec![DueRelease {
             version: "0.6.0".to_owned(),
             phase: Phase::Objectives,
+            unclear: Vec::new(),
         }]
     };
     let alive = |_: &Holder| true;

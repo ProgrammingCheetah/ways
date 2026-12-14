@@ -62,6 +62,11 @@ The words of the scheduler direction, each with one meaning.
 | **publish** | The phase with no model that pushes the slice and opens its pull request with `slice-pr`. `pretty` and `fast` come before it, so CI runs on their fixes (0.6.3 D61) |
 | **Gate pass** | The record that a tree passed, under a digest of what the run depended on, in `<state>/cache/gate-passes.jsonl`. Only passes are recorded, and a pass of zaf's gate (`gate`) and of the forge's checks (`forge`) never stand for each other (0.6.3 D76 to D78) |
 | **zaf's login** | zaf's own model token, saved by the Engineer with `zaf login save` and kept by the `login` action, by default in `<zaf home>/login/token`. Only the launcher hands it on, in the runner's environment (0.6.3 D56, D57) |
+| **Understanding** | The first of a release's five stages, before objectives: an open interview whose record is `understanding.md`, with four sections (What I understood, Paths suggested, Deliverables, Changes). zaf starts no objectives, nor a small release's `scope.md`, until it is signed; a folder whose objectives are already signed reads as before (0.6.4 D1, D3, D8) |
+| **Deliverable** | What the Engineer wants from a release, in their own words, one line of the Understanding's Deliverables section; each objective names the Deliverables it serves. Not the `deliver` action, which pushes an isolated build's integration branch to the checkout (0.6.4 D8, D10, Q5) |
+| **DL<n>** | A Deliverable's id, `DL1`, `DL2`…, written `- **DL<n>.** <words>`. Never reused or renumbered: a dropped one keeps its line, marked "(dropped)". Not the design's `D<n>` decisions (0.6.4 D8, Q5) |
+| **Flag line** | `Unclear: DL<n>: <why>` at the start of a line in `objectives.md` or `design.md`: a later phase saying a Deliverable is unclear. zaf shows it with the way on, reopening Understanding on that Deliverable, and will not sign a document that holds one. It only flags (0.6.4 D13, Q2) |
+| **Stale document** | Objectives signed before the Understanding was, or a design signed before the objectives were, in a folder with a signed Understanding: due again, asked to be signed again even if unchanged, and refused by `spawn start`. Worked out from the signed times, never stored (0.6.4 D14, Q1) |
 
 ## Relationship words
 

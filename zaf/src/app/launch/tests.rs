@@ -599,6 +599,113 @@ fn launch_line_names_the_workspace_and_the_role_settings_never_the_root() {
     );
 }
 
+/// Writes `request`'s brief where zaf writes it, and hands back its folder.
+fn write_brief(place: &Place, request: &LaunchRequest) -> PathBuf {
+    write_brief_in(&place.composition, request)
+}
+
+/// [`write_brief`] for `composition`'s project.
+fn write_brief_in(composition: &Composition, request: &LaunchRequest) -> PathBuf {
+    let folder = own_brief_folder(composition, &request.instance);
+    fs::create_dir_all(&folder).expect("the brief folder");
+    fs::write(folder.join("brief.md"), "the brief").expect("the brief");
+    folder
+}
+
+#[test]
+fn host_launch_grants_its_own_brief_folder() {
+    let place = Place::new("");
+    let request = place.request("programmer");
+    let folder = write_brief(&place, &request);
+    let line = launch_line(&place.composition, &request).expect("a line");
+    assert!(
+        line.contains(&format!("--add-dir '{}'", folder.display())),
+        "{line}"
+    );
+    assert!(folder.ends_with(".zaf/briefs/programmer-instance-7-on-1415"));
+    // A launch zaf wrote no brief for is granted no brief folder.
+    let mut other = place.request("programmer");
+    other.instance = "programmer instance 8 on #1415"
+        .parse()
+        .expect("an instance");
+    let line = launch_line(&place.composition, &other).expect("a line");
+    assert!(!line.contains("briefs"), "{line}");
+}
+
+#[test]
+fn host_launch_grants_no_other_launchs_brief() {
+    let place = Place::new("");
+    let request = place.request("programmer");
+    let own = write_brief(&place, &request);
+    let mut neighbour = place.request("programmer");
+    neighbour.instance = "programmer instance 8 on #1415"
+        .parse()
+        .expect("an instance");
+    let theirs = write_brief(&place, &neighbour);
+    let line = launch_line(&place.composition, &request).expect("a line");
+    let briefs = own.parent().expect("the briefs folder");
+    assert!(!line.contains(&*theirs.to_string_lossy()), "{line}");
+    assert!(
+        !line.contains(&format!("'{}'", briefs.display())),
+        "the whole briefs folder is granted: {line}"
+    );
+    assert_eq!(line.matches("briefs").count(), 1, "{line}");
+    // The runner line as it ran: one grant for the workspace, one for its own brief folder.
+    place.launch("programmer");
+    let seen = fs::read_to_string(place.workspace.join("line.seen")).expect("written");
+    assert_eq!(
+        seen.trim(),
+        format!("sonnet high 150 {}", place.workspace.display())
+    );
+}
+
+#[test]
+fn every_launch_that_writes_a_brief_carries_the_grant() {
+    // The roles zaf writes a brief for: the tick's standing brief (planning, challenger) and
+    // `zaf brief`'s packs (the phase roles).
+    let roles = [
+        "planning",
+        "challenger",
+        "programmer",
+        "fix",
+        "pretty",
+        "fast",
+        "release",
+        "designer",
+    ];
+    let sections: String = roles
+        .iter()
+        .map(|role| format!("[roles.{role}]\n{ROLE_BODY}"))
+        .collect();
+    let (root, composition) = limited_project("every-brief", &sections);
+    for role in roles {
+        let request = LaunchRequest {
+            role: RoleName::from(role),
+            instance: format!("{role} instance 3 on #2638")
+                .parse()
+                .expect("an instance"),
+            task: TicketId::from(2641),
+            dir: root.clone(),
+            prompt: "Read the brief.".to_owned(),
+        };
+        let folder = write_brief_in(&composition, &request);
+        // The tick's brief file lies in the same folder the launch grants.
+        assert_eq!(
+            folder
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            Some(slug(&request.instance)),
+            "{role}"
+        );
+        let line = launch_line(&composition, &request).expect("a line");
+        assert!(
+            line.contains(&format!("--add-dir '{}'", folder.display())),
+            "{role}: {line}"
+        );
+    }
+    fs::remove_dir_all(&root).expect("clean up");
+}
+
 #[test]
 fn a_request_whose_instance_is_another_role_is_refused() {
     let place = Place::new("");
@@ -1125,6 +1232,36 @@ fn dry_run_prints_the_line_the_launch_runs() {
         planning
             .runner
             .ends_with(" --disallowedTools Agent Edit Write NotebookEdit")
+    );
+    fs::remove_dir_all(&root).expect("clean up");
+}
+
+#[test]
+fn dry_run_prints_the_brief_grant() {
+    let (root, composition) =
+        limited_project("brief-grant", &format!("[roles.planning]\n{ROLE_BODY}"));
+    let instance: Instance = "planning instance 1 on #2".parse().expect("an instance");
+    let run = root.join(".zaf/runs/planning-instance-1-on-2");
+    let lines = describe_launch_of(&composition, &instance, &run).expect("describes");
+    let folder = root.join(".zaf/briefs/planning-instance-1-on-2");
+    assert!(
+        lines
+            .runner
+            .contains(&format!("--add-dir '{}'", folder.display())),
+        "{}",
+        lines.runner
+    );
+    // The grant comes before the tool limit, which ends the line.
+    assert!(
+        lines
+            .runner
+            .ends_with(" --disallowedTools Agent Edit Write NotebookEdit")
+    );
+    assert_eq!(
+        lines.runner.matches("briefs").count(),
+        1,
+        "{}",
+        lines.runner
     );
     fs::remove_dir_all(&root).expect("clean up");
 }

@@ -55,6 +55,16 @@ Bare `zaf` on a terminal opens the chair (release 0.5.3): one full-screen view o
 - [rule] A look reads a log only when it is a regular file inside the project's `.zaf/logs/` once canonicalized (opened `O_NONBLOCK|O_NOFOLLOW`, so no FIFO hangs it), and only its last 64 KiB for the tail #logs
 - [rule] SIGTERM, SIGINT and SIGHUP close the chair as `q` does (a `sigaction` with `SA_RESETHAND` noting the signal, the loop breaking; a second signal ends zaf), exit code 128 and the signal; closing hangs a phase session up, kills it after 500 ms and waits up to 2 s for the phase thread. No `signal-hook` crate: it is only crossterm's dependency #safety
 
+## The outside window (0.6.4)
+
+From 0.6.4 the chair runs the Understanding, objectives and design sessions in their own terminal window, outside zaf, so the Engineer's clicks reach Claude ("Zaf swallows clicking for Claude, so I prefer it to be external"). This is a named reversal of 0.5.3's goal that nothing the Engineer needs sits outside zaf's UI, "the phases and their Claude sessions" included: the Engineer ruled it so as objectives Q1 (0.6.4 objectives O4, signed 2026-12-09). Read 0.5.3's goal as superseded on this point; the rest of it stands. The design is `.teams/releases/0.6.4/design.md` (E4, D15 to D23).
+
+- [decision] The chair still starts the session, shows it running in its own window and asks `Sign <path>? [Y/n]` when it ends; only the session itself leaves the chair (objectives Q1, O4; D15, D19, D23) #window
+- [decision] The window is opened by the `window-open` action, machine tier and replaceable, as `window-open <zaf> begin window <record>`, `<zaf>` the chair's own binary; the ready token rides in a mode-600 hand-off record, never on a command line (D16, D17, D22) #window
+- [decision] The pane is the fallback: where no window can open (`window-open` missing, exits 3, fails, or its window does not claim the record within ten seconds) the chair runs the session in its pane as before and says why on the status line (objectives Q9, S7; D20) #window
+- [decision] Quitting the chair leaves a window session running; the chair, and `zaf begin`, ask for the signature of an ended one when next opened (design Q4; D21) #window
+- [rule] `zaf begin` in a terminal is unchanged: Claude gets that terminal (objectives Q9; D15) #window
+
 ## Relations
 
 - part_of [[zaf overview]]

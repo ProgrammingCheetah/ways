@@ -251,6 +251,7 @@ fn busy_status() -> Status {
         phase: "design".to_owned(),
         command: "zaf begin --version 0.5.3".to_owned(),
         way_on: crate::app::release::WAY_ON.to_owned(),
+        unclear: Vec::new(),
     });
     status
 }

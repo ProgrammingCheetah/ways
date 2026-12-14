@@ -95,6 +95,7 @@ fn begin_phase(
         terminal,
         guard: &guard,
         phase,
+        deliverable: None,
     };
     begin(board, &request).expect("begins")
 }
@@ -189,10 +190,102 @@ fn begin_omits_the_sign_command_for_a_signed_epic() {
     assert!(!epics[0].render().contains("zaf epic sign"));
 }
 
+const UNDERSTANDING: &str =
+    "# Understanding\n\n## Deliverables\n\n- **DL1.** A first.\n- **DL2.** A second.\n";
+
+/// [`begin`] asked to open the understanding on `deliverable`, as the Engineer on a terminal.
+fn begin_on(folder: &ReleaseFolder, state_dir: &Path, deliverable: &str) -> BeginOutcome {
+    let guard = SignGuard {
+        state_dir,
+        ancestors: &[holder(1)],
+        alive: &all_alive,
+    };
+    let request = BeginRequest {
+        version: VERSION,
+        folder,
+        terminal: Terminal::Present,
+        guard: &guard,
+        phase: Some(Phase::Understanding),
+        deliverable: Some(DeliverableId::from(deliverable)),
+    };
+    begin(&board_with_epic(false), &request).expect("begins")
+}
+
+#[test]
+fn begin_reopens_understanding_on_one_deliverable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    write_signed(&folder, "understanding.md", UNDERSTANDING);
+
+    assert_eq!(
+        begin_on(&folder, &dir.path().join("state"), "DL2"),
+        BeginOutcome::Due {
+            phase: Phase::Understanding,
+            malformed: Vec::new()
+        }
+    );
+
+    project_action(
+        dir.path(),
+        "understanding",
+        "printf '%s\\n' \"${ZAF_DELIVERABLE-unset}\" > \"$ZAF_ROOT/seen\"",
+    );
+    let home = dir.path().join("home");
+    let run = |name: &str, env: PhaseEnv| {
+        let request = RunRequest {
+            name,
+            args: &[],
+            cwd: dir.path(),
+            project_root: Some(dir.path()),
+            places: None,
+            home: &home,
+            timeout_minutes: 1,
+            minute: crate::app::actions::MINUTE,
+            nesting: Nesting::default(),
+            caller: Caller::Engineer,
+            only: None,
+            slice: None,
+            env: std::collections::BTreeMap::new(),
+            manifest: None,
+            terminal: Terminal::Absent,
+            run: None,
+            phase: None,
+            vcs: None,
+            settings: std::collections::BTreeMap::new(),
+        };
+        run_action(&request.with_phase(env))
+    };
+    let deliverable = DeliverableId::from("DL2");
+    let ran = run_phase(
+        &folder,
+        VERSION,
+        Phase::Understanding,
+        Some(&deliverable),
+        &run,
+    );
+    assert_eq!(ran.expect("runs"), PhaseRun::Done);
+    assert_eq!(seen(dir.path()), ["DL2"]);
+}
+
+#[test]
+fn begin_refuses_an_unknown_deliverable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    write_signed(&folder, "understanding.md", UNDERSTANDING);
+
+    assert_eq!(
+        begin_on(&folder, &dir.path().join("state"), "DL9"),
+        BeginOutcome::Refused(BeginRefusal::UnknownDeliverable {
+            id: DeliverableId::from("DL9")
+        })
+    );
+}
+
 #[test]
 fn begin_with_a_phase_due_exits_one() {
     let dir = tempfile::tempdir().expect("temp dir");
     let folder = folder_in(dir.path());
+    write_signed(&folder, "understanding.md", "Understanding.\n");
     let outcome = begin_as(
         &board_with_epic(false),
         &folder,
@@ -253,7 +346,7 @@ fn run_due(root: &Path, folder: &ReleaseFolder, phase: Phase) -> PhaseRun {
             .with_phase(env),
         )
     };
-    run_phase(folder, VERSION, phase, &run).expect("runs")
+    run_phase(folder, VERSION, phase, None, &run).expect("runs")
 }
 
 fn seen(root: &Path) -> Vec<String> {
@@ -312,6 +405,36 @@ fn begin_gives_design_the_scope_document_when_there_is_no_objectives_one() {
         phase_env(&folder, VERSION, Phase::Design).input,
         Some(folder.path().join("scope.md"))
     );
+}
+
+#[test]
+fn objectives_input_is_the_understanding() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    folder.ensure().expect("mkdir");
+    std::fs::write(folder.understanding_document(), "Understanding.\n").expect("write");
+    project_action(dir.path(), "objectives", RECORD);
+
+    assert_eq!(
+        run_due(dir.path(), &folder, Phase::Objectives),
+        PhaseRun::Done
+    );
+
+    let seen = seen(dir.path());
+    assert_eq!(seen[1], "objectives");
+    assert_eq!(
+        Path::new(&seen[3]),
+        folder.path().join("understanding.md"),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn objectives_in_an_older_folder_have_no_input() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    write_signed(&folder, "scope.md", "Scope.\n");
+    assert_eq!(phase_env(&folder, VERSION, Phase::Objectives).input, None);
 }
 
 #[test]
@@ -757,6 +880,7 @@ fn begin_phase_objectives_reopens_a_signed_document() {
 fn begin_phase_design_is_refused_without_signed_objectives() {
     let dir = tempfile::tempdir().expect("temp dir");
     let folder = folder_in(dir.path());
+    write_signed(&folder, "understanding.md", "Understanding.\n");
     write_plain(&folder, "objectives.md", "The objectives.\n");
     let outcome = begin_phase(
         &board_with_epic(false),
@@ -970,4 +1094,248 @@ fn signing_a_linked_document_signs_the_file_it_links_to() {
     let left = |folder: &Path| std::fs::read_dir(folder).expect("folder").count();
     assert_eq!(left(&kept), 1, "no temporary file left beside the real one");
     assert_eq!(left(&release), 1, "nor beside the link");
+}
+
+const UNDERSTANDING_OK: &str =
+    "## What I understood\nx\n\n## Deliverables\n- **DL1.** One.\n- **DL2.** Two.\n";
+
+/// The completion of `understanding.md` holding `text`, the Engineer answering yes.
+fn complete_understanding(text: &str) -> Completion {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    write_plain(&folder, "understanding.md", text);
+    complete(&FakeBoard::default(), &folder, Phase::Understanding, "y\n")
+}
+
+fn assert_missing(done: &Completion, needle: &str) {
+    match done {
+        Completion::Missing(lines) => {
+            assert!(lines.iter().any(|l| l.contains(needle)), "{lines:?}");
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[test]
+fn document_with_an_unclear_line_is_not_signed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    write_plain(
+        &folder,
+        "objectives.md",
+        "The objectives.\nUnclear: DL2: what is meant?\n",
+    );
+    let done = complete(&board_with_epic(false), &folder, Phase::Objectives, "y\n");
+    assert_missing(&done, "Unclear: DL2: what is meant?");
+    assert!(!is_signed(&folder, "objectives.md"));
+}
+
+#[test]
+fn understanding_without_deliverables_is_not_signed() {
+    assert_missing(
+        &complete_understanding("## What I understood\nx\n"),
+        "## Deliverables",
+    );
+}
+
+#[test]
+fn understanding_with_an_id_twice_is_not_signed() {
+    let text = format!("{UNDERSTANDING_OK}- **DL1.** Again.\n");
+    assert_missing(&complete_understanding(&text), "DL1 appears twice");
+}
+
+#[test]
+fn understanding_with_a_backticked_span_in_deliverables_is_not_signed() {
+    let text = format!("{UNDERSTANDING_OK}- **DL3.** Edit `a.rs`.\n");
+    assert_missing(&complete_understanding(&text), "backticked");
+}
+
+#[test]
+fn well_formed_understanding_is_asked_to_sign() {
+    let done = complete_understanding(UNDERSTANDING_OK);
+    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+}
+
+#[test]
+fn begin_opens_understanding_when_due() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    let outcome = begin_as(
+        &board_with_epic(false),
+        &folder,
+        &dir.path().join("state"),
+        &[holder(1)],
+        Terminal::Present,
+    );
+    assert_eq!(
+        outcome,
+        BeginOutcome::Due {
+            phase: Phase::Understanding,
+            malformed: Vec::new()
+        }
+    );
+}
+
+#[test]
+fn begin_phase_understanding_opens_a_folder_with_signed_objectives() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = signed_folder(dir.path());
+    let outcome = begin_phase(
+        &board_with_epic(true),
+        &folder,
+        &dir.path().join("state"),
+        &[holder(1)],
+        Terminal::Present,
+        Some(Phase::Understanding),
+    );
+    assert_eq!(
+        outcome,
+        BeginOutcome::Due {
+            phase: Phase::Understanding,
+            malformed: Vec::new()
+        }
+    );
+}
+
+#[test]
+fn begin_refuses_objectives_before_a_signed_understanding() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    let outcome = begin_phase(
+        &board_with_epic(false),
+        &folder,
+        &dir.path().join("state"),
+        &[holder(1)],
+        Terminal::Present,
+        Some(Phase::Objectives),
+    );
+    let BeginOutcome::Refused(refusal) = outcome else {
+        panic!("expected a refusal, got {outcome:?}");
+    };
+    assert_eq!(
+        refusal.to_string(),
+        "Understanding comes first: run `zaf begin --version 0.6.0`"
+    );
+}
+
+#[test]
+fn understanding_left_unwritten_is_missing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    let board = board_with_epic(false);
+    let missing = |folder: &ReleaseFolder| {
+        missing_after(&board, folder, VERSION, Phase::Understanding).expect("reads")
+    };
+    folder.ensure().expect("ensure");
+    let unwritten = missing(&folder);
+    assert_eq!(unwritten.len(), 1);
+    assert!(unwritten[0].contains("understanding.md"));
+    write_plain(&folder, "understanding.md", "  \n");
+    assert_eq!(missing(&folder).len(), 1);
+    write_plain(&folder, "understanding.md", UNDERSTANDING_OK);
+    assert!(missing(&folder).is_empty());
+}
+
+#[test]
+fn signed_understanding_leads_on_to_objectives() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    write_plain(&folder, "understanding.md", UNDERSTANDING_OK);
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Understanding);
+    let done = complete_phase(
+        &board_with_epic(false),
+        &folder,
+        VERSION,
+        Phase::Understanding,
+        UNIX_EPOCH,
+        &|_| Ok("y\n".to_owned()),
+    )
+    .expect("completes");
+    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+    assert!(is_signed(&folder, "understanding.md"));
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Objectives);
+}
+
+#[test]
+fn stale_document_is_asked_to_sign_though_unchanged() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    let later = UNIX_EPOCH + std::time::Duration::from_secs(60);
+    folder.ensure().expect("ensure");
+    std::fs::write(
+        folder.path().join("understanding.md"),
+        DocumentSignature::sign("Understanding.\n", later),
+    )
+    .expect("write");
+    write_signed(&folder, "objectives.md", "Objectives.\n");
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Objectives);
+    let asked = std::cell::Cell::new(0);
+    let done = complete_phase(
+        &board_with_epic(false),
+        &folder,
+        VERSION,
+        Phase::Objectives,
+        later,
+        &|_| {
+            asked.set(asked.get() + 1);
+            Ok("y\n".to_owned())
+        },
+    )
+    .expect("completes");
+    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+    assert_eq!(asked.get(), 1);
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Design);
+}
+
+/// The completion of `name` holding `text`, in a folder whose Understanding is `UNDERSTANDING_OK`
+/// plus `extra`, or in one with no Understanding when `extra` is none.
+fn complete_traced(name: &str, text: &str, extra: Option<&str>) -> Completion {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    if let Some(extra) = extra {
+        let body = format!("{UNDERSTANDING_OK}{extra}");
+        write_plain(&folder, "understanding.md", &body);
+    }
+    write_plain(&folder, name, text);
+    complete(&board_with_epic(false), &folder, Phase::Objectives, "y\n")
+}
+
+#[test]
+fn objectives_leaving_a_deliverable_out_are_not_signed() {
+    let text = "| Id | Serves |\n|---|---|\n| O1 | DL1 |\n";
+    let done = complete_traced("objectives.md", text, Some(""));
+    assert_missing(&done, "DL2 is named in no row");
+}
+
+#[test]
+fn objective_row_naming_no_deliverable_is_not_signed() {
+    let text = "| O1 | DL1 DL2 |\n| O2 | nothing |\n";
+    let done = complete_traced("objectives.md", text, Some(""));
+    assert_missing(&done, "row O2 names no Deliverable");
+}
+
+#[test]
+fn objective_row_naming_an_unknown_deliverable_is_not_signed() {
+    let text = "| O1 | DL1 DL2 DL9 |\n";
+    let done = complete_traced("objectives.md", text, Some(""));
+    assert_missing(&done, "DL9, which understanding.md does not hold");
+}
+
+#[test]
+fn deliverable_named_out_of_scope_is_traced() {
+    let text = "| O1 | DL1 |\n\n## Out of scope\n- DL2: later.\n";
+    let done = complete_traced("objectives.md", text, Some("- **DL3.** Gone. (dropped)\n"));
+    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+}
+
+#[test]
+fn scope_rows_are_traced_in_a_small_release() {
+    let done = complete_traced("scope.md", "| S1 | DL1 |\n", Some(""));
+    assert_missing(&done, "DL2 is named in no row");
+}
+
+#[test]
+fn older_folder_objectives_skip_the_trace() {
+    let done = complete_traced("objectives.md", "Objectives.\n", None);
+    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
 }

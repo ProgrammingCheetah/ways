@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use semver::Version;
 
@@ -16,6 +17,9 @@ use crate::ports::{Board, PortError, Vcs};
 
 /// The placeholder `[release] folder` holds for the version.
 const VERSION_PLACEHOLDER: &str = "{version}";
+
+/// The document that records what the Engineer and the model understood of a release.
+const UNDERSTANDING_FILE: &str = "understanding.md";
 
 /// The document that states a release's objectives.
 const OBJECTIVES_FILE: &str = "objectives.md";
@@ -78,11 +82,19 @@ impl ReleaseFolder {
     pub fn design_document(&self) -> PathBuf {
         self.path.join(DESIGN_FILE)
     }
+
+    /// `understanding_document() -> PathBuf`: where the release's `understanding.md` is,
+    /// whether or not it exists.
+    pub fn understanding_document(&self) -> PathBuf {
+        self.path.join(UNDERSTANDING_FILE)
+    }
 }
 
 /// The phase a version is due for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
+    /// The understanding document is due, before the objectives.
+    Understanding,
     /// The objectives document is missing, unsigned, or edited since it was signed.
     Objectives,
     /// The objectives are signed; the design is unsigned.
@@ -95,6 +107,7 @@ impl Phase {
     /// The phase's name, as `zaf status` prints it and its JSON carries it.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Understanding => "understanding",
             Self::Objectives => "objectives",
             Self::Design => "design",
             Self::Nothing => "nothing",
@@ -200,6 +213,42 @@ pub fn document_signed(folder: &ReleaseFolder, document: &Path) -> bool {
     signoff_row_signs(&signoff, name, &git_blob_hash(&bytes))
 }
 
+/// `signed_at(path) -> Option<SystemTime>`: when the document at `path` was signed, read from
+/// its signature block; none for a missing, unreadable or unsigned document. The chain (D14)
+/// compares these times. A block whose hash no longer matches the body (an edit since) or a
+/// malformed block reads as none, as [`document_signed`] reads them as not signed.
+pub fn signed_at(path: &Path) -> Option<SystemTime> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match DocumentSignature::read(&text) {
+        SignatureState::Signed { at, .. } => Some(at),
+        SignatureState::Unsigned | SignatureState::Malformed { .. } => None,
+    }
+}
+
+/// `stale(folder, phase)`: whether the signed document of `phase` was signed before the one it
+/// rests on (D14). Only in a folder whose `understanding.md` is signed: objectives signed before
+/// the Understanding, else a design signed before the objectives. Equal times are not stale. Read
+/// once here by [`phase_due`], and by `complete_phase`, which asks about such a document.
+pub fn stale(folder: &ReleaseFolder, phase: Phase) -> bool {
+    let Some(understanding) = signed_at(&folder.understanding_document()) else {
+        return false;
+    };
+    let objectives = folder
+        .objectives_document()
+        .and_then(|path| signed_at(&path));
+    match phase {
+        Phase::Objectives => objectives.is_some_and(|at| at < understanding),
+        Phase::Design => {
+            let design = signed_at(&folder.design_document());
+            !stale(folder, Phase::Objectives)
+                && design
+                    .zip(objectives)
+                    .is_some_and(|(design, on)| design < on)
+        }
+        Phase::Understanding | Phase::Nothing => false,
+    }
+}
+
 impl PhaseDue {
     fn of(phase: Phase, standing: Standing) -> Self {
         let malformed = match standing {
@@ -213,8 +262,13 @@ impl PhaseDue {
 /// `phase_due(folder, epics, version)`: the phase due for `version`, worked out from the folder
 /// and the board's open `epics` each time and stored nowhere.
 ///
-/// Objectives are due while the objectives document is missing or not signed (an edit below its
-/// block unsigns it). Design is due once they are signed, while `design.md` is not signed.
+/// Understanding comes first (the design's D3): while neither the objectives document nor
+/// `understanding.md` is signed, Understanding is due. Once the Understanding is signed,
+/// objectives are due while the objectives document is missing or not signed (an edit below its
+/// block unsigns it). A folder whose objectives (or `scope.md`) are signed never has
+/// Understanding due, so an older folder with no `understanding.md` reads as it always did.
+/// Design is due once the objectives are signed, while `design.md` is not signed.
+/// A signed document older than the one it rests on is due again ([`stale`], D14).
 /// Nothing is due after that, whether or not an epic of `version` is open: signing the design
 /// takes an open epic of the version, so a signed design with none means every epic of it is
 /// closed and the version is built ([`stage`]). A malformed block counts as not signed and comes
@@ -223,11 +277,15 @@ pub fn phase_due(folder: &ReleaseFolder, _epics: &[Epic], _version: &str) -> Pha
     let objectives = folder
         .objectives_document()
         .map_or(Standing::Unsigned, |path| standing(&path));
-    if !matches!(objectives, Standing::Signed) {
-        return PhaseDue::of(Phase::Objectives, objectives);
+    if !matches!(objectives, Standing::Signed) || stale(folder, Phase::Objectives) {
+        let understanding = standing(&folder.understanding_document());
+        if matches!(understanding, Standing::Signed) {
+            return PhaseDue::of(Phase::Objectives, objectives);
+        }
+        return PhaseDue::of(Phase::Understanding, understanding);
     }
     let design = standing(&folder.design_document());
-    if !matches!(design, Standing::Signed) {
+    if !matches!(design, Standing::Signed) || stale(folder, Phase::Design) {
         return PhaseDue::of(Phase::Design, design);
     }
     PhaseDue::of(Phase::Nothing, Standing::Signed)
@@ -289,7 +347,7 @@ pub fn stage(
     let folder = ReleaseFolder::of(root, manifest, version);
     let epics = board.epics()?;
     Ok(match phase_due(&folder, &epics, version).phase {
-        Phase::Objectives => Stage::Objectives,
+        Phase::Understanding | Phase::Objectives => Stage::Objectives,
         Phase::Design => Stage::Design,
         Phase::Nothing => stage_of_epics(&epics, version),
     })
@@ -482,13 +540,67 @@ pub struct DueRelease {
     pub version: String,
     /// The phase due: objectives or design.
     pub phase: Phase,
+    /// Each Deliverable the objectives or the design flags as unclear (D13), in document order.
+    pub unclear: Vec<UnclearFlag>,
+}
+
+/// One `Unclear: DL<n>: <why>` line of a release's objectives or design (D13).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnclearFlag {
+    /// The document that holds the flag: `objectives`, `scope` or `design`.
+    pub document: String,
+    /// The Deliverable's id: `DL<n>`.
+    pub id: String,
+    /// Why the document flags it.
+    pub why: String,
+}
+
+impl UnclearFlag {
+    /// The way on: reopen Understanding on the Deliverable (D12).
+    pub fn way_on(&self, version: &str) -> String {
+        format!(
+            "Reopen Understanding on {id}: in zaf's chair, or `zaf begin --version {version} --phase understanding --deliverable {id}`.",
+            id = self.id
+        )
+    }
+
+    /// The flag as the screens say it: `release <v>: the <document> flags DL<n> as unclear`.
+    pub fn headline(&self, version: &str) -> String {
+        format!(
+            "release {version}: the {} flags {} as unclear",
+            self.document, self.id
+        )
+    }
+}
+
+/// Each flag the release's objectives (or scope) and design hold, read through the domain's
+/// `unclear_lines`; a document that is not there holds none.
+fn unclear_flags(folder: &ReleaseFolder) -> Vec<UnclearFlag> {
+    let documents = [folder.objectives_document(), Some(folder.design_document())];
+    documents
+        .into_iter()
+        .flatten()
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).ok()?;
+            Some((name, text))
+        })
+        .flat_map(|(name, text)| {
+            crate::domain::unclear_lines(&text)
+                .into_iter()
+                .map(move |(id, why)| UnclearFlag {
+                    document: name.clone(),
+                    id: id.to_string(),
+                    why,
+                })
+        })
+        .collect()
 }
 
 /// The way on from a due objectives or design phase (D9): those phases are the Engineer's
 /// interviews, run in zaf's chair, so a terminal opens it with `zaf`. One text, read by `zaf
 /// status`, `zaf epic list` and the MCP's refusal of `begin`.
-pub const WAY_ON: &str =
-    "Objectives and design are the Engineer's interviews: open zaf's chair in a terminal (`zaf`).";
+pub const WAY_ON: &str = "Understanding, objectives and design are the Engineer's interviews: open zaf's chair in a terminal (`zaf`).";
 
 impl DueRelease {
     /// The command that runs the phase.
@@ -518,6 +630,23 @@ pub fn due_lines(version: &str, phase: &str) -> Vec<Line> {
     ]
 }
 
+/// `unclear_lines(version, flags)`: each flag as `zaf status` prints it, its
+/// `release <v>: the <document> flags DL<n> as unclear` line and then the way on.
+pub fn unclear_lines(version: &str, flags: &[UnclearFlag]) -> Vec<Line> {
+    flags
+        .iter()
+        .flat_map(|flag| {
+            [
+                vec![(
+                    Meaning::Waiting,
+                    Text::from(flag.headline(version).as_str()),
+                )],
+                vec![(Meaning::Verb, Text::from(flag.way_on(version).as_str()))],
+            ]
+        })
+        .collect()
+}
+
 /// `due_releases(root, manifest, epics, released)`: each release folder whose phase due is
 /// objectives or design, oldest first.
 ///
@@ -538,7 +667,12 @@ pub fn due_releases(
                 return None;
             }
             let phase = phase_due(&folder, epics, &version).phase;
-            (phase != Phase::Nothing).then_some(DueRelease { version, phase })
+            let unclear = unclear_flags(&folder);
+            (phase != Phase::Nothing).then_some(DueRelease {
+                version,
+                phase,
+                unclear,
+            })
         })
         .collect()
 }

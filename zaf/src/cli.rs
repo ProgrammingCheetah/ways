@@ -280,6 +280,10 @@ pub enum Verb {
         /// change a signed document; design is refused while the objectives are not signed.
         #[arg(long, value_enum)]
         phase: Option<begin::BeginPhase>,
+        /// `--deliverable DL<n>`: with `--phase understanding`, reopen the Understanding on that
+        /// Deliverable alone; an id the Understanding does not hold is refused.
+        #[arg(long, requires = "phase")]
+        deliverable: Option<String>,
     },
     /// The forge `[forge]` names: open and merge pull requests, read their checks and head.
     Forge {
@@ -428,6 +432,12 @@ pub enum BeginAction {
     /// Mark the phase's document done: write the file `ZAF_READY` names, so the chair that opened
     /// the session ends it and asks for the signature. Exit 1 when `ZAF_READY` is unset.
     Ready,
+    /// Run the phase session a hand-off record names, on this terminal: the chair's window. It
+    /// signs nothing; refused inside an instance and where there is no terminal.
+    Window {
+        /// The hand-off record the chair wrote.
+        record: std::path::PathBuf,
+    },
 }
 
 /// `zaf epic …`.
@@ -1073,10 +1083,20 @@ fn run_verb(cli: &Cli) -> u8 {
             ..
         } => begin::ready(cli),
         Verb::Begin {
+            action: Some(BeginAction::Window { record }),
+            ..
+        } => begin::window(cli, record),
+        Verb::Begin {
             action: None,
             version,
             phase,
-        } => begin::run(cli, version.as_deref().unwrap_or_default(), *phase),
+            deliverable,
+        } => begin::run(
+            cli,
+            version.as_deref().unwrap_or_default(),
+            *phase,
+            deliverable.as_deref(),
+        ),
         Verb::Forge { action } => forge::run(cli, action),
         Verb::Bookkeeper { action } => bookkeeper::run(cli, action),
         Verb::Login { action } => login::run(cli, action),

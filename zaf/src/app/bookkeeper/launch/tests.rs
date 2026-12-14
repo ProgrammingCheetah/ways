@@ -461,3 +461,85 @@ fn bookkeeper_run_ends_at_its_timeout() {
         "a timeout posts no marker either"
     );
 }
+
+/// The runner line `zaf launch` builds for the Bookkeeper `prepared` made ready, in its workspace.
+fn bookkeeper_line(project: &Project, prepared: &Prepared) -> String {
+    let instance: Instance = prepared
+        .launched
+        .instance
+        .as_str()
+        .parse()
+        .expect("an instance");
+    let request = crate::app::launch::LaunchRequest {
+        role: RoleName::from(BOOKKEEPER_ROLE),
+        task: instance.epic,
+        instance,
+        dir: prepared.workspace.clone(),
+        prompt: "Read the brief.".to_owned(),
+    };
+    crate::app::launch::launch_line(&project.composition, &request).expect("a line")
+}
+
+#[test]
+fn bookkeeper_launch_grants_its_briefs() {
+    let project = Project::new();
+    let board = board();
+    let prepared = prepared(&project, &board, &[12, 13]);
+    let run_dir = std::path::absolute(&prepared.launched.run_dir).expect("absolute");
+    let line = bookkeeper_line(&project, &prepared);
+    for file in ["brief.md", "batch-brief.md", "batch"] {
+        let rule = format!("--allowedTools 'Read(/{})'", run_dir.join(file).display());
+        assert!(line.contains(&rule), "{file}: {line}");
+    }
+    for folder in ["papers", "questions", "rulings"] {
+        let grant = format!("--add-dir '{}'", run_dir.join(folder).display());
+        assert!(line.contains(&grant), "{folder}: {line}");
+    }
+    // The whole run folder is not granted, and the grants come before the tool limit.
+    assert!(
+        !line.contains(&format!("--add-dir '{}'", run_dir.display())),
+        "{line}"
+    );
+    let grant = line.find("--allowedTools").expect("a grant");
+    assert!(
+        grant < line.find(" --tools ").expect("the tool limit"),
+        "{line}"
+    );
+}
+
+#[test]
+fn bookkeeper_launch_keeps_the_launch_records_closed() {
+    let project = Project::new();
+    let board = board();
+    let prepared = prepared(&project, &board, &[12]);
+    let run_dir = std::path::absolute(&prepared.launched.run_dir).expect("absolute");
+    fs::write(run_dir.join(crate::app::broker::LAUNCH_RECORD), "key = 1\n").expect("a record");
+    assert!(run_dir.join(LAUNCH_FILE).is_file());
+    let line = bookkeeper_line(&project, &prepared);
+    for record in ["launch.toml", "launch.json"] {
+        assert!(!line.contains(record), "{record} is granted: {line}");
+    }
+    // Every grant in the run folder names one of its briefs, and nothing else of it is named.
+    let readable = readable_in(&run_dir);
+    assert_eq!(
+        line.matches(&*run_dir.to_string_lossy()).count(),
+        readable.len(),
+        "{line}"
+    );
+    let names: Vec<String> = readable
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "brief.md",
+            "batch-brief.md",
+            "batch",
+            "papers",
+            "questions",
+            "rulings"
+        ]
+    );
+}

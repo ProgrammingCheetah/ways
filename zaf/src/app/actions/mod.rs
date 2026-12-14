@@ -14,6 +14,7 @@ mod phase;
 mod records;
 mod resolve;
 mod run;
+pub(crate) use run::spawn_when_free;
 mod slice_env;
 
 pub use caller::{BROKERED, BROKERED_VAR, Caller, INSTANCE_VAR};
@@ -33,12 +34,13 @@ pub use resolve::{
     resolve_in, resolve_in_for, same_file,
 };
 pub use run::{
-    ACTION_VAR, ActionPlaces, CHAIN_VAR, DEPTH_VAR, HEAD_VAR, HOOK_HAS_NO_TERMINAL, LOG_VAR,
-    ListedAction, MAX_DEPTH, MINUTE, NO_SUCH_ACTION, NO_TERMINAL, NOT_RUN_EXIT, Nesting,
-    PHASE_INPUT_VAR, PHASE_VAR, PhaseEnv, PtySide, READY_VAR, RELEASE_DIR_VAR, ROOT_VAR, Refused,
-    RunOutcome, RunRequest, RunResult, RunStep, RunsAs, STATE_VAR, StdioPlan, TIMEOUT_EXIT,
-    Terminal, WORKSPACES_VAR, forbidden_action, last_lines, list_actions, read_action,
-    refuse_forbidden, run_action, run_hook, run_hook_with_input, stdio_plan,
+    ACTION_VAR, ActionPlaces, CHAIN_VAR, DELIVERABLE_VAR, DEPTH_VAR, HEAD_VAR,
+    HOOK_HAS_NO_TERMINAL, LOG_VAR, ListedAction, MAX_DEPTH, MINUTE, NO_SUCH_ACTION, NO_TERMINAL,
+    NOT_RUN_EXIT, Nesting, PHASE_INPUT_VAR, PHASE_VAR, PhaseEnv, PtySide, READY_VAR,
+    RELEASE_DIR_VAR, ROOT_VAR, Refused, RunOutcome, RunRequest, RunResult, RunStep, RunsAs,
+    STATE_VAR, StdioPlan, TIMEOUT_EXIT, Terminal, WORKSPACES_VAR, forbidden_action, last_lines,
+    list_actions, read_action, refuse_forbidden, run_action, run_hook, run_hook_with_input,
+    stdio_plan,
 };
 pub use slice_env::{BASE_VAR, PR_VAR, SLICE_VAR, SliceContext, TASK_TITLE_VAR, VERSION_VAR};
 

@@ -5,19 +5,20 @@
 //! environment. When it ends with 0 the phase's output is checked (exit 1 naming what is missing)
 //! and, when it passes and its document is not signed, the Engineer is asked `Sign it? ... [Y/n]`:
 //! `y` signs and goes on to what is due next in the same run, anything else says the document is
-//! not signed and exits 1. Before a session the screen draws the release's four stages (the
+//! not signed and exits 1. Before a session the screen draws the release's five stages (the
 //! begin mock) and asks `Open it? [Y/n]`; `n` changes nothing and exits 0. `--json` draws none of
 //! it. At the build stage (every open epic signed, one not done) it draws the stages with the
-//! fourth marked and asks `Every epic of <v> is signed. Start the build now? [Y/n]`: yes becomes
+//! last marked and asks `Every epic of <v> is signed. Start the build now? [Y/n]`: yes becomes
 //! `zaf spawn --watch --version <v>` in place, no or closed input prints that command and exits
 //! 0. An action that ends with another code exits 1 printing it; one that
-//! never ran (no such action) exits 2. With `--phase objectives|design` that phase's shell opens
-//! even when it is not due (design is refused, exit 2, while the objectives are not signed), and
+//! never ran (no such action) exits 2. With `--phase understanding|objectives|design` that
+//! phase's shell opens even when it is not due (objectives are refused, exit 2, while neither
+//! they nor the Understanding is signed; design, while the objectives are not signed), and
 //! runs through the same run, check and sign steps. With nothing due, exit 0 printing each open epic of the
 //! version with its stage and, for one not signed, `zaf epic sign <id>`; while one is not signed
-//! (the epics stage) the screen draws the four stages, each epic with its read and sign commands
+//! (the epics stage) the screen draws the five stages, each epic with its read and sign commands
 //! and the spawn line (the begin mock) instead; `--json` keeps its keys. At the built stage (every
-//! open epic of the version done) it draws the four stages done, runs the action `release-open` for
+//! open epic of the version done) it draws the five stages done, runs the action `release-open` for
 //! the release pull request (in isolated mode, the delivery: the one `open_release`, 0.6.1 D7) and
 //! prints it with `zaf begin --version <next>`; a release that is refused or fails prints its
 //! sentence and exits 1 or 2.
@@ -34,13 +35,16 @@ use std::time::SystemTime;
 use serde_json::json;
 
 use super::Cli;
-use super::do_action::{print_outcome, run_named_phase, this_terminal};
+use super::do_action::{print_outcome, run_named_phase, run_named_window, this_terminal};
 use super::epic::{build_question, exec_spawn_watch};
 use super::exit::{self, BACKEND, OK, REFUSED};
 use super::json::{or_say, print_json};
 use super::screen::{DefaultAnswer, Screen, ask_yes};
-use crate::adapters::process;
-use crate::app::actions::READY_VAR;
+use crate::adapters::process::{self, Signal};
+use crate::app::actions::{PhaseEnv, READY_VAR, Terminal};
+use crate::app::begin::window::WindowRefusal;
+use crate::app::begin::window::resume::resume_ended;
+use crate::app::begin::window::session::{WindowOutcome, WindowRequest, run_window};
 use crate::app::begin::{
     self, BeginOutcome, BeginRequest, CompleteError, Completion, PhaseRun, ReadyError, phase_word,
 };
@@ -50,6 +54,7 @@ use crate::app::release::{
     Design, EpicToSign, Phase, ReleaseFolder, Stage, missing_paths_refusal, next_version, stage,
 };
 use crate::composition::Composition;
+use crate::domain::DeliverableId;
 use crate::domain::screen::{Meaning, clean};
 use crate::manifest::Manifest;
 use crate::ports::Board;
@@ -57,6 +62,8 @@ use crate::ports::Board;
 /// The phases `--phase` may name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum BeginPhase {
+    /// The release understanding.
+    Understanding,
     /// The release objectives.
     Objectives,
     /// The release design.
@@ -66,6 +73,7 @@ pub enum BeginPhase {
 impl From<BeginPhase> for Phase {
     fn from(phase: BeginPhase) -> Self {
         match phase {
+            BeginPhase::Understanding => Self::Understanding,
             BeginPhase::Objectives => Self::Objectives,
             BeginPhase::Design => Self::Design,
         }
@@ -73,7 +81,7 @@ impl From<BeginPhase> for Phase {
 }
 
 /// Runs the verb.
-pub fn run(cli: &Cli, version: &str, phase: Option<BeginPhase>) -> u8 {
+pub fn run(cli: &Cli, version: &str, phase: Option<BeginPhase>, deliverable: Option<&str>) -> u8 {
     let path = cli.verb.path();
     let composition = match Composition::discover_here() {
         Ok(composition) => composition,
@@ -97,7 +105,11 @@ pub fn run(cli: &Cli, version: &str, phase: Option<BeginPhase>) -> u8 {
         terminal: this_terminal(),
         guard: &guard,
         phase: phase.map(Phase::from),
+        deliverable: deliverable.map(DeliverableId::from),
     };
+    if matches!(request.terminal, Terminal::Present) {
+        resume_ended_windows(cli, board.as_ref(), &folder, &composition, version);
+    }
     // A signed phase leads on to the next in the same run: each pass works out what is due again.
     let mut last: Option<Phase> = None;
     loop {
@@ -111,8 +123,51 @@ pub fn run(cli: &Cli, version: &str, phase: Option<BeginPhase>) -> u8 {
             Pass::Signed(phase) => {
                 // The named phase was asked for once: what follows is what is due.
                 request.phase = None;
+                request.deliverable = None;
                 last = Some(phase);
             }
+        }
+    }
+}
+
+/// Before anything else: each window session of `version` that ended, its document unsigned, is
+/// asked about (`Sign <path>? [Y/n]`), and its record removed once answered (D21).
+fn resume_ended_windows(
+    cli: &Cli,
+    board: &dyn Board,
+    folder: &ReleaseFolder,
+    composition: &Composition,
+    version: &str,
+) {
+    let path = cli.verb.path();
+    let screen = Screen::detect();
+    let resumed = resume_ended(
+        board,
+        folder,
+        &composition.state_dir(),
+        version,
+        SystemTime::now(),
+        &|| design_refusal(composition, version),
+        &ask_on_terminal,
+    );
+    for one in resumed {
+        match one.completion {
+            Ok(Completion::Signed(file)) => {
+                let shown = file.strip_prefix(composition.root()).unwrap_or(&file);
+                println!("{}", signed_text(&screen, &shown.display().to_string()));
+            }
+            Ok(Completion::NotSigned(file)) => {
+                crate::eprintln_zaf!("zaf {path}: {} is not signed", file.display());
+            }
+            Ok(Completion::Changed(file)) => {
+                crate::eprintln_zaf!("zaf {path}: {} changed while it asked", file.display());
+            }
+            Ok(Completion::Missing(missing)) => {
+                for line in &missing {
+                    crate::eprintln_zaf!("zaf {path}: {line}");
+                }
+            }
+            Err(error) => crate::eprintln_zaf!("zaf {path}: {error}"),
         }
     }
 }
@@ -134,6 +189,81 @@ pub fn ready(cli: &Cli) -> u8 {
             }
             crate::eprintln_zaf!("zaf {path}: {error}");
             REFUSED
+        }
+        Err(error) => {
+            crate::eprintln_zaf!("zaf {path}: {error}");
+            BACKEND
+        }
+    }
+}
+
+/// How long the ready file stands before the window hangs its session up.
+const WINDOW_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often the window looks at the ready file and at its own closing.
+const WINDOW_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// `zaf begin window <record>`: runs the phase session the chair handed over on this terminal.
+/// Signs nothing; the chair asks for the signature. Exits with the action's code.
+pub fn window(cli: &Cli, record: &Path) -> u8 {
+    let path = cli.verb.path();
+    let composition = match Composition::discover_here() {
+        Ok(composition) => composition,
+        Err(error) => return exit::fail_composition(&path, &error),
+    };
+    let state_dir = composition.state_dir();
+    let ancestors = process::ancestors();
+    let guard = SignGuard {
+        state_dir: &state_dir,
+        ancestors: &ancestors,
+        alive: &process::alive,
+    };
+    let request = WindowRequest {
+        record,
+        terminal: this_terminal(),
+        guard: &guard,
+        grace: WINDOW_GRACE,
+        poll: WINDOW_POLL,
+    };
+    if let Err(error) = process::catch_closing() {
+        crate::eprintln_zaf!("zaf {path}: {error}");
+        return BACKEND;
+    }
+    let terminal = this_terminal();
+    let run = |name: &str, root: &Path, env: PhaseEnv, started: &dyn Fn(u32)| {
+        run_named_window(root, name, terminal, env, started)
+    };
+    let hang_up = |pid: u32| {
+        if let Some(holder) = process::holder_of(pid) {
+            let group = process::group_of(&holder);
+            process::signal(&holder, group, Signal::Hangup);
+        }
+    };
+    match run_window(&request, &run, &hang_up, &process::closing) {
+        Ok(WindowOutcome::Refused(refusal)) => {
+            crate::eprintln_zaf!("zaf {path}: {refusal}");
+            BACKEND
+        }
+        Ok(WindowOutcome::NotClaimed(WindowRefusal::Withdrawn)) => {
+            crate::eprintln_zaf!("zaf {path}: zaf's chair took this session back");
+            REFUSED
+        }
+        Ok(WindowOutcome::NotClaimed(WindowRefusal::Taken)) => {
+            crate::eprintln_zaf!("zaf {path}: another window took this session");
+            REFUSED
+        }
+        Ok(WindowOutcome::NotClaimed(WindowRefusal::Io(error))) => {
+            crate::eprintln_zaf!("zaf {path}: {error}");
+            BACKEND
+        }
+        Ok(WindowOutcome::Ended {
+            outcome, written, ..
+        }) => {
+            if let Some(error) = written {
+                crate::eprintln_zaf!("zaf {path}: cannot write the end: {error}");
+            }
+            print_outcome(cli, &outcome);
+            println!("Ended: zaf's chair asks for the signature");
+            outcome.exit
         }
         Err(error) => {
             crate::eprintln_zaf!("zaf {path}: {error}");
@@ -237,7 +367,7 @@ fn pass(
             }
             let terminal = this_terminal();
             let run = |name: &str, env| run_named_phase(name, terminal, env);
-            match begin::run_phase(folder, version, phase, &run) {
+            match begin::run_phase(folder, version, phase, request.deliverable.as_ref(), &run) {
                 Ok(PhaseRun::Done) => {
                     let file = document_shown(folder, place.root, phase);
                     let ask_sign = |prompt: &str| -> io::Result<String> {
@@ -385,7 +515,7 @@ struct Place<'a> {
     composition: &'a Composition,
 }
 
-/// The built stage: all four stages drawn done, then the release pull request `open` names and the
+/// The built stage: all five stages drawn done, then the release pull request `open` names and the
 /// command that begins `next`. Exit 0; when `open` fails its sentence goes to `err` and the exit is
 /// its class (1 refused, 2 a backend).
 fn built_stage<W: Write, E: Write>(
@@ -434,13 +564,18 @@ fn built_stage<W: Write, E: Write>(
 }
 
 /// How many stages the release goes through.
-const STAGES: usize = 4;
+const STAGES: usize = 5;
 
-const ORDINALS: [&str; STAGES] = ["first", "second", "third", "fourth"];
+const ORDINALS: [&str; STAGES] = ["first", "second", "third", "fourth", "fifth"];
 
 /// The stages: name and what each is for, from the begin mock.
 fn stage_lines(version: &str) -> [(&'static str, String); STAGES] {
     [
+        (
+            "Understanding",
+            "you say what you want; Claude asks until it knows, and writes down the Deliverables; you sign"
+                .to_owned(),
+        ),
         (
             "Objectives",
             format!("you say what {version} is for; Claude asks, writes it down, you sign"),
@@ -464,12 +599,16 @@ fn stage_lines(version: &str) -> [(&'static str, String); STAGES] {
 /// with `--phase` is the stage that opens, whatever the board says.
 fn stage_index(follow_stage: bool, found: Option<Stage>, phase: Phase) -> usize {
     match (follow_stage, found) {
-        (true, Some(Stage::Objectives)) => 0,
-        (true, Some(Stage::Design)) => 1,
-        (true, Some(Stage::Epics(_))) => 2,
-        (true, Some(Stage::Build)) => 3,
+        (true, Some(Stage::Objectives)) => usize::from(phase != Phase::Understanding),
+        (true, Some(Stage::Design)) => 2,
+        (true, Some(Stage::Epics(_))) => 3,
+        (true, Some(Stage::Build)) => 4,
         (true, Some(Stage::Built)) => STAGES,
-        _ => usize::from(phase == Phase::Design),
+        _ => match phase {
+            Phase::Understanding => 0,
+            Phase::Design => 2,
+            _ => 1,
+        },
     }
 }
 
@@ -487,7 +626,7 @@ fn styled(screen: &Screen, meaning: Meaning, text: &str) -> String {
     format!("{open}{inner}\x1b[0m")
 }
 
-/// The header and the four stage lines: each stage before `here` is done (`✓`), the one at it is
+/// The header and the five stage lines: each stage before `here` is done (`✓`), the one at it is
 /// marked `▸`, the rest are later. A blank line leads and follows the header.
 fn stages_text(screen: &Screen, version: &str, here: usize) -> String {
     let mut out = format!(
@@ -507,7 +646,7 @@ fn stages_text(screen: &Screen, version: &str, here: usize) -> String {
         } else {
             " ".to_owned()
         };
-        let name = format!("{name:<11}");
+        let name = format!("{name:<13}");
         let name = if at == here {
             screen.paint(Meaning::Bold, &name)
         } else {
@@ -607,6 +746,7 @@ fn epics_stage_text(screen: &Screen, version: &str, here: usize, epics: &[EpicTo
 /// What `phase`'s session is called on the screen.
 fn session_word(phase: Phase) -> &'static str {
     match phase {
+        Phase::Understanding => "understanding",
         Phase::Objectives => "objectives interview",
         Phase::Design => "design",
         Phase::Nothing => "nothing",
@@ -676,7 +816,7 @@ fn open_it<R: BufRead, W: Write>(
     Ok(false)
 }
 
-/// The build stage: the stages with the fourth marked, then Q5's question. Yes becomes
+/// The build stage: the stages with the last marked, then Q5's question. Yes becomes
 /// `zaf spawn --watch --version <version>` in this process's place (exit 2 when that cannot
 /// start); no, or closed input, prints the spawn line and exits 0.
 fn build_stage(screen: &Screen, version: &str) -> u8 {
@@ -697,7 +837,7 @@ fn build_stage(screen: &Screen, version: &str) -> u8 {
     }
 }
 
-/// Draws the stages with the fourth marked and asks Q5's question; true on a yes. On a no (or
+/// Draws the stages with the last marked and asks Q5's question; true on a yes. On a no (or
 /// closed input) it prints the spawn line.
 fn start_build_question<R: BufRead, W: Write>(
     screen: &Screen,

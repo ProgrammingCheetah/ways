@@ -3,7 +3,7 @@
 //! questions it asks; time passing ends a session that was told `/exit`. Pure, like the rest of
 //! the chair: nothing here touches the pseudo-terminal.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use tui_term::vt100;
@@ -18,6 +18,7 @@ use crate::cli::chair::panes::phase::{
     bytes_of, paste_bytes,
 };
 use crate::cli::chair::panes::{Hint, Tone, hint};
+use crate::domain::DeliverableId;
 
 /// The rows and columns a phase pane starts with when the layout cannot say.
 const FALLBACK_SIZE: (u16, u16) = (20, 80);
@@ -28,11 +29,9 @@ impl Chair {
     pub fn typing_to_claude(&self) -> bool {
         self.focus == PaneId::Phase
             && self.mode == Mode::Normal
-            && self
-                .phase
-                .session
-                .as_ref()
-                .is_some_and(|session| session.live() && session.ask.is_none())
+            && self.phase.session.as_ref().is_some_and(|session| {
+                session.live() && session.ask.is_none() && session.window.is_none()
+            })
     }
 
     /// Whether no key counts at `now`: the session's pane closed on its own, and no
@@ -142,7 +141,13 @@ impl Chair {
     /// Runs `version`'s release phase due in the project on screen: the phase pane takes the place
     /// of Detail and Live, gets the focus, and the runtime is asked to start the session. One
     /// session at a time: while one is there, its pane takes the focus instead.
-    pub(super) fn run_phase(&mut self, version: ReleaseVersion, now: Instant) -> Vec<Command> {
+    /// With a `deliverable`, the session is the Understanding reopened on it (D12).
+    pub(super) fn run_phase(
+        &mut self,
+        version: ReleaseVersion,
+        deliverable: Option<DeliverableId>,
+        now: Instant,
+    ) -> Vec<Command> {
         if let Some(session) = &self.phase.session {
             let words = format!(
                 "the {} of {} is still under way",
@@ -156,17 +161,39 @@ impl Chair {
             return Vec::new();
         }
         let root = self.tab().root.clone();
-        self.layout.open_phase();
-        self.set_focus(PaneId::Phase);
-        self.phase.follow = false;
-        self.phase.session = Some(Session::new(root.clone(), version.clone()));
-        let (rows, columns) = self.phase_size().unwrap_or(FALLBACK_SIZE);
+        let (rows, columns) = self.open_session(root.clone(), version.clone());
         vec![Command::Phase(PhaseCommand::Start {
+            root,
+            version,
+            deliverable,
+            rows,
+            columns,
+        })]
+    }
+
+    /// At start, `version`'s window records in the project at `root` hold a session to take up
+    /// (0.6.4 D21): the phase pane opens and the runtime is asked to resume it. Nothing is done
+    /// while a session is there.
+    pub fn resume_phase(&mut self, root: PathBuf, version: ReleaseVersion) -> Vec<Command> {
+        if self.phase.session.is_some() {
+            return Vec::new();
+        }
+        let (rows, columns) = self.open_session(root.clone(), version.clone());
+        vec![Command::Phase(PhaseCommand::Resume {
             root,
             version,
             rows,
             columns,
         })]
+    }
+
+    /// Opens the phase pane on a starting session of `version` in `root`; the pane's size.
+    fn open_session(&mut self, root: PathBuf, version: ReleaseVersion) -> (u16, u16) {
+        self.layout.open_phase();
+        self.set_focus(PaneId::Phase);
+        self.phase.follow = false;
+        self.phase.session = Some(Session::new(root, version));
+        self.phase_size().unwrap_or(FALLBACK_SIZE)
     }
 
     /// What `key` does about the session before anything else sees it, none when it is not the
@@ -332,6 +359,22 @@ impl Chair {
                 } else {
                     self.end_session(now, false)
                 }
+            }
+            PhaseEvent::Said(words) => {
+                self.say(Tone::Plain, words, now);
+                Vec::new()
+            }
+            PhaseEvent::InWindow(pid) => {
+                session.window = Some(pid);
+                let pid = pid.map_or_else(String::new, |pid| format!(", pid {pid}"));
+                let words = format!("the {} runs in its own window{pid}", session.phase_word());
+                self.say(Tone::Plain, words, now);
+                Vec::new()
+            }
+            PhaseEvent::Idle => {
+                self.phase.session = None;
+                self.close_phase_pane();
+                Vec::new()
             }
             PhaseEvent::Refused(words) => {
                 self.phase.session = None;

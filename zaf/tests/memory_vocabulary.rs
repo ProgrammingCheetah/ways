@@ -55,6 +55,37 @@ mod memory_vocabulary {
         ("zaf's login", "0.6.3 D56"),
     ];
 
+    /// The terms 0.6.4 adds (its design's E5 part 3), each with the design page it comes from.
+    const UNDERSTANDING_TERMS: [(&str, &str); 5] = [
+        ("Understanding", "0.6.4 D1"),
+        ("Deliverable", "0.6.4 D8"),
+        ("DL<n>", "0.6.4 D8"),
+        ("Flag line", "0.6.4 D13"),
+        ("Stale document", "0.6.4 D14"),
+    ];
+
+    #[test]
+    fn vocabulary_note_names_understanding_and_deliverable() {
+        let note = note();
+        for (term, source) in UNDERSTANDING_TERMS {
+            let line = defined(&note, term);
+            assert!(
+                line.contains(source),
+                "the term `{term}` does not name where it comes from (`{source}`): {line}"
+            );
+        }
+        let deliverable = defined(&note, "Deliverable");
+        assert!(
+            deliverable.contains("Not the `deliver` action"),
+            "the Deliverable is not told apart from the `deliver` action: {deliverable}"
+        );
+        let flag = defined(&note, "Flag line");
+        assert!(
+            flag.contains("`Unclear: DL<n>: <why>`"),
+            "the flag line's shape is not given: {flag}"
+        );
+    }
+
     fn note() -> String {
         memory_note("domain/vocabulary.md")
     }

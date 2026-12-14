@@ -318,6 +318,9 @@ pub struct ReleaseDueState {
     pub phase: String,
     /// The command that runs it: `zaf begin --version <version>`.
     pub command: String,
+    /// Each Deliverable its documents flag as unclear; not in the JSON (D1: no new key).
+    #[serde(skip)]
+    pub unclear: Vec<crate::app::release::UnclearFlag>,
 }
 
 impl From<&DueRelease> for ReleaseDueState {
@@ -326,6 +329,7 @@ impl From<&DueRelease> for ReleaseDueState {
             version: due.version.clone(),
             phase: due.phase.name().to_owned(),
             command: due.command(),
+            unclear: due.unclear.clone(),
         }
     }
 }

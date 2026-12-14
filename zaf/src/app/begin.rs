@@ -6,7 +6,8 @@
 //! folder and the board's open epics each time and stores nothing. Where no phase is due it hands
 //! back each open epic of the version to sign; where one is due, [`run_phase`] runs the action
 //! named for that phase on the terminal and waits for it. A phase named in the request opens in
-//! place of the one due, the design only once the objectives are signed. zaf reads nothing of the session but the
+//! place of the one due: the understanding at any time, the objectives once the
+//! Understanding or the objectives are signed, the design once the objectives are signed. zaf reads nothing of the session but the
 //! action's exit code: a code other than 0 leaves the phase undone.
 //!
 //! Run from the chair's phase pane, the action is also told `ZAF_READY` ([`ready_file`]): the
@@ -21,9 +22,12 @@ use std::time::SystemTime;
 
 use super::actions::{PhaseEnv, RunOutcome, RunResult, Terminal};
 use super::epic::{EpicError, EpicLine, SignGuard, instance_above};
-use super::release::{EpicToSign, MalformedBlock, Phase, ReleaseFolder, phase_due};
+use super::release::{EpicToSign, MalformedBlock, Phase, ReleaseFolder, phase_due, stale};
 use super::spawn::runs;
-use crate::domain::{DocumentSignature, Epic, SignatureState, of_version};
+use crate::domain::{
+    DeliverableId, DocumentSignature, Epic, RowKind, SignatureState, deliverables, of_version,
+    shape_faults, trace_faults, unclear_lines,
+};
 use crate::ports::{Board, PortError};
 
 /// What `zaf begin` is asked.
@@ -36,9 +40,11 @@ pub struct BeginRequest<'a> {
     pub terminal: Terminal,
     /// Who runs above this process.
     pub guard: &'a SignGuard<'a>,
-    /// A phase to open though it is not due (`objectives` or `design`), to change a signed
+    /// A phase to open though it is not due (`understanding`, `objectives` or `design`), to change a signed
     /// document; none for the phase due.
     pub phase: Option<Phase>,
+    /// The one Deliverable to reopen the Understanding on; only with the `understanding` phase.
+    pub deliverable: Option<DeliverableId>,
 }
 
 /// Why `zaf begin` refused: no Engineer is here to begin.
@@ -56,6 +62,21 @@ pub enum BeginRefusal {
     /// The design was asked for while the objectives are not signed.
     #[error("the design cannot be opened while the objectives are not signed")]
     ObjectivesNotSigned,
+    /// The objectives were asked for while neither they nor the Understanding is signed.
+    #[error("Understanding comes first: run `zaf begin --version {version}`")]
+    UnderstandingFirst {
+        /// The version being begun.
+        version: String,
+    },
+    /// A Deliverable was named for a phase other than the Understanding.
+    #[error("a Deliverable can be named only when the understanding is opened")]
+    DeliverableNeedsUnderstanding,
+    /// The Understanding holds no Deliverable of that id.
+    #[error("the understanding holds no Deliverable {id}")]
+    UnknownDeliverable {
+        /// The id asked for.
+        id: DeliverableId,
+    },
 }
 
 /// What `zaf begin` found.
@@ -78,6 +99,7 @@ pub enum BeginOutcome {
 /// The word a phase goes by.
 pub fn phase_word(phase: Phase) -> &'static str {
     match phase {
+        Phase::Understanding => "understanding",
         Phase::Objectives => "objectives",
         Phase::Design => "design",
         Phase::Nothing => "nothing",
@@ -96,13 +118,21 @@ pub fn begin(board: &dyn Board, request: &BeginRequest) -> Result<BeginOutcome, 
     if matches!(request.terminal, Terminal::Absent) {
         return Ok(BeginOutcome::Refused(BeginRefusal::NoTerminal));
     }
+    if let Some(refusal) = deliverable_refusal(request) {
+        return Ok(BeginOutcome::Refused(refusal));
+    }
     let epics = board
         .epics()
         .map_err(|error: PortError| EpicError::Board(error))?;
     let due = phase_due(request.folder, &epics, request.version);
     if let Some(phase) = request.phase {
-        if phase == Phase::Design && due.phase == Phase::Objectives {
+        if phase == Phase::Design && matches!(due.phase, Phase::Understanding | Phase::Objectives) {
             return Ok(BeginOutcome::Refused(BeginRefusal::ObjectivesNotSigned));
+        }
+        if phase == Phase::Objectives && due.phase == Phase::Understanding {
+            return Ok(BeginOutcome::Refused(BeginRefusal::UnderstandingFirst {
+                version: request.version.to_owned(),
+            }));
         }
         let malformed = if due.phase == phase {
             due.malformed
@@ -126,6 +156,18 @@ pub fn begin(board: &dyn Board, request: &BeginRequest) -> Result<BeginOutcome, 
     Ok(BeginOutcome::NothingDue(open))
 }
 
+/// Why the Deliverable the request names cannot be reopened on; none when it names none or
+/// the Understanding holds it.
+fn deliverable_refusal(request: &BeginRequest) -> Option<BeginRefusal> {
+    let id = request.deliverable.as_ref()?;
+    if request.phase != Some(Phase::Understanding) {
+        return Some(BeginRefusal::DeliverableNeedsUnderstanding);
+    }
+    let text = std::fs::read_to_string(request.folder.understanding_document()).unwrap_or_default();
+    (!deliverables(&text).iter().any(|held| held.id == *id))
+        .then(|| BeginRefusal::UnknownDeliverable { id: id.clone() })
+}
+
 /// What running the due phase's action came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhaseRun {
@@ -143,12 +185,14 @@ pub enum PhaseRun {
     },
 }
 
-/// The environment `phase` runs with: its name, the version, the release folder and, for design,
-/// the signed objectives (or scope) document as input.
+/// The environment `phase` runs with: its name, the version, the release folder and its input:
+/// for objectives, the folder's `understanding.md` when it holds one (an older folder has none);
+/// for design, the signed objectives (or scope) document.
 pub fn phase_env(folder: &ReleaseFolder, version: &str, phase: Phase) -> PhaseEnv {
     let input: Option<PathBuf> = match phase {
+        Phase::Objectives => Some(folder.understanding_document()).filter(|path| path.is_file()),
         Phase::Design => folder.objectives_document(),
-        Phase::Objectives | Phase::Nothing => None,
+        Phase::Understanding | Phase::Nothing => None,
     };
     PhaseEnv {
         version: version.to_owned(),
@@ -156,6 +200,7 @@ pub fn phase_env(folder: &ReleaseFolder, version: &str, phase: Phase) -> PhaseEn
         release_dir: folder.path().to_owned(),
         input,
         ready: None,
+        deliverable: None,
     }
 }
 
@@ -309,15 +354,20 @@ fn replace_whole(path: &Path, contents: &str) -> io::Result<()> {
 
 /// Runs the action named for `phase` (`objectives` or `design`) once. The release folder is made
 /// first when it is missing. `run` runs a named action with the phase's environment on the
-/// terminal and waits for it to end.
+/// terminal and waits for it to end. A `deliverable` goes into its environment.
 pub fn run_phase(
     folder: &ReleaseFolder,
     version: &str,
     phase: Phase,
+    deliverable: Option<&DeliverableId>,
     run: &dyn Fn(&str, PhaseEnv) -> RunOutcome,
 ) -> std::io::Result<PhaseRun> {
     folder.ensure()?;
-    let outcome = run(phase_word(phase), phase_env(folder, version, phase));
+    let mut env = phase_env(folder, version, phase);
+    if let Some(id) = deliverable {
+        env = env.with_deliverable(id.clone());
+    }
+    let outcome = run(phase_word(phase), env);
     Ok(match outcome.result {
         RunResult::Ok => PhaseRun::Done,
         RunResult::NotRun => PhaseRun::NotRun { outcome },
@@ -412,12 +462,17 @@ pub fn missing_after(
             if !written {
                 missing.push("the objectives were not written".to_owned());
             }
+            if let Some(path) = folder.objectives_document() {
+                missing.extend(unclear_refusals(&path));
+                missing.extend(trace_refusals(folder, &path));
+            }
         }
         Phase::Design => {
             let design = folder.design_document();
             if !document_body(&design).is_some_and(|body| !body.trim().is_empty()) {
                 missing.push(format!("{} was not written", design.display()));
             }
+            missing.extend(unclear_refusals(&design));
             let epics = board.epics().map_err(CompleteError::Board)?;
             if !of_version(&epics, version).any(has_body_past_release) {
                 missing.push(format!(
@@ -425,9 +480,55 @@ pub fn missing_after(
                 ));
             }
         }
+        Phase::Understanding => {
+            let understanding = folder.understanding_document();
+            match document_body(&understanding).filter(|body| !body.trim().is_empty()) {
+                None => missing.push(format!("{} was not written", understanding.display())),
+                Some(body) => missing.extend(shape_faults(&body)),
+            }
+        }
         Phase::Nothing => {}
     }
     Ok(missing)
+}
+
+/// One refusal per fault in the trace from the rows of the objectives document at `path` to the
+/// Deliverables of the folder's `understanding.md` (D11); none when the folder has no
+/// `understanding.md`.
+fn trace_refusals(folder: &ReleaseFolder, path: &Path) -> Vec<String> {
+    let Some(understanding) = document_body(&folder.understanding_document()) else {
+        return Vec::new();
+    };
+    let Some(body) = document_body(path) else {
+        return Vec::new();
+    };
+    let rows = if path.file_name().is_some_and(|name| name == "scope.md") {
+        RowKind::Scope
+    } else {
+        RowKind::Objective
+    };
+    trace_faults(&deliverables(&understanding), &body, rows)
+        .into_iter()
+        .map(|fault| format!("{}: {fault}", path.display()))
+        .collect()
+}
+
+/// One refusal per `Unclear: DL<n>: <why>` line of the document at `path`, naming the line: a
+/// document holding one is not signed (D13).
+fn unclear_refusals(path: &Path) -> Vec<String> {
+    let Some(body) = document_body(path) else {
+        return Vec::new();
+    };
+    unclear_lines(&body)
+        .into_iter()
+        .map(|(id, why)| {
+            format!(
+                "{} holds `Unclear: {}: {why}`: settle it and remove the line",
+                path.display(),
+                id.as_str()
+            )
+        })
+        .collect()
 }
 
 /// Checks what `phase` left and, when it is all there and its document is not signed, asks the
@@ -436,7 +537,8 @@ pub fn missing_after(
 /// `yes` it writes the block at `at`, replacing one already there, provided the document is as it
 /// was read before the prompt; one changed meanwhile is left as it is. An answer starting with `n`,
 /// and a closed input, leave the document as it is; any other answer asks again. A document
-/// already signed is not asked about.
+/// already signed is not asked about, unless it is stale (signed before the document it rests on,
+/// D14): that one is asked about and signed again on yes.
 pub fn complete_phase(
     board: &dyn Board,
     folder: &ReleaseFolder,
@@ -468,6 +570,7 @@ pub fn complete_phase_checked(
         return Ok(Completion::Missing(missing));
     }
     let path = match phase {
+        Phase::Understanding => Some(folder.understanding_document()),
         Phase::Objectives => folder.objectives_document(),
         Phase::Design => Some(folder.design_document()),
         Phase::Nothing => None,
@@ -483,7 +586,8 @@ pub fn complete_phase_checked(
     if matches!(
         DocumentSignature::read(&text),
         SignatureState::Signed { .. }
-    ) {
+    ) && !stale(folder, phase)
+    {
         return Ok(Completion::Signed(path));
     }
     let prompt = format!("Sign {}? [Y/n] ", path.display());
@@ -501,6 +605,8 @@ pub fn complete_phase_checked(
     replace_whole(&path, &DocumentSignature::sign(&text, at)).map_err(io_error)?;
     Ok(Completion::Signed(path))
 }
+
+pub mod window;
 
 #[cfg(test)]
 mod tests;

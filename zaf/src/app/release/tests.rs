@@ -106,9 +106,27 @@ fn epic_of(version: &str) -> Epic {
 }
 
 #[test]
-fn empty_folder_is_objectives_due() {
+fn understanding_is_due_first_in_a_new_folder() {
     let temp = tempfile::tempdir().expect("temp dir");
     let folder = folder_in(temp.path(), "");
+    assert_eq!(
+        phase_due(&folder, &[], "0.6.0"),
+        PhaseDue {
+            phase: Phase::Understanding,
+            malformed: Vec::new()
+        }
+    );
+    folder.ensure().expect("ensure");
+    assert_eq!(phase_due(&folder, &[], "0.6.0").phase, Phase::Understanding);
+    write(&folder, "objectives.md", "Objectives, not signed.\n");
+    assert_eq!(phase_due(&folder, &[], "0.6.0").phase, Phase::Understanding);
+}
+
+#[test]
+fn objectives_due_once_understanding_is_signed() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    write_signed(&folder, "understanding.md", "Understanding.\n");
     assert_eq!(
         phase_due(&folder, &[], "0.6.0"),
         PhaseDue {
@@ -116,8 +134,37 @@ fn empty_folder_is_objectives_due() {
             malformed: Vec::new()
         }
     );
-    folder.ensure().expect("ensure");
-    assert_eq!(phase_due(&folder, &[], "0.6.0").phase, Phase::Objectives);
+    write_signed(&folder, "objectives.md", "Objectives.\n");
+    assert_eq!(phase_due(&folder, &[], "0.6.0").phase, Phase::Design);
+}
+
+#[test]
+fn folder_with_signed_objectives_and_no_understanding_reads_as_today() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    write_signed(&folder, "objectives.md", "Objectives.\n");
+    assert_eq!(phase_due(&folder, &[], "0.6.0").phase, Phase::Design);
+    write_signed(&folder, "design.md", "Design.\n");
+    assert_eq!(phase_due(&folder, &[], "0.6.0").phase, Phase::Nothing);
+}
+
+#[test]
+fn folder_with_signed_scope_and_no_understanding_reads_as_today() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    write_signed(&folder, "scope.md", "Scope.\n");
+    assert_eq!(phase_due(&folder, &[], "0.6.0").phase, Phase::Design);
+    write_signed(&folder, "design.md", "Design.\n");
+    assert_eq!(phase_due(&folder, &[], "0.6.0").phase, Phase::Nothing);
+}
+
+#[test]
+fn phase_name_of_understanding_is_understanding() {
+    assert_eq!(Phase::Understanding.name(), "understanding");
+    assert_eq!(
+        crate::app::begin::phase_word(Phase::Understanding),
+        "understanding"
+    );
 }
 
 #[test]
@@ -279,6 +326,7 @@ fn signed_design_with_an_epic_is_nothing_due() {
 fn edited_objectives_make_objectives_due_again() {
     let temp = tempfile::tempdir().expect("temp dir");
     let folder = folder_in(temp.path(), "");
+    write_signed(&folder, "understanding.md", "Understanding.\n");
     write_signed(&folder, "objectives.md", "Objectives.\n");
     write_signed(&folder, "design.md", "Design.\n");
     let epics = [epic_of("0.6.0")];
@@ -289,10 +337,83 @@ fn edited_objectives_make_objectives_due_again() {
     assert_eq!(phase_due(&folder, &epics, "0.6.0").phase, Phase::Objectives);
 }
 
+fn at(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+}
+
+fn write_signed_at(folder: &ReleaseFolder, name: &str, seconds: u64) {
+    write(
+        folder,
+        name,
+        &DocumentSignature::sign("Body.\n", at(seconds)),
+    );
+}
+
+#[test]
+fn objectives_signed_before_the_understanding_are_due_again() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    write_signed_at(&folder, "objectives.md", 10);
+    write_signed_at(&folder, "design.md", 20);
+    write_signed_at(&folder, "understanding.md", 15);
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Objectives);
+    write_signed_at(&folder, "understanding.md", 10);
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Nothing);
+}
+
+#[test]
+fn design_signed_before_the_objectives_is_due_again() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    write_signed_at(&folder, "understanding.md", 5);
+    write_signed_at(&folder, "objectives.md", 20);
+    write_signed_at(&folder, "design.md", 15);
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Design);
+    write_signed_at(&folder, "design.md", 25);
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Nothing);
+}
+
+#[test]
+fn older_folder_with_a_design_older_than_its_objectives_reads_as_today() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    write_signed_at(&folder, "objectives.md", 20);
+    write_signed_at(&folder, "design.md", 15);
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Nothing);
+}
+
+#[test]
+fn signed_at_reads_a_documents_signed_time() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    let at = UNIX_EPOCH + std::time::Duration::from_secs(1_765_000_000);
+    write(
+        &folder,
+        "design.md",
+        &DocumentSignature::sign("Design.\n", at),
+    );
+    assert_eq!(signed_at(&folder.design_document()), Some(at));
+}
+
+#[test]
+fn signed_at_is_none_for_an_unsigned_document() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    assert_eq!(signed_at(&folder.design_document()), None, "missing");
+    write(&folder, "design.md", "Design, not signed.\n");
+    assert_eq!(signed_at(&folder.design_document()), None, "no block");
+    write_signed(&folder, "objectives.md", "Objectives.\n");
+    let path = folder.path().join("objectives.md");
+    let text = std::fs::read_to_string(&path).expect("read");
+    std::fs::write(&path, format!("{text}An edit.\n")).expect("edit");
+    assert_eq!(signed_at(&path), None, "edited since it was signed");
+}
+
 #[test]
 fn malformed_block_is_objectives_due_with_its_line() {
     let temp = tempfile::tempdir().expect("temp dir");
     let folder = folder_in(temp.path(), "");
+    write_signed(&folder, "understanding.md", "Understanding.\n");
     write(
         &folder,
         "objectives.md",
@@ -545,7 +666,7 @@ fn release_vocabulary_passes_a_parse_refusal_on() {
 }
 
 #[test]
-fn a_selected_version_gets_its_folder_and_its_objectives_are_due() {
+fn a_selected_version_gets_its_folder_and_its_understanding_is_due() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let manifest = manifest("");
 
@@ -557,7 +678,8 @@ fn a_selected_version_gets_its_folder_and_its_objectives_are_due() {
         due,
         [DueRelease {
             version: "0.6.3".to_owned(),
-            phase: Phase::Objectives,
+            phase: Phase::Understanding,
+            unclear: Vec::new(),
         }]
     );
 }

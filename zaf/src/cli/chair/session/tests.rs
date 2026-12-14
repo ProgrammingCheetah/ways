@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod window;
+
+use std::ffi::OsString;
+
+use super::window::WindowOf;
 use super::{BoardOf, PhasePorts, Phases, RunOf};
 use crate::app::actions::{Caller, MINUTE, Nesting, PhaseEnv, RunRequest, Terminal, run_action};
 use crate::app::chair::gatherer::GatherEvent;
@@ -90,12 +95,32 @@ fn project(dir: &Path) -> PathBuf {
     std::fs::write(root.join(".zaf.toml"), MANIFEST).expect("manifest");
     std::fs::write(&action, ACTION).expect("action");
     std::fs::set_permissions(&action, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    // A signed Understanding, so the objectives are the phase due.
+    let folder = root.join(format!(".teams/releases/{VERSION}"));
+    std::fs::create_dir_all(&folder).expect("release folder");
+    std::fs::write(
+        folder.join("understanding.md"),
+        DocumentSignature::sign("Understanding.\n", std::time::UNIX_EPOCH),
+    )
+    .expect("understanding");
     root
 }
 
 /// The ports of the test: a board with no epics, and the runner run from the project with the
 /// test's own home and the shim first on the action's PATH.
 fn ports(home: PathBuf, bin: &Path) -> PhasePorts {
+    let window: Arc<WindowOf> =
+        Arc::new(|_: &Path, _: &str, _: &[OsString]| Err("no window can open here".to_owned()));
+    ports_with(home, bin, window, Duration::from_secs(10))
+}
+
+/// [`ports`] with `window` as the `window-open` action, whose window has `claim_wait` to claim.
+fn ports_with(
+    home: PathBuf,
+    bin: &Path,
+    window: Arc<WindowOf>,
+    claim_wait: Duration,
+) -> PhasePorts {
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -130,7 +155,12 @@ fn ports(home: PathBuf, bin: &Path) -> PhasePorts {
             run_action(&request.with_phase(env))
         },
     );
-    PhasePorts { board, run }
+    PhasePorts {
+        board,
+        run,
+        window,
+        claim_wait,
+    }
 }
 
 /// The chair on the project, read, its inbox holding the phase due of 0.5.3.

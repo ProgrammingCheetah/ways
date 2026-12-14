@@ -1187,7 +1187,9 @@ fn a_dry_run_names_each_launch_and_its_command_line_and_writes_nothing() {
         .collect();
     // Stands in for the composition: the command line a runner would hand to `sh -c`.
     let home = profile_dir.display().to_string();
-    let describe = |request: &RunRequest| -> Result<(String, BTreeMap<String, String>), PortError> {
+    let describe = |_: &Instance,
+                    request: &RunRequest|
+     -> Result<(String, BTreeMap<String, String>), PortError> {
         let mut env = request.env.clone();
         env.insert("CLAUDE_CONFIG_DIR".to_owned(), home.clone());
         Ok((format!("claude -p '{}' --model opus", request.prompt), env))

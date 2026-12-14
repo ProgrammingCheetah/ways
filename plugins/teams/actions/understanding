@@ -1,0 +1,37 @@
+#!/bin/sh
+# zaf description: the Engineer's Understanding session: the Designer (teams:designer) on this terminal, in the Engineer's own Claude profile, at the project root, opened on /teams:understanding for ZAF_VERSION; in a phase (ZAF_PHASE set) a header names the phase and its output, and the reopened Deliverable when ZAF_DELIVERABLE is set
+# zaf 1: refused: no ZAF_ROOT, so it was not run by zaf in a project; or claude's own exit 1
+# zaf mode: 700
+# zaf terminal: yes
+
+# Any other code is claude's own: the session ended that way.
+if [ -z "$ZAF_ROOT" ]; then
+    echo "usage: understanding, run by zaf in a project with ZAF_ROOT set (and ZAF_VERSION, the release)" >&2
+    exit 1
+fi
+cd "$ZAF_ROOT" || exit 1
+
+version=${ZAF_VERSION:-$*}
+command_line="/teams:understanding${version:+ $version}"
+
+if [ -n "$ZAF_PHASE" ]; then
+    prompt="Phase: $ZAF_PHASE
+Version: ${ZAF_VERSION:-none}
+Release folder: ${ZAF_RELEASE_DIR:-none}"
+    if [ -n "$ZAF_DELIVERABLE" ]; then
+        prompt="$prompt
+Deliverable: $ZAF_DELIVERABLE
+This session reopens the Understanding on $ZAF_DELIVERABLE: change that Deliverable alone unless the Engineer widens it, and add a line to Changes."
+    fi
+    prompt="$prompt
+Output that must exist: understanding.md in the release folder.
+zaf takes the Engineer's signature when this session ends, so write no sign-off.
+Run 'zaf begin ready' only when the Engineer says the interview is done; you may ask the Engineer whether it is. zaf then ends this session.
+
+$command_line"
+else
+    prompt=$command_line
+fi
+
+# The Engineer's own profile: CLAUDE_CONFIG_DIR stays as the Engineer's shell has it.
+exec claude --agent teams:designer "$prompt"

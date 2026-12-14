@@ -501,10 +501,10 @@ fn phases(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                 title: format!(
                     "Release {}: {} due",
                     due.version,
-                    if due.phase == "objectives" {
-                        "its objectives are"
-                    } else {
-                        "its design is"
+                    match due.phase.as_str() {
+                        "understanding" => "its Understanding is",
+                        "objectives" => "its objectives are",
+                        _ => "its design is",
                     }
                 ),
                 blocks,
@@ -523,6 +523,30 @@ fn phases(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                 proposal: None,
             },
         ));
+        for flag in &due.unclear {
+            items.push((
+                u64::try_from(index).unwrap_or(u64::MAX),
+                NextItem {
+                    kind: NextKind::Phase,
+                    project: project.project.clone(),
+                    title: format!(
+                        "Release {}: the {} flags {} as unclear",
+                        due.version, flag.document, flag.id
+                    ),
+                    blocks,
+                    how: format!("{} Why: {}", flag.way_on(&due.version), flag.why),
+                    link: None,
+                    command: Some(format!(
+                        "cd {} && zaf begin --version {} --phase understanding --deliverable {}",
+                        shell_word(&project.root),
+                        due.version,
+                        flag.id
+                    )),
+                    number: None,
+                    proposal: None,
+                },
+            ));
+        }
     }
 }
 

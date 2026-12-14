@@ -12,15 +12,16 @@ fn plain() -> Screen {
 const FILE: &str = ".zaf/releases/0.1.0/objectives.md";
 
 #[test]
-fn begin_draws_four_stages_at_objectives() {
-    let text = stages_text(&plain(), "0.1.0", 0);
+fn begin_draws_five_stages_at_objectives() {
+    let text = stages_text(&plain(), "0.1.0", 1);
     let expected = "
-Release 0.1.0 goes through 4 stages. You are at the first:
+Release 0.1.0 goes through 5 stages. You are at the second:
 
-  ▸ 1. Objectives  you say what 0.1.0 is for; Claude asks, writes it down, you sign
-    2. Design      Claude drafts how to build it; you answer its questions, you sign
-    3. Epics       the design becomes epics of tickets; you sign each epic
-    4. Build       zaf builds the signed tickets; you watch, and answer when asked
+  ✓ 1. Understanding you say what you want; Claude asks until it knows, and writes down the Deliverables; you sign
+  ▸ 2. Objectives    you say what 0.1.0 is for; Claude asks, writes it down, you sign
+    3. Design        Claude drafts how to build it; you answer its questions, you sign
+    4. Epics         the design becomes epics of tickets; you sign each epic
+    5. Build         zaf builds the signed tickets; you watch, and answer when asked
 ";
     assert_eq!(text, expected);
     assert!(!text.contains('\x1b'));
@@ -28,23 +29,31 @@ Release 0.1.0 goes through 4 stages. You are at the first:
 
 #[test]
 fn begin_marks_objectives_done_at_design() {
-    let text = stages_text(&plain(), "0.1.0", 1);
-    assert!(text.contains("You are at the second:"), "{text}");
-    assert!(text.contains("  ✓ 1. Objectives "), "{text}");
-    assert!(text.contains("  ▸ 2. Design "), "{text}");
-    assert!(text.contains("    3. Epics "), "{text}");
+    let text = stages_text(&plain(), "0.1.0", 2);
+    assert!(text.contains("You are at the third:"), "{text}");
+    assert!(text.contains("  ✓ 2. Objectives "), "{text}");
+    assert!(text.contains("  ▸ 3. Design "), "{text}");
+    assert!(text.contains("    4. Epics "), "{text}");
 }
 
 #[test]
 fn begin_stage_index_follows_the_stage_and_a_named_phase() {
-    assert_eq!(stage_index(true, Some(Stage::Design), Phase::Design), 1);
+    assert_eq!(stage_index(true, Some(Stage::Design), Phase::Design), 2);
     assert_eq!(
         stage_index(true, Some(Stage::Objectives), Phase::Objectives),
+        1
+    );
+    assert_eq!(
+        stage_index(true, Some(Stage::Objectives), Phase::Understanding),
         0
     );
     // A phase named by hand opens whatever stage the board reports.
-    assert_eq!(stage_index(false, Some(Stage::Build), Phase::Objectives), 0);
-    assert_eq!(stage_index(true, None, Phase::Design), 1);
+    assert_eq!(stage_index(false, Some(Stage::Build), Phase::Objectives), 1);
+    assert_eq!(
+        stage_index(false, Some(Stage::Build), Phase::Understanding),
+        0
+    );
+    assert_eq!(stage_index(true, None, Phase::Design), 2);
 }
 
 #[test]
@@ -184,9 +193,9 @@ fn begin_epics_stage_cleans_titles() {
 
 #[test]
 fn begin_epics_stage_lists_read_and_sign() {
-    let text = epics_stage_text(&plain(), "0.1.0", 2, &two_epics());
-    assert!(text.contains("  ✓ 1. Objectives "), "{text}");
-    assert!(text.contains("  ▸ 3. Epics "), "{text}");
+    let text = epics_stage_text(&plain(), "0.1.0", 3, &two_epics());
+    assert!(text.contains("  ✓ 2. Objectives "), "{text}");
+    assert!(text.contains("  ▸ 4. Epics "), "{text}");
     assert!(
         text.contains("The design became 2 epics. Read each, then sign it to let zaf build it:"),
         "{text}"
@@ -273,10 +282,11 @@ fn begin_built_stage_names_pr_and_next() {
     assert!(err.is_empty());
     let out = String::from_utf8(out).expect("utf8");
     for mark in [
-        "  ✓ 1. Objectives",
-        "  ✓ 2. Design",
-        "  ✓ 3. Epics",
-        "  ✓ 4. Build",
+        "  ✓ 1. Understanding",
+        "  ✓ 2. Objectives",
+        "  ✓ 3. Design",
+        "  ✓ 4. Epics",
+        "  ✓ 5. Build",
     ] {
         assert!(out.contains(mark), "{out}");
     }
@@ -331,4 +341,23 @@ fn begin_built_stage_backend_failure_exits_2() {
         String::from_utf8(err).expect("utf8"),
         "zaf begin: FAIL release-open\n"
     );
+}
+
+#[test]
+fn begin_draws_five_stages_with_understanding_first() {
+    let text = stages_text(&plain(), "0.1.0", 0);
+    let line = "you say what you want; Claude asks until it knows, and writes down the Deliverables; you sign";
+    assert!(
+        text.contains("goes through 5 stages. You are at the first:"),
+        "{text}"
+    );
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("  ") && line.contains(". "))
+        .collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert!(lines[0].starts_with("  ▸ 1. Understanding"), "{text}");
+    assert!(lines[0].ends_with(line), "{text}");
+    assert!(lines[1].starts_with("    2. Objectives"), "{text}");
+    assert!(lines[4].starts_with("    5. Build"), "{text}");
 }

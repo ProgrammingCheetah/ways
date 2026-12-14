@@ -151,6 +151,7 @@ fn ways() -> ProjectState {
             version: "0.5.3".to_owned(),
             phase: "design".to_owned(),
             command: "zaf begin --version 0.5.3".to_owned(),
+            unclear: Vec::new(),
         }],
         watch: Some(WatchState {
             running: true,
@@ -595,6 +596,26 @@ fn a_fix_that_fails_says_why_without_control_characters() {
     assert_eq!(
         outcome.line(),
         "zaf doctor failed: no fix in a test: zaf doctor"
+    );
+}
+
+#[test]
+fn chair_inbox_says_understanding_is_due() {
+    let mut project = ways();
+    project.releases_due = vec![ReleaseDueState {
+        version: "0.6.4".to_owned(),
+        phase: "understanding".to_owned(),
+        command: "zaf begin --version 0.6.4".to_owned(),
+        unclear: Vec::new(),
+    }];
+    let state = build(&project, &next_for_project(&project));
+    assert!(
+        state
+            .inbox
+            .iter()
+            .any(|item| item.title == "Release 0.6.4: its Understanding is due"),
+        "{:?}",
+        state.inbox.iter().map(|i| &i.title).collect::<Vec<_>>()
     );
 }
 

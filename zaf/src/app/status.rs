@@ -221,6 +221,9 @@ pub struct ReleaseLine {
     pub command: String,
     /// The way on to the phase: open zaf's chair in a terminal.
     pub way_on: String,
+    /// Each Deliverable its documents flag as unclear; not in the JSON (D1: no new key).
+    #[serde(skip)]
+    pub unclear: Vec<release::UnclearFlag>,
 }
 
 impl From<&DueRelease> for ReleaseLine {
@@ -230,6 +233,7 @@ impl From<&DueRelease> for ReleaseLine {
             phase: due.phase.name().to_owned(),
             command: due.command(),
             way_on: due.way_on().to_owned(),
+            unclear: due.unclear.clone(),
         }
     }
 }
@@ -1070,7 +1074,9 @@ impl Status {
 
     /// A due release's lines: `release <v>: <phase> due`, then the way on.
     fn release_lines(release: &ReleaseLine) -> Vec<Line> {
-        release::due_lines(&release.version, &release.phase)
+        let mut lines = release::due_lines(&release.version, &release.phase);
+        lines.extend(release::unclear_lines(&release.version, &release.unclear));
+        lines
     }
 
     /// The ready tasks, and with `more` what each does next.

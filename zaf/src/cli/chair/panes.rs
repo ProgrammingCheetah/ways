@@ -33,7 +33,7 @@ use ratatui::text::{Line, Span};
 use super::keys::Key;
 use super::layout::PaneId;
 use super::theme::Theme;
-use crate::app::chair::look::{EpicRead, GraphRead, TicketRead};
+use crate::app::chair::look::{DeliverablesRead, EpicRead, GraphRead, TicketRead};
 use crate::app::chair::{ChairAction, ChairState, ReleaseVersion, SquareState};
 use crate::cli::steps::FRAMES;
 use crate::domain::TicketId;
@@ -92,6 +92,8 @@ pub struct Looks {
     /// The epics whose signature waits to be written, or was written since the last read, by
     /// project.
     pub signing: BTreeSet<(PathBuf, TicketId)>,
+    /// The Deliverables the reopen list shows, once they came back (D12).
+    pub deliverables: Option<DeliverablesRead>,
 }
 
 impl Looks {

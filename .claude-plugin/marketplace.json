@@ -9,7 +9,7 @@
     {
       "name": "teams",
       "source": "./plugins/teams",
-      "description": "Zuri's AI Framework as a pack: one standing brief per short-lived role (team, programmer, keeper, planning, challenger, release) over the zaf verbs, a doctor hook, and the routines that work alone: objectives, queue, catch-up, retros. The Engineer rules every domain fork; zaf spawn launches the rest."
+      "description": "Zuri's AI Framework as a pack: one standing brief per short-lived role (team, programmer, keeper, planning, challenger, release) over the zaf verbs, a doctor hook, and the routines that work alone: understanding, objectives, queue, catch-up, retros. The Engineer rules every domain fork; zaf spawn launches the rest."
     },
     {
       "name": "handoff",

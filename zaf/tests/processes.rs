@@ -58,15 +58,23 @@ fn processes_under_finds_a_process_named_by_its_command_line() {
     let script = dir.path().join("wait.sh");
     std::fs::write(&script, "sleep 30\n").expect("a script in the folder");
     let elsewhere = tempfile::tempdir().expect("another folder");
-    let mut running = Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg(&script)
         .current_dir(elsewhere.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .expect("sh starts");
+        .stderr(Stdio::null());
+    // A session of its own, so it holds no terminal whatever the test's, and a group of its own
+    // (a session's first process leads one), which the kill below ends.
+    // SAFETY: `setsid` is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut running = command.spawn().expect("sh starts");
     let pid = Pid::from(running.id());
 
     let found = MachineProcesses.under(dir.path()).expect("reads");

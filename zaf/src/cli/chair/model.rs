@@ -71,6 +71,8 @@ pub enum Mode {
     Window,
     /// The palette is open on this entry.
     Palette(usize),
+    /// The list of Deliverables to reopen Understanding on is open on this one (D12).
+    Reopen(usize),
     /// The answer box is open.
     Answer(AnswerBox),
     /// The status line asks before a control runs (F9, F15).
@@ -330,6 +332,11 @@ impl Chair {
                 hint("Enter", "run"),
                 hint("Esc", "close"),
             ],
+            Mode::Reopen(_) => vec![
+                hint("j/k", "move"),
+                hint("Enter", "reopen on it"),
+                hint("Esc", "close"),
+            ],
             Mode::Ask(ask) => build::hints(ask),
             Mode::Answer(_) => vec![
                 hint("type", "edit"),
@@ -427,6 +434,7 @@ impl Chair {
         let mut commands = match self.mode.clone() {
             Mode::Window => self.window(key, now),
             Mode::Palette(selected) => self.palette(key, selected, now),
+            Mode::Reopen(selected) => self.reopen(key, selected, now),
             Mode::Answer(answer) => self.answer(key, answer, now),
             Mode::Ask(ask) => self.ask(key, &ask, now),
             Mode::Normal => self.normal(key, now),
@@ -532,6 +540,11 @@ impl Chair {
                     && *asked == read.epic
                 {
                     *kept = Some(*read);
+                }
+            }
+            Looked::Deliverables(read) => {
+                if matches!(self.mode, Mode::Reopen(_)) {
+                    self.looks.deliverables = Some(read);
                 }
             }
         }
@@ -728,7 +741,7 @@ impl Chair {
                 self.say(tone, words, now);
                 Vec::new()
             }
-            Effect::RunPhase(version) => self.run_phase(version, now),
+            Effect::RunPhase(version) => self.run_phase(version, None, now),
         }
     }
 
@@ -986,8 +999,67 @@ impl Chair {
                         self.normal(key, now)
                     }
                     Some(Run::NextTab) => self.switch((self.active + 1) % self.tabs.len().max(1)),
+                    Some(Run::Reopen) => self.open_reopen(now),
                     None => Vec::new(),
                 };
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// The palette's "reopen Understanding on a Deliverable": asks for the Deliverables of the
+    /// release whose phase is due (a design that holds a flag is unsigned, so its epics are not
+    /// signed yet), else of the newest release with signed epics, and opens the list that shows
+    /// them when they come back (D12).
+    fn open_reopen(&mut self, now: Instant) -> Vec<Command> {
+        let version = self.shown().and_then(|state| {
+            panes::phase::first_due(&state).or_else(|| build::versions(&state).pop())
+        });
+        let Some(version) = version else {
+            self.say(Tone::Plain, "no release to reopen", now);
+            return Vec::new();
+        };
+        self.looks.deliverables = None;
+        self.mode = Mode::Reopen(0);
+        vec![Command::Look(self.active, Look::Deliverables(version))]
+    }
+
+    /// A key in the list of Deliverables: the picked one starts Understanding with it in the
+    /// session's environment, through the phase pane as `o` does.
+    fn reopen(&mut self, key: Key, selected: usize, now: Instant) -> Vec<Command> {
+        let picks = self
+            .looks
+            .deliverables
+            .as_ref()
+            .and_then(|read| read.picks.as_ref().ok())
+            .map_or(0, Vec::len);
+        let step = |by: usize| {
+            if picks == 0 {
+                0
+            } else {
+                (selected + by) % picks
+            }
+        };
+        match key {
+            Key::Char('j') | Key::Down => self.mode = Mode::Reopen(step(1)),
+            Key::Char('k') | Key::Up => self.mode = Mode::Reopen(step(picks.saturating_sub(1))),
+            Key::Esc => self.mode = Mode::Normal,
+            Key::CtrlC => return vec![Command::Quit],
+            Key::Enter => {
+                let Some(read) = self.looks.deliverables.clone() else {
+                    return Vec::new();
+                };
+                let Some(pick) = read
+                    .picks
+                    .as_ref()
+                    .ok()
+                    .and_then(|picks| picks.get(selected))
+                else {
+                    return Vec::new();
+                };
+                self.mode = Mode::Normal;
+                return self.run_phase(read.version, Some(pick.id.clone()), now);
             }
             _ => {}
         }
@@ -1026,7 +1098,7 @@ impl Chair {
         }
         match self.mode {
             Mode::Answer(_) => return Vec::new(),
-            Mode::Palette(_) | Mode::Window | Mode::Ask(_) => {
+            Mode::Palette(_) | Mode::Reopen(_) | Mode::Window | Mode::Ask(_) => {
                 self.mode = Mode::Normal;
                 return Vec::new();
             }

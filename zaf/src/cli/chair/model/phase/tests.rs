@@ -63,6 +63,7 @@ fn o_lays_the_phase_pane_over_detail_and_live_at_its_size() {
         [Command::Phase(PhaseCommand::Start {
             root: root(),
             version: ReleaseVersion::from("0.5.3"),
+            deliverable: None,
             rows,
             columns,
         })]
@@ -730,4 +731,59 @@ fn sign_question_after_mode_closes_ignores_enter_then_y() {
 
     assert!(!answers_sign(&commands), "{commands:?}");
     assert!(still_asks(&chair), "the document is still unsigned");
+}
+
+#[test]
+fn chair_palette_reopens_understanding_on_a_picked_deliverable() {
+    use crate::app::chair::look::{DeliverablePick, DeliverablesRead, Look, Looked};
+    use crate::domain::DeliverableId;
+
+    let now = start();
+    let mut chair = chair(SIZE);
+    let index = palette::entries()
+        .position(|entry| entry.name == "Reopen Understanding on a DL")
+        .expect("the palette lists the reopen entry");
+
+    // The palette asks for the Deliverables of the release whose phase is due (0.5.3, its
+    // design), where a flag is raised, before the newest release with signed epics (0.5.2).
+    let mut keys = vec![Key::Char(':')];
+    keys.extend(vec![Key::Char('j'); index]);
+    keys.push(Key::Enter);
+    let commands = press(&mut chair, &keys, now);
+    let version = ReleaseVersion::from("0.5.3");
+    assert_eq!(
+        commands,
+        [Command::Look(0, Look::Deliverables(version.clone()))]
+    );
+    assert!(
+        chair.phase.session.is_none(),
+        "nothing starts before a pick"
+    );
+
+    // The read lists flagged ones first; Enter on the first row picks it.
+    let pick = |id: &str, flag: Option<&str>| DeliverablePick {
+        id: DeliverableId::from(id),
+        words: format!("words of {id}"),
+        flag: flag.map(str::to_owned),
+    };
+    chair.looked(
+        0,
+        Looked::Deliverables(DeliverablesRead {
+            version: version.clone(),
+            picks: Ok(vec![pick("DL2", Some("unclear")), pick("DL1", None)]),
+        }),
+    );
+    let commands = press(&mut chair, &[Key::Enter], now);
+    let (rows, columns) = chair.phase_size().expect("laid out");
+    assert_eq!(
+        commands,
+        [Command::Phase(PhaseCommand::Start {
+            root: root(),
+            version,
+            deliverable: Some(DeliverableId::from("DL2")),
+            rows,
+            columns,
+        })]
+    );
+    assert_eq!(chair.focus, PaneId::Phase);
 }

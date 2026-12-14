@@ -12,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::app::actions::{Tier, resolve_in_for};
+use crate::app::actions::{Tier, resolve_in_for, spawn_when_free};
 use crate::composition::{Composition, ZAF_HOME_VAR};
 use crate::ports::PortError;
 
@@ -100,7 +100,7 @@ pub(super) fn call_then<T>(
     for token in composition.manifest().token_env_names() {
         command.env_remove(token.as_ref());
     }
-    let mut child = command.spawn().map_err(|error| failed(error.to_string()))?;
+    let mut child = spawn_when_free(&mut command).map_err(|error| failed(error.to_string()))?;
     // Dropped once written, so the action reads an end of input.
     let told = match (call, child.stdin.take()) {
         (Call::Save(token), Some(mut stdin)) => writeln!(stdin, "{token}"),

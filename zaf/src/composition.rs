@@ -1007,20 +1007,35 @@ impl Composition {
         request: &RunRequest,
         root: &Path,
     ) -> Result<(String, BTreeMap<String, String>), CompositionError> {
-        let runner = self.role_runner_in(&request.role, root)?;
+        self.role_launch_granted(request, root, &[])
+    }
+
+    /// [`role_launch_in`](Self::role_launch_in) with a read grant for each of `readable`, the
+    /// files and folders the launch may read beyond `{root}` ([`read_grants`]), added by zaf so a
+    /// manifest's runner command needs no grant of its own. A path not in `readable` is granted
+    /// nothing.
+    pub fn role_launch_granted(
+        &self,
+        request: &RunRequest,
+        root: &Path,
+        readable: &[PathBuf],
+    ) -> Result<(String, BTreeMap<String, String>), CompositionError> {
+        let runner = self.role_runner_granted(&request.role, root, readable)?;
         Ok((runner.command_line(request), runner.env_for(request)))
     }
 
     fn role_runner(&self, role: &RoleName) -> Result<ProcessRunner, CompositionError> {
-        self.role_runner_in(role, &self.root)
+        self.role_runner_granted(role, &self.root, &[])
     }
 
-    /// The role's runner with `{root}` set to `root` and `{model}`, `{effort}` and `{turns}`
-    /// from `[roles.<role>]`.
-    fn role_runner_in(
+    /// The role's runner with `{root}` set to `root`, `{model}`, `{effort}` and `{turns}` from
+    /// `[roles.<role>]`, and a read grant for each of `readable`, ahead of the role's tool limit,
+    /// which ends the line.
+    fn role_runner_granted(
         &self,
         role: &RoleName,
         root: &Path,
+        readable: &[PathBuf],
     ) -> Result<ProcessRunner, CompositionError> {
         let section = self
             .manifest
@@ -1034,6 +1049,9 @@ impl Composition {
             Some(section.turns),
             root,
         )?;
+        if !readable.is_empty() {
+            runner = runner.with_command_suffix(&read_grants(readable));
+        }
         if let Some((flag, limit)) = tool_limit(role, &section.disallowed_tools) {
             // The limit must hold where zaf can test it: a command it might not land on is
             // refused before anything is launched. `process_runner` found the runner above.
@@ -1140,6 +1158,29 @@ impl Composition {
     pub fn shell_in_with_env(&self, dir: &Path, env: &BTreeMap<String, String>) -> Box<dyn Shell> {
         Box::new(SystemShell::new(dir, SHELL_TIMEOUT).with_env(env.clone()))
     }
+}
+
+/// The read grants a launch carries for `readable`, each single-quoted for the shell: a folder as
+/// `--add-dir <folder>`, a file as `--allowedTools 'Read(//<file>)'`, a read rule for that file
+/// alone, since `--add-dir` takes folders only. Each path is granted as given, made absolute, and
+/// no other path is: a file beside a granted one stays closed.
+pub fn read_grants(readable: &[PathBuf]) -> String {
+    let mut line = String::new();
+    for path in readable {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+        let spelled = path.to_string_lossy();
+        let grant = if path.is_file() {
+            // The extra leading `/` is Claude Code's "from the file system's root".
+            format!(
+                " --allowedTools {}",
+                single_quote(&format!("Read(/{spelled})"))
+            )
+        } else {
+            format!(" --add-dir {}", single_quote(&spelled))
+        };
+        line.push_str(&grant);
+    }
+    line
 }
 
 /// The tool limit a role's launch carries at the end of its command, with its first flag; `None`

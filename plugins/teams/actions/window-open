@@ -1,0 +1,69 @@
+#!/bin/sh
+# zaf description: open a new terminal window running the command its arguments name, and return at once: on Linux `$TERMINAL`, then `xdg-terminal-exec`, then the first installed of Ghostty, kitty, Alacritty, foot, WezTerm, Konsole, GNOME Terminal and xterm, started with `setsid`; on macOS Terminal.app through `osascript`; a machine swaps the terminal by editing this file
+# zaf 1: refused: no command was given; nothing was started
+# zaf 3: no window can open here: neither WAYLAND_DISPLAY nor DISPLAY is set, or no terminal is installed
+# zaf mode: 755
+# changed: new; a machine-tier action (release 0.6.4, D22), installed in ~/.zaf/actions/ and never in a project's
+
+# The contract is the arguments (the command, run as given) and the codes above: zaf never names a
+# terminal itself, so a machine may open its windows any way it likes. The window is started in a
+# session of its own, so it outlives whoever ran this action, and its output never comes back here.
+
+if [ $# -eq 0 ]; then
+    echo "window-open: name the command to run in the window" >&2
+    exit 1
+fi
+
+if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+    # Each argument in single quotes for the shell, then the whole escaped for AppleScript's string.
+    line=
+    for word in "$@"; do
+        quoted=$(printf '%s' "$word" | command sed "s/'/'\\\\''/g")
+        line="$line '$quoted'"
+    done
+    line=$(printf '%s' "$line" | command sed 's/\\/\\\\/g; s/"/\\"/g')
+    osascript -e "tell application \"Terminal\" to do script \"$line\"" \
+        -e 'tell application "Terminal" to activate' </dev/null >/dev/null 2>&1 &
+    exit 0
+fi
+
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+    echo "window-open: no window can open here, since neither WAYLAND_DISPLAY nor DISPLAY is set" >&2
+    exit 3
+fi
+
+# Starts the terminal's command line, given as its arguments, in its own session, and returns.
+start() {
+    setsid "$@" </dev/null >/dev/null 2>&1 &
+    exit 0
+}
+
+# $TERMINAL may carry its own options ("kitty --single-instance"), so it is split into words.
+if [ -n "${TERMINAL:-}" ]; then
+    set -f
+    # shellcheck disable=SC2086
+    for first in $TERMINAL; do break; done
+    if command -v "$first" >/dev/null 2>&1; then
+        # shellcheck disable=SC2086
+        set -- $TERMINAL -e "$@"
+        start "$@"
+    fi
+    set +f
+fi
+
+if command -v xdg-terminal-exec >/dev/null 2>&1; then
+    start xdg-terminal-exec "$@"
+fi
+
+for terminal in ghostty kitty alacritty foot wezterm konsole gnome-terminal xterm; do
+    command -v "$terminal" >/dev/null 2>&1 || continue
+    case $terminal in
+        ghostty | alacritty | konsole | xterm) start "$terminal" -e "$@" ;;
+        kitty | foot) start "$terminal" "$@" ;;
+        wezterm) start wezterm start -- "$@" ;;
+        gnome-terminal) start gnome-terminal -- "$@" ;;
+    esac
+done
+
+echo "window-open: no window can open here, since no terminal is installed (set TERMINAL to one)" >&2
+exit 3

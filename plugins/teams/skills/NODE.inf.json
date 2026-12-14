@@ -33,6 +33,11 @@
       "node": false
     },
     {
+      "name": "understanding/",
+      "role": "/teams:understanding: an open interview, before the objectives, into a release's understanding.md (What I understood, Paths suggested, Deliverables as `- **DL<n>.** <words>`, Changes); understanding-template.md is the file's skeleton",
+      "node": false
+    },
+    {
       "name": "objectives/",
       "role": "/teams:objectives: interviews the Engineer into a release's objectives.md, has a fresh teams:designer challenge it, records the signature; objectives-template.md is the file's skeleton",
       "node": false

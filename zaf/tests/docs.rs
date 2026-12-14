@@ -398,6 +398,36 @@ mod interface_new_verbs {
     }
 }
 
+/// The interface page lists the two begin forms 0.6.4 adds, with the note that they are terminal
+/// only (I4, E5).
+mod interface_begin_forms {
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn interface_page_lists_the_new_begin_forms() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/interface.md");
+        let page = fs::read_to_string(&path).expect("the interface page reads");
+        for (start, says) in [
+            (
+                "| `begin` `[\"--version\", \"<v>\", \"--phase\", \"understanding\"",
+                "`--deliverable`",
+            ),
+            ("| `begin` `[\"window\", \"<record>\"]`", "window record"),
+        ] {
+            let row = page
+                .lines()
+                .find(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("the interface page has no row starting {start}"));
+            assert!(row.contains(says), "the row {start} does not say {says:?}");
+            assert!(
+                row.contains("in a terminal") && row.contains("not called as a tool"),
+                "the row {start} lacks the terminal-only note"
+            );
+        }
+    }
+}
+
 /// The phases section of the actions page names the strategies and their four actions, Pretty's
 /// review among them (0.6.3 D60 to D67).
 mod docs_strategies {
@@ -433,5 +463,99 @@ mod docs_strategies {
                 "the strategies paragraph of docs/zaf-actions.md does not say {needle:?}"
             );
         }
+    }
+}
+
+/// The actions page describes the release's stages as 0.6.4 runs them: Understanding first, the
+/// flag line, the chain of stale documents, and the outside window with its fallback to the pane
+/// (0.6.4 E5 part 1, D1 to D23).
+mod docs_release_stages {
+    use std::fs;
+    use std::path::Path;
+
+    const HEADING: &str = "### 5.7 The release's stages (0.6.4)";
+
+    /// The text under §5.7, to the next heading of level two or three.
+    fn stages_section() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/zaf-actions.md");
+        let page = fs::read_to_string(&path).expect("the actions page is readable");
+        let (_, body) = page
+            .split_once(&format!("\n{HEADING}\n"))
+            .unwrap_or_else(|| panic!("the actions page has no heading {HEADING}"));
+        let end = ["\n### ", "\n## "]
+            .iter()
+            .filter_map(|next| body.find(next))
+            .min()
+            .unwrap_or(body.len());
+        body[..end].to_owned()
+    }
+
+    fn assert_says(text: &str, needles: &[&str]) {
+        for needle in needles {
+            assert!(
+                text.contains(needle),
+                "{HEADING} of docs/zaf-actions.md does not say {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn actions_page_describes_the_understanding_stage() {
+        let text = stages_section();
+        assert_says(
+            &text,
+            &[
+                // The five stages.
+                "Understanding, Objectives, Design, Epics, Build",
+                "`\"understanding\"`",
+                // The Understanding stage and its document.
+                "`understanding` action",
+                "`understanding.md`",
+                "`- **DL<n>.** <the Engineer's words>`",
+                "\"(dropped)\"",
+                "`## Deliverables`",
+                "`begin --phase understanding`",
+                // The objectives take it as their input.
+                "`ZAF_PHASE_INPUT` is `understanding.md`",
+                "`## Out of scope`",
+                // The flag line (ruling #2632).
+                "`Unclear: DL<n>: <why>`",
+                "`zaf begin --version <v> --phase understanding --deliverable DL<n>`",
+                "`ZAF_DELIVERABLE`",
+                // The chain of stale documents (ruling #2632).
+                "**The chain of stale documents",
+                "objectives signed before the Understanding was signed are due again",
+                "a design signed before the objectives were is due again",
+                "`spawn start` refuses on a stale document",
+            ],
+        );
+    }
+
+    #[test]
+    fn actions_page_describes_the_outside_window() {
+        let text = stages_section();
+        assert_says(
+            &text,
+            &[
+                "**The outside window",
+                "`<state>/begin/<v>/<phase>.<handle>.window`",
+                "mode 600",
+                "`window-open <zaf> begin window <record>`",
+                "never on a command line",
+                "`zaf begin window <record>`",
+                "signs nothing",
+                "`Sign <path>? [Y/n]`",
+                // The fallback to the pane.
+                "**The fallback to the pane",
+                "exits 3",
+                "within ten seconds",
+                "zaf's chair took this session back",
+                // Quitting the chair.
+                "`setsid`",
+                "quitting the chair leaves the session running",
+                // The action a machine may replace.
+                "machine-tier pack action",
+            ],
+        );
     }
 }

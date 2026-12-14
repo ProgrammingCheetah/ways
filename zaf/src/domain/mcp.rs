@@ -382,7 +382,7 @@ const ROWS: [Row; 21] = [
             except: &["begin", "ready"],
         }],
         refused: Refused::Everyone,
-        way_on: "Objectives and design are the Engineer's interviews: open zaf's chair in a terminal (`zaf`).",
+        way_on: "Understanding, objectives and design are the Engineer's interviews: open zaf's chair in a terminal (`zaf`).",
     },
     Row {
         names: &[
@@ -595,7 +595,7 @@ mod tests {
     }
 
     const SIGN: &str = "Sign in zaf's chair.";
-    const BEGIN: &str = "Objectives and design are the Engineer's interviews: open zaf's chair in a terminal (`zaf`).";
+    const BEGIN: &str = "Understanding, objectives and design are the Engineer's interviews: open zaf's chair in a terminal (`zaf`).";
     const NEVER_END: &str =
         "they never end, or are the hook's own; `spawn start --version <v>` starts the scheduler";
     const FORBIDDEN: &str = "Forbidden by the manifest; only `slice-merge` and `release` merge.";

@@ -1266,9 +1266,10 @@ pub fn plan_only(
     })
 }
 
-/// What a runner would run for a request: the command line and the environment it sets.
+/// What a runner would run for an instance's request: the command line and the environment it
+/// sets. The instance names the brief folder its line grants.
 pub type DescribeFn<'a> =
-    dyn Fn(&RunRequest) -> Result<(String, BTreeMap<String, String>), PortError> + 'a;
+    dyn Fn(&Instance, &RunRequest) -> Result<(String, BTreeMap<String, String>), PortError> + 'a;
 
 /// One launch a dry run would make.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1314,7 +1315,7 @@ pub fn dry_run(
     jobs.iter()
         .map(|(planned, context)| {
             let (_, _, request) = request_for(context, planned);
-            let (command, env) = describe(&request)?;
+            let (command, env) = describe(&planned.instance, &request)?;
             Ok(DryLaunch {
                 instance: planned.instance.to_string(),
                 epic: planned.instance.epic.get(),

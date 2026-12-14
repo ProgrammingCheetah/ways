@@ -90,6 +90,28 @@ fn ways_manifest_loads() {
     assert!(!forbidden.is_empty(), "[forbidden] lists nothing");
 }
 
+/// The claude runner grants the model only the project's root (#2642): zaf's own launch grants
+/// the brief and run folders it needs, so the manifest names none of zaf's state folders.
+#[test]
+fn ways_manifest_runner_line_grants_only_the_root() {
+    let text = fs::read_to_string(ways_root().join(".zaf.toml")).expect("the manifest");
+    let document: toml::Table = text.parse().expect("the manifest is toml");
+    let command = document["runners"]["claude"]["command"]
+        .as_str()
+        .expect("[runners.claude] command");
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let grants: Vec<&str> = words
+        .windows(2)
+        .filter(|pair| pair[0] == "--add-dir")
+        .map(|pair| pair[1])
+        .collect();
+    assert_eq!(grants, ["{root}"], "[runners.claude] grants: {command}");
+    assert!(
+        !words.iter().any(|word| word.starts_with("--add-dir=")),
+        "[runners.claude] grants a folder inline: {command}"
+    );
+}
+
 /// ways turns the Bookkeeper on (0.6.2 D22, I6): `[bookkeeper]` enabled over zaf's memory with
 /// every other key at its default, and `[roles.bookkeeper]` at fable in the build profile.
 #[test]

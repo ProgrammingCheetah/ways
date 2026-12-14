@@ -1327,14 +1327,14 @@ fn a_hook_never_takes_the_terminal() {
     assert!(!place.root.join("ran").exists(), "the hook never ran");
 }
 
-/// Runs the project action `probe` with `phase` and returns what it saw of the five phase
+/// Runs the project action `probe` with `phase` and returns what it saw of the six phase
 /// variables, `unset` for one the body did not have, one per line.
 fn phase_env_seen(place: &Tiers, phase: Option<PhaseEnv>) -> Vec<String> {
     let file = place.root.join(".zaf/actions/probe");
     script(
         &file,
         "",
-        "printf '%s\\n' \"${ZAF_VERSION-unset}\" \"${ZAF_PHASE-unset}\" \"${ZAF_RELEASE_DIR-unset}\" \"${ZAF_PHASE_INPUT-unset}\" \"${ZAF_READY-unset}\" > \"$ZAF_ROOT/seen\"",
+        "printf '%s\\n' \"${ZAF_VERSION-unset}\" \"${ZAF_PHASE-unset}\" \"${ZAF_RELEASE_DIR-unset}\" \"${ZAF_PHASE_INPUT-unset}\" \"${ZAF_READY-unset}\" \"${ZAF_DELIVERABLE-unset}\" >\"$ZAF_ROOT/seen\"",
     );
     let mut request = request(place, "probe", Terminal::Absent, MINUTE);
     if let Some(phase) = phase {
@@ -1360,6 +1360,7 @@ fn phase_env_reaches_the_action() {
             release_dir: PathBuf::from(".teams/releases/0.5.0"),
             input: Some(PathBuf::from("/in/brief.md")),
             ready: None,
+            deliverable: None,
         }),
     );
     assert_eq!(seen[0], "0.5.0");
@@ -1380,6 +1381,7 @@ fn objectives_phase_has_no_input() {
             release_dir: place.root.join("release"),
             input: None,
             ready: None,
+            deliverable: None,
         }),
     );
     assert_eq!(seen[1], "objectives");
@@ -1400,6 +1402,7 @@ fn the_ready_file_reaches_the_action_when_someone_watches() {
                 release_dir: place.root.join("release"),
                 input: None,
                 ready: None,
+                deliverable: None,
             }
             .with_ready(ready.clone()),
         ),
@@ -1411,7 +1414,31 @@ fn the_ready_file_reaches_the_action_when_someone_watches() {
 fn plain_run_has_no_phase_env() {
     let place = Tiers::new();
     let seen = phase_env_seen(&place, None);
-    assert_eq!(&seen[1..], ["unset", "unset", "unset", "unset"], "{seen:?}");
+    assert_eq!(
+        &seen[1..],
+        ["unset", "unset", "unset", "unset", "unset"],
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn phase_env_carries_the_deliverable() {
+    let place = Tiers::new();
+    let phase = PhaseEnv {
+        version: "0.6.4".to_owned(),
+        phase: "understanding".to_owned(),
+        release_dir: place.root.join("release"),
+        input: None,
+        ready: None,
+        deliverable: None,
+    };
+    let seen = phase_env_seen(&place, Some(phase.clone()));
+    assert_eq!(seen[5], "unset", "no Deliverable: {seen:?}");
+    let seen = phase_env_seen(
+        &place,
+        Some(phase.with_deliverable(crate::domain::DeliverableId::from("DL3"))),
+    );
+    assert_eq!(seen[5], "DL3", "{seen:?}");
 }
 
 /// Runs the project action `probe` under a manifest whose `[env]` sets `FROM_ENV` and whose
@@ -1488,7 +1515,7 @@ fn gate_slot_wait_extends_the_runs_time_bound() {
     let second = std::time::Duration::from_secs(1);
     let told = |_: u32| {};
     let step = |dir| RunStep {
-        dir,
+        dir: Some(dir),
         head: None,
         started: &told,
     };

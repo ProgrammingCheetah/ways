@@ -6,7 +6,7 @@ The standing briefs of the instances that build a project, one per role, plus th
 |---|---|
 | `agents/` | Six role briefs: `teams:team`, `teams:programmer`, `teams:keeper`, `teams:planning`, `teams:challenger`, `teams:release`; plus `teams:designer`, the design session's judgment lane |
 | `hooks/hooks.json` | At session start in a project with a `.zaf.toml`, `.zaf/config.toml` or the retired `ZAF.toml`, runs `zaf doctor` and prints its table; elsewhere it does nothing |
-| `skills/` | `/teams:objectives`, `/teams:my-queue`, `/teams:catch-me-up`, `/teams:document`, `/teams:retrospective` |
+| `skills/` | `/teams:understanding`, `/teams:objectives`, `/teams:my-queue`, `/teams:catch-me-up`, `/teams:document`, `/teams:retrospective` |
 
 ## The role briefs
 
@@ -43,18 +43,19 @@ Swap the role and the prompt for the others: `teams:planning` or `teams:challeng
 
 **What `zaf setup` shows.** First the plan: what this run will do and why, with `Continue? [Y/n]` only when something is written, asked before anything is. Then its questions, each with what it means and its default; one line per step; and at the end only what failed, each with its command and why, to run `zaf setup` again, or on green `zaf begin --version <next>`. Colour shows only in a terminal, never with `NO_COLOR`.
 
-## A release in four stages
+## A release in five stages
 
-`zaf begin --version <v>` walks a release through four stages and says which one it is at, read from the folder and the board each time, so running it again picks up where the release is:
+`zaf begin --version <v>` walks a release through five stages and says which one it is at, read from the folder and the board each time, so running it again picks up where the release is:
 
 | Stage | You | zaf |
 |---|---|---|
-| 1. Objectives | answer Claude's questions about what the version is for, then sign | opens the session (the `objectives` action), checks the file it wrote |
-| 2. Design | answer the Designer's questions, then sign | opens the session (the `design` action), checks the file |
-| 3. Epics | read each epic (`zaf epic show <n>`) and sign it (`zaf epic sign <n>`) | plans an epic's tickets once it is signed, so an unsigned epic shows no ticket count |
-| 4. Build | watch, and answer when asked | builds the signed tickets: `zaf spawn --watch --version <v>`, or the hub's watch |
+| 1. Understanding | talk through what you want; Claude writes what it understood and the Deliverables, then you sign | opens the session (the `understanding` action) in its own window, checks the file it wrote |
+| 2. Objectives | answer Claude's questions about what the version is for, each objective serving a Deliverable, then sign | opens the session (the `objectives` action), checks the file it wrote |
+| 3. Design | answer the Designer's questions, then sign | opens the session (the `design` action), checks the file |
+| 4. Epics | read each epic (`zaf epic show <n>`) and sign it (`zaf epic sign <n>`) | plans an epic's tickets once it is signed, so an unsigned epic shows no ticket count |
+| 5. Build | watch, and answer when asked | builds the signed tickets: `zaf spawn --watch --version <v>`, or the hub's watch |
 
-**Begin's screen.** The four stages, `✓` for each done and `▸` for the one you are at. Before a session it says what the session is for and how to leave it (`/exit`), then `Open it? [Y/n]`. After it: `✓ <file> written` and `Sign it? It says what you mean, and an edit later unsigns it. [Y/n]`; Enter, `y` or `yes` signs, an answer starting with `n` does not, and anything else asks again. At the epics it names each epic with its read and sign commands, then the build command. Once every epic is done it draws all four stages done, opens the release pull request (`release-open`) and prints it with `zaf begin --version <next>`; merging that pull request on the forge ships the version, as zaf tags nothing. With no terminal, or inside an instance, `zaf begin` prints one sentence and exits 2.
+**Begin's screen.** The five stages, `✓` for each done and `▸` for the one you are at. Before a session it says what the session is for and how to leave it (`/exit`), then `Open it? [Y/n]`. After it: `✓ <file> written` and `Sign it? It says what you mean, and an edit later unsigns it. [Y/n]`; Enter, `y` or `yes` signs, an answer starting with `n` does not, and anything else asks again. At the epics it names each epic with its read and sign commands, then the build command. Once every epic is done it draws all four stages done, opens the release pull request (`release-open`) and prints it with `zaf begin --version <next>`; merging that pull request on the forge ships the version, as zaf tags nothing. With no terminal, or inside an instance, `zaf begin` prints one sentence and exits 2.
 
 **The two questions that start the build.** When every epic of a version is signed, zaf asks `Every epic of <v> is signed. Start the build now? [Y/n]`: from `zaf epic sign`, when the signature you just made is the last one, and from `zaf begin`, when it finds every epic signed. Yes runs `zaf spawn --watch --version <v>` in that terminal; no prints that command for later. Typing the command or pressing the hub's *Start the watch* is itself the asking, so neither asks again.
 
@@ -73,6 +74,7 @@ Swap the role and the prompt for the others: `teams:planning` or `teams:challeng
 
 | Skill | What it does |
 |---|---|
+| `/teams:understanding` | An open interview on what the Engineer wants from a release; writes `understanding.md`: what Claude understood, the paths suggested and taken, and the Deliverables |
 | `/teams:objectives` | Interviews the Engineer one section at a time into the release's `objectives.md`, has a fresh `teams:designer` challenge it, records the signature |
 | `/teams:my-queue` | The Engineer's queue as Ready, Incoming, Questions, Waiting and Optional tables, from the board (`zaf status`) or a queue file, and live PRs. Read-only |
 | `/teams:catch-me-up` | Where things stand, why, what's missing, what's next, from the board, the release folder and VCS history. Read-only |

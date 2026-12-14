@@ -1,4 +1,4 @@
-//! The teams pack carries the 29 standard actions a project copies into its `.zaf/actions/`
+//! The teams pack carries the 30 standard actions a project copies into its `.zaf/actions/`
 //! (docs/zaf-actions.md §2, §7). Every file in `plugins/teams/actions/` is executable, parses as an
 //! action, and has the mode, group and phases of the ways repository's copy. Outside the ways
 //! repository, where the pack is not beside the crate, nothing runs.
@@ -14,7 +14,7 @@ mod common;
 
 use common::{Project, REPO, fixtures, outcome, path_with_zaf, run, write};
 
-const NAMES: [&str; 29] = [
+const NAMES: [&str; 30] = [
     "base-open",
     "ci",
     "ci-rerun",
@@ -41,6 +41,7 @@ const NAMES: [&str; 29] = [
     "slice-open",
     "slice-pr",
     "sync-base",
+    "understanding",
     "workspace-drop",
     "work",
     "workspace-open",
@@ -62,7 +63,7 @@ const GIT_NAMES: [&str; 9] = [
 
 /// The actions the pack carries for the machine tier alone (design addendum D20): they install in
 /// `~/.zaf/actions/`, so the ways repository's `.zaf/actions/` holds no copy to compare with.
-const MACHINE_NAMES: [&str; 3] = ["bug-report", "bug-report-query", "login"];
+const MACHINE_NAMES: [&str; 4] = ["bug-report", "bug-report-query", "login", "window-open"];
 
 /// The actions of isolated mode alone (0.6.1 design D3, D7, I12), with their git versions: the ways
 /// repository is not isolated, so its `.zaf/actions/` holds no copy to compare with.
@@ -90,7 +91,7 @@ fn pack_actions_parse() {
     expected.sort_unstable();
     assert_eq!(
         found, expected,
-        "the pack holds exactly the 29 actions, their git versions, the machine-tier ones and the isolated ones"
+        "the pack holds exactly the 30 actions, their git versions, the machine-tier ones and the isolated ones"
     );
 
     for name in expected {
@@ -126,6 +127,32 @@ fn pack_actions_parse() {
             "{name}: phases"
         );
     }
+}
+
+/// The pack carries `window-open` (release 0.6.4, D22) for the machine tier: an executable action
+/// of mode 755 whose exit 3 says no window can open, and no copy in the ways repository's own tier.
+#[test]
+fn pack_carries_window_open_in_the_machine_tier() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let pack = root.join("plugins/teams/actions");
+    if !pack.is_dir() {
+        return;
+    }
+    assert!(MACHINE_NAMES.contains(&"window-open"));
+    let file = pack.join("window-open");
+    let mode = fs::metadata(&file)
+        .expect("the pack has window-open")
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o111, 0, "window-open is not executable");
+    let text = fs::read_to_string(&file).expect("window-open reads");
+    let parsed = parse(&file, &text).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        parsed.metadata.mode,
+        ActionMode::parse("755").expect("a mode")
+    );
+    assert!(parsed.metadata.codes.contains_key(&3), "exit 3: no window");
+    assert!(!root.join(".zaf/actions/window-open").exists());
 }
 
 /// The files in `pack` (a folder of actions) read as `(name, text)`, sorted by name.
@@ -258,7 +285,7 @@ fn pack_actions_name_no_dot_zaf_path() {
 }
 
 /// The actions that start the Engineer's own session, and so run `claude` themselves (0.6.1 D9).
-const ENGINEER_SESSIONS: [&str; 2] = ["objectives", "design"];
+const ENGINEER_SESSIONS: [&str; 3] = ["understanding", "objectives", "design"];
 
 /// Each line of `text` that runs `claude` itself, as `<line number>: <line>`: a word `claude` (or a
 /// path ending `/claude`) outside a comment; the shell's quotes and punctuation part words.
@@ -292,7 +319,7 @@ fn claude_lines_find_a_run_and_pass_comments_and_launches() {
 }
 
 /// Every instance starts through `zaf launch` (0.6.1 D9, QA C16): no action of the pack, nor of
-/// this project's own `.zaf/actions/`, which shadows the pack's, runs `claude` itself, but the two
+/// this project's own `.zaf/actions/`, which shadows the pack's, runs `claude` itself, but the three
 /// that start the Engineer's own session. In 0.6.1's plan this is `actions.launched`, the actions
 /// on the one launcher (#1666), which the `zaf mcp` refusal waits for.
 #[test]
@@ -4285,4 +4312,432 @@ fn every_changed_action_says_why() {
         "changed since {tag} with no new `# changed:` line right after the `# zaf` block: \
          {unexplained:?}"
     );
+}
+
+/// The four sections of `understanding.md`, in order (0.6.4 design D8, I2).
+const UNDERSTANDING_SECTIONS: [&str; 4] = [
+    "What I understood",
+    "Paths suggested",
+    "Deliverables",
+    "Changes",
+];
+
+/// The `teams:understanding` skill's folder, holding its SKILL.md and template; `None` outside ways.
+fn understanding_skill() -> Option<PathBuf> {
+    let dir = repository().join("plugins/teams/skills/understanding");
+    dir.is_dir().then_some(dir)
+}
+
+/// The skill is `teams:understanding`, names the record's four sections and the Deliverable line,
+/// and keeps a dropped Deliverable marked rather than renumbered (0.6.4 design D7, D8, I2).
+#[test]
+fn understanding_skill_names_the_record_sections() {
+    let Some(dir) = understanding_skill() else {
+        return;
+    };
+    let text = fs::read_to_string(dir.join("SKILL.md")).expect("the skill's SKILL.md reads");
+    assert!(
+        text.starts_with("---\nname: understanding\n"),
+        "the skill is named understanding"
+    );
+    for section in UNDERSTANDING_SECTIONS {
+        assert!(
+            text.contains(&format!("**{section}:**")),
+            "the skill names the section {section}"
+        );
+    }
+    for needle in [
+        "`- **DL<n>.** <the Engineer's words>`",
+        "(dropped)",
+        "never renumbered",
+        "understanding-template.md",
+        "the tool `begin`",
+        "ZAF_DELIVERABLE",
+    ] {
+        assert!(text.contains(needle), "the skill says {needle}");
+    }
+}
+
+/// The template holds the four sections in order, and its Deliverables section holds a line in the
+/// shape zaf reads, with nothing in backticks (0.6.4 design D8, I2).
+#[test]
+fn understanding_template_holds_a_deliverables_section() {
+    let Some(dir) = understanding_skill() else {
+        return;
+    };
+    let text = fs::read_to_string(dir.join("understanding-template.md"))
+        .expect("the skill's template reads");
+    let headings: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .collect();
+    assert_eq!(headings, UNDERSTANDING_SECTIONS, "the template's sections");
+
+    let deliverables: Vec<&str> = text
+        .split("\n## Deliverables\n")
+        .nth(1)
+        .expect("a Deliverables section")
+        .split("\n## ")
+        .next()
+        .expect("its body")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert!(
+        deliverables
+            .iter()
+            .any(|line| line.starts_with("- **DL1.** ")),
+        "a Deliverable line `- **DL1.** <words>`: {deliverables:?}"
+    );
+    assert!(
+        deliverables.iter().all(|line| !line.contains('`')),
+        "nothing in backticks under Deliverables: {deliverables:?}"
+    );
+}
+
+/// The flag line a later phase writes on a Deliverable it cannot serve (0.6.4 design D13, I3).
+const FLAG_LINE: &str = "Unclear: DL<n>: <why>";
+
+/// The `design` action's phase header names `understanding.md` and the flag line, a line of its
+/// own that holds the design's signature (0.6.4 design D6, D13).
+#[test]
+fn design_header_names_the_understanding_and_the_flag_line() {
+    let file = repository().join("plugins/teams/actions/design");
+    let Ok(text) = fs::read_to_string(&file) else {
+        return;
+    };
+    let header = text
+        .split("if [ -n \"$ZAF_PHASE\" ]; then")
+        .nth(1)
+        .and_then(|rest| rest.split("\nelif ").next())
+        .expect("the design action has a phase header");
+    for needle in [
+        "understanding.md",
+        FLAG_LINE,
+        "a line of its own",
+        "no signature",
+        "the Engineer reopens Understanding",
+    ] {
+        assert!(header.contains(needle), "the design header says {needle}");
+    }
+}
+
+/// The designer agent only flags a Deliverable it cannot design and leaves the Understanding to the
+/// Engineer to reopen (0.6.4 design D12, D13).
+#[test]
+fn designer_agent_only_flags_a_deliverable() {
+    let file = repository().join("plugins/teams/agents/designer.md");
+    let Ok(text) = fs::read_to_string(&file) else {
+        return;
+    };
+    let rule = text
+        .lines()
+        .find(|line| line.contains(FLAG_LINE))
+        .expect("the designer agent names the flag line");
+    for needle in [
+        "only flag",
+        "a line of its own",
+        "do not change the Understanding",
+        "The Engineer reopens Understanding",
+    ] {
+        assert!(rule.contains(needle), "the designer agent says {needle}");
+    }
+}
+
+/// The `objectives` action's phase header, from its `if [ -n "$ZAF_PHASE" ]` to its `else`.
+fn objectives_header() -> Option<String> {
+    let text = fs::read_to_string(repository().join("plugins/teams/actions/objectives")).ok()?;
+    let header = text
+        .split("if [ -n \"$ZAF_PHASE\" ]; then")
+        .nth(1)
+        .and_then(|rest| rest.split("\nelse").next())
+        .expect("the objectives action has a phase header");
+    Some(header.to_string())
+}
+
+/// The `objectives` action's phase header gives `understanding.md` as its input (0.6.4 design D6, D10).
+#[test]
+fn objectives_header_names_the_understanding_as_input() {
+    let Some(header) = objectives_header() else {
+        return;
+    };
+    assert!(
+        header
+            .lines()
+            .any(|line| line.starts_with("Input: understanding.md")),
+        "the objectives header gives `Input: understanding.md`: {header}"
+    );
+    assert!(
+        !header.contains("Input: no input"),
+        "the objectives header no longer says it has no input"
+    );
+}
+
+/// The `objectives` action's phase header says no question, QA challenge or pre-filled answer
+/// settles a how, and sends each to Questions for the design (0.6.4 design D10).
+#[test]
+fn objectives_header_sends_every_how_to_the_design() {
+    let Some(header) = objectives_header() else {
+        return;
+    };
+    let rule = header
+        .lines()
+        .find(|line| line.contains("settles a how"))
+        .expect("the objectives header has a line on a how");
+    for needle in [
+        "No question, QA challenge or pre-filled answer settles a how",
+        "Questions for the design",
+    ] {
+        assert!(rule.contains(needle), "the objectives header says {needle}");
+    }
+}
+
+/// The objectives template's Objectives table has a Serves column, and its Out of scope section
+/// names a Deliverable left for later (0.6.4 design D10, D11).
+#[test]
+fn objectives_template_has_a_serves_column() {
+    let dir = repository().join("plugins/teams/skills/objectives");
+    let Ok(text) = fs::read_to_string(dir.join("objectives-template.md")) else {
+        return;
+    };
+    let objectives = text
+        .split("\n## Objectives\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("an Objectives section");
+    let head = objectives
+        .lines()
+        .find(|line| line.starts_with("| # |"))
+        .expect("the Objectives table's head");
+    let cells: Vec<&str> = head.split('|').map(str::trim).collect();
+    assert!(cells.contains(&"Serves"), "a Serves column: {head}");
+    assert!(
+        objectives
+            .lines()
+            .any(|line| line.starts_with("| O1 |") && line.contains("DL1")),
+        "the O1 row names a Deliverable: {objectives}"
+    );
+    let out = text
+        .split("\n## Out of scope\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("an Out of scope section");
+    assert!(
+        out.contains("Deliverable left for later") && out.contains("DL<n>"),
+        "Out of scope names a Deliverable left for later: {out}"
+    );
+}
+
+/// The objectives skill names Deliverables in each objective's Serves column, in an Out of scope row
+/// for one left for later, and in a small release's `scope.md` rows (0.6.4 design D9, D10).
+#[test]
+fn objectives_skill_names_deliverables_in_scope_rows() {
+    let dir = repository().join("plugins/teams/skills/objectives");
+    let Ok(text) = fs::read_to_string(dir.join("SKILL.md")) else {
+        return;
+    };
+    let small = text
+        .lines()
+        .find(|line| line.contains("**A small release**"))
+        .expect("the skill has a small release line");
+    for needle in [
+        "scope.md",
+        "`S<n>` row names the Deliverables",
+        "Out of scope",
+    ] {
+        assert!(
+            small.contains(needle),
+            "the small release line says {needle}"
+        );
+    }
+    let serves = text
+        .lines()
+        .find(|line| line.contains("Serves column"))
+        .expect("the skill names the Serves column");
+    for needle in ["Deliverables", "DL<n>", "Out of scope row naming it"] {
+        assert!(serves.contains(needle), "the Serves line says {needle}");
+    }
+}
+
+/// Runs the pack's `understanding` action with `env` (and `ZAF_ROOT` a fresh folder) against a
+/// stand-in `claude` that records its arguments, and hands back those arguments; none outside the
+/// ways repository.
+fn understanding_run(env: &[(&str, &str)]) -> Option<Vec<String>> {
+    let action = pack_dir()?.join("understanding");
+    let temp = tempfile::tempdir().expect("temp dir");
+    let stand_in = temp.path().join("bin");
+    let root = temp.path().join("project");
+    fs::create_dir_all(&root).expect("project folder");
+    write(
+        &stand_in,
+        "claude",
+        "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n\\036\\n' \"$arg\"; done > \"$PWD/claude.args\"\n",
+    );
+    fs::set_permissions(stand_in.join("claude"), fs::Permissions::from_mode(0o755)).expect("mode");
+    let mut command = Command::new("sh");
+    command
+        .arg(&action)
+        .current_dir(temp.path())
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
+        .env("ZAF_ROOT", &root)
+        .envs(env.iter().copied())
+        .stdin(std::process::Stdio::null());
+    let (code, _, stderr) = outcome(&command.output().expect("sh"));
+    assert_eq!(code, 0, "the understanding action ran: {stderr}");
+    let text =
+        fs::read_to_string(root.join("claude.args")).expect("claude ran at the project root");
+    Some(
+        text.split("\n\u{1e}\n")
+            .filter(|arg| !arg.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// The phase environment of a release's Understanding (0.6.4 design D7).
+const UNDERSTANDING_PHASE: [(&str, &str); 3] = [
+    ("ZAF_PHASE", "understanding"),
+    ("ZAF_VERSION", "0.6.4"),
+    ("ZAF_RELEASE_DIR", "/r/.teams/releases/0.6.4"),
+];
+
+/// The `understanding` action opens the Designer on `/teams:understanding <v>` in the Engineer's own
+/// profile, at the project root, and its phase header names the phase, the version, the release
+/// folder and `understanding.md` (0.6.4 design D7).
+#[test]
+fn understanding_action_opens_the_understanding_skill() {
+    let Some(args) = understanding_run(&[("ZAF_VERSION", "0.6.4")]) else {
+        return;
+    };
+    assert_eq!(
+        args,
+        ["--agent", "teams:designer", "/teams:understanding 0.6.4"]
+    );
+
+    let args = understanding_run(&UNDERSTANDING_PHASE).expect("the pack is here");
+    assert_eq!(args[..2], ["--agent", "teams:designer"]);
+    let prompt = &args[2];
+    for line in [
+        "Phase: understanding",
+        "Version: 0.6.4",
+        "Release folder: /r/.teams/releases/0.6.4",
+        "Output that must exist: understanding.md in the release folder.",
+    ] {
+        assert!(
+            prompt.lines().any(|l| l == line),
+            "the header says {line}: {prompt}"
+        );
+    }
+    assert!(
+        prompt.ends_with("\n/teams:understanding 0.6.4"),
+        "the skill opens after the header: {prompt}"
+    );
+
+    let file = pack_dir().expect("the pack is here").join("understanding");
+    let text = fs::read_to_string(&file).expect("the action reads");
+    let parsed = parse(&file, &text).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        parsed.metadata.mode,
+        ActionMode::parse("700").expect("a mode")
+    );
+    assert!(
+        text.contains("\n# zaf terminal: yes\n"),
+        "it runs on the terminal"
+    );
+}
+
+/// The `understanding` header says zaf takes the signature, and that `zaf begin ready` runs only on
+/// the Engineer's word, which the Designer may ask for (0.6.4 design D7, objectives Q3).
+#[test]
+fn understanding_header_says_ready_only_on_the_engineers_word() {
+    let Some(args) = understanding_run(&UNDERSTANDING_PHASE) else {
+        return;
+    };
+    let prompt = &args[2];
+    for needle in [
+        "zaf takes the Engineer's signature",
+        "write no sign-off",
+        "Run 'zaf begin ready' only when the Engineer says the interview is done",
+        "you may ask the Engineer whether it is",
+    ] {
+        assert!(
+            prompt.contains(needle),
+            "the header says {needle}: {prompt}"
+        );
+    }
+    assert!(
+        !prompt.contains("When you judge the document done"),
+        "the Designer never judges the interview done itself: {prompt}"
+    );
+    assert!(
+        !prompt.contains("Deliverable:"),
+        "no Deliverable is named without ZAF_DELIVERABLE: {prompt}"
+    );
+}
+
+/// Reopened on one Deliverable (`ZAF_DELIVERABLE`), the `understanding` header names it and keeps
+/// the session to it unless the Engineer widens it (0.6.4 design D12).
+#[test]
+fn understanding_header_names_the_reopened_deliverable() {
+    let mut env = UNDERSTANDING_PHASE.to_vec();
+    env.push(("ZAF_DELIVERABLE", "DL3"));
+    let Some(args) = understanding_run(&env) else {
+        return;
+    };
+    let prompt = &args[2];
+    assert!(
+        prompt.lines().any(|line| line == "Deliverable: DL3"),
+        "the header names DL3: {prompt}"
+    );
+    assert!(
+        prompt.contains("change that Deliverable alone unless the Engineer widens it"),
+        "the header keeps the session to DL3: {prompt}"
+    );
+}
+
+/// The pack carries `understanding`, and ways' own `.zaf/actions/` holds the same file, as it does
+/// `objectives` (0.6.4 design D7).
+#[test]
+fn pack_carries_the_understanding_action() {
+    let Some(pack) = pack_dir() else {
+        return;
+    };
+    assert!(NAMES.contains(&"understanding"));
+    assert!(ENGINEER_SESSIONS.contains(&"understanding"));
+    let file = pack.join("understanding");
+    let mode = fs::metadata(&file)
+        .expect("the pack carries understanding")
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o111, 0, "understanding is executable");
+    let ours = fs::read_to_string(repository().join(".zaf/actions/understanding"))
+        .expect("ways' .zaf/actions/ holds understanding");
+    assert_eq!(
+        fs::read_to_string(&file).expect("the pack's reads"),
+        ours,
+        "ways' copy is the pack's"
+    );
+}
+
+/// The objectives skill names the Changes section of `understanding.md` as the only reach of a
+/// session on an existing `objectives.md` (0.6.4 design D9).
+#[test]
+fn objectives_skill_limits_a_reopen_to_the_changes_section() {
+    let dir = repository().join("plugins/teams/skills/objectives");
+    let Ok(text) = fs::read_to_string(dir.join("SKILL.md")) else {
+        return;
+    };
+    let rule = text
+        .lines()
+        .find(|line| line.contains("only reach of the session"))
+        .expect("the skill has a line on a reopen's reach");
+    for needle in [
+        "existing `objectives.md`",
+        "`## Changes` section",
+        "`understanding.md`",
+        "Change only the Objectives, In scope and Out of scope rows those lines reach",
+    ] {
+        assert!(rule.contains(needle), "the reopen line says {needle}");
+    }
 }

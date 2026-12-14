@@ -21,6 +21,9 @@ pub enum Run {
     In(PaneId, Key),
     /// Show the next project.
     NextTab,
+    /// List the newest signed release's Deliverables, to reopen Understanding on the one picked
+    /// (D12).
+    Reopen,
 }
 
 /// A palette entry.
@@ -83,6 +86,7 @@ pub const SECTIONS: [Section; 6] = [
         entries: &[
             entry("Select current version", "V", key('V')),
             entry("Start the due phase", "o", key('o')),
+            entry("Reopen Understanding on a DL", "pick", Run::Reopen),
             entry("Leave the phase pane", "^w c", Run::Window(Key::Char('c'))),
         ],
     },

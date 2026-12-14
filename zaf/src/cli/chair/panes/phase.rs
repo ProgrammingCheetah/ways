@@ -32,6 +32,7 @@ use crate::app::chair::{ChairState, InboxItem, ReleaseVersion};
 use crate::app::hub::next::NextKind;
 use crate::cli::chair::keys::Key;
 use crate::cli::chair::theme::Theme;
+use crate::domain::DeliverableId;
 use crate::domain::screen::Meaning;
 
 /// What clears Claude's whole input before `/exit` is typed, so what the Engineer typed ahead is
@@ -226,6 +227,9 @@ pub struct Session {
     pub ask: Option<Ask>,
     /// What the session's terminal shows, as of its last output.
     pub screen: Option<vt100::Screen>,
+    /// Where it runs when that is its own window (0.6.4 D19): its pid once the record says.
+    /// Then no key goes to Claude and the pane only says so.
+    pub window: Option<Option<u32>>,
 }
 
 impl Session {
@@ -240,6 +244,7 @@ impl Session {
             left: false,
             ask: None,
             screen: None,
+            window: None,
         }
     }
 
@@ -276,6 +281,21 @@ pub enum PhaseCommand {
         root: PathBuf,
         /// The version to begin.
         version: ReleaseVersion,
+        /// The Deliverable a reopened Understanding changes; none runs the phase due (D12).
+        deliverable: Option<DeliverableId>,
+        /// The pane's rows below its title.
+        rows: u16,
+        /// The pane's columns.
+        columns: u16,
+    },
+    /// Take up the window session a record of `version` in the project at `root` holds (0.6.4
+    /// D21): an ended one is asked about first, a running one is watched. The pseudo-terminal is
+    /// the pane's, as for [`Start`](Self::Start).
+    Resume {
+        /// The project's root.
+        root: PathBuf,
+        /// The version whose records are read.
+        version: ReleaseVersion,
         /// The pane's rows below its title.
         rows: u16,
         /// The pane's columns.
@@ -298,6 +318,13 @@ pub enum PhaseEvent {
     Started(String),
     /// The session wrote its ready file.
     Ready,
+    /// Something for the status line that ends nothing: where the session runs, or why it runs
+    /// in the pane.
+    Said(String),
+    /// The session runs in its own window, as `pid` when the record says (0.6.4 D19).
+    InWindow(Option<u32>),
+    /// Nothing was left to take up: the pane closes and nothing is said.
+    Idle,
     /// Nothing ran: why, in a line.
     Refused(String),
     /// The action has ended: whether the ready file is there, and whether that, or its exit 0,
@@ -537,6 +564,13 @@ impl Pane for Phase {
         let words = view.session.map_or_else(
             || " no session".to_owned(),
             |session| {
+                if let Some(pid) = session.window {
+                    let pid = pid.map_or_else(String::new, |pid| format!(", pid {pid}"));
+                    return format!(
+                        " the {} is running in its own window{pid}",
+                        session.phase_word()
+                    );
+                }
                 format!(
                     " starting the {} of {}…",
                     session.phase_word(),

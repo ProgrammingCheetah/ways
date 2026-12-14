@@ -1075,7 +1075,7 @@ pub fn run_zaf_action(
         Terminal::Absent,
         super::do_action::VersionFrom::Given(version),
         run_dir.as_deref().map(|dir| RunStep {
-            dir,
+            dir: Some(dir),
             head: land_head.as_deref(),
             started: &started,
         }),
@@ -1567,8 +1567,8 @@ fn dry(
     let jobs = jobs(composition, &prepared, version, project_env);
     // The lines the tick runs, built by the one launcher: the `zaf launch` line, then the runner
     // line it runs inside the run folder.
-    let describe = |request: &RunRequest| {
-        let lines = crate::app::launch::describe_launch(composition, &request.role, &request.dir)?;
+    let describe = |instance: &Instance, request: &RunRequest| {
+        let lines = crate::app::launch::describe_launch_of(composition, instance, &request.dir)?;
         let (_, env) = composition
             .role_launch_in(request, &request.dir)
             .map_err(|error| PortError::Unavailable(error.to_string()))?;

@@ -17,11 +17,12 @@
 
 ## Objectives
 
-| # | Objective (an outcome) | Achieved when (a check the Engineer could run by hand) | Priority |
-|---|---|---|---|
-| O1 | | | must |
+| # | Objective (an outcome) | Achieved when (a check the Engineer could run by hand) | Priority | Serves |
+|---|---|---|---|---|
+| O1 | | | must | DL1 |
 
-<Priority is `must` (the release doesn't ship without it) or `should` (cut first when time runs short). Order is the order to cut shoulds in, last first.>
+<Priority is `must` (the release doesn't ship without it) or `should` (cut first when time runs short). Order is the order to cut shoulds in, last first.
+ Serves names the Deliverables of `understanding.md` the objective serves (DL1, DL2…), at least one.>
 
 ## In scope
 
@@ -34,9 +35,11 @@
 | What | Why it's out | Later (a release, or never) |
 |---|---|---|
 
+<A Deliverable left for later gets a row here whose What names it (DL<n>).>
+
 ## Constraints
 
-<Each as the Engineer stated it: a deadline or timebox, what must not break, technology, compatibility, budget, anything the project is bound by. — none stated.>
+<Each as the Engineer stated it: a deadline or timebox, what must not break, compatibility, budget, anything the project is bound by. — none stated.>
 
 ## Assumptions and risks
 

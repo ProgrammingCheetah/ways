@@ -38,7 +38,7 @@ use super::slice_env::{SliceContext, SliceEnv, VERSION_VAR};
 use crate::adapters::process;
 use crate::app::environment::{Consumer, Env, environment_for};
 use crate::composition::{ZAF_HOME_VAR, default_state_dir};
-use crate::domain::{TicketId, without_deleted};
+use crate::domain::{DeliverableId, TicketId, without_deleted};
 use crate::manifest::{Manifest, VcsKind, VcsSection};
 
 /// The exit code of a body that never ran; no action may declare it.
@@ -457,8 +457,12 @@ pub const PHASE_INPUT_VAR: &str = "ZAF_PHASE_INPUT";
 /// someone watches for it (the chair's phase pane), which then ends the session.
 pub const READY_VAR: &str = "ZAF_READY";
 
+/// The Deliverable a reopened Understanding changes, as `DL<n>`; set only on a reopen.
+pub const DELIVERABLE_VAR: &str = "ZAF_DELIVERABLE";
+
 /// What an action run for a release phase is told (docs/zaf-actions.md §3, epic #92 §5):
-/// `PhaseEnv { version, phase, release_dir, input: Option<PathBuf>, ready: Option<PathBuf> }`.
+/// `PhaseEnv { version, phase, release_dir, input: Option<PathBuf>, ready: Option<PathBuf>,
+/// deliverable: Option<DeliverableId> }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseEnv {
     /// The release the branches build toward: `ZAF_VERSION`.
@@ -467,10 +471,14 @@ pub struct PhaseEnv {
     pub phase: String,
     /// The release's folder: `ZAF_RELEASE_DIR`, made absolute when it is not.
     pub release_dir: PathBuf,
-    /// The input file: `ZAF_PHASE_INPUT`, set only when given and never for objectives.
+    /// The input file: `ZAF_PHASE_INPUT`, set only when the phase has one (objectives: the
+    /// folder's `understanding.md`; design: the signed objectives).
     pub input: Option<PathBuf>,
     /// The ready file: `ZAF_READY`, set only when a caller watches for it (the chair).
     pub ready: Option<PathBuf>,
+    /// The Deliverable a reopened Understanding changes: `ZAF_DELIVERABLE`, as `DL<n>`; unset
+    /// when none (0.6.4 D12, I5).
+    pub deliverable: Option<DeliverableId>,
 }
 
 impl PhaseEnv {
@@ -478,6 +486,14 @@ impl PhaseEnv {
     #[must_use]
     pub fn with_ready(mut self, file: PathBuf) -> Self {
         self.ready = Some(file);
+        self
+    }
+
+    /// This phase's environment with `ZAF_DELIVERABLE` naming `id`, the Deliverable a reopened
+    /// Understanding changes.
+    #[must_use]
+    pub fn with_deliverable(mut self, id: DeliverableId) -> Self {
+        self.deliverable = Some(id);
         self
     }
 
@@ -497,6 +513,10 @@ impl PhaseEnv {
             Some(ready) => command.env(READY_VAR, ready),
             None => command.env_remove(READY_VAR),
         };
+        match &self.deliverable {
+            Some(id) => command.env(DELIVERABLE_VAR, id.as_str()),
+            None => command.env_remove(DELIVERABLE_VAR),
+        };
     }
 }
 
@@ -506,8 +526,9 @@ impl PhaseEnv {
 /// tick.
 #[derive(Clone, Copy)]
 pub struct RunStep<'a> {
-    /// The run folder, set on the body as `ZAF_RUN`.
-    pub dir: &'a Path,
+    /// The run folder, set on the body as `ZAF_RUN`; none for a caller that only wants the pid
+    /// (`zaf begin window`), which then leaves `ZAF_RUN` as the body inherits it.
+    pub dir: Option<&'a Path>,
     /// The head Land was derived at, set on the body as `ZAF_HEAD` for a run of the land phase;
     /// `None` for any other phase, whose body then has none.
     pub head: Option<&'a str>,
@@ -795,7 +816,7 @@ fn run_body(
             started_at,
             bound,
             plan,
-            request.run.map(|step| step.dir),
+            request.run.and_then(|step| step.dir),
         )
     };
     let (result, exit, meaning) = match ended {
@@ -1266,7 +1287,9 @@ fn spawn_body(request: &RunRequest<'_>, body: Body<'_>, slice_env: &SliceEnv) ->
     };
     apply_vcs(&mut command, request.vcs.as_ref());
     if let Some(run) = request.run {
-        command.env(crate::ports::RUN_VAR, run.dir);
+        if let Some(dir) = run.dir {
+            command.env(crate::ports::RUN_VAR, dir);
+        }
         // A run of a phase says its head or has none: an inherited one is never the phase's.
         match run.head {
             Some(head) => command.env(HEAD_VAR, head),
@@ -1278,6 +1301,21 @@ fn spawn_body(request: &RunRequest<'_>, body: Body<'_>, slice_env: &SliceEnv) ->
     if let Some(phase) = &request.phase {
         phase.apply(&mut command);
     }
+    spawn_when_free(&mut command).map(|child| {
+        if own_group {
+            record_body_group(&command, &child);
+        }
+        told(child, input)
+    })
+}
+
+/// Starts `command`, trying again while its file is held open for writing (`ETXTBSY`): a file
+/// written a moment ago is busy for as long as a child another thread forked still holds it.
+///
+/// # Errors
+///
+/// The start's own error, the busy one included once the tries are spent.
+pub(crate) fn spawn_when_free(command: &mut Command) -> io::Result<Child> {
     let mut tries = 1;
     loop {
         match command.spawn() {
@@ -1287,14 +1325,7 @@ fn spawn_body(request: &RunRequest<'_>, body: Body<'_>, slice_env: &SliceEnv) ->
                 tries += 1;
                 thread::sleep(BUSY_WAIT);
             }
-            other => {
-                return other.map(|child| {
-                    if own_group {
-                        record_body_group(&command, &child);
-                    }
-                    told(child, input)
-                });
-            }
+            other => return other,
         }
     }
 }

@@ -31,7 +31,9 @@ use crate::app::schedule::record::{OUTPUT_FILE, PHASES_DIR, read_run, read_text}
 use crate::composition::Composition;
 use crate::domain::plan::shape::ShapeFailure;
 use crate::domain::schedule::RunRecord;
-use crate::domain::{DocumentSignature, TicketId, printable};
+use crate::domain::{
+    DeliverableId, DocumentSignature, TicketId, deliverables, printable, unclear_lines,
+};
 use crate::manifest::Manifest;
 use crate::ports::Holder;
 
@@ -45,7 +47,7 @@ pub const MOST_REPORTS: usize = 8;
 pub const MOST_LOG_LINES: usize = 40;
 
 /// What a key asks to read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Look {
     /// An epic's body and its release's documents.
     Epic(TicketId),
@@ -53,6 +55,8 @@ pub enum Look {
     Ticket(TicketId),
     /// An epic's graph as its tickets read now, and whether it holds to O3's shape.
     Graph(TicketId),
+    /// The Deliverables of a release's `understanding.md`, flagged ones first (D12).
+    Deliverables(ReleaseVersion),
 }
 
 /// What a look read.
@@ -64,6 +68,28 @@ pub enum Looked {
     Ticket(TicketRead),
     /// An epic's graph and its shape check.
     Graph(Box<GraphRead>),
+    /// A release's Deliverables.
+    Deliverables(DeliverablesRead),
+}
+
+/// A release's Deliverables as the palette's reopen entry lists them (D12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliverablesRead {
+    /// The release.
+    pub version: ReleaseVersion,
+    /// The Deliverables, flagged ones first, or why they could not be read.
+    pub picks: Result<Vec<DeliverablePick>, String>,
+}
+
+/// One Deliverable in the reopen list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliverablePick {
+    /// Its id.
+    pub id: DeliverableId,
+    /// Its words, printable.
+    pub words: String,
+    /// Why a later document flags it `Unclear`, when one does.
+    pub flag: Option<String>,
 }
 
 /// An epic's graph as `d` reads it (D23): the view of its tickets and the shape check beside it.
@@ -167,7 +193,53 @@ pub fn read(root: &Path, state_dir: &Path, look: Look, alive: &dyn Fn(&Holder) -
         Look::Epic(epic) => Looked::Epic(read_epic(root, epic)),
         Look::Ticket(ticket) => Looked::Ticket(read_ticket(state_dir, ticket, alive)),
         Look::Graph(epic) => Looked::Graph(Box::new(read_graph(root, epic))),
+        Look::Deliverables(version) => Looked::Deliverables(read_deliverables(root, version)),
     }
+}
+
+/// The Deliverables of `version`'s `understanding.md` in the project at `root`: those a flag line
+/// of the Understanding, the objectives or the design names first, each group in document order;
+/// dropped ones are left out.
+pub fn read_deliverables(root: &Path, version: ReleaseVersion) -> DeliverablesRead {
+    let picks = Composition::load(root)
+        .map_err(|error| printable(&format!("the manifest cannot be read: {error}")))
+        .and_then(|composition| {
+            let folder = ReleaseFolder::of(root, composition.manifest(), version.as_str());
+            let understanding = std::fs::read_to_string(folder.understanding_document())
+                .map_err(|error| printable(&format!("understanding.md cannot be read: {error}")))?;
+            let mut flags = unclear_lines(&understanding);
+            for later in [folder.objectives_document(), Some(folder.design_document())]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(text) = std::fs::read_to_string(later) {
+                    flags.extend(unclear_lines(&text));
+                }
+            }
+            let (mut flagged, mut rest) = (Vec::new(), Vec::new());
+            for deliverable in deliverables(&understanding)
+                .into_iter()
+                .filter(|deliverable| !deliverable.dropped)
+            {
+                let flag = flags
+                    .iter()
+                    .find(|(id, _)| *id == deliverable.id)
+                    .map(|(_, why)| printable(why));
+                let pick = DeliverablePick {
+                    id: deliverable.id,
+                    words: printable(&deliverable.words),
+                    flag,
+                };
+                if pick.flag.is_some() {
+                    flagged.push(pick);
+                } else {
+                    rest.push(pick);
+                }
+            }
+            flagged.extend(rest);
+            Ok(flagged)
+        });
+    DeliverablesRead { version, picks }
 }
 
 /// The graph of the epic `epic` of the project at `root`: [`show`] and [`verify`] over its board,

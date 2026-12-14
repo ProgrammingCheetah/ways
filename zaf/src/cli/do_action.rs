@@ -271,6 +271,53 @@ pub(in crate::cli) fn run_named_phase_in(
     )
 }
 
+/// [`run_named`] for the chair's own calls in the project at `root`, from its root: `name` run
+/// with `args` and no terminal for it, the version being the one given.
+pub(in crate::cli) fn run_named_args_in(
+    root: &Path,
+    name: &str,
+    args: &[OsString],
+    version: &str,
+) -> RunOutcome {
+    run_named_at(
+        Some(root),
+        name,
+        args,
+        None,
+        Terminal::Absent,
+        VersionFrom::Given(version),
+        None,
+        None,
+    )
+}
+
+/// [`run_named_phase`] for `zaf begin window`: the phase's action on the window's terminal, told
+/// the session's process once it has started.
+pub(super) fn run_named_window(
+    root: &Path,
+    name: &str,
+    terminal: Terminal,
+    phase: PhaseEnv,
+    started: &dyn Fn(u32),
+) -> RunOutcome {
+    let version = phase.version.clone();
+    let step = RunStep {
+        dir: None,
+        head: None,
+        started,
+    };
+    run_named_at(
+        Some(root),
+        name,
+        &[],
+        None,
+        terminal,
+        VersionFrom::Given(&version),
+        Some(step),
+        Some(phase),
+    )
+}
+
 fn run_named_with(
     name: &str,
     args: &[OsString],

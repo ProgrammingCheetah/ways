@@ -370,6 +370,7 @@ fn pull_request_of(printed: &str) -> Result<ReleasePullRequest, BuildError> {
 fn check_signed(folder: &ReleaseFolder, version: &str) -> Result<(), BuildError> {
     let document = match phase_due(folder, &[], version).phase {
         Phase::Nothing => return Ok(()),
+        Phase::Understanding => folder.understanding_document(),
         Phase::Objectives => folder
             .objectives_document()
             .unwrap_or_else(|| folder.path().join("objectives.md")),
@@ -462,6 +463,7 @@ impl Runs<'_> {
             release_dir: PathBuf::from(self.folder),
             input: None,
             ready: None,
+            deliverable: None,
         });
         Ok(run_action(&request))
     }

@@ -60,6 +60,9 @@ pub fn draw_into(chair: &Chair, buffer: &mut Buffer, area: Rect, now: Instant, w
     if let Mode::Palette(selected) = chair.mode {
         palette(chair, buffer, area, selected);
     }
+    if let Mode::Reopen(selected) = chair.mode {
+        reopen_list(chair, buffer, area, selected);
+    }
 }
 
 /// Writes `spans` at `(x, y)`, cut at `width` cells.
@@ -405,6 +408,71 @@ fn palette(chair: &Chair, buffer: &mut Buffer, area: Rect, selected: usize) {
         x,
         y + 1 + u16::try_from(shown).unwrap_or(0),
         rule(('└', '┘'), None, more("↓", count - first - shown), verb),
+        PALETTE_WIDTH,
+    );
+}
+
+/// The Deliverables the palette's reopen entry lists, flagged ones first and marked `!`, in a box
+/// like the palette's; while they are read, or when they cannot be, a line that says so.
+fn reopen_list(chair: &Chair, buffer: &mut Buffer, area: Rect, selected: usize) {
+    let theme = chair.theme;
+    let verb = theme.style(Meaning::Verb);
+    let x = area.x + area.width.saturating_sub(PALETTE_WIDTH) / 2;
+    let y = area.y + 4;
+    let lines: Vec<(String, bool)> = match chair.looks.deliverables.as_ref().map(|read| &read.picks)
+    {
+        None => vec![("reading the Deliverables…".to_owned(), false)],
+        Some(Err(why)) => vec![(why.clone(), false)],
+        Some(Ok(picks)) if picks.is_empty() => {
+            vec![("understanding.md holds no Deliverable".to_owned(), false)]
+        }
+        Some(Ok(picks)) => picks
+            .iter()
+            .enumerate()
+            .map(|(index, pick)| {
+                let mark = if pick.flag.is_some() { '!' } else { ' ' };
+                (
+                    format!("{mark} {} {}", pick.id, pick.words),
+                    index == selected,
+                )
+            })
+            .collect(),
+    };
+    let room = usize::from(area.bottom().saturating_sub(4).saturating_sub(y)).max(1);
+    let shown = lines.len().min(room);
+    let first = first_shown(selected, shown);
+    let heading = Some(Span::styled(" reopen Understanding on ", theme.bold()));
+    put(
+        buffer,
+        x,
+        y,
+        rule(('┌', '┐'), heading, None, verb),
+        PALETTE_WIDTH,
+    );
+    for (row, (text, picked)) in lines.iter().skip(first).take(shown).enumerate() {
+        let inner = usize::from(PALETTE_WIDTH).saturating_sub(4);
+        let style = if *picked {
+            theme.reverse()
+        } else {
+            Style::new()
+        };
+        put(
+            buffer,
+            x,
+            y + 1 + u16::try_from(row).unwrap_or(0),
+            vec![
+                Span::styled("│", verb),
+                Span::styled(format!(" {:<inner$} ", fit(text, inner)), style),
+                Span::styled("│", verb),
+            ],
+            PALETTE_WIDTH,
+        );
+    }
+    put(
+        buffer,
+        x,
+        y + 1 + u16::try_from(shown).unwrap_or(0),
+        rule(('└', '┘'), None, None, verb),
         PALETTE_WIDTH,
     );
 }

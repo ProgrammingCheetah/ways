@@ -673,14 +673,41 @@ fn instance_env(
 }
 
 /// The runner line the instance starts on: `[runners.claude]` for the role, `{root}` the
-/// workspace, `{prompt}` and `{dir}` filled.
+/// workspace, `{prompt}` and `{dir}` filled, and a read grant for each brief zaf wrote the
+/// instance ([`own_readable`]).
 pub fn launch_line(
     composition: &Composition,
     request: &LaunchRequest,
 ) -> Result<String, LaunchError> {
-    let (line, _) =
-        composition.role_launch_in(&run_request(composition, request)?, &request.dir)?;
+    let (line, _) = composition.role_launch_granted(
+        &run_request(composition, request)?,
+        &request.dir,
+        &own_readable(composition, &request.instance),
+    )?;
     Ok(line)
+}
+
+/// What `instance`'s launch may read beyond its workspace, each only where zaf wrote it: its own
+/// brief folder ([`own_brief_folder`]), and for the Bookkeeper the briefs in its own run folder
+/// ([`crate::app::bookkeeper::launch::readable_in`]), never that folder's launch records.
+fn own_readable(composition: &Composition, instance: &Instance) -> Vec<PathBuf> {
+    let mut readable: Vec<PathBuf> = Some(own_brief_folder(composition, instance))
+        .filter(|folder| folder.is_dir())
+        .into_iter()
+        .collect();
+    if instance.role.as_str() == crate::app::bookkeeper::runs::BOOKKEEPER_ROLE {
+        let run = absolute(&composition.state_dir().join(RUNS)).join(slug(instance));
+        readable.extend(crate::app::bookkeeper::launch::readable_in(&run));
+    }
+    readable
+}
+
+/// The folder zaf writes `instance`'s briefs in, `<state dir>/briefs/<slug>`, absolute: the
+/// tick's standing brief ([`crate::app::spawn::brief_file`]) and `zaf brief`'s packs alike. Its
+/// own and no other launch's, since the slug is the instance's.
+pub fn own_brief_folder(composition: &Composition, instance: &Instance) -> PathBuf {
+    let state = absolute(&composition.state_dir());
+    crate::app::brief::brief_dir(&state, &instance.to_string())
 }
 
 /// The runner's request for `request`, with the role's profile.
@@ -823,6 +850,27 @@ pub fn describe_launch(
     role: &RoleName,
     run_dir: &Path,
 ) -> Result<LaunchLines, PortError> {
+    describe_granted(composition, role, run_dir, &[])
+}
+
+/// [`describe_launch`] for `instance`, the launch the tick would make: its runner line carries
+/// the read grant for the instance's own brief folder, which the tick writes its brief into
+/// before it starts it.
+pub fn describe_launch_of(
+    composition: &Composition,
+    instance: &Instance,
+    run_dir: &Path,
+) -> Result<LaunchLines, PortError> {
+    let brief = own_brief_folder(composition, instance);
+    describe_granted(composition, &instance.role, run_dir, &[brief])
+}
+
+fn describe_granted(
+    composition: &Composition,
+    role: &RoleName,
+    run_dir: &Path,
+    readable: &[PathBuf],
+) -> Result<LaunchLines, PortError> {
     let unavailable = |why: String| PortError::Unavailable(why);
     let zaf = crate::app::schedule::binary::path_to_start().map_err(unavailable)?;
     let prompt = "<prompt>";
@@ -845,7 +893,7 @@ pub fn describe_launch(
         holder_file: None,
     };
     let (runner, _) = composition
-        .role_launch_in(&request, run_dir)
+        .role_launch_granted(&request, run_dir, readable)
         .map_err(|error| unavailable(error.to_string()))?;
     Ok(LaunchLines { launch, runner })
 }

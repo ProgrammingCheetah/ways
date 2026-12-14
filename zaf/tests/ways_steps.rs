@@ -104,7 +104,7 @@ const FIX_ONLY: [&str; 1] = ["ci-rerun"];
 
 /// The actions only the Engineer runs: `ship` merges onto any base, `main` included, and `design`
 /// is the Engineer's own session on the terminal.
-const OWNER_ONLY: [&str; 3] = ["design", "objectives", "ship"];
+const OWNER_ONLY: [&str; 4] = ["design", "objectives", "ship", "understanding"];
 
 /// The three actions that run one line, each with that line.
 const LINES: [(&str, &str); 3] = [

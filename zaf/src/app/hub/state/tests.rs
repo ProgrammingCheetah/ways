@@ -919,6 +919,7 @@ fn a_line_task_carries_its_waits_and_the_releases_due_are_read() {
         vec![DueRelease {
             version: "0.5.3".to_owned(),
             phase: crate::app::release::Phase::Design,
+            unclear: Vec::new(),
         }]
     };
 
@@ -963,6 +964,7 @@ fn a_line_task_carries_its_waits_and_the_releases_due_are_read() {
             version: "0.5.3".to_owned(),
             phase: "design".to_owned(),
             command: "zaf begin --version 0.5.3".to_owned(),
+            unclear: Vec::new(),
         }]
     );
     let json = serde_json::to_value(&state).expect("serializes");

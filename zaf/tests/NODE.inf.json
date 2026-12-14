@@ -72,7 +72,7 @@
     },
     {
       "name": "begin_build_stage.rs",
-      "role": "zaf begin at the build stage (signed documents, every open epic signed, one not done): on a pty under NO_COLOR it shows Build as the fourth stage and asks Q5's question; n prints the spawn line and exits 0, y execs `zaf spawn --watch --version <v>` (a stub zaf on PATH sees it)",
+      "role": "zaf begin at the build stage (signed documents, every open epic signed, one not done): on a pty under NO_COLOR it shows Build as the fifth stage and asks Q5's question; n prints the spawn line and exits 0, y execs `zaf spawn --watch --version <v>` (a stub zaf on PATH sees it)",
       "node": false
     },
     {
@@ -168,6 +168,11 @@
     {
       "name": "local_manifest.rs",
       "role": ".zaf/local.toml as the manifest's top layer: its slots win, any other manifest setting fails a verb",
+      "node": false
+    },
+    {
+      "name": "memory_chair.rs",
+      "role": "zaf's chair memory note records the outside window as a named reversal of 0.5.3's goal, with the pane as the fallback",
       "node": false
     },
     {

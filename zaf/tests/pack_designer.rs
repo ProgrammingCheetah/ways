@@ -233,7 +233,7 @@ fn objectives_opens_the_designer_with_the_phase_header() {
         "objectives",
         "0.6.0",
         ".teams/releases/0.6.0",
-        "no input",
+        "Input: understanding.md",
         "objectives.md",
         "scope.md",
         "zaf takes the Engineer's signature",

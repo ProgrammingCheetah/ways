@@ -3,6 +3,7 @@
 # zaf 1: refused: no ZAF_ROOT, so it was not run by zaf in a project; or claude's own exit 1
 # zaf mode: 700
 # zaf terminal: yes
+# changed: its phase header names understanding.md and the flag line `Unclear: DL<n>: <why>`, which holds the design's signature until it is gone
 # changed: its phase header tells the Designer the design holds one `toml vocabulary` block of the release's names, and that a name a plan uses must be in it or in the plan's `New names:`
 # changed: its phase header tells the Designer that each "Done when" line names, in backticks, the test that proves it
 # changed: its phase header tells the Designer to say "Ready for Exit." and run `zaf begin ready` when the document is done, which ends the session
@@ -26,6 +27,8 @@ zaf takes the Engineer's signature when this session ends, so write no sign-off.
 When you judge the document done, say \"Ready for Exit.\" and run 'zaf begin ready': zaf then ends this session.
 
 The design builds on the objectives document in the release folder.
+The Engineer's Understanding is understanding.md in the release folder: the design serves its Deliverables.
+A Deliverable you cannot design is flagged, never changed: write a line of its own in design.md that starts 'Unclear: DL<n>: <why>'. While that line is there zaf takes no signature, and the Engineer reopens Understanding. Once the Understanding is signed again, design from the changed Deliverable and remove the line.
 The design holds one vocabulary block, the fenced block opened by \`\`\`toml vocabulary, listing the release's names, the names the planner may use. A name a plan uses must be in it or in the plan's 'New names:'.
 Each \"Done when\" line names its test: a \"Done when\" line names a test in backticks, so a plan's acceptance can be checked by 'zaf check'."
     if [ "$#" -gt 0 ]; then

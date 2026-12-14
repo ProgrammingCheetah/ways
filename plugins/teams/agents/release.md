@@ -107,6 +107,8 @@ Each row names the tool, then its `args`.
 | `setup` `["--isolated", "<checkout>", "--root", "<dir>"]`, `--root` optional | refused to instances; the Engineer's: make zaf's own folder for a checkout, a bare store and zaf's clone of it, under `<dir>` or the zaf home |
 | `login` `["save"]` | refused to instances and inside Claude Code; the Engineer's: read zaf's model token from the terminal, never from an argument, and keep it through the `login` action |
 | `login` `["status"]` | say when zaf's token was saved and when it ends, about a year after |
+| `begin` `["--version", "<v>", "--phase", "understanding", "--deliverable", "DL<n>"]`, `--deliverable` optional | run in a terminal by the Engineer or the chair, not called as a tool, and refused inside an instance: begin the Understanding phase, or with `--deliverable` reopen the Understanding on that one Deliverable |
+| `begin` `["window", "<record>"]` | run in a terminal by the Engineer or the chair, not called as a tool: run the handed phase session the window record names on its own terminal |
 
 Asking well:
 - Ask everything you have at once: one call of the `ask` tool carries up to five questions.

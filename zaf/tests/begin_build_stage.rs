@@ -1,5 +1,5 @@
 //! `zaf begin --version <v>` at the build stage (every open epic of the version signed, one not
-//! done): the screen draws the four stages with the fourth marked and asks `Every epic of <v> is
+//! done): the screen draws the five stages with the fifth marked and asks `Every epic of <v> is
 //! signed. Start the build now? [Y/n]`. A yes becomes `zaf spawn --watch --version <v>` in place
 //! (a stub `zaf` on PATH records its arguments); a no prints the spawn line and exits 0. The
 //! terminal is a pty the test opens.
@@ -140,9 +140,9 @@ fn begin_build_stage_asks_to_start() {
     let (code, shown) = begin_on_pty(&project, "n\n");
 
     assert_eq!(code, 0, "{shown}");
-    assert!(shown.contains("You are at the fourth:"), "{shown}");
-    assert!(shown.contains("▸ 4. Build"), "{shown}");
-    assert!(shown.contains("✓ 3. Epics"), "{shown}");
+    assert!(shown.contains("You are at the fifth:"), "{shown}");
+    assert!(shown.contains("▸ 5. Build"), "{shown}");
+    assert!(shown.contains("✓ 4. Epics"), "{shown}");
     assert!(shown.contains(QUESTION), "{shown}");
     assert!(shown.contains("[Y/n]"), "{shown}");
     assert!(!spawned.exists(), "a no starts nothing");

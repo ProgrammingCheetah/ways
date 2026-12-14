@@ -2799,13 +2799,13 @@ fn stale_line_of_one_profile_matches_its_line() {
 
 /// The generation and the hash of what `init` writes for [`GUARD_FIXTURE`], fixed together: the
 /// pair that was current when `GENERATION` was last raised. Raising `GENERATION` means updating both.
-const GUARDED_GENERATION: u32 = 23;
-const GUARDED_HASH: &str = "f47c68820705b5e7d5a02f60c5a5f99068096b90d136efa67013c618f3680741";
+const GUARDED_GENERATION: u32 = 25;
+const GUARDED_HASH: &str = "c51296986123663696c83c1e3c25d34e9ff175a8c4c6b14c73e7150f1ad5ac5d";
 
 /// The generation and the hash of what `init` does for [`PACK_GUARD_FIXTURE`], fixed together as
 /// the first case's pair is: the commands the pack step ran, in order, and every file written.
-const GUARDED_PACK_GENERATION: u32 = 23;
-const GUARDED_PACK_HASH: &str = "ed9e62d28477f324a7af72ef94b8bca8dc7b7d43b9d3bd4282bfb62fe56eebbd";
+const GUARDED_PACK_GENERATION: u32 = 25;
+const GUARDED_PACK_HASH: &str = "e4d7324322ec682cc93eb2ac28a1d43c48769400743473b45c743b21711d0773";
 
 /// A fixture manifest with a `[pack]` section, reaching the plugin commands, the pack's tag record
 /// and the settings written after the install.

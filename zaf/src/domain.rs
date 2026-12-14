@@ -13,6 +13,7 @@ mod caller;
 mod changed_files;
 mod ci;
 mod container;
+mod deliverables;
 mod document_signature;
 mod epic;
 mod finding;
@@ -58,6 +59,9 @@ pub use ci::{PullRequestFilter, WorkflowFilter, checks_expected};
 pub use container::{
     ContainerId, ContainerName, ContainerSpec, ImageRef, Mount, ProcessGroup, RuntimeKind,
     StopSignal, VolumeName,
+};
+pub use deliverables::{
+    Deliverable, DeliverableId, RowKind, deliverables, shape_faults, trace_faults, unclear_lines,
 };
 pub use document_signature::{DocumentSignature, SignatureState};
 pub use epic::done::{EpicTasks, done_epics};

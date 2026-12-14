@@ -113,6 +113,7 @@ fn project(remote: bool) -> Project {
     if remote {
         jj(&project.root, &["git", "push", "--bookmark", "main"]);
     }
+    sign(&project, "understanding.md", "# Understanding\n");
     sign(&project, "objectives.md", "# Objectives\n");
     sign(&project, "design.md", "# Design\n");
     project
@@ -844,4 +845,40 @@ fn a_failed_delivery_check_is_a_refusal_and_a_port_a_backend() {
         ))),
         BuildError::Backend("backend failed: git broke".to_owned())
     );
+}
+
+#[test]
+fn spawn_start_refuses_while_understanding_is_due() {
+    let project = project(true);
+    write(
+        &project.root.join(FOLDER).join("understanding.md"),
+        "# Understanding\n",
+    );
+    std::fs::remove_file(project.root.join(FOLDER).join("objectives.md")).expect("remove");
+
+    let error = start_of(&project).expect_err("refused");
+
+    assert!(
+        matches!(&error, BuildError::Unsigned { document } if document == "understanding.md"),
+        "{error:?}"
+    );
+    assert_eq!(remote_ref(&project, BRANCH), None);
+}
+
+#[test]
+fn spawn_start_refuses_stale_objectives() {
+    let project = project(true);
+    let later = UNIX_EPOCH + std::time::Duration::from_secs(60);
+    write(
+        &project.root.join(FOLDER).join("understanding.md"),
+        &DocumentSignature::sign("# Understanding\n", later),
+    );
+
+    let error = start_of(&project).expect_err("refused");
+
+    assert!(
+        matches!(&error, BuildError::Unsigned { document } if document == "objectives.md"),
+        "{error:?}"
+    );
+    assert_eq!(remote_ref(&project, BRANCH), None);
 }
