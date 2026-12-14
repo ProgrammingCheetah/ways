@@ -812,6 +812,8 @@ mod pack_actions {
             .env("ZAF_ROOT", root)
             .envs(places(root))
             .env("ZAF_BASE", base)
+            // The suite's own caller may name another program (a jj project's gate does).
+            .env_remove("ZAF_VCS_PROGRAM")
             .env("ZAF_VCS", vcs)
             .env("GIT_AUTHOR_NAME", "Test Author")
             .env("GIT_AUTHOR_EMAIL", "a@example.com")
@@ -1216,6 +1218,7 @@ mod pack_actions {
             .arg(pack.join("sync-base"))
             .arg("2")
             .env("PATH", path)
+            .env_remove("ZAF_VCS_PROGRAM")
             .env("ZAF_ROOT", &root)
             .envs(places(&root))
             .env("ZAF_SLICE", GIT_SLICE)
