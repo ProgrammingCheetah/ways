@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rounds tuner</title>
+<style>
+:root{color-scheme:light;--plane:#f9f9f9;--surface:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;--ring:rgba(11,11,11,.10);--s1:#257de0;--s2:#f47230;--s3:#00b894;--wash:#257de014;--warn:#fbb315;--good:#006c10;--ci:#9a9a9a;--h0:#e4f0fe;--h1:#0e3d7e}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--plane:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--ring:rgba(255,255,255,.10);--s1:#338ced;--s2:#e76624;--s3:#00a888;--wash:#338ced22;--good:#53c556;--ci:#7c7c7c;--h0:#13233a;--h1:#84b9f3}}
+*{box-sizing:border-box}body{margin:0;background:var(--plane);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+.app{display:grid;grid-template-columns:318px minmax(0,1fr);min-height:100vh}
+aside{position:sticky;top:0;height:100vh;overflow-y:auto;background:var(--surface);border-right:1px solid var(--ring);padding:18px 18px 40px}
+main{padding:18px 24px 60px;min-width:0}
+h1{font-size:20px;margin:0 0 2px;font-weight:650}h2{font-size:15px;margin:0;font-weight:650}h3{font-size:13px;margin:20px 0 8px;font-weight:650;padding-top:14px;border-top:1px solid var(--grid)}
+p{margin:0}.sub{color:var(--ink2);font-size:13px;max-width:78ch}
+select{min-width:0}#tornado,#line{overflow-x:auto}select,button{font:inherit;font-size:13px;color:var(--ink);background:var(--surface);border:1px solid var(--axis);border-radius:6px;padding:5px 9px;max-width:100%}button{cursor:pointer}button:hover{background:var(--wash)}
+button.main{background:var(--s1);border-color:var(--s1);color:#fff}button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--s1);outline-offset:2px}
+.p{margin:0 0 12px}.p label{display:flex;justify-content:space-between;gap:10px;font-size:13px}.p output{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}.p.changed output{color:var(--s1)}
+.p input[type=range]{width:100%;margin:4px 0 0;accent-color:var(--s1);display:block}.p small{color:var(--ink2);font-size:12px;display:block}
+.row{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}.row label{min-width:0;max-width:100%;font-size:13px;color:var(--ink2);display:flex;gap:6px;align-items:center}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:10px;margin:16px 0}
+.tile,.card{background:var(--surface);border:1px solid var(--ring);border-radius:10px}.tile{padding:11px 13px}.tile b{display:block;font-size:25px;font-weight:600;line-height:1.2}.tile span{font-size:12px;color:var(--ink2);display:block}.tile .d{color:var(--ink2)}.tile .d.up{color:var(--good)}
+.card{padding:15px 17px;margin:0 0 16px}.card>header{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 18px;align-items:flex-start;margin-bottom:10px}
+.scroll{overflow:auto;max-height:560px}.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:16px}.two .card{min-width:0}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--ink2)}.legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px}.legend i.l{height:3px;width:16px;border-radius:2px;vertical-align:3px}.legend i.sq{border-radius:2px}
+svg{display:block}svg text{fill:var(--ink);font-size:12px}svg text.m{fill:var(--ink2);font-size:11px}
+.nd{cursor:pointer}.dim{opacity:.16}.hit{cursor:pointer}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--surface);border:1px solid var(--axis);border-radius:8px;padding:8px 10px;font-size:12px;max-width:340px;box-shadow:0 4px 16px rgba(0,0,0,.18);display:none}#tip b{display:block;margin-bottom:2px}#tip ul{margin:4px 0 0;padding-left:16px}
+table{border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:5px 14px 5px 0;border-bottom:1px solid var(--grid)}th{font-weight:500;color:var(--ink2)}td.n,th.n{text-align:right}
+.refuse{border-color:var(--warn);padding:12px 15px;margin:12px 0}details summary{cursor:pointer;font-size:13px;color:var(--ink2)}
+@media(max-width:860px){.app{display:block}aside{position:static;height:auto}.two{grid-template-columns:minmax(0,1fr)}}
+@media(prefers-reduced-motion:no-preference){.nd,.eg{transition:opacity .12s}}
+</style></head><body><div class="app">
+<aside aria-label="Values"><h1>Rounds tuner</h1><p class="sub">Move a value and the tree, the rounds and the build time follow.</p>
+<div class="row" style="margin-top:12px"><button id="reset">Reset all</button><button id="pin">Pin these values</button><button id="copy">Copy values</button></div><div id="params"></div></aside>
+<main>
+<div class="row"><label>Plan <select id="plan"></select></label><label>Compare with <select id="cmp"></select></label></div>
+<div id="refuse"></div><div class="tiles" id="tiles"></div>
+<section class="card"><header><div><h2>The tree of cuts</h2><p class="sub">Each dot is a cut. Each box is one task. A curve on the right joins two boxes that Merge put back together.</p></div>
+<div class="legend"><span><i style="background:var(--s1)"></i>a name became an interface</span><span><i style="background:var(--s2)"></i>a real wait crosses</span><span><i style="background:var(--s3)"></i>both sides write one area</span><span><i style="border:1.5px solid var(--axis)"></i>nothing crosses</span></div></header><div class="scroll" id="tree"></div></section>
+<section class="card"><header><div><h2>The rounds</h2><p class="sub">Point at a task to see what it waits on and what waits on it. Columns are the forecast; the build cuts rounds by readiness.</p></div>
+<div class="legend"><span><i class="l" style="background:var(--s1)"></i>waits on an interface</span><span><i class="l" style="background:var(--s2)"></i>waits on real work</span><span><i class="l" style="background:var(--s3)"></i>takes turns on an area</span></div></header><div class="scroll" id="graph"></div></section>
+<section class="card"><header><div><h2>The build, on the clock</h2><p class="sub">One row per slot, then the CI runs. Fixing holds no CI run, so more rows can show than run at once.</p></div>
+<div class="legend"><span><i class="sq" style="background:var(--s1)"></i>a task runs</span><span><i class="sq" style="background:var(--ci)"></i>CI, re-runs included</span><span><i class="sq" style="background:var(--s2)"></i>expected fixing</span></div></header><div class="scroll" id="clock"></div></section>
+<div class="row" style="margin:4px 0 12px"><label>Measure below <select id="metric"></select></label><span class="sub" id="busy"></span></div>
+<div class="two"><section class="card"><header><div><h2>Which values matter</h2><p class="sub">How far the result moves when one value goes through its whole range and the rest stay. Click one to plot it.</p></div>
+<div class="legend"><span><i class="sq" style="background:var(--s1)"></i>the algorithm's</span><span><i class="sq" style="background:var(--ci)"></i>the build's</span></div></header><div id="tornado"></div></section>
+<section class="card"><header><div><h2 id="lineT"></h2><p class="sub">The same build, one value moving.</p></div><div class="legend"><span><i class="l" style="background:var(--s1)"></i>these values</span><span><i class="l" style="background:var(--s2)"></i>0.6.0's plan, in rounds</span></div></header><div id="line"></div></section></div>
+<section class="card"><header><div><h2>Two values at once</h2><p class="sub">Click a cell to use it. A thick ring marks the lowest, a thin one where you are.</p></div><div class="row"><label>Across <select id="hx"></select></label><label>Down <select id="hy"></select></label></div></header><div class="scroll" id="heat"></div></section>
+<section class="card"><header><div><h2>Find the best values</h2><p class="sub">Moves the algorithm's values one at a time, keeps what lowers the score, and repeats until nothing helps. The build's values stay as you set them.</p></div></header>
+<div class="row" style="margin-bottom:12px"><label>Tune on <select id="on"><option value="this">this plan</option><option value="train">0.6.2 to 0.6.4, then check on 0.6.5</option><option value="all">all four releases</option></select></label>
+<label>One model hour counts as <select id="price"><option value="0">0 build hours</option><option value="0.1" selected>0.1 build hours</option><option value="0.25">0.25 build hours</option><option value="0.5">0.5 build hours</option></select></label>
+<label>Runs cut off, at most <select id="guard"><option>16</option><option selected>22</option><option>30</option><option>40</option><option>100</option></select>%</label><button class="main" id="find">Find</button></div><div id="best"><p class="sub">Nothing searched yet.</p></div></section>
+<section class="card"><h2>What the clock assumes</h2><ul class="sub" style="margin:8px 0 0;padding-left:18px"><li>The plans are the real records of 40 epics: 399 tasks with their size, writes, provides and needs.</li><li>Run minutes, CI minutes, the chance of red, fix runs and runs cut off were measured on past builds. Only sizes 1 and 2 ever ran, so anything above size 2 is a projection.</li><li>The minutes of an interface task are a guess.</li><li>It uses expected values and never random ones. A fix is counted as model time but takes no slot. Questions to you are not modelled.</li><li>One plan per epic. In a whole release the epics build together and share the slots.</li></ul></section>
+</main></div><div id="tip" role="status"></div>
+<script>const DATA=/*DATA*/;</script><script>/*ENGINE*/</script><script>/*APP*/</script></body></html>
