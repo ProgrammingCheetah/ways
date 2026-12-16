@@ -69,6 +69,8 @@ fn a_line_left_by_a_scheduler_that_died_is_taken_over() {
         zaf: "0.3.0".to_owned(),
         version: "0.3.0".to_owned(),
         hub: false,
+        end: None,
+        ended: None,
     };
     std::fs::write(dir.path().join(LOCK_FILE), dead.line()).expect("a stale line");
 
@@ -141,6 +143,8 @@ fn a_live_line_whose_lock_nobody_holds_is_no_scheduler() {
         zaf: "0.3.1".to_owned(),
         version: "0.4.0".to_owned(),
         hub: false,
+        end: None,
+        ended: None,
     };
     std::fs::write(dir.path().join(LOCK_FILE), line.line()).expect("a live line");
 
@@ -209,6 +213,122 @@ fn a_reader_never_finds_the_line_half_rewritten() {
     let lock = writer.join().expect("the writer");
     assert!(reads > 10, "only {reads} reads while it rewrote");
     assert_eq!(line_in(dir.path()), lock.holding().line());
+}
+
+/// A line as 0.6.4 wrote it, of process 4242, with no end.
+const OLD_LINE: &str = "{\"pid\":4242,\"start\":\"123456\",\"since\":\"1970-01-01T00:16:40Z\",\
+                        \"zaf\":\"0.6.4\",\"version\":\"0.6.4\"}\n";
+
+#[test]
+fn lock_line_without_an_end_reads_as_before() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(dir.path().join(LOCK_FILE), OLD_LINE).expect("an old line");
+
+    let holding = Holding::parse(OLD_LINE).expect("parses");
+
+    assert_eq!(holding.holder(), me());
+    assert_eq!((holding.end, &holding.ended), (None, &None));
+    assert_eq!(holding.line(), OLD_LINE, "written back as it was");
+    // Behind a held lock it still names the holder.
+    let reader = File::open(dir.path().join(LOCK_FILE)).expect("open");
+    reader.lock().expect("held");
+    assert_eq!(running(dir.path(), &|_| true), Some(holding));
+    assert_eq!(
+        scheduler_life(dir.path(), &|_| true),
+        SchedulerLife::Running
+    );
+}
+
+#[test]
+fn lock_line_without_an_end_and_a_dead_process_reads_died() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    assert_eq!(
+        scheduler_life(dir.path(), &|_| false),
+        SchedulerLife::Never,
+        "no file"
+    );
+    // It took the lock now, so the logs below are its own.
+    let now = SystemTime::now();
+    let (lock, _) = SchedulerLock::take(dir.path(), &me(), "0.6.5", "0.6.5", now).expect("taken");
+    drop(lock);
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).expect("logs");
+    let stamped = log_name(now, &ReleaseVersion::from("0.6.5"));
+    std::fs::write(logs.join(stamped), "up\nthe last thing it said\n\n").expect("a log");
+
+    assert_eq!(
+        scheduler_life(dir.path(), &|_| false),
+        SchedulerLife::Died {
+            last_tick: None,
+            last_line: Some("the last thing it said".to_owned()),
+        }
+    );
+    // The terminal's log, written later, is its log when it ran in a terminal.
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(dir.path().join(LOG_FILE), "tick 3\n").expect("the terminal's log");
+    assert!(
+        matches!(
+            scheduler_life(dir.path(), &|_| false),
+            SchedulerLife::Died { last_line: Some(line), .. } if line == "tick 3"
+        ),
+        "the log written last"
+    );
+}
+
+#[test]
+fn a_line_with_an_end_is_no_scheduler_and_the_next_start_is_fresh() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let (lock, _) =
+        SchedulerLock::take(dir.path(), &me(), "0.6.5", "0.6.5", at(1_000)).expect("taken");
+
+    lock.end(SchedulerEnd::StoppedByHand, at(2_000));
+
+    assert!(
+        line_in(dir.path())
+            .ends_with("\"end\":\"stopped-by-hand\",\"ended\":\"1970-01-01T00:33:20Z\"}\n"),
+        "{}",
+        line_in(dir.path())
+    );
+    assert_eq!(running(dir.path(), &|_| true), None);
+    assert_eq!(
+        scheduler_life(dir.path(), &|_| false),
+        SchedulerLife::Ended {
+            end: SchedulerEnd::StoppedByHand,
+            at: at(2_000),
+        }
+    );
+    // The same process too, as a hub that starts its watch again: no restart, no take-over.
+    let (lock, taken) =
+        SchedulerLock::take(dir.path(), &me(), "0.6.5", "0.6.5", at(3_000)).expect("taken");
+    assert_eq!(taken, Taken::Fresh);
+    assert_eq!(lock.holding().since, "1970-01-01T00:50:00Z");
+    assert_eq!((lock.holding().end, &lock.holding().ended), (None, &None));
+}
+
+#[test]
+fn a_line_with_an_end_parses_on_the_fields_of_the_0_6_4_reader() {
+    /// The line as 0.6.4 reads it.
+    #[derive(serde::Deserialize)]
+    struct Old {
+        pid: u32,
+        start: String,
+        since: String,
+        zaf: String,
+        version: String,
+        #[serde(default)]
+        hub: bool,
+    }
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let (lock, _) =
+        SchedulerLock::take_in_hub(dir.path(), &me(), "0.6.5", "0.6.5", at(1_000)).expect("taken");
+    lock.end(SchedulerEnd::Asked, at(2_000));
+
+    let old: Old = serde_json::from_str(line_in(dir.path()).trim()).expect("parses");
+
+    assert_eq!((old.pid, old.start.as_str()), (4242, "123456"));
+    assert_eq!(old.since, "1970-01-01T00:16:40Z");
+    assert_eq!((old.zaf.as_str(), old.version.as_str()), ("0.6.5", "0.6.5"));
+    assert!(old.hub);
 }
 
 #[test]

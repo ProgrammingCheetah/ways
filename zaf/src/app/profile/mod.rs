@@ -71,7 +71,7 @@ pub use stamp::{PARTS, Reason, STAMP_FILE, StaleProfile, stale, stale_homes, sta
 use crate::app::actions::forbidden_action;
 use crate::app::bookkeeper::resume::RESUMED_FILE;
 use crate::app::bookkeeper::runs::BOOKKEEPER_ROLE;
-use crate::app::brief::INTERFACE_PAGE;
+use crate::app::brief::{BRIEFS_DIR, INTERFACE_PAGE};
 use crate::app::broker::{LAUNCH_RECORD, socket_in};
 use crate::app::login;
 use crate::app::plan::vocabulary_refused;
@@ -89,7 +89,7 @@ use crate::ports::{GateVerdict, PortError, Shell};
 /// The generation of what `zaf profile init` writes: raised by hand, and only when that changes
 /// (the settings, the denies, the pack step). Each stamp records it, and a stamp of another
 /// generation, or of none, is stale; a new zaf with the same number leaves profiles current.
-pub const GENERATION: u32 = 25;
+pub const GENERATION: u32 = 27;
 
 /// The folder under the state folder that holds the profiles.
 pub const PROFILES_DIR: &str = "profiles";
@@ -626,14 +626,28 @@ fn register(
     };
     let asked = tag_version(tag);
     let marker = home.join("plugins").join(INSTALLED_TAG_FILE);
-    if fs::read_to_string(&marker).is_ok_and(|installed| installed.trim() == asked) {
+    let id = pack_ref.to_string();
+    // What is installed is read, never the marker: the marker only records what this ran (D52).
+    let before = installed_version(home, &id);
+    if before.as_deref() == Some(asked) {
         return Ok(());
     }
-    add_marketplace(shell, home, &pack_ref.marketplace, MARKETPLACE_SOURCE)?;
-    let id = pack_ref.to_string();
     let line = install_line(home, &id);
-    install(shell, state_dir, home, &id, &line, report)?;
-    // Claude Code offers no version pin: what the install recorded is what the profile holds.
+    let mut reached = false;
+    if before.is_some() {
+        // Claude Code's install over an installed plugin does nothing: update it instead.
+        update(shell, state_dir, home, pack_ref, asked, report)?;
+        reached = installed_version(home, &id).as_deref() == Some(asked);
+        if !reached {
+            let remove = format!("{} {}", plugin_line(home, "uninstall"), single_quote(&id));
+            run(shell, &remove)?;
+        }
+    }
+    if !reached {
+        add_marketplace(shell, home, &pack_ref.marketplace, MARKETPLACE_SOURCE)?;
+        install(shell, state_dir, home, &id, &line, report)?;
+    }
+    // Claude Code offers no version pin: what is installed is what the profile holds.
     let Some(installed) = installed_version(home, &id) else {
         return Err(ProfileError::Install {
             line,
@@ -963,7 +977,9 @@ fn file_rules(tools: &[&str], pattern: &str) -> impl Iterator<Item = String> {
 /// - edits and writes of the profiles, the manifest files under `root` and any `.git/config`;
 /// - reads and writes of the state folder's named paths under `state_dir` (the folders of
 ///   [`STATE_DENIED_DIRS`], the cache and the role briefs among them, and the broker's socket) and of every run's launch record, which holds
-///   its key, and writes of the records zaf acts on ([`STATE_RECORDS`], [`RUN_RECORDS`]).
+///   its key, and writes of the records zaf acts on ([`STATE_RECORDS`], [`RUN_RECORDS`]);
+/// - edits of the briefs folder under `state_dir` ([`BRIEFS_DIR`]) and every Bash line naming it,
+///   while the read tool still reads it (0.6.5 D19).
 ///
 /// Every path comes from `boundary`, so a moved state folder or zaf home moves its rules. A Bash
 /// rule naming a path is a text match on that spelling only: these rules guard the tools a
@@ -1006,6 +1022,10 @@ fn boundary_rules(boundary: Boundary<'_>) -> Vec<String> {
         rules.extend(file_rules(&both, &format!("{path}/**")));
         rules.push(format!("Bash(*{}*)", &path[1..]));
     }
+    // Read-only, not hidden: an instance reads its brief with the read tool (0.6.5 D19).
+    let briefs = rule_path(&state_dir.join(BRIEFS_DIR));
+    rules.extend(file_rules(&WRITE_TOOLS, &format!("{briefs}/**")));
+    rules.push(format!("Bash(*{}*)", &briefs[1..]));
     let socket = rule_path(&socket_in(state_dir));
     rules.extend(file_rules(&both, &socket));
     rules.push(format!("Bash(*{}*)", &socket[1..]));

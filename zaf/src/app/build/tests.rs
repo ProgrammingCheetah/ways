@@ -882,3 +882,72 @@ fn spawn_start_refuses_stale_objectives() {
     );
     assert_eq!(remote_ref(&project, BRANCH), None);
 }
+
+fn versions_of(version: &str) -> Vec<crate::domain::ReleaseVersion> {
+    vec![crate::domain::ReleaseVersion::from(version)]
+}
+
+/// The text of `path` at the remote's `branch`, none when the branch or the file is not there.
+fn on_branch(project: &Project, branch: &str, path: &str) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(project.temp.path().join("remote.git"))
+        .args(["show", &format!("refs/heads/{branch}:{path}")])
+        .output()
+        .expect("git");
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn design_is_on_the_branch(project: &Project) {
+    let design =
+        std::fs::read_to_string(project.root.join(FOLDER).join("design.md")).expect("read");
+    assert_eq!(
+        on_branch(project, BRANCH, &format!("{FOLDER}/design.md")),
+        Some(design)
+    );
+}
+
+#[test]
+fn start_after_a_dead_schedulers_lock_puts_the_papers_on_the_branch() {
+    // A start that died before it opened the branch: the tick finds neither branch nor papers.
+    let project = project(true);
+    let composition =
+        Composition::load_with_home(&project.root, Some(&project.home)).expect("the manifest");
+    assert_eq!(remote_ref(&project, BRANCH), None);
+
+    let failed = crate::app::spawn::papers::place_missing(&composition, &versions_of(VERSION));
+
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(remote_ref(&project, BRANCH).is_some(), "the branch is open");
+    design_is_on_the_branch(&project);
+}
+
+#[test]
+fn papers_signed_again_reach_the_branch_at_the_next_tick() {
+    let project = project(true);
+    start_of(&project).expect("started");
+    let head = remote_ref(&project, BRANCH);
+    let composition =
+        Composition::load_with_home(&project.root, Some(&project.home)).expect("the manifest");
+    let quiet = crate::app::spawn::papers::place_missing(&composition, &versions_of(VERSION));
+    assert!(quiet.is_empty(), "{quiet:?}");
+    assert_eq!(
+        remote_ref(&project, BRANCH),
+        head,
+        "placed papers change nothing"
+    );
+
+    sign(&project, "design.md", "# Design, signed again\n");
+    let failed = crate::app::spawn::papers::place_missing(&composition, &versions_of(VERSION));
+
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_ne!(
+        remote_ref(&project, BRANCH),
+        head,
+        "a new commit holds them"
+    );
+    design_is_on_the_branch(&project);
+}

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Working;
-use crate::domain::plan::{MovedWait, Name, Node, NodeId, Order, WaitMove};
+use crate::domain::plan::{MovedWait, Name, Node, NodeId, NodeKind, Order, WaitKind, WaitMove};
 
 /// Adds the order edges to `working.orders`, which sort by the reference's edge key (natural
 /// from, natural to, name).
@@ -31,11 +31,12 @@ pub fn derive(working: &mut Working) -> Vec<MovedWait> {
     for node in &working.plan.nodes {
         for turn in &node.turns {
             if ids.contains(&turn.0) {
-                orders.push(Order {
-                    from: turn.0.clone(),
-                    to: node.id.clone(),
-                    needs: Name::from(format!("turn:{}", turn.1)),
-                });
+                orders.push(Order::new(
+                    turn.0.clone(),
+                    node.id.clone(),
+                    Name::from(format!("turn:{}", turn.1)),
+                    WaitKind::Turn,
+                ));
             }
         }
         let needs: BTreeSet<&Name> = node
@@ -43,13 +44,35 @@ pub fn derive(working: &mut Working) -> Vec<MovedWait> {
             .iter()
             .flat_map(|behaviour| &behaviour.needs)
             .collect();
+        let behaviour_needs: BTreeSet<&Name> = node
+            .behaviours
+            .iter()
+            .flat_map(|behaviour| &behaviour.behaviour_needs)
+            .collect();
         for name in needs {
+            if behaviour_needs.contains(name) {
+                // A behaviour wait is an edge the passes carry: on the real work, an implementer
+                // or else the body provider, never an interface and never re-derived as a name.
+                let givers = implementers(&working.plan.nodes, name, &provider);
+                if !givers.is_empty() {
+                    for from in givers.into_iter().filter(|from| **from != node.id) {
+                        orders.push(Order::new(
+                            from.clone(),
+                            node.id.clone(),
+                            name.clone(),
+                            WaitKind::Behaviour,
+                        ));
+                    }
+                    continue;
+                }
+            }
             if let Some(from) = provider.get(name).filter(|from| **from != &node.id) {
-                orders.push(Order {
-                    from: (*from).clone(),
-                    to: node.id.clone(),
-                    needs: name.clone(),
-                });
+                orders.push(Order::new(
+                    (*from).clone(),
+                    node.id.clone(),
+                    name.clone(),
+                    WaitKind::Name,
+                ));
             } else if !provider.contains_key(name)
                 && existing.is_some_and(|existing| existing.contains(name))
             {
@@ -63,6 +86,34 @@ pub fn derive(working: &mut Working) -> Vec<MovedWait> {
     }
     working.orders.extend(orders);
     moved
+}
+
+/// The nodes whose real work gives `name`: the body nodes whose behaviours implement it, else the
+/// body node that provides it. An interface node's stand-in is never one.
+fn implementers<'a>(
+    nodes: &'a [Node],
+    name: &Name,
+    provider: &BTreeMap<&Name, &'a NodeId>,
+) -> Vec<&'a NodeId> {
+    let implementing: Vec<&NodeId> = nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::Body)
+        .filter(|node| node.behaviours.iter().any(|b| b.implements.contains(name)))
+        .map(|node| &node.id)
+        .collect();
+    if !implementing.is_empty() {
+        return implementing;
+    }
+    provider
+        .get(name)
+        .copied()
+        .filter(|id| {
+            nodes
+                .iter()
+                .any(|node| node.id == **id && node.kind == NodeKind::Body)
+        })
+        .into_iter()
+        .collect()
 }
 
 /// The node that provides each name. A plan that gives one name two providers is refused before

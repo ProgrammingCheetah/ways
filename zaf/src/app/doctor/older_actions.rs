@@ -1,7 +1,7 @@
 //! A project action that differs from the pack's (0.6.3 D47): a file in the project's
 //! `.zaf/actions/` shadows the action of the same name that the installed pack carries and holds
 //! other bytes, so it may be older than the pack's. Doctor warns, once per such action, naming both
-//! files and `zaf update`. It never fails the report. Machine-tier actions are not read.
+//! files. It never fails the report. Machine-tier actions are not read.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,7 +46,8 @@ pub fn check(root: &Path, manifest: &Manifest) -> Vec<OlderAction> {
 
 impl OlderAction {
     /// `action <name> (project): older than the pack's (warning): <file> differs from the pack's
-    /// <file> (fix: zaf update brings the pack's in)`.
+    /// <file> (fix: the project keeps its own copy: compare the two, then port it to match the
+    /// pack's, or delete it)`.
     pub fn painted(&self) -> Line {
         vec![
             bold("action "),
@@ -56,13 +57,12 @@ impl OlderAction {
             piece(
                 Meaning::Dim,
                 format!(
-                    ": {} differs from the pack's {} (fix: ",
+                    ": {} differs from the pack's {} (fix: the project keeps its own copy: compare \
+                     the two, then port it to match the pack's, or delete it)",
                     self.project.display(),
                     self.pack.display()
                 ),
             ),
-            piece(Meaning::Verb, "zaf update"),
-            piece(Meaning::Dim, " brings the pack's in)"),
         ]
     }
 }

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::adapters::process;
 use crate::app::build::Released;
-use crate::app::schedule::lock::{self, LockError, SchedulerLock};
+use crate::app::schedule::lock::{self, LockError, SchedulerEnd, SchedulerLock};
 use crate::app::schedule::request::{self, Request, Requests};
 use crate::app::schedule::scheduler::{self, Asked, Ended, Found, Host, Memory, Opened};
 use crate::app::schedule::ticks;
@@ -267,9 +267,9 @@ impl WatchHandle {
         };
         let spawned = thread::Builder::new()
             .name("zaf-hub-watch".to_owned())
-            .spawn(move || {
-                run(&mut host, interval);
-                lock.release();
+            .spawn(move || match run(&mut host, interval) {
+                Some(end) => lock.end(end, SystemTime::now()),
+                None => lock.release(),
             });
         match spawned {
             Ok(thread) => {
@@ -350,14 +350,16 @@ impl std::fmt::Debug for WatchHandle {
     }
 }
 
-/// Runs the loop until its stop is asked, and gives back what no tick served.
-fn run(host: &mut HubHost, interval: Duration) {
+/// Runs the loop until its stop is asked, gives back what no tick served and says how it ended;
+/// none when it ended on an error.
+fn run(host: &mut HubHost, interval: Duration) -> Option<SchedulerEnd> {
     let first = vec!["hub".to_owned()];
-    let unserved = match scheduler::run(host, interval, first) {
-        Ended::Stopped { unserved, .. } => unserved,
+    let (end, unserved) = match scheduler::run(host, interval, first) {
+        Ended::Stopped { signal, unserved } => (scheduler::end_of(&signal), unserved),
+        Ended::Archived { unserved } => (SchedulerEnd::Archived, unserved),
         Ended::Failed(why) => {
             host.warn(&why);
-            return;
+            return None;
         }
     };
     // The requests no tick served stay for the next scheduler to name.
@@ -373,6 +375,7 @@ fn run(host: &mut HubHost, interval: Duration) {
             host.warn(&why);
         }
     }
+    Some(end)
 }
 
 /// The loop's world in the hub: the project's state folder, the stop a handle sets and what ticks.

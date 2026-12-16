@@ -7,7 +7,7 @@
 //! [`super::labels`]). Comments, claims, questions, rulings, signatures and the kind labels
 //! are the GitHub issues board's, read and written by the same shared code.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use serde_json::json;
@@ -28,11 +28,13 @@ use crate::adapters::notes::{
 };
 use crate::domain::schedule::Priority;
 use crate::domain::{
-    Epic, EpicTask, Escalated, Escalation, Instance, NewEpic, NewTask, OpenTicket, RuledQuestion,
-    RulingRecord, Signature, Standing, StandingAt, Ticket, TicketId, TicketState,
+    ClosedEpic, Epic, EpicTask, Escalated, Escalation, Instance, NewEpic, NewTask, OpenTicket,
+    ReleaseVersion, RuledQuestion, RulingRecord, Signature, Standing, StandingAt, Ticket, TicketId,
+    TicketState,
 };
 use crate::ports::{
     AccessCheck, Board, ClaimOutcome, ClaimRecord, IssueTypes, Login, NewQuestion, PortError,
+    RaisedQuestion,
 };
 
 /// A board kept as the issues of one Forgejo repository.
@@ -353,6 +355,19 @@ impl Board for ForgejoBoard {
         self.epic_from(&row)
     }
 
+    /// The closed issues labelled `epic` whose body names one of `versions`: one list read, no
+    /// comment and no dependency.
+    fn closed_epics(&self, versions: &[ReleaseVersion]) -> Result<Vec<ClosedEpic>, PortError> {
+        let rows = self.issues(&[EPIC_LABEL], "closed")?;
+        Ok(rows
+            .iter()
+            .filter(|row| !row.is_open())
+            .filter_map(|row| {
+                ClosedEpic::of(TicketId::from(row.number), &row.title, &row.body, versions)
+            })
+            .collect())
+    }
+
     /// One comment on the epic: the signature's marker over a line a person reads.
     fn sign(&self, epic: TicketId, signature: &Signature) -> Result<(), PortError> {
         let body = marked(&signature_marker(signature), SIGNATURE_TEXT);
@@ -426,6 +441,21 @@ impl Board for ForgejoBoard {
         });
         let opened: IssueRow = self.api.send(Method::Post, "issues", Some(&body))?;
         Ok(TicketId::from(opened.number))
+    }
+
+    /// One `PATCH` of the issue with the new title and body.
+    fn replace_epic(&self, epic: TicketId, new: &NewEpic) -> Result<(), PortError> {
+        let body = json!({
+            "title": new.title.as_str(),
+            "body": new.body.as_str(),
+        });
+        self.api
+            .send::<serde_json::Value>(
+                Method::Patch,
+                &format!("issues/{}", epic.get()),
+                Some(&body),
+            )
+            .map(|_| ())
     }
 
     /// One issue read: one that is not there, or is a pull request, is missing; else `done` by
@@ -626,6 +656,21 @@ impl Board for ForgejoBoard {
             .map(drop)
     }
 
+    /// One read of the epic's dependencies: each open one, a task or not, a pull request
+    /// included, since Forgejo refuses the close for any of them.
+    fn open_dependencies(&self, epic: TicketId) -> Result<Vec<TicketId>, PortError> {
+        let endpoint = format!("issues/{}/dependencies", epic.get());
+        let rows: Vec<IssueRow> = self.api.list(&endpoint)?;
+        let mut open: Vec<TicketId> = rows
+            .iter()
+            .filter(|row| row.is_open())
+            .map(|row| TicketId::from(row.number))
+            .collect();
+        open.sort();
+        open.dedup();
+        Ok(open)
+    }
+
     /// Closes the open epic; it carries no `not planned` label, so it reads as completed. A
     /// closed one is left as it is.
     fn close_epic(&self, epic: TicketId) -> Result<(), PortError> {
@@ -702,25 +747,40 @@ impl Board for ForgejoBoard {
 
     /// Lists the `question` issues, open and closed, whose body says `Raised on #<task>`,
     /// oldest first, each with the text of its trusted ruling comment when it has one.
-    fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
+    fn questions_on(&self, task: TicketId) -> Result<Vec<RaisedQuestion>, PortError> {
+        Ok(self.questions_on_each(&[task])?.pop().unwrap_or_default())
+    }
+
+    /// Lists every `question` issue once, whatever the number of `tasks`: the list holds every
+    /// question ever raised, so it is many pages. Only the questions raised on one of `tasks`
+    /// have their epic and their comments read.
+    fn questions_on_each(&self, tasks: &[TicketId]) -> Result<Vec<Vec<RaisedQuestion>>, PortError> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let asked: BTreeSet<TicketId> = tasks.iter().copied().collect();
         let mut rows = self.issues(&[QUESTION_LABEL], "all")?;
         rows.retain(|row| {
-            !row.has_label(TASK_LABEL) && NewQuestion::raised_on(&row.body) == Some(task)
+            !row.has_label(TASK_LABEL)
+                && NewQuestion::raised_on(&row.body).is_some_and(|on| asked.contains(&on))
         });
         let tickets = self.tickets(&rows)?;
         let ids: Vec<TicketId> = rows.iter().map(|row| TicketId::from(row.number)).collect();
         let all_comments = self.comments_of(&ids)?;
-        tickets
-            .into_iter()
-            .zip(all_comments)
-            .map(|(ticket, comments)| {
-                let comments = comments
-                    .iter()
-                    .map(|c| (c.body.as_str(), c.author.as_ref()));
-                let ruling = recorded_ruling(comments, || self.trusted_logins())?;
-                Ok((ticket, ruling))
-            })
-            .collect()
+        let mut raised: BTreeMap<TicketId, Vec<RaisedQuestion>> = BTreeMap::new();
+        for ((row, ticket), comments) in rows.iter().zip(tickets).zip(all_comments) {
+            let comments = comments
+                .iter()
+                .map(|c| (c.body.as_str(), c.author.as_ref()));
+            let ruling = recorded_ruling(comments, || self.trusted_logins())?;
+            if let Some(on) = NewQuestion::raised_on(&row.body) {
+                raised.entry(on).or_default().push((ticket, ruling));
+            }
+        }
+        Ok(tasks
+            .iter()
+            .map(|task| raised.get(task).cloned().unwrap_or_default())
+            .collect())
     }
 
     /// Opens the issue with `question`, `state/question` and, for a door, `door`.

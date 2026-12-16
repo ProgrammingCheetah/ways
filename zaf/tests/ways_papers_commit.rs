@@ -300,6 +300,46 @@ fn papers_commit_leaves_files_outside_the_folder() {
 }
 
 #[test]
+fn papers_commit_takes_the_versions_file_along() {
+    let project = opened();
+    let releases = project
+        .root
+        .join(FOLDER)
+        .parent()
+        .expect("a parent")
+        .to_owned();
+    let versions = ".teams/releases/versions.toml";
+    write(&releases, "versions.toml", "# one\n");
+    write(&releases, "other.txt", "not the papers\n");
+
+    let (code, stdout, stderr) = papers_commit(&project);
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let first = remote_ref(&project, BRANCH).expect("branch");
+    assert_eq!(remote_file(&project, &first, versions), "# one\n");
+    let files = remote_files(&project, &first);
+    assert!(
+        !files.contains(&".teams/releases/other.txt".to_owned()),
+        "{files:?}"
+    );
+
+    // The file alone changed is a commit of its own.
+    write(&releases, "versions.toml", "# two\n");
+    let (code, stdout, stderr) = papers_commit(&project);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let second = remote_ref(&project, BRANCH).expect("branch");
+    assert_eq!(stdout.trim(), format!("committed {second}"), "{stderr}");
+    assert_eq!(remote_file(&project, &second, versions), "# two\n");
+
+    // A working copy without the file leaves the branch's one as it is.
+    fs::remove_file(releases.join("versions.toml")).expect("remove");
+    let (code, stdout, stderr) = papers_commit(&project);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), "");
+    assert_eq!(remote_ref(&project, BRANCH), Some(second));
+}
+
+#[test]
 fn papers_commit_refuses_without_the_branch() {
     let project = project();
     write_folder(&project);

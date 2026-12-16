@@ -2169,6 +2169,29 @@ kind = "git"
     }
 
     #[test]
+    fn git_papers_commit_takes_the_versions_file_along() {
+        let project = papers_project();
+        let versions = ".teams/releases/versions.toml";
+        write(&project.root, versions, "# one\n");
+
+        let (code, stdout, stderr) = git_papers_commit(&project);
+
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let first = git_remote_ref(&project, GIT_BASE).expect("made");
+        assert_eq!(
+            remote_git(&project, &["show", &format!("{first}:{versions}")]),
+            "# one"
+        );
+
+        // A working copy without the file leaves the branch's one as it is.
+        fs::remove_file(project.root.join(versions)).expect("remove");
+        let (code, stdout, stderr) = git_papers_commit(&project);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        assert_eq!(stdout.trim(), "");
+        assert_eq!(git_remote_ref(&project, GIT_BASE), Some(first));
+    }
+
+    #[test]
     fn git_papers_commit_refuses_without_the_base() {
         let project = papers_project();
         git_in(
@@ -4458,22 +4481,50 @@ fn objectives_header() -> Option<String> {
     Some(header.to_string())
 }
 
-/// The `objectives` action's phase header gives `understanding.md` as its input (0.6.4 design D6, D10).
+/// The `objectives` action's phase header gives the input the action was given, `ZAF_PHASE_INPUT`,
+/// or none: a folder with no `understanding.md` is not told of one (0.6.5 design D20).
 #[test]
-fn objectives_header_names_the_understanding_as_input() {
-    let Some(header) = objectives_header() else {
+fn objectives_header_gives_the_input_it_was_given() {
+    let action = repository().join("plugins/teams/actions/objectives");
+    if !action.is_file() {
         return;
-    };
-    assert!(
-        header
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let claude = temp.path().join("claude");
+    fs::write(&claude, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").expect("write a stand-in");
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = format!(
+        "{}:{}",
+        temp.path().display(),
+        std::env::var("PATH").expect("PATH")
+    );
+
+    for (given, line) in [
+        (
+            Some("/a release/understanding.md"),
+            "Input: /a release/understanding.md",
+        ),
+        (None, "Input: none"),
+    ] {
+        let mut command = Command::new("sh");
+        command
+            .arg(&action)
+            .env_clear()
+            .env("PATH", &path)
+            .env("ZAF_ROOT", temp.path())
+            .env("ZAF_PHASE", "objectives");
+        if let Some(input) = given {
+            command.env("ZAF_PHASE_INPUT", input);
+        }
+        let ran = command.output().expect("the action runs");
+        assert!(ran.status.success(), "{ran:?}");
+        let prompt = String::from_utf8_lossy(&ran.stdout);
+        let inputs: Vec<&str> = prompt
             .lines()
-            .any(|line| line.starts_with("Input: understanding.md")),
-        "the objectives header gives `Input: understanding.md`: {header}"
-    );
-    assert!(
-        !header.contains("Input: no input"),
-        "the objectives header no longer says it has no input"
-    );
+            .filter(|found| found.starts_with("Input:"))
+            .collect();
+        assert_eq!(inputs, [line], "{prompt}");
+    }
 }
 
 /// The `objectives` action's phase header says no question, QA challenge or pre-filled answer
@@ -4743,4 +4794,101 @@ fn objectives_skill_limits_a_reopen_to_the_changes_section() {
     ] {
         assert!(rule.contains(needle), "the reopen line says {needle}");
     }
+}
+
+/// The objectives skill, on a reopen, reads only the Changes made after the objectives' signature
+/// (0.6.5 design D20).
+#[test]
+fn objectives_skill_reads_only_changes_after_the_signature() {
+    let dir = repository().join("plugins/teams/skills/objectives");
+    let Ok(text) = fs::read_to_string(dir.join("SKILL.md")) else {
+        return;
+    };
+    let rule = text
+        .lines()
+        .find(|line| line.contains("only reach of the session"))
+        .expect("the skill has a line on a reopen's reach");
+    for needle in [
+        "made after the objectives were signed",
+        "`signed:`",
+        "`signoff.md`",
+        "an older line is already in the objectives",
+        "dated the day of that signature",
+    ] {
+        assert!(rule.contains(needle), "the reopen line says {needle}");
+    }
+}
+
+/// The pack's pages give the counts and lists of what the pack holds, and the actions page names
+/// its phase sessions (0.6.5 design D20).
+#[test]
+fn pack_pages_count_what_the_pack_holds() {
+    let Ok(pack) = fs::read_to_string(repository().join("plugins/teams/NODE.inf.json")) else {
+        return;
+    };
+    let read = |path: &str| {
+        fs::read_to_string(repository().join(path))
+            .unwrap_or_else(|error| panic!("{path}: {error}"))
+    };
+    let skills_page = read("plugins/teams/skills/NODE.inf.json");
+    let readme = read("plugins/teams/README.md");
+
+    let skills: Vec<String> = fs::read_dir(repository().join("plugins/teams/skills"))
+        .expect("the skills folder reads")
+        .map(|entry| entry.expect("entry"))
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(skills.len(), 6, "the counts in words below say six");
+    assert!(pack.contains("six slash commands"), "the pack's node");
+    assert!(pack.contains("six routines"), "the pack's node");
+    assert!(
+        skills_page.contains("Six slash commands"),
+        "the skills' node"
+    );
+    assert!(skills_page.contains("understanding"), "the skills' node");
+    for skill in &skills {
+        assert!(
+            skills_page.contains(&format!("\"{skill}/\"")),
+            "the skills' node lists {skill}"
+        );
+        assert!(
+            readme.contains(&format!("`/teams:{skill}`")),
+            "the README lists {skill}"
+        );
+    }
+
+    let count = format!("the {} standard actions", NAMES.len());
+    assert!(pack.contains(&count), "the pack's node says {count}");
+
+    let stages = readme
+        .split("\n## A release in five stages\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("the README's stages section");
+    let rows = stages
+        .lines()
+        .filter(|line| {
+            line.strip_prefix("| ")
+                .is_some_and(|row| row.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .count();
+    assert_eq!(rows, 5, "the stages table");
+    assert!(stages.contains("all five stages done"), "the end screen");
+    assert!(!stages.contains("four stages"), "no four stages");
+
+    let actions = read("docs/zaf-actions.md");
+    for action in ["objectives", "understanding"] {
+        assert!(
+            actions
+                .lines()
+                .any(|line| line.starts_with(&format!("| `{action}` |"))),
+            "the actions page has a row for {action}"
+        );
+    }
+    let begin = actions
+        .lines()
+        .find(|line| line.starts_with("| `begin --version <v>` |"))
+        .expect("the actions page's begin row");
+    assert!(!begin.contains("window-open"), "the begin row");
 }

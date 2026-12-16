@@ -10,8 +10,8 @@ use super::rows::parse_time;
 use super::*;
 use crate::adapters::notes::{LeaseNote, marked, report_marker, signature_marker};
 use crate::domain::{
-    BodyHash, Instance, InstanceNumber, NewEpic, NewTask, RoleName, RulingRecord, Signature,
-    Standing, TicketId, TicketState, TicketType,
+    BodyHash, Instance, InstanceNumber, NewEpic, NewTask, ReleaseVersion, RoleName, RulingRecord,
+    Signature, Standing, TicketId, TicketState, TicketType,
 };
 use crate::manifest::{EnvVarName, ForgeUrl, RepoName};
 use crate::ports::{Board, ClaimOutcome, NewQuestion, PortError};
@@ -1165,6 +1165,28 @@ fn forgejo_filed_epic_is_listed_by_epics() {
 }
 
 #[test]
+fn forgejo_replaces_an_epic_text() {
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("PATCH {API}/issues/12"),
+        201,
+        &issue(12, &["epic"], "open"),
+    );
+    let new = NewEpic {
+        title: "the new release".into(),
+        body: "Release: 0.6.0\n\nGoal: ship it".into(),
+    };
+    assert_eq!(fake.board().replace_epic(TicketId::from(12), &new), Ok(()));
+    assert_eq!(
+        fake.bodies(&format!("PATCH {API}/issues/12")),
+        [json!({
+            "title": "the new release",
+            "body": "Release: 0.6.0\n\nGoal: ship it",
+        })]
+    );
+}
+
+#[test]
 fn forgejo_file_epic_maps_a_forge_error() {
     let fake = FakeCurl::new();
     fake.on(&format!("GET {API}/labels?*"), 200, &labels(&["epic"]));
@@ -1365,6 +1387,22 @@ fn epics_read_tasks_from_dependencies_and_their_notes_from_comments() {
     assert!(epic.signed());
     assert!(epic.challenged());
     assert_eq!(epic.planned_at, parse_time("2026-11-12T10:00:00Z"));
+}
+
+#[test]
+fn open_dependencies_are_the_open_ones_task_or_not_in_number_order() {
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/issues/1/dependencies?*"),
+        200,
+        &json!([
+            issue(8, &["epic"], "open"),
+            issue(3, &["task", "state/done"], "closed"),
+            issue(2, &["task", "state/done"], "open"),
+        ]),
+    );
+    let open = fake.board().open_dependencies(1.into()).expect("reads");
+    assert_eq!(open, [TicketId::from(2), TicketId::from(8)]);
 }
 
 #[test]
@@ -2029,4 +2067,51 @@ fn fake_curl_gives_up_once_its_scene_is_gone() {
     let scene = tempfile::tempdir().expect("scene directory");
     let status = fake_curl_on_a_scene_that_goes(scene.path());
     assert_eq!(status.code(), Some(97), "{status:?}");
+}
+
+/// The closed epics of the versions asked, as a board lists them.
+fn closed_epic_rows() -> Value {
+    json!([
+        issue_with_body(30, &["epic"], "closed", "Release: 0.6.5\n\nGoal: a."),
+        issue_with_body(31, &["epic"], "closed", "Release: 0.6.4\n\nGoal: b."),
+        issue_with_body(32, &["epic"], "closed", "Goal: no release."),
+        issue_with_body(33, &["epic"], "closed", "Release: 0.6.6\n\nGoal: c."),
+    ])
+}
+
+#[test]
+fn forgejo_lists_the_closed_epics_of_the_versions_asked() {
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/issues?state=closed&type=issues&labels=epic*"),
+        200,
+        &closed_epic_rows(),
+    );
+    let versions = [ReleaseVersion::from("0.6.5"), ReleaseVersion::from("0.6.6")];
+    let listed = fake.board().closed_epics(&versions).expect("listed");
+    let seen: Vec<_> = listed
+        .iter()
+        .map(|epic| (epic.id.get(), epic.title.as_str(), epic.version.as_str()))
+        .collect();
+    assert_eq!(seen, [(30, "task 30", "0.6.5"), (33, "task 33", "0.6.6")]);
+}
+
+#[test]
+fn closed_epics_are_listed_without_their_comments() {
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/issues?state=closed&type=issues&labels=epic*"),
+        200,
+        &closed_epic_rows(),
+    );
+    let versions = [ReleaseVersion::from("0.6.5")];
+    fake.board().closed_epics(&versions).expect("listed");
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|call| !call.contains("comments") && !call.contains("dependencies")),
+        "{asked:?}"
+    );
 }

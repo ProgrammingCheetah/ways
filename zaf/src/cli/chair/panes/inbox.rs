@@ -35,6 +35,16 @@ pub fn open(item: &InboxItem) -> Effect {
                 item.command.as_deref().unwrap_or("zaf begin")
             ),
         ),
+        // A flagged Deliverable reopens Understanding on it, not the phase due (D20).
+        NextKind::Phase if flagged(item).is_some() => {
+            match (super::phase::version_of(item), flagged(item)) {
+                (Some(version), Some(id)) => Effect::Reopen(version, id),
+                _ => Effect::Note(
+                    Tone::Failed,
+                    "the release this flag is raised on is unknown".to_owned(),
+                ),
+            }
+        }
         NextKind::Phase => super::phase::version_of(item).map_or_else(
             || {
                 Effect::Note(
@@ -47,6 +57,14 @@ pub fn open(item: &InboxItem) -> Effect {
         NextKind::Unticked | NextKind::Held => Effect::Ignored,
         NextKind::Broken => Effect::Focus(PaneId::Problems),
     }
+}
+
+/// The Deliverable a flag item names: the one its command reopens Understanding on.
+pub fn flagged(item: &InboxItem) -> Option<crate::domain::DeliverableId> {
+    let (_, id) = item.command.as_deref()?.rsplit_once(" --deliverable ")?;
+    let id = id.trim();
+    (!id.is_empty() && !id.contains(char::is_whitespace))
+        .then(|| crate::domain::DeliverableId::from(id))
 }
 
 /// The epic `item` asks the Engineer to sign, for a sign item.
@@ -154,6 +172,57 @@ fn bookkeeper_rows(view: &View<'_>, state: &ChairState, cells: usize) -> Vec<Lin
         .collect()
 }
 
+/// Why nothing can move, one line for the fact and one for each cause with its way out; none
+/// when `stuck.why` gives no cause.
+fn stuck_lines(view: &View<'_>, state: &ChairState, cells: usize) -> Vec<Line<'static>> {
+    let Some(stuck) = crate::app::status::stuck::why_stuck(&state.stuck_facts()) else {
+        return Vec::new();
+    };
+    let mut lines = vec![Line::from(vec![
+        view.paint(Meaning::Failed, crate::app::status::stuck::LINE),
+    ])];
+    for cause in &stuck.causes {
+        let text = format!("{} → {}", cause.what, cause.way_out);
+        lines.push(Line::from(vec![
+            View::plain("  "),
+            view.paint(Meaning::Failed, "✗"),
+            View::plain(" "),
+            View::plain(fit(&text, cells.saturating_sub(4))),
+        ]));
+    }
+    lines
+}
+
+/// The inbox's items and the Bookkeeper's rows, in `rows` lines.
+fn items(view: &View<'_>, state: &ChairState, width: u16, rows: u16) -> Vec<Line<'static>> {
+    if state.inbox.is_empty() {
+        let mut lines = view.empty(vec![Line::from(vec![
+            View::plain("  "),
+            view.paint(Meaning::Done, "✓"),
+            View::plain(" nothing waits on you"),
+        ])]);
+        lines.extend(bookkeeper_rows(view, state, usize::from(width)));
+        lines.truncate(usize::from(rows));
+        return lines;
+    }
+    let selected = view.cursor.inbox.min(state.inbox.len() - 1);
+    let first = first_shown(selected, usize::from(rows));
+    let mut lines: Vec<Line<'static>> = state
+        .inbox
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(usize::from(rows))
+        .map(|(at, item)| row(view, item, at == selected, usize::from(width)))
+        .collect();
+    // The Bookkeeper's questions follow what waits on you, when the last of it is in view.
+    if first + lines.len() >= state.inbox.len() {
+        lines.extend(bookkeeper_rows(view, state, usize::from(width)));
+        lines.truncate(usize::from(rows));
+    }
+    lines
+}
+
 impl Pane for Inbox {
     fn title(&self, view: &View<'_>) -> Title {
         let count = view.state.map_or(0, ChairState::waiting);
@@ -168,31 +237,16 @@ impl Pane for Inbox {
         let Some(state) = view.state else {
             return vec![view.reading()];
         };
-        if state.inbox.is_empty() {
-            let mut lines = vec![Line::from(vec![
-                View::plain("  "),
-                view.paint(Meaning::Done, "✓"),
-                View::plain(" nothing waits on you"),
-            ])];
-            lines.extend(bookkeeper_rows(view, state, usize::from(width)));
-            lines.truncate(usize::from(rows));
-            return lines;
-        }
-        let selected = view.cursor.inbox.min(state.inbox.len() - 1);
-        let first = first_shown(selected, usize::from(rows));
-        let mut lines: Vec<Line<'static>> = state
-            .inbox
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(usize::from(rows))
-            .map(|(at, item)| row(view, item, at == selected, usize::from(width)))
-            .collect();
-        // The Bookkeeper's questions follow what waits on you, when the last of it is in view.
-        if first + lines.len() >= state.inbox.len() {
-            lines.extend(bookkeeper_rows(view, state, usize::from(width)));
-            lines.truncate(usize::from(rows));
-        }
+        // Why nothing can move comes first, above every item (design 0.6.5, D15).
+        let mut lines = stuck_lines(view, state, usize::from(width));
+        let kept = usize::from(rows).saturating_sub(lines.len());
+        lines.extend(items(
+            view,
+            state,
+            width,
+            u16::try_from(kept).unwrap_or(u16::MAX),
+        ));
+        lines.truncate(usize::from(rows));
         lines
     }
 
@@ -218,10 +272,13 @@ impl Pane for Inbox {
         let Some(state) = context.state else {
             return Effect::Done;
         };
-        let rows = usize::from(context.rows.saturating_sub(1));
+        // The lines of why nothing can move sit above the items: a click on them selects nothing.
+        let above = crate::app::status::stuck::why_stuck(&state.stuck_facts())
+            .map_or(0, |stuck| stuck.causes.len() + 1);
+        let rows = usize::from(context.rows.saturating_sub(1)).saturating_sub(above);
         let first = first_shown(cursor.inbox.min(state.inbox.len().saturating_sub(1)), rows);
-        let at = first + usize::from(row.saturating_sub(1));
-        if row > 0 && at < state.inbox.len() {
+        let at = first + usize::from(row).saturating_sub(1 + above);
+        if usize::from(row) > above && at < state.inbox.len() {
             cursor.inbox = at;
             cursor.scroll = 0;
         }
@@ -244,6 +301,70 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
+    use crate::app::chair::load::Load;
+    use crate::cli::chair::panes::Looks;
+    use crate::cli::chair::support::ways;
+    use crate::cli::chair::theme::Theme;
+    use crate::domain::EpicStage;
+
+    fn text(lines: &[Line<'_>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn drawn(state: &ChairState) -> Vec<String> {
+        let cursor = Cursor::default();
+        let looks = Looks::default();
+        let view = View {
+            state: Some(state),
+            project: "ways",
+            theme: Theme::new(false),
+            focused: true,
+            frame: 0,
+            cursor: &cursor,
+            answer: None,
+            session: None,
+            looks: &looks,
+            load: &Load::Fresh {
+                at: std::time::SystemTime::UNIX_EPOCH,
+            },
+        };
+        text(&Inbox.body(&view, 120, 20))
+    }
+
+    #[test]
+    fn chair_says_nothing_can_move_and_why() {
+        let mut state = ways();
+        state.now.running.clear();
+        state.now.ready = 0;
+        state.now.watch = None;
+        let epic = state
+            .epics
+            .iter_mut()
+            .find(|epic| !epic.closed && epic.stage != EpicStage::Done)
+            .expect("an open epic");
+        epic.hold = Some("planning failed twice".to_owned());
+        epic.hold_way_out = Some("fix the cause, then zaf plan again 224".to_owned());
+        let lines = drawn(&state);
+        assert_eq!(lines[0], crate::app::status::stuck::LINE);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("planning failed twice")
+                    && line.contains("fix the cause, then zaf plan again 224")),
+            "{lines:?}"
+        );
+        // Something running: nothing is said.
+        state.now.ready = 1;
+        assert!(drawn(&state)[0] != crate::app::status::stuck::LINE);
+    }
 
     fn view(due: BatchDue, running: bool) -> BookkeeperView {
         BookkeeperView {

@@ -1823,6 +1823,11 @@ fn all_done(epics: &[EpicTasks]) -> Vec<TicketId> {
         .collect()
 }
 
+/// A board on which no epic depends on anything open.
+fn no_dependency(_: TicketId) -> Result<Vec<TicketId>, PortError> {
+    Ok(Vec::new())
+}
+
 /// A signed, challenged epic whose one task is done.
 fn finished_epic(id: u64, task: u64) -> Epic {
     let mut epic = epic_in(id, true, true, &[task]);
@@ -1835,10 +1840,16 @@ fn tick_closes_an_epic_whose_tasks_are_all_done() {
     let epics = [finished_epic(1, 10), epic_in(2, true, true, &[20])];
     let asked = std::cell::RefCell::new(Vec::new());
 
-    let closed = close_done(&epics, &BTreeSet::new(), &all_done, &|epic| {
-        asked.borrow_mut().push(epic);
-        Ok(())
-    });
+    let closed = close_done(
+        &epics,
+        &BTreeSet::new(),
+        &all_done,
+        &no_dependency,
+        &|epic| {
+            asked.borrow_mut().push(epic);
+            Ok(())
+        },
+    );
 
     assert_eq!(*asked.borrow(), vec![TicketId::from(1)]);
     let lines: Vec<String> = closed.iter().map(Closing::line).collect();
@@ -1846,7 +1857,8 @@ fn tick_closes_an_epic_whose_tasks_are_all_done() {
 
     // A question open on one of its tasks reaches the selection.
     let questioned = BTreeSet::from([TicketId::from(10)]);
-    assert!(close_done(&epics, &questioned, &all_done, &|_| Ok(())).is_empty());
+    let asked_of = close_done(&epics, &questioned, &all_done, &no_dependency, &|_| Ok(()));
+    assert!(asked_of.is_empty());
 }
 
 #[test]
@@ -1854,13 +1866,19 @@ fn tick_goes_on_when_close_epic_fails() {
     let epics = [finished_epic(1, 10), finished_epic(2, 20)];
     let refused = || PortError::Rejected("no".to_owned());
 
-    let closed = close_done(&epics, &BTreeSet::new(), &all_done, &|epic| {
-        if epic == TicketId::from(1) {
-            Err(refused())
-        } else {
-            Ok(())
-        }
-    });
+    let closed = close_done(
+        &epics,
+        &BTreeSet::new(),
+        &all_done,
+        &no_dependency,
+        &|epic| {
+            if epic == TicketId::from(1) {
+                Err(refused())
+            } else {
+                Ok(())
+            }
+        },
+    );
 
     let lines: Vec<String> = closed.iter().map(Closing::line).collect();
     assert_eq!(
@@ -1870,4 +1888,44 @@ fn tick_goes_on_when_close_epic_fails() {
             "closed epic #2: every task done".to_owned(),
         ]
     );
+}
+
+#[test]
+fn done_epic_with_an_open_dependency_is_not_closed() {
+    let epics = [finished_epic(1, 10), finished_epic(2, 20)];
+    let asked = std::cell::RefCell::new(Vec::new());
+    let open = |epic| {
+        Ok(if epic == TicketId::from(1) {
+            vec![TicketId::from(7), TicketId::from(9)]
+        } else {
+            Vec::new()
+        })
+    };
+
+    let closed = close_done(&epics, &BTreeSet::new(), &all_done, &open, &|epic| {
+        asked.borrow_mut().push(epic);
+        Ok(())
+    });
+
+    assert_eq!(*asked.borrow(), vec![TicketId::from(2)]);
+    let lines: Vec<String> = closed.iter().map(Closing::line).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "epic #1 is not closed: it depends on #7, #9, still open",
+            "closed epic #2: every task done",
+        ]
+    );
+}
+
+#[test]
+fn done_epic_whose_dependencies_cannot_be_read_is_not_closed() {
+    let epics = [finished_epic(1, 10)];
+    let unread = |_| Err(PortError::Rejected("no".to_owned()));
+
+    let closed = close_done(&epics, &BTreeSet::new(), &all_done, &unread, &|_| {
+        panic!("no close is asked")
+    });
+
+    assert!(matches!(closed[0].outcome, Err(Unclosed::Failed(_))));
 }

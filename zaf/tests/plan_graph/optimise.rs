@@ -43,7 +43,7 @@ fn optimise_fixtures() {
         assert_plan(&file, &run(&file, &fixture), plan);
         checked += 1;
     }
-    assert_eq!(checked, 22, "every fixture that is no refusal is checked");
+    assert_eq!(checked, 24, "every fixture that is no refusal is checked");
 }
 
 /// Every fixture of the crate's copy holds: a refusal is refused with its code, and a plan gives
@@ -52,7 +52,7 @@ fn optimise_fixtures() {
 #[test]
 fn plan_graph_fixtures_all_hold() {
     let all = fixtures();
-    assert_eq!(all.len(), 30, "the copy holds every fixture");
+    assert_eq!(all.len(), 32, "the copy holds every fixture");
     for (file, fixture) in all {
         match fixture.expect.outcome() {
             Outcome::Refused(code) => {
@@ -114,6 +114,34 @@ fn fixture_30_lifted_interface_keeps_cross_epic_wait() {
     );
 }
 
+/// D11, D12: a behaviour need on a lifted name waits on the ticket that implements the name, never
+/// on the interface, inside one epic (31) and across two (32). The expected graphs are written from
+/// the design, not recorded from the optimiser.
+#[test]
+fn fixtures_with_a_behaviour_wait_pass() {
+    for number in ["31", "32"] {
+        let (file, fixture) = fixture(number);
+        let Outcome::Plan { plan, after, .. } = fixture.expect.outcome() else {
+            panic!("fixture {number} expects a plan");
+        };
+        let got = run(&file, &fixture);
+        assert_plan(&file, &got, plan);
+        assert_eq!(
+            &measure(&got, fixture.plan.lanes),
+            after,
+            "{file}: the measures after"
+        );
+    }
+    let (file, fixture) = fixture("31");
+    let got = run(&file, &fixture);
+    assert!(
+        got.orders
+            .iter()
+            .all(|order| order.to.as_str() != "C" || order.from.as_str() == "A"),
+        "{file}: C waits on its implementer A alone, never on the interface"
+    );
+}
+
 #[test]
 fn refused_fixtures_are_refused() {
     for (file, fixture) in fixtures() {
@@ -137,7 +165,7 @@ fn after_measures() {
         assert_eq!(&got, after, "{file}: the measures after");
         checked += 1;
     }
-    assert_eq!(checked, 22, "every fixture that is no refusal is checked");
+    assert_eq!(checked, 24, "every fixture that is no refusal is checked");
 }
 
 #[test]

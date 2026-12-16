@@ -40,6 +40,8 @@ fn handed(state: &Path, root: &Path) -> (PathBuf, PathBuf) {
             input: Some(root.join("release/understanding.md")),
             ready: Some(ready.clone()),
             deliverable: Some(DeliverableId::from("DL2")),
+            lock: None,
+            header: None,
         },
         state: WindowState::Handed,
     };
@@ -82,6 +84,7 @@ fn window(
         record,
         terminal,
         guard: &guard,
+        holder_of: &|pid| Some(holder(pid)),
         grace: Duration::from_millis(50),
         poll: Duration::from_millis(10),
     };
@@ -209,7 +212,7 @@ fn begin_window_ends_the_session_once_ready() {
         // The pid is written while the session runs.
         assert!(matches!(
             read(&record).unwrap().state,
-            WindowState::Running { pid: 4321, .. }
+            WindowState::Running { ref process } if process.pid == 4321
         ));
         std::fs::create_dir_all(ready.parent().unwrap()).unwrap();
         std::fs::write(&ready, "now\n").unwrap();

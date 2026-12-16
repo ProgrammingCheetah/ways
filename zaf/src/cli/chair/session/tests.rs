@@ -17,14 +17,18 @@ use super::window::WindowOf;
 use super::{BoardOf, PhasePorts, Phases, RunOf};
 use crate::app::actions::{Caller, MINUTE, Nesting, PhaseEnv, RunRequest, Terminal, run_action};
 use crate::app::chair::gatherer::GatherEvent;
+use crate::app::release::{ReleaseFolder, phase_due};
+use crate::cli::begin::preface_text;
 use crate::cli::chair::keys::Key;
 use crate::cli::chair::layout::PaneId;
-use crate::cli::chair::model::{Chair, Command, Status, Tab};
+use crate::cli::chair::model::{Chair, Command, Project};
 use crate::cli::chair::panes::Tone;
 use crate::cli::chair::panes::phase::{Ask, PhaseCommand, QUIET_FOR};
 use crate::cli::chair::support::ways;
 use crate::cli::chair::theme::Theme;
-use crate::domain::{DocumentSignature, SignatureState};
+use crate::cli::screen::Screen;
+use crate::composition::Composition;
+use crate::domain::{DeliverableId, DocumentSignature, SignatureState};
 use crate::fakes::FakeBoard;
 use crate::manifest::ProjectName;
 use crate::ports::Board;
@@ -167,9 +171,9 @@ fn ports_with(
 fn chair_on(root: &Path) -> Chair {
     let mut state = ways();
     state.root = root.to_owned();
-    let tabs = vec![Tab::new(ProjectName::from("ways"), root.to_owned())];
-    let mut chair = Chair::new(tabs, 0, Theme::new(true), (100, 30));
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    let project = Project::new(ProjectName::from("ways"), root.to_owned());
+    let mut chair = Chair::new(project, Theme::new(true), (100, 30));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     chair
 }
 
@@ -269,12 +273,16 @@ fn a_ready_session_closes_its_pane_and_the_sign_question_comes() {
     );
     // The pane closed on its own: keys count again a second later (R1).
     let later = Instant::now() + QUIET_FOR;
-    let Status::Phase(question) = chair.status(later) else {
-        panic!("the status line asks");
-    };
+    let (question, _, _) = chair.questions.shown().expect("the box asks");
+    let words: String = question
+        .lines
+        .iter()
+        .flat_map(|line| line.iter().map(|(_, text)| text.to_string()))
+        .collect::<Vec<_>>()
+        .join(" ");
     assert_eq!(
-        question.to_string(),
-        format!("Sign it? [Y/n]  .teams/releases/{VERSION}/objectives.md")
+        words,
+        format!("Sign it? .teams/releases/{VERSION}/objectives.md")
     );
 
     let commands = chair.key(Key::Enter, later);
@@ -320,6 +328,149 @@ fn a_ready_session_closes_its_pane_and_the_sign_question_comes() {
             .join(format!(".zaf/begin/{VERSION}/objectives.ready"))
             .exists(),
         "the ready file is gone once the signature is settled"
+    );
+}
+
+/// A fake Understanding session reopened on a Deliverable: it edits the document, which unsigns
+/// it, says it is ready and ends once `/exit` is typed.
+const REOPENED: &str = r###"#!/bin/sh
+# zaf description: a fake reopened Understanding session
+# zaf 1: failed
+# zaf terminal: yes
+printf '## Deliverables\n- **DL1.** One, reworded.\n' > "$ZAF_RELEASE_DIR/understanding.md"
+zaf begin ready || exit 4
+IFS= read -r line
+[ "$line" = /exit ] && exit 0
+exit 3
+"###;
+
+/// The project with signed objectives, and the fake action of a reopened Understanding.
+fn reopened_project(dir: &Path) -> PathBuf {
+    let root = project(dir);
+    let folder = root.join(format!(".teams/releases/{VERSION}"));
+    for (name, body) in [
+        ("understanding.md", "## Deliverables\n- **DL1.** One.\n"),
+        ("objectives.md", "Objectives.\n"),
+    ] {
+        std::fs::write(
+            folder.join(name),
+            DocumentSignature::sign(body, std::time::UNIX_EPOCH),
+        )
+        .expect("a signed document");
+    }
+    let action = root.join(".zaf/actions/understanding");
+    std::fs::write(&action, REOPENED).expect("action");
+    std::fs::set_permissions(&action, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    root
+}
+
+/// Runs the session `o` starts in the chair on `root`, reopened on `deliverable` when one is
+/// given, and signs its document; what the chair then says.
+fn said_after_signing(dir: &Path, root: &Path, deliverable: Option<&str>) -> String {
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let bin = shim(dir);
+    let mut chair = chair_on(root);
+    let mut phases = Phases::new(Some(home.clone()), ports(home, &bin));
+    let mut seen = Vec::new();
+    for command in chair.key(Key::Char('o'), Instant::now()) {
+        if let Command::Phase(mut command) = command {
+            if let PhaseCommand::Start {
+                deliverable: on, ..
+            } = &mut command
+            {
+                *on = deliverable.map(DeliverableId::from);
+            }
+            phases.carry(command);
+        }
+    }
+    let asked = drive(
+        &mut chair,
+        &mut phases,
+        &mut seen,
+        |chair| {
+            chair
+                .phase
+                .session
+                .as_ref()
+                .is_some_and(|session| matches!(session.ask, Some(Ask::Sign(_))))
+        },
+        Duration::from_secs(30),
+    );
+    assert!(asked, "the sign question came: {seen:#?}");
+    for command in chair.key(Key::Enter, Instant::now() + QUIET_FOR) {
+        if let Command::Phase(command) = command {
+            phases.carry(command);
+        }
+    }
+    let settled = drive(
+        &mut chair,
+        &mut phases,
+        &mut seen,
+        |chair| chair.phase.session.is_none(),
+        Duration::from_secs(10),
+    );
+    assert!(settled, "{seen:#?}");
+    chair.note.as_ref().expect("a note").words.clone()
+}
+
+#[test]
+fn chair_says_objectives_are_due_after_a_reopen_is_signed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = reopened_project(dir.path());
+
+    let said = said_after_signing(dir.path(), &root, Some("DL1"));
+
+    assert_eq!(
+        said,
+        format!(
+            "signed .teams/releases/{VERSION}/understanding.md · the objectives interview is due \
+             next: o runs it"
+        )
+    );
+}
+
+#[test]
+fn chair_says_the_phase_due_after_papers_are_signed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = project(dir.path());
+
+    let said = said_after_signing(dir.path(), &root, None);
+
+    assert_eq!(
+        said,
+        format!(
+            "signed .teams/releases/{VERSION}/objectives.md · the design is due next: o runs it"
+        )
+    );
+}
+
+#[test]
+fn chair_and_begin_give_the_same_phase_due_words() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = reopened_project(dir.path());
+    let said = said_after_signing(dir.path(), &root, Some("DL1"));
+
+    // What `zaf begin` works out and prints for the same folder.
+    let composition = Composition::discover_with_home(&root, Some(&dir.path().join("home")))
+        .expect("the project");
+    let folder = ReleaseFolder::of(&root, composition.manifest(), VERSION);
+    let screen = Screen {
+        colour: false,
+        live: false,
+        rows: 24,
+        columns: 80,
+    };
+    let printed = preface_text(&screen, phase_due(&folder, &[], VERSION).phase);
+    let words = printed
+        .split_once(" for the ")
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .expect("zaf begin names the phase")
+        .0;
+
+    assert!(
+        said.contains(&format!("· the {words} is due next")),
+        "{said} / {printed}"
     );
 }
 

@@ -4,7 +4,7 @@
 //! read ended, at once when asked ([`Gatherer::now`], after the chair wrote something), and soon
 //! after a change the caller watches for (the hub's reports file), but never sooner than
 //! `min_gap` after the last read ended. Each read is told to the sink twice: when it starts and
-//! with its state when it ends. Whoever draws only takes the newest state and never reads a port
+//! with its state, or the reason it failed, when it ends. Whoever draws only takes the newest state and never reads a port
 //! itself. A `floor` holds every one of those back: no read starts sooner than `floor` after the
 //! last one started, so a project whose board is rationed (GitHub's, see [`floor_of`]) is read at
 //! most that often, and a report or a write inside the floor waits for it to pass and then reads
@@ -63,6 +63,9 @@ pub enum GatherEvent<S> {
     Started(SystemTime),
     /// A read ended with this state.
     Gathered(Box<S>),
+    /// A read ended without a state, for this reason. The gatherer only reports it: the one who
+    /// listens decides what it keeps.
+    Failed(String),
 }
 
 /// A job for the gatherer's thread: a read a key asked for, which tells its own result.
@@ -110,7 +113,7 @@ impl Gatherer {
     ) -> std::io::Result<Self>
     where
         S: Send + 'static,
-        R: FnMut(SystemTime) -> S + Send + 'static,
+        R: FnMut(SystemTime) -> Result<S, String> + Send + 'static,
         C: FnMut() -> bool + Send + 'static,
         K: FnMut(GatherEvent<S>) -> bool + Send + 'static,
     {
@@ -125,8 +128,11 @@ impl Gatherer {
                     if !sink(GatherEvent::Started(at)) {
                         return;
                     }
-                    let state = read(at);
-                    if !sink(GatherEvent::Gathered(Box::new(state))) {
+                    let event = match read(at) {
+                        Ok(state) => GatherEvent::Gathered(Box::new(state)),
+                        Err(why) => GatherEvent::Failed(why),
+                    };
+                    if !sink(event) {
                         return;
                     }
                     let ended = Instant::now();

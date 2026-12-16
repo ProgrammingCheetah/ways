@@ -2,7 +2,9 @@ use std::time::SystemTime;
 
 use super::*;
 use crate::adapters::notes::escalation_comment;
-use crate::domain::{Escalator, InstanceName, Replan, RulingBy, TicketBody, TicketTitle};
+use crate::domain::{
+    Escalator, InstanceName, ReleaseVersion, Replan, RulingBy, TicketBody, TicketTitle,
+};
 
 /// The instance the checks name.
 fn instance() -> Instance {
@@ -66,6 +68,34 @@ fn write_everything(board: &LocalBoard) {
         )
         .expect("the signature");
     board.drop_task(task).expect("the drop");
+}
+
+#[test]
+fn local_board_lists_the_closed_epics_of_the_versions_asked() {
+    let (_dir, board) = new_board();
+    let file = |title: &str, body: &str| {
+        board
+            .file_epic(&NewEpic {
+                title: TicketTitle::from(title),
+                body: body.into(),
+            })
+            .expect("the epic is filed")
+    };
+    let first = file("first", "Release: 0.6.5\n\nGoal: a.");
+    let second = file("second", "Release: 0.6.4\n\nGoal: b.");
+    let third = file("third", "Goal: no release.");
+    let open = file("open", "Release: 0.6.5\n\nGoal: d.");
+    for epic in [first, second, third] {
+        board.close_epic(epic).expect("closed");
+    }
+    let versions = [ReleaseVersion::from("0.6.5")];
+    let listed = board.closed_epics(&versions).expect("listed");
+    let seen: Vec<_> = listed
+        .iter()
+        .map(|epic| (epic.id, epic.title.as_str(), epic.version.as_str()))
+        .collect();
+    assert_eq!(seen, [(first, "first", "0.6.5")]);
+    assert!(listed.iter().all(|epic| epic.id != open));
 }
 
 /// Every change on the board, each with its kind's name.
@@ -524,4 +554,33 @@ fn report_comment_read_only_from_a_trusted_login() {
         Some("done"),
         "another login's report replaces nothing"
     );
+}
+
+#[test]
+fn board_replaces_an_epic_text_on_the_local_board() {
+    let (_dir, board) = new_board();
+    let (epic, task) = epic_and_task(&board);
+    let new = NewEpic {
+        title: TicketTitle::from("a new epic"),
+        body: "Release: 0.6.2".into(),
+    };
+
+    board
+        .replace_epic(epic, &new)
+        .expect("the text is replaced");
+
+    let listed = board.epics().expect("epics read");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, new.title);
+    assert_eq!(listed[0].body, new.body);
+    assert_eq!(listed[0].tasks.len(), 1, "the tasks stay");
+    assert!(matches!(
+        board.replace_epic(task, &new),
+        Err(PortError::Rejected(_))
+    ));
+    board.close_epic(epic).expect("the close");
+    assert!(matches!(
+        board.replace_epic(epic, &new),
+        Err(PortError::Rejected(_))
+    ));
 }

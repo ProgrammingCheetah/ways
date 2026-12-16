@@ -37,8 +37,17 @@ pub fn run(cli: &Cli) -> u8 {
 pub(super) fn due_releases(composition: &Composition, epics: &[Epic]) -> Vec<DueRelease> {
     let (root, manifest) = (composition.root(), composition.manifest());
     let vcs = composition.vcs().ok();
+    let forge = composition.forge().ok();
+    let state_dir = composition.state_dir();
     release::due_releases(root, manifest, epics, &|version| {
-        release::is_released(root, manifest, vcs.as_deref(), version)
+        release::is_released_by(
+            &state_dir,
+            root,
+            manifest,
+            vcs.as_deref(),
+            forge.as_deref(),
+            version,
+        )
     })
 }
 
@@ -64,6 +73,12 @@ fn screen(composition: &Composition, board: &dyn Board) -> Result<Status, Status
         composition.root(),
     );
     let screen = screen.with_releases(&due_releases(composition, &epics));
+    let screen = screen.with_versions(status::versions::read(
+        composition.root(),
+        composition.manifest(),
+        composition.vcs().ok().as_deref(),
+        composition.forge().ok().as_deref(),
+    ));
     let screen = with_bookkeeper_line(composition, board, screen, &questions);
     Ok(
         match gather_for(composition, board, None, &epics, &questions) {

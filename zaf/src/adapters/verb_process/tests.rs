@@ -72,6 +72,22 @@ fn ticks_rise() {
 }
 
 #[test]
+fn brokered_verb_ends_on_term() {
+    // Run from a thread that holds the stop signals: its verb must still die of a TERM.
+    let outcome = crate::adapters::process::with_stop_held(|| {
+        stand_in(Duration::from_secs(60)).run_in(
+            &sh("kill -TERM $$; sleep 1; echo survived", None),
+            here(),
+            &|_| {},
+            &Cancel::new(),
+        )
+    })
+    .expect("held");
+    assert!(!outcome.stdout.contains("survived"), "{outcome:?}");
+    assert_ne!(outcome.exit, 0, "{outcome:?}");
+}
+
+#[test]
 fn cancel_kills_group() {
     let folder = tempfile::tempdir().unwrap();
     let pid_file = folder.path().join("grandchild");

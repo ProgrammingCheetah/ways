@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::Working;
 use crate::domain::plan::{
     Area, Behaviour, Filed, Interfaces, Lift, MovedWait, Name, Node, NodeId, NodeKind, Order,
-    PlanInput, WaitMove,
+    PlanInput, WaitKind, WaitMove,
 };
 
 /// Lifts every name that has a signature into an interface node, unless the options lift none.
@@ -115,11 +115,12 @@ fn interface_waits(working: &mut Working, grown: &BTreeSet<NodeId>) {
             });
             for name in &behaviour.needs {
                 if let Some(from) = provider.get(name) {
-                    working.orders.insert(Order {
-                        from: from.clone(),
-                        to: iface.clone(),
-                        needs: name.clone(),
-                    });
+                    working.orders.insert(Order::new(
+                        from.clone(),
+                        iface.clone(),
+                        name.clone(),
+                        WaitKind::Name,
+                    ));
                 }
             }
         }
@@ -263,16 +264,16 @@ fn lift_name(
         .collect();
     for order in moved {
         working.orders.remove(&order);
-        working.orders.insert(Order {
-            from: iface.clone(),
-            ..order
-        });
+        working
+            .orders
+            .insert(Order::new(iface.clone(), order.to, order.needs, order.kind));
     }
-    working.orders.insert(Order {
-        from: iface.clone(),
-        to: owner.clone(),
-        needs: name.clone(),
-    });
+    working.orders.insert(Order::new(
+        iface.clone(),
+        owner.clone(),
+        name.clone(),
+        WaitKind::Name,
+    ));
     lifted
 }
 

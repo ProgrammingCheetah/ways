@@ -183,11 +183,14 @@ fn forwarding(
 /// `zaf mcp`: serves the tools over this process's stdio until the client closes it. Exit 0
 /// when the client left, 2 when the server could not start or broke.
 pub fn run(_cli: &Cli) -> u8 {
-    let client = forwarding(
-        std::env::var_os(KEY_VAR),
-        std::env::var_os(BROKER_VAR),
-        std::env::var_os(INSTANCE_VAR),
-    );
+    // Inside a planning session the tools answer from outside it (0.6.5 D39).
+    let client = super::session::from_environment().or_else(|| {
+        forwarding(
+            std::env::var_os(KEY_VAR),
+            std::env::var_os(BROKER_VAR),
+            std::env::var_os(INSTANCE_VAR),
+        )
+    });
     let host: Arc<dyn ToolHost> = match client {
         Some(client) => Arc::new(Forwarder::new(
             Catalog::from_command(&Cli::command()),

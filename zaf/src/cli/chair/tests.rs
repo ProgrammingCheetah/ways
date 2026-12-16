@@ -4,25 +4,32 @@ use super::{Bare, bare, nowhere};
 use crate::cli::screen::{Environment, Screen};
 
 #[test]
-fn bare_zaf_follows_d1_in_each_of_its_four_cases() {
+fn bare_zaf_follows_d1_in_each_of_its_cases() {
     let project = PathBuf::from("/srv/ways");
 
     assert_eq!(
-        bare(false, Some(project.clone()), 3),
+        bare(false, Some(project.clone())),
         Bare::Usage,
         "no terminal"
     );
     assert_eq!(
-        bare(true, Some(project.clone()), 0),
-        Bare::Open(Some(project)),
+        bare(true, Some(project.clone())),
+        Bare::Open(project),
         "in a project"
     );
-    assert_eq!(
-        bare(true, None, 2),
-        Bare::Open(None),
-        "outside one, with projects"
-    );
-    assert_eq!(bare(true, None, 0), Bare::Nowhere, "outside one, with none");
+}
+
+#[test]
+fn zaf_outside_a_project_says_how_to_make_one() {
+    assert_eq!(bare(true, None), Bare::Nowhere, "no chair opens");
+    let plain = Screen::from_environment(Environment {
+        stdout_is_terminal: false,
+        no_color: None,
+        term: None,
+    });
+    let said = nowhere(&plain);
+    assert!(said.contains("no zaf project"), "{said}");
+    assert!(said.contains("zaf setup makes one"), "{said}");
 }
 
 #[test]

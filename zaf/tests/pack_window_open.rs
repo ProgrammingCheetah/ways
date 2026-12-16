@@ -114,6 +114,48 @@ fn window_open_uses_the_terminal_variable_first() {
     assert!(!out.join("kitty").exists());
 }
 
+/// `$TERMINAL` is started in the form the fallback list gives that terminal (0.6.5 D20): its own
+/// options first, then the words that terminal wants before a command.
+#[test]
+fn window_open_gives_each_terminal_its_own_form() {
+    let Some(action) = action() else { return };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (bin, out) = (temp.path().join("bin"), temp.path().join("out"));
+    fs::create_dir_all(&bin).expect("bin");
+    fs::create_dir_all(&out).expect("out");
+
+    for (name, before) in [
+        ("ghostty", "-e\n"),
+        ("kitty", ""),
+        ("alacritty", "-e\n"),
+        ("foot", ""),
+        ("wezterm", "start\n--\n"),
+        ("konsole", "-e\n"),
+        ("gnome-terminal", "--\n"),
+        ("xterm", "-e\n"),
+    ] {
+        let file = terminal(&bin, &out, name);
+        let path = file.to_str().expect("a UTF-8 path");
+        // By name, and by path: both are the same terminal.
+        for named in [name, path] {
+            let variable = format!("{named} --own");
+            let ran = window_open(
+                &action,
+                &bin,
+                &[("DISPLAY", ":0"), ("TERMINAL", &variable)],
+                &["claude", "a b"],
+            );
+            assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+            assert_eq!(
+                written(&out.join(name)),
+                Some(format!("--own\n{before}claude\na b\n")),
+                "{variable}"
+            );
+            fs::remove_file(out.join(name)).expect("rm");
+        }
+    }
+}
+
 #[test]
 fn window_open_exits_three_with_no_display() {
     let Some(action) = action() else { return };

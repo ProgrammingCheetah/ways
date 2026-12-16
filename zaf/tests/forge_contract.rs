@@ -74,6 +74,14 @@ struct SharedFake {
 }
 
 impl Forge for SharedFake {
+    fn merged_from(
+        &self,
+        head: &zaf::ports::BranchName,
+        base: &zaf::ports::BranchName,
+    ) -> Result<Option<zaf::ports::PrRef>, zaf::ports::PortError> {
+        self.fake.merged_from(head, base)
+    }
+
     fn checks(&self, pr: PrNumber) -> Result<Vec<Check>, PortError> {
         self.fake.checks(pr)
     }

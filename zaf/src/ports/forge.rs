@@ -325,6 +325,12 @@ pub struct ScanningAlert {
     pub location: Option<Location>,
 }
 
+/// The answer of a forge that cannot tell a merge by its branches: a forge that does not answer,
+/// never none.
+pub fn cannot_tell_a_merge() -> PortError {
+    PortError::Rejected("this forge cannot tell a merge by its branches".to_owned())
+}
+
 /// The forge that hosts the code and its reviews. zaf reads it, writes one comment on it (the
 /// hand-off), and opens and merges pull requests for the actions that ask (`zaf forge`).
 pub trait Forge {
@@ -398,6 +404,13 @@ pub trait Forge {
         strategy: MergeStrategy,
         head: Option<&CommitId>,
     ) -> Result<MergeOutcome, PortError>;
+
+    /// The merged pull request from `head` into `base`; none when none has merged.
+    ///
+    /// A pull request closed unmerged, or none opened, is none. A forge that cannot find one
+    /// answers [`cannot_tell_a_merge`]: never none, which would read as not merged.
+    fn merged_from(&self, head: &BranchName, base: &BranchName)
+    -> Result<Option<PrRef>, PortError>;
 
     /// The checks of the pull request's head, each with its bucket and link, in the order the
     /// forge lists them; none when the forge reports none.

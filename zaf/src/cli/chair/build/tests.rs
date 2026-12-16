@@ -19,6 +19,7 @@ fn version(text: &str) -> ReleaseVersion {
 fn idle() -> ChairState {
     let mut state = ways();
     state.now.watch = Some(WatchView {
+        end: None,
         running: false,
         pid: None,
         version: None,
@@ -142,12 +143,14 @@ fn b_says_why_when_there_is_nothing_to_start() {
 #[test]
 fn the_sigterm_target_is_the_pid_the_lock_names_while_it_runs() {
     let running = WatchView {
+        end: None,
         running: true,
         pid: Some(4242),
         version: Some(version("0.5.2")),
     };
     assert_eq!(stop_target(Some(&running)), Some(4242));
     let gone = WatchView {
+        end: None,
         running: false,
         ..running.clone()
     };
@@ -259,6 +262,11 @@ impl Controls for Recorder {
         Ok("asked".to_owned())
     }
 
+    fn keep(&self, _root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+        self.note(format!("keep {version}"));
+        Ok(format!("{version} is the current version"))
+    }
+
     fn select(&self, _root: &Path, version: &str) -> Result<String, Failure> {
         Ok(format!("{version} is the current version"))
     }
@@ -276,6 +284,11 @@ impl Controls for Recorder {
     fn resume_bookkeeper(&self, _root: &Path) -> Result<String, Failure> {
         self.note("bookkeeper.resume".to_owned());
         Ok("resumed".to_owned())
+    }
+
+    fn archive(&self, _root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+        self.note(format!("archive {version}"));
+        Ok("archived".to_owned())
     }
 }
 
@@ -424,5 +437,101 @@ fn v_takes_the_version_typed_and_selects_it_on_enter() {
             root: root(),
             typed: String::new(),
         })
+    );
+}
+
+fn active(name: &str, current: bool) -> crate::app::chair::VersionView {
+    crate::app::chair::VersionView {
+        version: version(name),
+        state: crate::domain::VersionState::Active,
+        phase: crate::app::release::Phase::Nothing,
+        current,
+        unsigned: Vec::new(),
+    }
+}
+
+#[test]
+fn select_lists_the_active_versions() {
+    let mut state = idle();
+    state.versions = vec![active("0.5.10", false), active("0.5.9", true)];
+    let ask = asked('V', &state, None)
+        .expect("V is a control key")
+        .expect("something to ask");
+    assert_eq!(
+        ask,
+        Ask::Pick {
+            root: root(),
+            versions: vec![version("0.5.9"), version("0.5.10")],
+        },
+        "lowest first, by number"
+    );
+    assert_eq!(
+        answer(&ask, Key::Char('2')),
+        Answered::Run(Control::KeepVersion {
+            root: root(),
+            version: version("0.5.10"),
+        })
+    );
+    assert_eq!(answer(&ask, Key::Char('3')), Answered::Waiting);
+    assert_eq!(
+        answer(&ask, Key::Char('+')),
+        Answered::Ask(Ask::Select {
+            root: root(),
+            typed: String::new(),
+        }),
+        "a new number is still typed"
+    );
+}
+
+#[test]
+fn chair_start_says_the_build_was_stopped_by_hand() {
+    use crate::app::spawn::stop::mark::{Stopped, mark_stopped};
+    let dir = tempfile::tempdir().expect("root");
+    let mut state = idle();
+    state.root = dir.path().to_owned();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+    let marked = Stopped {
+        version: "0.6.5".to_owned(),
+        at,
+    };
+    mark_stopped(&crate::composition::state_dir_of(dir.path()), &marked).expect("marked");
+
+    let ask = start(&state).expect("something to ask");
+    let Ask::Confirm { words, yes, .. } = &ask else {
+        panic!("a confirmation: {ask:?}");
+    };
+    let when = humantime::format_rfc3339_seconds(at).to_string();
+    assert!(
+        words.contains(&format!("stopped by hand at {when}")),
+        "{words}"
+    );
+    assert!(!yes, "Enter does not lift a stop");
+    assert!(matches!(answer(&ask, Key::Enter), Answered::Cancelled(_)));
+    assert!(matches!(answer(&ask, Key::Char('y')), Answered::Run(_)));
+}
+
+#[test]
+fn b_and_o_offer_the_current_version_first() {
+    let mut state = idle();
+    state.epics[1].release = Some(version("0.5.3"));
+    state.versions = vec![active("0.5.2", false), active("0.5.3", true)];
+    assert_eq!(versions(&state), [version("0.5.3"), version("0.5.2")]);
+
+    let mut due = state
+        .inbox
+        .iter()
+        .find(|item| item.title.starts_with("Release "))
+        .expect("a phase item")
+        .clone();
+    due.title = "Release 0.5.2: its design is due".to_owned();
+    state.inbox.insert(0, due);
+    assert_eq!(
+        crate::cli::chair::panes::phase::first_due(&state),
+        Some(version("0.5.3"))
+    );
+    state.versions = vec![active("0.5.2", true), active("0.5.3", false)];
+    assert_eq!(
+        crate::cli::chair::panes::phase::first_due(&state),
+        Some(version("0.5.2"))
     );
 }

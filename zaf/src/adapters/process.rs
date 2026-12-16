@@ -19,14 +19,19 @@
 //! has ended (an `exit` recorded, or the process its `pid` file names gone), whatever still
 //! carries its [`RUN_VAR`]. Neither holds a slot: the slots come from the phase run folders.
 //!
-//! The scheduler catches SIGINT and SIGTERM ([`catch_stop`]) so it can end between two ticks: a
-//! signal is only recorded, and [`stop_signal`] reads it. Across its restart it holds both back
+//! The scheduler catches SIGINT, SIGTERM and SIGHUP ([`catch_stop`]) so it can end between two
+//! ticks: a signal is recorded, and [`stop_signal`] reads it. A SIGHUP, its terminal closed, also
+//! moves its output off that terminal ([`on_hang_up_write_to`]). Across its restart it holds them
 //! ([`hold_stop`]) and starts the new image with [`exec`], which keeps them held and pending, so a
 //! stop that lands then is let through ([`let_stop_through`]) once the new image catches it.
 
 use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::io::IsTerminal;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::domain::{Mebibytes, TaskSize};
@@ -176,6 +181,36 @@ pub fn alive(holder: &Holder) -> bool {
     start_of(holder.pid).is_some_and(|start| start == holder.start)
 }
 
+/// Whether a window's recorded process still runs: the pid exists and started when recorded. An
+/// old record holds no start (an empty one); it counts as running only while its process is a zaf.
+pub fn window_alive(holder: &Holder) -> bool {
+    if holder.start.is_empty() {
+        return start_of(holder.pid).is_some() && is_zaf(holder.pid);
+    }
+    alive(holder)
+}
+
+/// Whether process `pid` runs a program named `zaf`.
+fn is_zaf(pid: u32) -> bool {
+    let name = match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        Ok(name) => name,
+        Err(_) => {
+            let Ok(output) = Command::new("ps")
+                .args(["-o", "comm=", "-p", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                return false;
+            };
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+    };
+    Path::new(name.trim())
+        .file_name()
+        .is_some_and(|n| n == "zaf")
+}
+
 /// A signal [`signal`] sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
@@ -200,27 +235,98 @@ impl Signal {
 /// The stop signal that arrived since [`catch_stop`], by number; 0 while none has.
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-/// What SIGINT and SIGTERM run once [`catch_stop`] is in place: it records which one arrived and
-/// does nothing else, the one thing a handler may safely do.
+/// What the stop signals run once [`catch_stop`] is in place: it records which one arrived and,
+/// for a SIGHUP, moves the output off the closed terminal, both with async-signal-safe calls only.
 extern "C" fn record_stop(signal: libc::c_int) {
     STOP_SIGNAL.store(signal, Ordering::SeqCst);
+    if signal == libc::SIGHUP {
+        leave_terminal();
+    }
 }
 
-/// From now on SIGINT and SIGTERM end nothing at once: each is recorded, for [`stop_signal`] to
-/// read, and the process ends when it chooses to (the scheduler, between two ticks). A SIGINT this
-/// process was started ignoring (a job put in the background by a shell) stays ignored. An `exec`
-/// puts both back to the default, so a child, which runs a program of its own, never inherits the
-/// handler. An error names the signal that could not be caught.
+/// Where the output goes once the terminal hangs up.
+static HANG_UP_LOG: OnceLock<CString> = OnceLock::new();
+
+/// Which of stdout and stderr were a terminal when [`on_hang_up_write_to`] looked: bit 1 and
+/// bit 2. Looked at before the hang-up, since a terminal hung up no longer says it is one.
+static ON_TERMINAL: AtomicI32 = AtomicI32::new(0);
+
+/// From now on [`leave_terminal`] points whichever of stdout and stderr is a terminal now at the
+/// end of `log`, whose folder is made here; the file itself only once it is written to.
+pub fn on_hang_up_write_to(log: &Path) {
+    let terminals = [
+        (1, std::io::stdout().is_terminal()),
+        (2, std::io::stderr().is_terminal()),
+    ]
+    .into_iter()
+    .filter(|(_, terminal)| *terminal)
+    .fold(0, |bits, (fd, _)| bits | fd);
+    if terminals == 0 {
+        return;
+    }
+    if let Some(folder) = log.parent() {
+        // A folder that cannot be made leaves `/dev/null`.
+        let _ = std::fs::create_dir_all(folder);
+    }
+    if let Ok(log) = CString::new(log.as_os_str().as_bytes()) {
+        let _ = HANG_UP_LOG.set(log);
+    }
+    ON_TERMINAL.store(terminals, Ordering::SeqCst);
+}
+
+/// Points the outputs [`on_hang_up_write_to`] found on a terminal at its log, or at `/dev/null`
+/// when that cannot be opened: a write to a closed terminal fails, and `println!` panics on it.
+/// Async-signal-safe: plain system calls, and reads of what was set before.
+pub fn leave_terminal() {
+    let terminals = ON_TERMINAL.load(Ordering::SeqCst);
+    if terminals == 0 {
+        return;
+    }
+    let flags = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC;
+    let mode: libc::c_uint = 0o644;
+    // SAFETY: every path is a NUL-ended string that lives for the whole process; `dup2` and
+    // `close` take plain numbers, `sink` being the one `open` just gave.
+    unsafe {
+        let mut sink = HANG_UP_LOG
+            .get()
+            .map_or(-1, |log| libc::open(log.as_ptr(), flags, mode));
+        if sink < 0 {
+            sink = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        }
+        if sink < 0 {
+            return;
+        }
+        for fd in [1, 2] {
+            if terminals & fd != 0 {
+                libc::dup2(sink, fd);
+            }
+        }
+        if sink > 2 {
+            libc::close(sink);
+        }
+    }
+}
+
+/// From now on SIGINT, SIGTERM and SIGHUP end nothing at once: each is recorded, for
+/// [`stop_signal`] to read, and the process ends when it chooses to (the scheduler, between two
+/// ticks). A SIGINT or SIGHUP this process was started ignoring (a job put in the background by a
+/// shell, one under `nohup`) stays ignored. An `exec` puts them back to the default, so a child,
+/// which runs a program of its own, never inherits the handler. An error names the signal that
+/// could not be caught.
 pub fn catch_stop() -> Result<(), String> {
     let handler = record_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    for (signal, name) in [(libc::SIGINT, "SIGINT"), (libc::SIGTERM, "SIGTERM")] {
-        // SAFETY: the handler only stores into an atomic, which is async-signal-safe, and touches
-        // no other state; the call only changes how this process takes `signal`.
+    for (signal, name) in [
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGHUP, "SIGHUP"),
+    ] {
+        // SAFETY: the handler makes async-signal-safe calls only (see `record_stop`); the call
+        // only changes how this process takes `signal`.
         let before = unsafe { libc::signal(signal, handler) };
         if before == libc::SIG_ERR {
             return Err(format!("cannot catch {name}"));
         }
-        if signal == libc::SIGINT && before == libc::SIG_IGN {
+        if signal != libc::SIGTERM && before == libc::SIG_IGN {
             // SAFETY: as above; `SIG_IGN` runs no code at all.
             unsafe { libc::signal(signal, libc::SIG_IGN) };
         }
@@ -263,7 +369,7 @@ pub fn closing() -> bool {
     CLOSING.load(Ordering::SeqCst)
 }
 
-/// SIGINT and SIGTERM, the stop signals, as a set.
+/// SIGINT, SIGTERM and SIGHUP, the stop signals, as a set.
 fn stop_signals() -> libc::sigset_t {
     // SAFETY: an all-zero `sigset_t` is a valid value of that plain-data type, and `sigemptyset`
     // and `sigaddset` only write into the set this function owns, with signals that exist.
@@ -272,6 +378,7 @@ fn stop_signals() -> libc::sigset_t {
         libc::sigemptyset(&raw mut set);
         libc::sigaddset(&raw mut set, libc::SIGINT);
         libc::sigaddset(&raw mut set, libc::SIGTERM);
+        libc::sigaddset(&raw mut set, libc::SIGHUP);
         set
     }
 }
@@ -286,13 +393,13 @@ fn mask_stop(how: libc::c_int) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "cannot change the mask of SIGINT and SIGTERM: {}",
+            "cannot change the mask of the stop signals: {}",
             std::io::Error::from_raw_os_error(failed)
         ))
     }
 }
 
-/// From now on SIGINT and SIGTERM are held back: one that arrives is kept pending and changes
+/// From now on the stop signals are held back: one that arrives is kept pending and changes
 /// nothing until [`let_stop_through`]. An [`exec`] keeps both the mask and what is pending, so the
 /// new image gets a stop that landed in between once it lets it through. The scheduler holds them
 /// from before its last look for a stop to its restart; it runs one thread then, whose mask this
@@ -301,13 +408,13 @@ pub fn hold_stop() -> Result<(), String> {
     mask_stop(libc::SIG_BLOCK)
 }
 
-/// Lets SIGINT and SIGTERM through again, after [`hold_stop`] here or before the `exec` that
+/// Lets the stop signals through again, after [`hold_stop`] here or before the `exec` that
 /// started this image: one held back is delivered now, recorded once [`catch_stop`] is in place.
 pub fn let_stop_through() -> Result<(), String> {
     mask_stop(libc::SIG_UNBLOCK)
 }
 
-/// Runs `start` with SIGINT and SIGTERM held back on this thread, then puts this thread's mask
+/// Runs `start` with the stop signals held back on this thread, then puts this thread's mask
 /// back as it was. A thread `start` spawns keeps them held for good, and so does every thread it
 /// spawns, so a stop always reaches the thread that called this: the scheduler's, which alone
 /// takes them and alone holds them across its restart ([`hold_stop`]). A child process starts with
@@ -321,7 +428,7 @@ pub fn with_stop_held<T>(start: impl FnOnce() -> T) -> Result<T, String> {
     let failed = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut before) };
     if failed != 0 {
         return Err(format!(
-            "cannot hold SIGINT and SIGTERM back: {}",
+            "cannot hold the stop signals back: {}",
             std::io::Error::from_raw_os_error(failed)
         ));
     }
@@ -332,11 +439,36 @@ pub fn with_stop_held<T>(start: impl FnOnce() -> T) -> Result<T, String> {
     };
     if failed != 0 {
         return Err(format!(
-            "cannot put the mask of SIGINT and SIGTERM back: {}",
+            "cannot put the mask of the stop signals back: {}",
             std::io::Error::from_raw_os_error(failed)
         ));
     }
     Ok(started)
+}
+
+/// A program zaf starts begins with no signal blocked (0.6.5 D42): a [`Command`] asks for it here.
+pub trait CleanSignals {
+    /// Has the program this command starts begin with no signal blocked, whatever the mask of the
+    /// thread that starts it. Only the mask: a signal the parent ignores stays ignored (D42).
+    fn clean_signals(&mut self) -> &mut Self;
+}
+
+impl CleanSignals for Command {
+    fn clean_signals(&mut self) -> &mut Self {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure runs in the child between fork and exec and calls only
+        // `sigemptyset` and `sigprocmask`, both async-signal-safe, on a set it owns.
+        unsafe {
+            self.pre_exec(|| {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&raw mut set);
+                if libc::sigprocmask(libc::SIG_SETMASK, &raw const set, std::ptr::null_mut()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        }
+    }
 }
 
 /// Starts `program` in place of this process, with `args` after it (its own path is the first
@@ -345,14 +477,13 @@ pub fn with_stop_held<T>(start: impl FnOnce() -> T) -> Result<T, String> {
 /// back ([`hold_stop`]) reaches the new image instead of a handler the exec wipes. Returns only
 /// when it failed, with why.
 pub fn exec(program: &Path, args: &[std::ffi::OsString]) -> std::io::Error {
-    use std::os::unix::ffi::OsStrExt;
     let nul = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "an argument holds a NUL");
-    let Ok(path) = std::ffi::CString::new(program.as_os_str().as_bytes()) else {
+    let Ok(path) = CString::new(program.as_os_str().as_bytes()) else {
         return nul();
     };
     let mut argv = vec![path.clone()];
     for arg in args {
-        let Ok(arg) = std::ffi::CString::new(arg.as_bytes()) else {
+        let Ok(arg) = CString::new(arg.as_bytes()) else {
             return nul();
         };
         argv.push(arg);
@@ -455,13 +586,14 @@ pub fn typed_waiting() -> bool {
     done == 0 && queued > 0
 }
 
-/// The stop signal that arrived since [`catch_stop`], by name (`SIGINT`, `SIGTERM`); none while
-/// none has.
+/// The stop signal that arrived since [`catch_stop`], by name (`SIGINT`, `SIGTERM`, `SIGHUP`);
+/// none while none has.
 pub fn stop_signal() -> Option<&'static str> {
     match STOP_SIGNAL.load(Ordering::SeqCst) {
         0 => None,
         libc::SIGINT => Some("SIGINT"),
         libc::SIGTERM => Some("SIGTERM"),
+        libc::SIGHUP => Some("SIGHUP"),
         _ => Some("a signal"),
     }
 }
@@ -852,7 +984,23 @@ fn root_of(run: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// A stub instance process: `sleep` carrying only the zaf variables given, killed when dropped.
+    #[test]
+    fn child_of_a_thread_that_holds_signals_starts_with_none_blocked() {
+        let blocked = with_stop_held(|| {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "grep '^SigBlk' /proc/self/status"])
+                .clean_signals();
+            let output = command.output().expect("sh runs");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        })
+        .expect("the stop signals are held");
+        if cfg!(target_os = "linux") {
+            assert_eq!(blocked, "SigBlk:\t0000000000000000");
+        }
+    }
+
+    /// A stub instance process:`sleep` carrying only the zaf variables given, killed when dropped.
     struct Stub(std::process::Child);
 
     impl Stub {

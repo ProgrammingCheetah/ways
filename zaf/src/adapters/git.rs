@@ -160,6 +160,51 @@ impl GitVcs {
             .map_err(|error| PortError::Unavailable(format!("git: {error}")))
     }
 
+    /// The id of the commit `revision` names in the repository at `root`; none when it does not
+    /// hold it.
+    fn commit_at(self, root: &Path, revision: &str) -> Result<Option<String>, PortError> {
+        // The revision goes onto a git command line: one that starts with `-` would be an option.
+        if revision.is_empty() || revision.starts_with('-') {
+            return Ok(None);
+        }
+        // A branch is read where the remote has it, as `work_diff` reads the base: the integration
+        // branch is opened on the remote, and a local branch of its name may be absent or stale.
+        // `show-ref --verify` takes a whole ref name and nothing else, and `HEAD` there is the
+        // remote's default branch, never the revision asked for. Anything the remote has no
+        // branch by (a commit id, `HEAD`, a tag, a local branch) is read as given.
+        let on_remote = format!("refs/remotes/origin/{revision}");
+        let named = if revision != "HEAD"
+            && self.asks(root, &["show-ref", "--verify", "--quiet", &on_remote])?
+        {
+            on_remote.as_str()
+        } else {
+            revision
+        };
+        // `--quiet` makes a revision the repository does not have exit 1, where a failure exits
+        // higher. Nothing is fetched to find it.
+        let commit = format!("{named}^{{commit}}");
+        let args = ["rev-parse", "--verify", "--quiet", &commit];
+        let output = self.output(root, &args, None)?;
+        match output.status.code() {
+            Some(0) => {
+                let printed = String::from_utf8_lossy(&output.stdout);
+                Ok(Some(printed.trim().to_owned()))
+            }
+            Some(1) => Ok(None),
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let failure = format!("git {}: {}", args.join(" "), stderr.trim());
+                Err(PortError::Backend(failure))
+            }
+        }
+    }
+
+    /// The entry `path` names in the tree of the commit `id`, as `ls-tree -z` prints it; empty
+    /// when the tree holds none. `ls-tree` takes the path literally, from the root of the tree.
+    fn entry_at(self, root: &Path, id: &str, path: &str) -> Result<String, PortError> {
+        self.run(root, &["ls-tree", "--full-tree", "-z", id, "--", path])
+    }
+
     /// A diff of the workspace's whole work against the merge base with `origin/<base>`: the
     /// committed, the uncommitted and the untracked, read through a temporary index. `extra`
     /// goes after the flags (`--numstat -z`, or none for the patch) and `path` limits it.
@@ -292,52 +337,44 @@ impl Vcs for GitVcs {
     }
 
     fn path_at(&self, root: &Path, revision: &str, path: &str) -> Result<bool, PortError> {
-        // The revision goes onto a git command line: one that starts with `-` would be an option.
-        if revision.is_empty() || revision.starts_with('-') {
-            return Err(PortError::NotFound(format!("revision {revision}")));
-        }
-        // A branch is read where the remote has it, as `work_diff` reads the base: the integration
-        // branch is opened on the remote, and a local branch of its name may be absent or stale.
-        // `show-ref --verify` takes a whole ref name and nothing else, and `HEAD` there is the
-        // remote's default branch, never the revision asked for. Anything the remote has no
-        // branch by (a commit id, `HEAD`, a tag, a local branch) is read as given.
-        let on_remote = format!("refs/remotes/origin/{revision}");
-        let named = if revision != "HEAD"
-            && self.asks(root, &["show-ref", "--verify", "--quiet", &on_remote])?
-        {
-            on_remote.as_str()
-        } else {
-            revision
+        let id = self
+            .commit_at(root, revision)?
+            .ok_or_else(|| PortError::NotFound(format!("revision {revision}")))?;
+        Ok(!self.entry_at(root, &id, path)?.is_empty())
+    }
+
+    fn file_at(
+        &self,
+        root: &Path,
+        revision: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        let Some(id) = self.commit_at(root, revision)? else {
+            return Ok(None);
         };
-        // `--quiet` makes a revision the repository does not have exit 1, where a failure exits
-        // higher. Nothing is fetched to find it.
-        let commit = format!("{named}^{{commit}}");
-        let args = ["rev-parse", "--verify", "--quiet", &commit];
+        let listed = self.entry_at(root, &id, path)?;
+        // An entry is `<mode> <type> <object>\t<path>\0`. A file's mode starts with `100`: a
+        // folder's and a link's do not. A path ending in `/` lists a folder's entries, so the
+        // entry's own path must be the one asked for.
+        let object = listed.split('\0').find_map(|entry| {
+            let (about, name) = entry.split_once('\t')?;
+            let mut about = about.split(' ');
+            let mode = about.next()?;
+            let object = about.nth(1)?;
+            (name == path && mode.starts_with("100")).then_some(object)
+        });
+        let Some(object) = object else {
+            return Ok(None);
+        };
+        // The blob as stored: no filter and no end-of-line conversion touches it.
+        let args = ["cat-file", "blob", object];
         let output = self.output(root, &args, None)?;
-        let id = match output.status.code() {
-            Some(0) => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-            Some(1) => return Err(PortError::NotFound(format!("revision {revision}"))),
-            _ => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let failure = format!("git {}: {}", args.join(" "), stderr.trim());
-                return Err(PortError::Backend(failure));
-            }
-        };
-        // `ls-tree` takes the path literally, from the root of the tree, and prints the entry
-        // when it is there and nothing when it is not.
-        let listed = self.run(
-            root,
-            &[
-                "ls-tree",
-                "--full-tree",
-                "--name-only",
-                "-z",
-                &id,
-                "--",
-                path,
-            ],
-        )?;
-        Ok(!listed.is_empty())
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let failure = format!("git {}: {}", args.join(" "), stderr.trim());
+            return Err(PortError::Backend(failure));
+        }
+        Ok(Some(output.stdout))
     }
 
     fn diff_hunks(

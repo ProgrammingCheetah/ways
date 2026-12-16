@@ -350,6 +350,58 @@ fn epic_file_refuses_a_version_a_line_cannot_hold() {
 }
 
 #[test]
+fn epic_file_replace_gives_an_unsigned_epic_its_new_text() {
+    let board = board();
+    let id = TicketId::from(EPIC);
+    replace(&board, id, "0.6.5", "new title", "Goal: new.\n").expect("replaced");
+    let epic = read_epic(&board, id);
+    assert_eq!(epic.title.as_str(), "new title");
+    assert_eq!(epic.body.as_str(), "Release: 0.6.5\n\nGoal: new.");
+    assert_eq!(epic.release(), Some("0.6.5"));
+}
+
+#[test]
+fn epic_file_replace_refuses_a_signed_epic() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let board = board();
+    sign_as(&board, dir.path(), &[holder(1)]).expect("signs");
+    let id = TicketId::from(EPIC);
+    let refused = replace(&board, id, "0.6.5", "new title", "Goal: new.");
+    assert!(
+        matches!(
+            refused,
+            Err(EpicError::NotReplaceable {
+                refusal: ReplaceRefusal::Signed,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let epic = read_epic(&board, id);
+    assert_eq!(epic.title.as_str(), "tickets");
+    assert_eq!(epic.body.as_str(), "Goal: one ticket shape.");
+}
+
+#[test]
+fn epic_file_replace_refuses_a_closed_epic() {
+    let board = board();
+    let id = TicketId::from(EPIC);
+    board.close(id);
+    let refused = replace(&board, id, "0.6.5", "new title", "Goal: new.");
+    assert!(
+        matches!(
+            refused,
+            Err(EpicError::NotReplaceable {
+                refusal: ReplaceRefusal::Closed,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(board.closed_as(id), Some(true));
+}
+
+#[test]
 fn show_refuses_a_ticket_that_is_no_open_epic() {
     let board = board();
     let refused = show(&board, TicketId::from(99));

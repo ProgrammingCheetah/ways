@@ -133,6 +133,14 @@ impl LocalForge {
 }
 
 impl Forge for LocalForge {
+    fn merged_from(
+        &self,
+        _head: &crate::ports::BranchName,
+        _base: &crate::ports::BranchName,
+    ) -> Result<Option<crate::ports::PrRef>, PortError> {
+        Err(crate::ports::cannot_tell_a_merge())
+    }
+
     fn checks(&self, pr: PrNumber) -> Result<Vec<Check>, PortError> {
         self.checks_of(pr, None)
     }

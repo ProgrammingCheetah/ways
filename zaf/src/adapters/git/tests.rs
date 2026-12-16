@@ -529,6 +529,36 @@ fn host_git_unchanged_without_container_in_the_git_adapter() {
 }
 
 #[test]
+fn vcs_file_at_reads_a_branch_where_origin_has_it() {
+    let (_temp, clone) = clone_with_a_remote_branch();
+    // A local branch of the same name, left behind at the start of the project.
+    git(&clone, &["branch", "--no-track", "feature/x", "main"]);
+    assert_eq!(
+        GitVcs::new().file_at(&clone, "feature/x", "only-on-origin.txt"),
+        Ok(Some(b"x\n".to_vec()))
+    );
+}
+
+#[test]
+fn vcs_file_at_a_link_is_none() {
+    let (_temp, root) = repository();
+    std::os::unix::fs::symlink("notes.txt", root.join("link")).expect("link");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "--quiet", "-m", "Add a link"]);
+    assert_eq!(GitVcs::new().file_at(&root, "HEAD", "link"), Ok(None));
+}
+
+#[test]
+fn vcs_file_at_an_unreadable_object_is_an_error() {
+    let (_temp, root) = repository();
+    let blob = git_out(&root, &["rev-parse", "HEAD:notes.txt"]);
+    let (folder, name) = blob.trim().split_at(2);
+    std::fs::remove_file(root.join(".git/objects").join(folder).join(name)).expect("remove");
+    let read = GitVcs::new().file_at(&root, "HEAD", "notes.txt");
+    assert!(matches!(read, Err(PortError::Backend(_))), "{read:?}");
+}
+
+#[test]
 fn vcs_path_at_no_repository_is_not_found() {
     let temp = tempfile::tempdir().expect("temp dir");
     assert!(matches!(

@@ -20,7 +20,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::actions::{PhaseEnv, RunOutcome, RunResult, Terminal};
+use super::actions::{PhaseEnv, RunOutcome, RunResult, SessionBox, Terminal};
 use super::epic::{EpicError, EpicLine, SignGuard, instance_above};
 use super::release::{EpicToSign, MalformedBlock, Phase, ReleaseFolder, phase_due, stale};
 use super::spawn::runs;
@@ -28,7 +28,7 @@ use crate::domain::{
     DeliverableId, DocumentSignature, Epic, RowKind, SignatureState, deliverables, of_version,
     shape_faults, trace_faults, unclear_lines,
 };
-use crate::ports::{Board, PortError};
+use crate::ports::{Board, LockPlan, NoLock, PortError};
 
 /// What `zaf begin` is asked.
 pub struct BeginRequest<'a> {
@@ -201,6 +201,8 @@ pub fn phase_env(folder: &ReleaseFolder, version: &str, phase: Phase) -> PhaseEn
         input,
         ready: None,
         deliverable: None,
+        lock: None,
+        header: None,
     }
 }
 
@@ -373,6 +375,93 @@ pub fn run_phase(
         RunResult::NotRun => PhaseRun::NotRun { outcome },
         RunResult::Fail => PhaseRun::Undone { outcome },
     })
+}
+
+/// What opens a phase session in a terminal (0.6.5 D37, D40): the box, and the fetch before it.
+pub struct SessionOpening<'a> {
+    /// The port that puts the session's action in its box; the action runner builds what the box
+    /// leaves open (D38).
+    pub lock: SessionBox,
+    /// Fetches the project's remote; `Ok` too where the project has none to fetch from.
+    pub fetch: &'a dyn Fn() -> Result<(), String>,
+    /// The commit the session opens on, read after the fetch.
+    pub commit: &'a dyn Fn() -> Result<String, String>,
+}
+
+/// The header of a boxed phase session's opening prompt (0.6.5 D40): the commit it opened on,
+/// what the lock refuses and how to read history without writing.
+pub fn phase_header(commit: &str) -> String {
+    format!(
+        "This session opened on commit {commit}; read the project as it stands there.\n\
+         The project is locked: it is read-only, so every write to it is refused, as are pushes, \
+         the board's and the forge's keys, zaf's state, and any verb zaf does not allow a \
+         planning session. Only this version's release folder is writable.\n\
+         To read history without writing, use `jj --ignore-working-copy log` (plain `jj log` \
+         wants to write and fails here), `jj --ignore-working-copy show <commit>`, or \
+         `git log` and `git show`.\n"
+    )
+}
+
+/// Why a phase session was not opened.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionRefusal {
+    /// The project could not be fetched, and the session reads what is fetched.
+    #[error("the project could not be fetched before the session: {0}")]
+    NotFetched(String),
+    /// There is no box to run the session in.
+    #[error("the session is not opened, for there is no box to run it in: {0}")]
+    NoBox(NoLock),
+}
+
+/// What opening a phase session in the box came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionRun {
+    /// The session was refused before anything ran; no action started.
+    Refused(SessionRefusal),
+    /// The action ran in the box.
+    Ran(PhaseRun),
+}
+
+/// [`run_phase`] for a session the Engineer opens in a terminal: the project is fetched first
+/// (D40), then the action runs in the box `session.lock` puts it in (D37). A session that cannot
+/// be boxed is refused with no action run: it never runs unlocked.
+pub fn run_phase_in_box(
+    folder: &ReleaseFolder,
+    version: &str,
+    phase: Phase,
+    deliverable: Option<&DeliverableId>,
+    session: &SessionOpening,
+    run: &dyn Fn(&str, PhaseEnv) -> RunOutcome,
+) -> io::Result<SessionRun> {
+    if let Err(words) = (session.fetch)() {
+        return Ok(SessionRun::Refused(SessionRefusal::NotFetched(words)));
+    }
+    let commit = match (session.commit)() {
+        Ok(commit) => commit,
+        Err(words) => return Ok(SessionRun::Refused(SessionRefusal::NotFetched(words))),
+    };
+    let probe = LockPlan {
+        root: folder.path().to_owned(),
+        writable: Vec::new(),
+        read_only: Vec::new(),
+        hidden: Vec::new(),
+        unset: Vec::new(),
+    };
+    if let Err(no_box) = session
+        .lock
+        .0
+        .wrap(std::process::Command::new("true"), &probe)
+    {
+        return Ok(SessionRun::Refused(SessionRefusal::NoBox(no_box)));
+    }
+    let boxed = |name: &str, env: PhaseEnv| {
+        run(
+            name,
+            env.with_lock(session.lock.clone())
+                .with_header(phase_header(&commit)),
+        )
+    };
+    run_phase(folder, version, phase, deliverable, &boxed).map(SessionRun::Ran)
 }
 
 /// What checking and signing a finished phase came to.
@@ -606,6 +695,7 @@ pub fn complete_phase_checked(
     Ok(Completion::Signed(path))
 }
 
+pub mod tools;
 pub mod window;
 
 #[cfg(test)]

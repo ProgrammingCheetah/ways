@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::app::schedule::lock::Holding;
 use crate::app::spawn::scheduler::Launch;
+use crate::app::spawn::start_record::StartStep;
 use crate::composition::STATE_DIR;
 use crate::ports::Holder;
 
@@ -50,6 +51,8 @@ fn holding() -> Holding {
         zaf: "0.5.5".to_owned(),
         version: "0.5.5".to_owned(),
         hub: false,
+        end: None,
+        ended: None,
     }
 }
 
@@ -201,4 +204,120 @@ fn spawn_start_refuses_a_missing_existing_path() {
     assert!(why.contains("zaf/src/app.rs"), "{why}");
     vcs.set_paths("feature/0.6.0", &["zaf/src/cli.rs", "zaf/src/app.rs"]);
     assert_eq!(start_refusal(root.path(), &manifest, &vcs, "0.6.0"), None);
+}
+
+#[test]
+fn spawn_start_refuses_an_archived_version() {
+    let version = ReleaseVersion::from("0.5.5");
+    let answers = |may_start_work| crate::domain::StateAnswers {
+        shown: crate::domain::Shown::Always,
+        may_start_work,
+        may_ask: false,
+        is_final: true,
+    };
+
+    let why = crate::app::versions::start_refusal(answers(false), &version).expect("refused");
+
+    assert_eq!(why, "version 0.5.5 is archived: no work starts on it");
+    assert_eq!(
+        crate::app::versions::start_refusal(answers(true), &version),
+        None
+    );
+}
+
+fn started(step: StartStep, end: Option<StartEnd>) -> StartRecord {
+    StartRecord {
+        version: ReleaseVersion::from("0.5.5"),
+        process: Holder {
+            pid: 5150,
+            start: "1".to_owned(),
+        },
+        step,
+        since: std::time::SystemTime::UNIX_EPOCH,
+        end,
+    }
+}
+
+/// Follows `records`, one per poll, and gives the lines said and the exit code.
+fn followed(records: Vec<Option<StartRecord>>) -> (Vec<String>, u8) {
+    let left = std::cell::Cell::new(records.len());
+    let polls = std::cell::RefCell::new(records.into_iter());
+    let mut said = Vec::new();
+    let code = follow(
+        5150,
+        &ReleaseVersion::from("0.5.5"),
+        &mut || {
+            left.set(left.get().saturating_sub(1));
+            polls.borrow_mut().next().flatten()
+        },
+        // Gives up once the records are used up, as a real wait does when no record shows.
+        &mut || left.get() > 0,
+        &mut |line| said.push(line.to_owned()),
+    );
+    (said, code)
+}
+
+#[test]
+fn spawn_start_prints_each_step_until_up_or_refused() {
+    use StartStep::{CheckingBase, OpeningBranch, PlacingPapers, Up};
+    let (said, code) = followed(vec![
+        None,
+        Some(started(OpeningBranch, None)),
+        Some(started(OpeningBranch, None)),
+        Some(started(CheckingBase, None)),
+        Some(started(PlacingPapers, None)),
+        Some(started(Up, Some(StartEnd::Up))),
+    ]);
+    assert_eq!(
+        said,
+        [
+            "opening the branch",
+            "checking the base",
+            "placing the papers",
+            "up"
+        ]
+    );
+    assert_eq!(code, OK);
+
+    let refused = StartEnd::Refused {
+        why: "red base".to_owned(),
+        failing: vec!["a::b".to_owned().into(), "c::d".to_owned().into()],
+        output: Some(PathBuf::from("/tmp/gate.log")),
+    };
+    let (said, code) = followed(vec![
+        Some(started(CheckingBase, None)),
+        Some(started(CheckingBase, Some(refused))),
+    ]);
+    assert_eq!(
+        said,
+        [
+            "checking the base",
+            "refused: red base",
+            "failing: a::b, c::d",
+            "output: /tmp/gate.log"
+        ]
+    );
+    assert_eq!(code, REFUSED);
+
+    let died = StartEnd::Refused {
+        why: "the start died while placing the papers".to_owned(),
+        failing: Vec::new(),
+        output: None,
+    };
+    let (said, code) = followed(vec![Some(started(PlacingPapers, Some(died)))]);
+    assert_eq!(
+        said,
+        [
+            "placing the papers",
+            "refused: the start died while placing the papers"
+        ]
+    );
+    assert_eq!(code, REFUSED);
+
+    // A record of another process is not this start's.
+    let mut other = started(Up, Some(StartEnd::Up));
+    other.process.pid = 1;
+    let (said, code) = followed(vec![Some(other)]);
+    assert_eq!(said, ["the start left no record"]);
+    assert_eq!(code, BACKEND);
 }

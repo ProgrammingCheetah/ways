@@ -9,13 +9,14 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::{WindowEnd, WindowRefusal, WindowState, claim, update};
 use crate::app::actions::{PhaseEnv, RunOutcome, Terminal};
 use crate::app::begin::{BeginRefusal, is_ready, phase_word};
 use crate::app::epic::{EpicError, SignGuard, instance_above};
 use crate::app::spawn::runs;
+use crate::ports::Holder;
 
 /// What `zaf begin window` is asked.
 pub struct WindowRequest<'a> {
@@ -25,6 +26,8 @@ pub struct WindowRequest<'a> {
     pub terminal: Terminal,
     /// Who runs above this process.
     pub guard: &'a SignGuard<'a>,
+    /// A process as a holder, with the start time the OS reports; none when it is gone.
+    pub holder_of: &'a dyn Fn(u32) -> Option<Holder>,
     /// How long the ready file stands before the session is hung up.
     pub grace: Duration,
     /// How often the ready file and the closing of the window are looked at.
@@ -78,7 +81,14 @@ pub fn run_window(
             request.record.display()
         ))));
     }
-    let record = match claim(request.record) {
+    let this = std::process::id();
+    let record = match claim(
+        request.record,
+        (request.holder_of)(this).unwrap_or(Holder {
+            pid: this,
+            start: String::new(),
+        }),
+    ) {
         Ok(record) => record,
         Err(refusal) => return Ok(WindowOutcome::NotClaimed(refusal)),
     };
@@ -92,8 +102,10 @@ pub fn run_window(
         let _ = update(
             request.record,
             WindowState::Running {
-                pid: child,
-                at: SystemTime::now(),
+                process: (request.holder_of)(child).unwrap_or(Holder {
+                    pid: child,
+                    start: String::new(),
+                }),
             },
         );
     };
@@ -130,15 +142,9 @@ pub fn run_window(
         } else {
             WindowEnd::Code(i32::from(outcome.exit))
         };
-        let written = update(
-            request.record,
-            WindowState::Ended {
-                end,
-                at: SystemTime::now(),
-            },
-        )
-        .err()
-        .map(|error| error.to_string());
+        let written = update(request.record, WindowState::Ended { end })
+            .err()
+            .map(|error| error.to_string());
         (outcome, end, written)
     });
     let (outcome, end, written) = outcome;

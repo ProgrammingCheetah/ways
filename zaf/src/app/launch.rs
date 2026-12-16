@@ -755,6 +755,7 @@ fn open_run(
         task: request.task,
         workspace: absolute(&request.dir),
         phase_run: phase.map(Path::to_path_buf),
+        planning: None,
     };
     for k in 1.. {
         let run = if k == 1 {

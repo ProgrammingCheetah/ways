@@ -60,8 +60,10 @@ pub mod blockers;
 pub mod built;
 pub mod digest;
 pub mod escalations;
+mod held_open;
 pub mod inline;
 pub mod outcome;
+pub mod papers;
 pub mod phase;
 pub mod post_tick;
 pub mod profile_use;
@@ -70,6 +72,7 @@ pub mod replans;
 pub mod runs;
 pub mod scheduler;
 pub mod start;
+pub mod start_record;
 mod state;
 pub mod stop;
 pub mod tick;
@@ -98,6 +101,7 @@ use super::guard::{GUARD_FILE, Level};
 use super::plan::again::PlanAgain;
 use super::plan::vocabulary_refused::read_vocabulary_refused;
 use super::schedule::gather::questions_by_issue;
+use super::schedule::last_message::last_message;
 use super::schedule::{tick as schedule_tick, ticks};
 use crate::domain::plan::read::PlanGraph;
 use crate::domain::plan::record::GraphHash;
@@ -245,6 +249,7 @@ fn read_snapshot(board: &dyn Board, runs: &[Run]) -> Result<(Snapshot, Questions
         launched: runs.iter().filter_map(past_launch).collect(),
         rulings: Vec::new(),
         version_holds,
+        papers_waiting: BTreeMap::new(),
     };
     Ok((snapshot, by_issue))
 }
@@ -316,10 +321,25 @@ pub fn epic_holds(
     Ok(epics
         .iter()
         .filter_map(|epic| {
-            let hold = tick::held::read_hold(epic, &snapshot, &by_issue, &running)?;
+            let mut hold = tick::held::read_hold(epic, &snapshot, &by_issue, &running)?;
+            if let crate::domain::spawn::hold::EpicHold::PlannedNothing { said, .. } = &mut hold {
+                *said = planner_said(epic.id, runs);
+            }
             Some((epic.id, hold))
         })
         .collect())
+}
+
+/// The last message of `epic`'s newest planning run, when it left one.
+fn planner_said(epic: TicketId, runs: &[Run]) -> Option<String> {
+    let (_, newest) = runs
+        .iter()
+        .filter_map(|run| Some((past_launch(run)?, run)))
+        .filter(|(past, _)| {
+            past.instance.epic == epic && past.instance.role.as_str() == PLANNING_ROLE
+        })
+        .max_by_key(|(past, _)| past.reserved_at)?;
+    last_message(&newest.dir)
 }
 
 /// The open questions by the issue each was raised on.
@@ -365,6 +385,9 @@ pub struct Prepared {
     /// Whether the tick starts no model because a run failed on the model login (D59), as read
     /// under the lock.
     pub login_held: bool,
+    /// The releases whose planning waits for their signed papers on the integration branch, each
+    /// with why (0.6.5 design D5), as read for this tick.
+    pub papers_waiting: BTreeMap<ReleaseVersion, String>,
     /// The tick's plan; its launches are reserved in their run folders.
     pub plan: Plan,
     /// Launches that ended with nobody there to record it, each recorded as `lost`.
@@ -386,6 +409,9 @@ pub struct Prepared {
     /// The re-plan rulings due on the epics the plan launches planning on, read before the
     /// launches were reserved (D18): what each launch's brief carries ([`LaunchContext::replans`]).
     pub replans: Vec<RuledQuestion>,
+    /// The plan-again mark each planning launch the plan makes comes from, by its epic (0.6.3
+    /// D8, [`replans::planned_marks`]): what its brief ends with ([`LaunchContext::plan_again`]).
+    pub marks: BTreeMap<TicketId, PlanAgain>,
     /// The re-plans planning did not file, each raised as a question on its epic and escalated
     /// before the plan was made (D18, [`escalations::escalate_unfiled_replans`]); none in a dry
     /// run, which writes nothing.
@@ -588,6 +614,7 @@ pub fn prepare_ruled(
         holder,
         &read_rulings,
         &|| false,
+        &|_| BTreeMap::new(),
     )
 }
 
@@ -595,7 +622,9 @@ pub fn prepare_ruled(
 /// of the board is made under it, never before (a board that lists its rulings asks the forge).
 /// `login_held` is asked under the lock too, since it reads the board's login question (D59); when
 /// it holds, no launch is planned or reserved ([`tick::Plan::hold_for_login`]), and
-/// [`Prepared::login_held`] says so.
+/// [`Prepared::login_held`] says so. `papers_waiting` names, among the releases it is given, those
+/// whose planning waits for their signed papers on the integration branch (0.6.5 design D5).
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_reading(
     board: &dyn Board,
     state_dir: &Path,
@@ -604,6 +633,7 @@ pub fn prepare_reading(
     holder: &Holder,
     read_rulings: &dyn Fn() -> Vec<RuledQuestion>,
     login_held: &dyn Fn() -> bool,
+    papers_waiting: &dyn Fn(&[ReleaseVersion]) -> BTreeMap<ReleaseVersion, String>,
 ) -> Result<Prepared, SpawnError> {
     let _held = lock(state_dir)?;
     let login_held = login_held();
@@ -673,6 +703,7 @@ pub fn prepare_reading(
         &snapshot.epics,
         &snapshot.questioned,
         &crate::domain::done_epics,
+        &|epic| board.open_dependencies(epic),
         &|epic| board.close_epic(epic),
     );
     // A closed epic launches nothing.
@@ -681,6 +712,14 @@ pub fn prepare_reading(
             .iter()
             .any(|closing| closing.epic == epic.id && closing.outcome.is_ok())
     });
+    // Asked once per version, after the sweep, so a closed epic's release is not read.
+    let versions: BTreeSet<ReleaseVersion> = snapshot
+        .epics
+        .iter()
+        .filter_map(|epic| epic.release().map(ReleaseVersion::from))
+        .collect();
+    let versions: Vec<ReleaseVersion> = versions.into_iter().collect();
+    snapshot.papers_waiting = papers_waiting(&versions);
     let level = read_guard(state_dir)?;
     let owed = owed(state_dir);
     let mut plan = tick::plan_owing(
@@ -695,6 +734,7 @@ pub fn prepare_reading(
     }
     plan.phases_running = phases_running(state_dir, alive)?;
     let replans = planned_replans(&snapshot, &plan, &state.running_instances());
+    let marks = replans::planned_marks(&snapshot.epics, &plan.launches, &snapshot.launched);
     let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
     let running = state.running_instances();
     // A tick that fails here launches nothing, so what it reserved must not go on holding a slot
@@ -724,18 +764,21 @@ pub fn prepare_reading(
     }
     Ok(Prepared {
         done,
-        closed,
+        // Only now, so a tick that failed above has not taken a held epic as said.
+        closed: held_open::unsaid(state_dir, closed),
         plan,
         lost,
         released,
         questions,
         owed,
         replans,
+        marks,
         escalated,
         failed_challenges,
         failed_planning,
         replan_caps,
         login_held,
+        papers_waiting: snapshot.papers_waiting,
     })
 }
 
@@ -1253,6 +1296,7 @@ pub fn plan_only(
         done: done_epics(&snapshot),
         closed: Vec::new(),
         replans: planned_replans(&snapshot, &plan, &state.running_instances()),
+        marks: replans::planned_marks(&snapshot.epics, &plan.launches, &snapshot.launched),
         plan,
         lost,
         released: Vec::new(),
@@ -1260,6 +1304,7 @@ pub fn plan_only(
         owed,
         escalated: escalations::ReplanEscalations::default(),
         login_held: false,
+        papers_waiting: BTreeMap::new(),
         failed_challenges: escalations::ChallengeEscalations::default(),
         failed_planning: escalations::PlanningEscalations::default(),
         replan_caps: escalations::ReplanCapEscalations::default(),
@@ -1442,6 +1487,9 @@ fn epic_reason(skip: EpicSkip) -> &'static str {
         EpicSkip::Questioned => "a question is open on it",
         EpicSkip::PlanningRuns => "a planning instance runs on it",
         EpicSkip::VersionHeld => "a vocabulary refusal holds its release's planning",
+        EpicSkip::PapersNotPlaced => {
+            "its release's signed papers are not on the integration branch"
+        }
         EpicSkip::PlannedNothing => "planning ran since the signature and filed no task",
         EpicSkip::PlanningFailed => "planning failed twice and filed no task",
         EpicSkip::ReplanCap => "planning from rulings filed no task three times",

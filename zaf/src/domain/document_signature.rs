@@ -40,6 +40,20 @@ pub enum SignatureState {
     },
 }
 
+/// Whether `document` was signed once: its block holds a `signed:` or a `hash:` line (D18).
+///
+/// It does not ask whether the block reads or the hash matches: an edit or a broken line still
+/// leaves a document that was signed once. A header of another kind, or none, is no signature.
+pub fn signed_once(document: &str) -> bool {
+    let mut lines = document.split_inclusive('\n').map(content);
+    if lines.next() != Some(FENCE) {
+        return false;
+    }
+    lines
+        .take_while(|line| *line != FENCE)
+        .any(|line| matches!(line.split_once(':'), Some(("signed" | "hash", _))))
+}
+
 /// The signature block of a document: read it, write it, find the body below it.
 pub struct DocumentSignature;
 

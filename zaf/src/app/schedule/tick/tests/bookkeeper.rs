@@ -440,3 +440,49 @@ fn bookkeeper_off_changes_no_tick() {
         assert_eq!(waiting.calls(read), 0, "{read} is not read for it");
     }
 }
+
+#[test]
+fn bookkeeper_reads_no_question_of_an_archived_version() {
+    use crate::app::bookkeeper::due::{launch_due, waiting};
+    use crate::domain::{ArchivedBy, VersionState};
+
+    let board = board_with(&[(101, 10, 0), (102, 10, 0)]);
+    let state = tempfile::tempdir().expect("state");
+    let version = ReleaseVersion::from(VERSION);
+
+    let open = waiting(
+        &board,
+        state.path(),
+        &version,
+        &VersionState::Active,
+        &live,
+        now(),
+    )
+    .expect("reads");
+    assert_eq!(open.questions.len(), 2, "an active version's are waiting");
+
+    let archived = VersionState::Archived(ArchivedBy::Release);
+    let shut = waiting(&board, state.path(), &version, &archived, &live, now()).expect("reads");
+    assert!(shut.questions.is_empty(), "an archived version's are not");
+
+    // The step launches nothing for it, whatever the rule says.
+    let launches = Launches::default();
+    let mut launch = |batch: &[TicketId]| {
+        let numbers = batch.iter().map(|question| question.get()).collect();
+        launches.0.borrow_mut().push(numbers);
+        Err("never".to_owned())
+    };
+    let on = BookkeeperSection {
+        enabled: true,
+        start_at: rule().start_at,
+        quiet: rule().quiet,
+        longest_wait: rule().longest_wait,
+        ..BookkeeperSection::default()
+    };
+    let mut step = DueStep::when_due(true, &on, &version, &live, &mut launch)
+        .expect("on")
+        .in_state(archived);
+    let launched = launch_due(&board, state.path(), &mut step, now()).expect("reads");
+    assert_eq!(launched, None);
+    assert_eq!(launches.batches(), Vec::<Vec<u64>>::new());
+}

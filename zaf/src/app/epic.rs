@@ -16,8 +16,9 @@ use super::spawn::SpawnError;
 use super::spawn::runs::{self, Run};
 use crate::domain::screen::{Line, Meaning, clean};
 use crate::domain::{
-    BodyHash, Epic, EpicStage, EpicTask, GroupName, NewEpic, Signature, Standing, TicketBody,
-    TicketId, TicketState, TicketTitle, TicketType, all_signed, of_version, with_release,
+    BodyHash, Epic, EpicStage, EpicTask, GroupName, NewEpic, ReplaceRefusal, Signature, Standing,
+    TicketBody, TicketId, TicketState, TicketTitle, TicketType, all_signed, of_version,
+    replace_rule, with_release,
 };
 use crate::ports::{Board, Holder, PortError};
 
@@ -48,6 +49,14 @@ pub enum EpicError {
     /// The version is empty or has a space or a line break in it, so no first line could name it.
     #[error("`{0}` is not a version a Release line can hold")]
     BadVersion(String),
+    /// The epic's text may not be replaced.
+    #[error("the text of {epic} is not replaced: {refusal}")]
+    NotReplaceable {
+        /// The epic.
+        epic: TicketId,
+        /// Why not.
+        refusal: ReplaceRefusal,
+    },
 }
 
 /// An open epic as `zaf epic list` prints it.
@@ -360,6 +369,50 @@ pub fn file(
         .map_err(EpicError::Board)
 }
 
+/// Replaces the text of the unsigned epic `epic` with `new` (0.6.5 I15).
+///
+/// Interface: `replace_epic(board, epic, new) -> Result<(), EpicError>`.
+///
+/// The epic is read first and the domain's rule ([`replace_rule`]) judged: a signed epic and a
+/// closed one are refused and the board is not written. An empty title or body is refused too.
+pub fn replace_epic(board: &dyn Board, epic: TicketId, new: &NewEpic) -> Result<(), EpicError> {
+    if new.title.as_str().trim().is_empty() {
+        return Err(EpicError::EmptyTitle);
+    }
+    if new.body.as_str().trim().is_empty() {
+        return Err(EpicError::EmptyBody);
+    }
+    let open = match board.epic(epic) {
+        Ok(read) => Some(read),
+        Err(PortError::NotFound(_)) => None,
+        Err(error) => return Err(EpicError::Board(error)),
+    };
+    replace_rule(open.as_ref()).map_err(|refusal| EpicError::NotReplaceable { epic, refusal })?;
+    board.replace_epic(epic, new).map_err(EpicError::Board)
+}
+
+/// Gives `epic` the title and body a filing of `version` would: the `Release: <version>` line
+/// first, then `body`. What `zaf epic file --replace` runs.
+pub fn replace(
+    board: &dyn Board,
+    epic: TicketId,
+    version: &str,
+    title: &str,
+    body: &str,
+) -> Result<(), EpicError> {
+    if version.is_empty() || version.contains(char::is_whitespace) {
+        return Err(EpicError::BadVersion(version.to_owned()));
+    }
+    if body.trim().is_empty() {
+        return Err(EpicError::EmptyBody);
+    }
+    let new = NewEpic {
+        title: TicketTitle::from(title.trim()),
+        body: with_release(version, body.trim_end()).into(),
+    };
+    replace_epic(board, epic, &new)
+}
+
 /// What signing did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignOutcome {
@@ -448,6 +501,7 @@ pub fn build_ready(
 }
 
 pub mod check;
+pub mod sign_version;
 pub mod wait;
 
 #[cfg(test)]

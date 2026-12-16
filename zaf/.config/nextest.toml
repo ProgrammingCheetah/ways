@@ -2,9 +2,11 @@
 # Each test is its own process, so one slow test binary no longer holds the others.
 
 [profile.default]
-# A test that fails is run again, up to twice. One that passes on a retry is reported as
-# FLAKY and does not fail the gate: a loaded machine costs time, not a fix round.
+# A test that fails is run again, up to twice, so a retry shows which tests are flaky. One that
+# passes only on a retry is still a failure, and the run names it (D44): a chance failure is
+# fixed at its cause, never passed over.
 retries = 2
+flaky-result = "fail"
 # Every failure is shown, not only the first.
 fail-fast = false
 # A test still running after three minutes is ended and fails.

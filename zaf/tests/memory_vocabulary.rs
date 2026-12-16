@@ -168,6 +168,26 @@ mod memory_vocabulary {
     }
 
     #[test]
+    fn vocabulary_note_names_the_version_states() {
+        let note = note();
+        for (term, words) in [
+            ("Active", vec!["0.6.5 D27"]),
+            ("Archived", vec!["versions.toml", "0.6.5 D27", "D29"]),
+            ("Current version", vec!["current-version", "lowest active"]),
+            ("Behaviour wait", vec!["Needs behaviour:", "0.6.5 D10"]),
+            ("Ready to Sign", vec!["Waiting on You", "0.6.5 D49"]),
+        ] {
+            let line = defined(&note, term);
+            for w in words {
+                assert!(
+                    line.contains(w),
+                    "the term `{term}` does not say `{w}`: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn vocabulary_names_every_plan_term() {
         let note = note();
 

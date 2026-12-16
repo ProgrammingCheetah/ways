@@ -10,6 +10,10 @@
 //! not planned provides a name only while no other ticket of the epic does, so a name a re-plan
 //! provides again is waited on from its new ticket alone (D29).
 //!
+//! A name a section needs as behaviour (`Needs behaviour:`) is a wait of kind behaviour on the
+//! ticket whose sections implement it, or on the body ticket that provides it when the name was
+//! never lifted; across epics it is the same wait on the other epic's implementer.
+//!
 //! A `Waits on:` line is a kept wait, never thinned (D13). `#<n>` resolves to ticket #n;
 //! `epic #<n>` resolves, among the release's epics, to that epic's interface ticket whose
 //! signatures hold the name, else its ticket that provides it, and stays a wait on the epic
@@ -38,7 +42,9 @@ use super::optimise::derive::derive;
 use super::optimise::thin::thinned;
 use super::record::{GraphHash, PlanRecord};
 use super::text::{PlanFaults, parse_plan};
-use super::{Area, Name, NodeId, NodeKind, Options, Order, PlannedTicket, WaitOn, Weight};
+use super::{
+    Area, Name, NodeId, NodeKind, Options, Order, PlannedTicket, WaitKind, WaitOn, Weight,
+};
 use crate::domain::task::TaskBody;
 use crate::domain::{BodyHash, Epic, EpicTask, Standing, TicketId};
 
@@ -124,6 +130,10 @@ pub struct PlanGraph {
     pub nodes: Vec<PlanNode>,
     /// The waits between them, thinned.
     pub orders: BTreeSet<Order>,
+    /// The waits as 0.6.4 read and thinned them, for the fingerprint alone (D13): a name a
+    /// section needs as behaviour is read as any other need, whatever the live waits say. Only
+    /// [`PlanGraph::hash`] reads it.
+    hashed: BTreeSet<Order>,
     /// The waits on other epics' tasks, as written and as resolved; never thinned.
     pub kept: BTreeSet<KeptRead>,
     /// Whether the epic's last plan record has no filing mark: a plan filed in part.
@@ -247,6 +257,7 @@ impl PlanGraph {
     pub fn of(nodes: Vec<PlanNode>, orders: BTreeSet<Order>, kept: BTreeSet<KeptRead>) -> Self {
         Self {
             nodes,
+            hashed: orders.clone(),
             orders,
             kept,
             half_filed: false,
@@ -271,12 +282,14 @@ impl PlanGraph {
         let ids: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();
         let dropped = dropped_nodes(&nodes);
         let providers = providers(&planned);
+        let implementers = implementers(&planned);
         let by_ticket: BTreeMap<TicketId, NodeId> = planned
             .iter()
             .map(|p| (p.ticket, p.node.id.clone()))
             .collect();
         let epics: Vec<&Epic> = release.iter().chain(std::iter::once(epic)).collect();
         let mut orders = BTreeSet::new();
+        let mut hashed = BTreeSet::new();
         let mut older = BTreeSet::new();
         for Planned {
             node,
@@ -286,29 +299,53 @@ impl PlanGraph {
         {
             match body {
                 Body::Planned(ticket) => {
-                    let needs = ticket
-                        .sections
-                        .iter()
-                        .flat_map(|section| section.needs.iter().chain(section.implements.iter()));
-                    for name in needs {
-                        for from in providers.get(name).into_iter().flatten() {
-                            if *from != node.id {
-                                orders.insert(Order {
-                                    from: from.clone(),
-                                    to: node.id.clone(),
-                                    needs: name.clone(),
-                                });
+                    for section in &ticket.sections {
+                        for name in section.needs.iter().chain(&section.implements) {
+                            let behaviour = section.behaviour_needs.contains(name);
+                            // The fingerprint reads every need the 0.6.4 way, from the providers.
+                            for from in providers.get(name).into_iter().flatten() {
+                                if *from != node.id {
+                                    hashed.insert(Order::new(
+                                        from.clone(),
+                                        node.id.clone(),
+                                        name.clone(),
+                                        WaitKind::Name,
+                                    ));
+                                }
+                            }
+                            let givers = if behaviour {
+                                implementers.get(name)
+                            } else {
+                                providers.get(name)
+                            };
+                            let kind = if behaviour {
+                                WaitKind::Behaviour
+                            } else {
+                                WaitKind::Name
+                            };
+                            for from in givers.into_iter().flatten() {
+                                if *from != node.id {
+                                    orders.insert(Order::new(
+                                        from.clone(),
+                                        node.id.clone(),
+                                        name.clone(),
+                                        kind,
+                                    ));
+                                }
                             }
                         }
                     }
                     for turn in &ticket.turns {
                         if turn.0 != node.id && ids.contains(&turn.0) && !dropped.contains(&turn.0)
                         {
-                            orders.insert(Order {
-                                from: turn.0.clone(),
-                                to: node.id.clone(),
-                                needs: turn_name(&turn.1),
-                            });
+                            let order = Order::new(
+                                turn.0.clone(),
+                                node.id.clone(),
+                                turn_name(&turn.1),
+                                WaitKind::Turn,
+                            );
+                            hashed.insert(order.clone());
+                            orders.insert(order);
                         }
                     }
                 }
@@ -331,11 +368,10 @@ impl PlanGraph {
                         let name = number_name(number);
                         match from {
                             Some(from) => {
-                                orders.insert(Order {
-                                    from: from.clone(),
-                                    to: node.id.clone(),
-                                    needs: name,
-                                });
+                                let order =
+                                    Order::new(from.clone(), node.id.clone(), name, WaitKind::Name);
+                                hashed.insert(order.clone());
+                                orders.insert(order);
                             }
                             None => {
                                 let on = on.unwrap_or_else(|| {
@@ -362,6 +398,7 @@ impl PlanGraph {
         }
         Self {
             orders: thinned(&ids, &orders),
+            hashed: thinned(&ids, &hashed),
             nodes,
             kept: kept(epic, release, &planned, older),
             half_filed: epic
@@ -441,6 +478,7 @@ impl PlanGraph {
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Self {
             nodes,
+            hashed: orders.clone(),
             orders,
             kept: BTreeSet::new(),
             half_filed: false,
@@ -471,7 +509,7 @@ impl PlanGraph {
                 None => form.push_str(&format!("node {id} {kind} unfiled\n")),
             }
         }
-        for order in &self.orders {
+        for order in &self.hashed {
             form.push_str(&format!(
                 "order {} {} {}\n",
                 order.from.as_str(),
@@ -534,6 +572,94 @@ fn providers(planned: &[Planned]) -> BTreeMap<Name, BTreeSet<NodeId>> {
             (name, nodes)
         })
         .collect()
+}
+
+/// Each name with the nodes of the epic whose real work gives it, for a wait on a behaviour: the
+/// tickets whose sections implement it, and when none does (the name was never lifted into an
+/// interface) the body tickets that provide it. The stand-in of an interface ticket is never one.
+/// A ticket closed as not planned gives it only while no other ticket does, as in [`providers`].
+fn implementers(planned: &[Planned]) -> BTreeMap<Name, BTreeSet<NodeId>> {
+    type Given = BTreeMap<Name, BTreeMap<NodeId, bool>>;
+    let mut implementing = Given::new();
+    let mut providing = Given::new();
+    for Planned { node, body, .. } in planned {
+        let Body::Planned(ticket) = body else {
+            continue;
+        };
+        let counts = node
+            .filed
+            .as_ref()
+            .is_none_or(|filed| filed.standing != Standing::ClosedNotPlanned);
+        let give = |into: &mut Given, name: &Name| {
+            *into
+                .entry(name.clone())
+                .or_default()
+                .entry(node.id.clone())
+                .or_default() |= counts;
+        };
+        for section in &ticket.sections {
+            for name in &section.implements {
+                give(&mut implementing, name);
+            }
+            if ticket.kind == NodeKind::Body {
+                for name in &section.provides {
+                    give(&mut providing, name);
+                }
+            }
+        }
+    }
+    let live = |given: Given| -> BTreeMap<Name, BTreeSet<NodeId>> {
+        given
+            .into_iter()
+            .map(|(name, nodes)| {
+                let replaced = nodes.values().any(|counts| *counts);
+                let nodes = nodes
+                    .into_iter()
+                    .filter(|(_, counts)| *counts || !replaced)
+                    .map(|(node, _)| node)
+                    .collect();
+                (name, nodes)
+            })
+            .collect()
+    };
+    let mut found = live(providing);
+    found.extend(live(implementing));
+    found
+}
+
+/// The ticket of `epic` that holds `name` for another epic's wait on its behaviour: the ticket
+/// whose sections implement it, else the body ticket that provides it (never a stand-in). A ticket
+/// closed as not planned comes last; ties go to the lowest node id.
+fn implementer<'a>(epic: &'a Epic, name: &Name) -> Option<(&'a EpicTask, NodeId, bool)> {
+    let mut implementing = Vec::new();
+    let mut providing = Vec::new();
+    for task in &epic.tasks {
+        let Ok(TaskBody::Planned(ticket)) = TaskBody::parse(task.body.as_str()) else {
+            continue;
+        };
+        let key = (
+            task.standing == Standing::ClosedNotPlanned,
+            ticket.node.clone(),
+            task.number,
+        );
+        if ticket.sections.iter().any(|s| s.implements.contains(name)) {
+            implementing.push((key, task, ticket.node.clone()));
+        } else if ticket.kind == NodeKind::Body
+            && ticket.sections.iter().any(|s| s.provides.contains(name))
+        {
+            providing.push((key, task, ticket.node.clone()));
+        }
+    }
+    let mut found = if implementing.is_empty() {
+        providing
+    } else {
+        implementing
+    };
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+        .into_iter()
+        .next()
+        .map(|(_, task, node)| (task, node, false))
 }
 
 /// The posting time of the plan record that filed the epic's tickets.
@@ -621,6 +747,10 @@ fn kept(
             continue;
         };
         for wait in &ticket.waits {
+            let behaviour = ticket
+                .sections
+                .iter()
+                .any(|section| section.behaviour_needs.contains(&wait.name));
             let (provider, on) = match &wait.on {
                 WaitOn::Task(number) => {
                     let task = ticket_numbered(epic, release, *number);
@@ -636,7 +766,13 @@ fn kept(
                     let found = release
                         .iter()
                         .find(|other| other.id == *number && other.id != epic.id)
-                        .and_then(|other| holder(other, &wait.name));
+                        .and_then(|other| {
+                            if behaviour {
+                                implementer(other, &wait.name)
+                            } else {
+                                holder(other, &wait.name)
+                            }
+                        });
                     match found {
                         Some((task, node, interface)) => (
                             Some(task),

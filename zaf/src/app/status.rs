@@ -26,6 +26,7 @@ use std::time::SystemTime;
 
 mod bookkeeper;
 pub mod stuck;
+pub mod versions;
 
 use super::epic::EpicLine;
 use super::guard::{self, GuardError, GuardState};
@@ -36,12 +37,14 @@ use super::hub::state::{
 use super::profile::{StaleProfile, stale_line};
 use super::release::{self, DueRelease};
 use super::schedule::gather::Gathered;
+use super::schedule::lock::{SchedulerEnd, SchedulerLife, scheduler_life};
 use super::schedule::shadow;
 use super::schedule::ticks;
 use super::schedule::trace::ShortPlace;
-use super::spawn::{self, blockers, blockers::DeadLine};
+use super::spawn::{self, blockers, blockers::DeadLine, start_record};
 use super::workspaces::UnknownWorkspace;
 pub use bookkeeper::{BookkeeperInstance, BookkeeperLine};
+pub use versions::VersionLine;
 
 use crate::domain::schedule::{Place, WaitingOn, last_ticks};
 use crate::domain::screen::{Line, Meaning, Text, clean};
@@ -195,6 +198,9 @@ pub struct HeldLine {
     pub reason: String,
     /// What clears the hold.
     pub way_out: String,
+    /// What the epic's planner said last, when the hold carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// A task phase that runs now: a slot, like an instance, counted as the tick's budget counts it.
@@ -245,6 +251,9 @@ pub struct Status {
     pub epics: Vec<EpicLine>,
     /// The releases whose objectives or design are due; empty until [`Status::with_releases`].
     pub releases: Vec<ReleaseLine>,
+    /// Each version with its state; empty until [`Status::with_versions`]. Only the JSON
+    /// carries it (I2).
+    pub versions: Vec<VersionLine>,
     /// Tasks open for a claim whose body follows the template; with the placement read
     /// ([`Status::with_placement`]), the tickets in the lane and those the core does not place
     /// that are labelled `ready`.
@@ -257,6 +266,22 @@ pub struct Status {
     pub held: Vec<HeldLine>,
     /// Nothing can move ([`stuck::nothing_can_move`]); kept current by each `with_` step.
     pub stuck: bool,
+    /// Each cause nothing can move, with its way out ([`stuck::why_stuck`]); empty when something
+    /// can move, or it gives none.
+    pub why_stuck: Vec<stuck::StuckCause>,
+    /// How the scheduler ended, in a line: stopped by hand, or died with its last line; none while
+    /// one runs, or when none has run.
+    pub scheduler_end: Option<String>,
+    /// Where the build's start is, or why it was refused or died; none when no start has run or
+    /// it is up ([`start_line`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    /// The held epics as the tick read them, for [`stuck::why_stuck`].
+    #[serde(skip)]
+    holds: Vec<(TicketId, EpicHold)>,
+    /// What became of the scheduler of this project's lock.
+    #[serde(skip)]
+    life: SchedulerLife,
     /// The tickets that wait, each with what it waits on; none until [`Status::with_placement`]
     /// reads the placement, and then no `waiting` line is printed.
     pub waiting: Option<Vec<WaitingLine>>,
@@ -565,10 +590,16 @@ pub fn status(
     let screen = Status {
         epics,
         releases: Vec::new(),
+        versions: Vec::new(),
         ready,
         lane: Vec::new(),
         held: Vec::new(),
         stuck: false,
+        why_stuck: Vec::new(),
+        scheduler_end: None,
+        start: start_line(start_record::read_with(state_dir, alive)),
+        holds: Vec::new(),
+        life: scheduler_life(state_dir, alive),
         waiting: None,
         unparsed,
         claimed,
@@ -600,6 +631,44 @@ pub fn status(
         inbox,
     };
     Ok(screen.with_held(holds.into_iter().collect()))
+}
+
+/// The line that says where a build's start is: its step while it runs, its refusal, or that it
+/// died while at a step; none when no start ran or it is up.
+fn start_line(record: Option<start_record::StartRecord>) -> Option<String> {
+    let record = record?;
+    match record.end {
+        Some(start_record::StartEnd::Up) => None,
+        Some(start_record::StartEnd::Refused { why, .. }) => {
+            Some(format!("start of {} refused: {why}", record.version))
+        }
+        None => Some(format!(
+            "start of {}: {}",
+            record.version,
+            record.step.label()
+        )),
+    }
+}
+
+/// The line that says how a scheduler ended; none while one runs or when none has.
+fn end_line(life: &SchedulerLife) -> Option<String> {
+    match life {
+        SchedulerLife::Running | SchedulerLife::Never => None,
+        SchedulerLife::Ended { end, .. } => Some(format!(
+            "scheduler {}",
+            match end {
+                SchedulerEnd::StoppedByHand => "stopped by hand",
+                SchedulerEnd::Asked => "ended when asked",
+                SchedulerEnd::TerminalClosed => "ended: its terminal closed",
+                SchedulerEnd::Built => "ended: the version was built",
+                SchedulerEnd::Archived => "ended: the version was archived",
+            }
+        )),
+        SchedulerLife::Died { last_line, .. } => Some(match last_line {
+            Some(line) => format!("scheduler died, its last line: {line}"),
+            None => "scheduler died".to_owned(),
+        }),
+    }
 }
 
 /// The ready phases the last tick in the trace under `state_dir` passed over, each as the tick's
@@ -806,12 +875,17 @@ impl Status {
     /// the screen renders the reading and never decides a hold itself.
     #[must_use]
     pub fn with_held(mut self, held: Vec<(TicketId, EpicHold)>) -> Self {
+        self.holds.clone_from(&held);
         self.held = held
             .into_iter()
             .map(|(epic, hold)| HeldLine {
                 epic: epic.get(),
                 reason: hold.reason(),
                 way_out: hold.way_out(epic),
+                said: match &hold {
+                    EpicHold::PlannedNothing { said, .. } => said.clone(),
+                    _ => None,
+                },
             })
             .collect();
         self.refresh_stuck();
@@ -830,6 +904,39 @@ impl Status {
         let built =
             !self.epics.is_empty() && self.epics.iter().all(|epic| epic.stage == EpicStage::Done);
         self.stuck = stuck::nothing_can_move(self.running_count, self.ready.len(), outside, built);
+        self.scheduler_end = end_line(&self.life);
+        // What the screen cannot read (a failed login, the budget, the papers) stays unsaid.
+        let facts = stuck::StuckFacts {
+            running: self.running_count,
+            ready: self.ready.len(),
+            waiting_on_outside: outside,
+            open_epics: self
+                .epics
+                .iter()
+                .filter(|epic| epic.stage != EpicStage::Done)
+                .count(),
+            version_built: built,
+            open_questions: self
+                .questions
+                .iter()
+                .map(|question| question.number)
+                .collect(),
+            held_epics: self.holds.clone(),
+            waiting_tasks: self
+                .waiting
+                .iter()
+                .flatten()
+                .filter(|wait| !wait.moves)
+                .map(|wait| TicketId::from(wait.task))
+                .collect(),
+            login_failed: false,
+            budget_stopped: false,
+            papers: None,
+            scheduler_runs: matches!(self.life, SchedulerLife::Running),
+        };
+        self.why_stuck = stuck::why_stuck(&facts)
+            .map(|stuck| stuck.causes)
+            .unwrap_or_default();
     }
 
     /// `stuck: nothing can move`, then each held epic with its reason and way out.
@@ -844,10 +951,32 @@ impl Status {
                 piece(Meaning::Dim, " "),
                 piece(Meaning::Waiting, clean(&held.reason)),
             ]);
+            if let Some(said) = &held.said {
+                out.push(vec![
+                    piece(Meaning::Dim, "  planner said: "),
+                    piece(Meaning::Waiting, clean(said)),
+                ]);
+            }
             out.push(vec![
                 piece(Meaning::Dim, "  way out: "),
                 piece(Meaning::Verb, clean(&held.way_out)),
             ]);
+        }
+        for cause in &self.why_stuck {
+            out.push(vec![
+                piece(Meaning::Dim, "  because "),
+                piece(Meaning::Waiting, clean(&cause.what)),
+            ]);
+            out.push(vec![
+                piece(Meaning::Dim, "  way out: "),
+                piece(Meaning::Verb, clean(&cause.way_out)),
+            ]);
+        }
+        if let Some(end) = &self.scheduler_end {
+            out.push(vec![piece(Meaning::Failed, clean(end))]);
+        }
+        if let Some(start) = &self.start {
+            out.push(vec![piece(Meaning::Waiting, clean(start))]);
         }
     }
 
@@ -870,6 +999,13 @@ impl Status {
     pub fn with_releases(mut self, due: &[DueRelease]) -> Self {
         self.releases = due.iter().map(ReleaseLine::from).collect();
         self.inbox.releases_due = due.iter().map(ReleaseDueState::from).collect();
+        self
+    }
+
+    /// The screen with the versions of the project and their state.
+    #[must_use]
+    pub fn with_versions(mut self, versions: Vec<VersionLine>) -> Self {
+        self.versions = versions;
         self
     }
 

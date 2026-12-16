@@ -45,7 +45,8 @@
 //! the project's zaf home, `[state] home` when set, each missing one named (see
 //! [`HomeActionsCheck`]). zaf's own login gets a line with the day it ends, a warning from a month
 //! before that day, and a warning when there is none; it never fails the report (see
-//! [`ZafLoginCheck`]).
+//! [`ZafLoginCheck`]). One more line says whether planning sessions run locked, asked of the
+//! box port; it never fails the report (see [`SessionLockCheck`]).
 
 use std::fmt;
 use std::fs;
@@ -80,7 +81,9 @@ mod paint;
 mod phases;
 mod profile_gaps;
 mod profile_mcp;
+mod release_told;
 mod repository;
+mod session_lock;
 mod zaf_login;
 
 pub use actions::ActionCheck;
@@ -96,7 +99,9 @@ pub use overrides::{RoleOverrideNote, bash_zaf_lines};
 pub use phases::PhaseCheck;
 pub use profile_gaps::{GapKind, ProfileGap};
 pub use profile_mcp::ProfileMcpCheck;
+pub use release_told::ReleaseUntold;
 pub use repository::{GIT_FLOOR, GitVersionCheck, RepositoryCheck};
+pub use session_lock::SessionLockCheck;
 pub use zaf_login::ZafLoginCheck;
 
 /// Where a credentials file holds its access token's expiry, in milliseconds since the epoch.
@@ -459,6 +464,18 @@ impl PackCheck {
                 bold(" "),
                 piece(Meaning::Done, "ok"),
             ],
+            // `zaf profile init` installs only a pack the marketplace file names; without one it
+            // changes nothing, so the fix is the file's first (#2848).
+            (None, _) => vec![
+                head,
+                piece(Meaning::Failed, "pack missing"),
+                piece(
+                    Meaning::Dim,
+                    " (fix: name the pack in .claude-plugin/marketplace.json, then ",
+                ),
+                piece(Meaning::Verb, "zaf profile init"),
+                piece(Meaning::Dim, " installs it)"),
+            ],
             _ => vec![
                 head,
                 piece(Meaning::Failed, "pack missing"),
@@ -489,6 +506,10 @@ pub struct Report {
     /// Informational, it never fails the report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zaf_login: Option<ZafLoginCheck>,
+    /// Whether planning sessions run locked (0.6.5 D41); filled by the caller, which holds the
+    /// box port. Informational, it never fails the report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_lock: Option<SessionLockCheck>,
     /// Whether the Engineer's own Claude holds zaf's MCP server at user scope; informational,
     /// it never fails the report.
     pub mcp: McpCheck,
@@ -584,6 +605,10 @@ pub struct Report {
     /// it fails the report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_guard_file: Option<OldGuardFile>,
+    /// Set when no tag pattern is set and the forge cannot answer for a merged pull request, so
+    /// no version's release can be told (D29); a warning, it never fails the report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_untold: Option<ReleaseUntold>,
 }
 
 impl Report {
@@ -683,9 +708,19 @@ impl Report {
         ));
         groups.extend(each(&self.older_actions, |_| false, OlderAction::painted));
         groups.extend(each(&self.old_guard_file, |_| true, OldGuardFile::painted));
+        groups.extend(each(
+            &self.release_untold,
+            |_| false,
+            ReleaseUntold::painted,
+        ));
         // Informational: a missing login never fails the report, so it keeps its place.
         groups.extend(each(&self.logins, |_| false, LoginCheck::painted));
         groups.extend(each(&self.zaf_login, |_| false, ZafLoginCheck::painted));
+        groups.extend(each(
+            &self.session_lock,
+            |_| false,
+            SessionLockCheck::painted,
+        ));
         groups.push(Group::passing(self.mcp.painted()));
         groups.extend(each(&self.packs, |c| !c.ok, PackCheck::painted));
         groups.extend(each(&self.profile_mcp, |c| !c.ok, ProfileMcpCheck::painted));
@@ -1125,6 +1160,7 @@ pub fn doctor_with(
         actions_dir,
         logins: logins(root, manifest, commands, claude_home, now),
         zaf_login: None,
+        session_lock: None,
         mcp: mcp::check(commands),
         profile_mcp: profile_mcp::check(root, manifest, commands),
         profile_gaps: profile_gaps::check(root, manifest),
@@ -1151,6 +1187,7 @@ pub fn doctor_with(
         older_actions: Vec::new(),
         preflight: Vec::new(),
         old_guard_file: old_guard_file::check(root, manifest),
+        release_untold: release_told::check(manifest),
     }
 }
 

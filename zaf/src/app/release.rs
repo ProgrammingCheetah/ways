@@ -11,9 +11,14 @@ use super::epic::EpicLine;
 use crate::domain::plan::vocabulary::{self, VocabularyError};
 use crate::domain::plan::{Name, Vocabulary};
 use crate::domain::screen::{Line, Meaning, Text};
-use crate::domain::{DocumentSignature, Epic, EpicStage, SignatureState, of_version};
+use crate::domain::{
+    ArchivedBy, DocumentSignature, Epic, EpicStage, ReleaseVersion, SignatureState, VersionState,
+    of_version, signed_once,
+};
 use crate::manifest::Manifest;
-use crate::ports::{Board, PortError, Vcs};
+use crate::ports::{Board, BranchName, Forge, PortError, Vcs};
+
+pub mod released;
 
 /// The placeholder `[release] folder` holds for the version.
 const VERSION_PLACEHOLDER: &str = "{version}";
@@ -91,7 +96,7 @@ impl ReleaseFolder {
 }
 
 /// The phase a version is due for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
     /// The understanding document is due, before the objectives.
     Understanding,
@@ -111,6 +116,15 @@ impl Phase {
             Self::Objectives => "objectives",
             Self::Design => "design",
             Self::Nothing => "nothing",
+        }
+    }
+
+    /// The words for the phase when it is due, as `zaf begin` and the chair say it to the
+    /// Engineer (0.6.5 D22).
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Objectives => "objectives interview",
+            Self::Understanding | Self::Design | Self::Nothing => self.name(),
         }
     }
 }
@@ -259,6 +273,16 @@ impl PhaseDue {
     }
 }
 
+/// Whether the folder is an older one (no `understanding.md`) whose objectives were signed once,
+/// so an edit or a broken block there makes the objectives due again (D18).
+fn older_folder_signed_once(folder: &ReleaseFolder) -> bool {
+    !folder.understanding_document().exists()
+        && folder
+            .objectives_document()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| signed_once(&text))
+}
+
 /// `phase_due(folder, epics, version)`: the phase due for `version`, worked out from the folder
 /// and the board's open `epics` each time and stored nowhere.
 ///
@@ -280,6 +304,9 @@ pub fn phase_due(folder: &ReleaseFolder, _epics: &[Epic], _version: &str) -> Pha
     if !matches!(objectives, Standing::Signed) || stale(folder, Phase::Objectives) {
         let understanding = standing(&folder.understanding_document());
         if matches!(understanding, Standing::Signed) {
+            return PhaseDue::of(Phase::Objectives, objectives);
+        }
+        if older_folder_signed_once(folder) {
             return PhaseDue::of(Phase::Objectives, objectives);
         }
         return PhaseDue::of(Phase::Understanding, understanding);
@@ -408,6 +435,107 @@ pub fn release_versions(root: &Path, manifest: &Manifest) -> Vec<String> {
     versions
 }
 
+/// The name of the versions file, which sits beside the release folders (0.6.5 design I1).
+const VERSIONS_FILE: &str = "versions.toml";
+
+/// `versions_file(root, manifest)`: where the versions file is: in the folder that holds the
+/// release folders, the part of `[release] folder` before its `{version}` segment. Nothing is
+/// read. [`release_versions`] never takes it for a release folder: it is a file, and its name
+/// starts with no digit.
+pub fn versions_file(root: &Path, manifest: &Manifest) -> PathBuf {
+    let parent: PathBuf = manifest
+        .release
+        .folder
+        .components()
+        .take_while(|part| {
+            !part
+                .as_os_str()
+                .to_string_lossy()
+                .contains(VERSION_PLACEHOLDER)
+        })
+        .collect();
+    root.join(parent).join(VERSIONS_FILE)
+}
+
+/// `read_versions_file(path)`: the entries of the versions file at `path`, each version with the
+/// state its table gives. A missing file reads as no entry.
+///
+/// A table holds `state = "archived"` and `at`, a TOML offset date-time (#2839), or
+/// `state = "active"`. A state word this zaf does not know reads as [`VersionState::Unknown`] for
+/// that version, saying to update zaf. A file that cannot be read, is not TOML, holds an entry
+/// that is not a table, or an archived entry whose `at` is missing or not an offset date-time, is
+/// refused whole, with the reason: nothing starts, and the file is never written.
+pub fn read_versions_file(path: &Path) -> Result<Vec<(String, VersionState)>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("{} cannot be read: {error}", path.display())),
+    };
+    let table: toml::Table = text
+        .parse()
+        .map_err(|error| format!("{} does not parse: {error}", path.display()))?;
+    table
+        .iter()
+        .map(|(version, entry)| {
+            let bad = |why: &str| format!("{} does not parse: [{version}] {why}", path.display());
+            let entry = entry.as_table().ok_or_else(|| bad("is not a table"))?;
+            let state = entry
+                .get("state")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| bad("has no `state` word"))?;
+            let state = match state {
+                "active" => VersionState::Active,
+                "archived" => {
+                    let at = match entry.get("at") {
+                        Some(toml::Value::Datetime(at)) => system_time_of(at),
+                        _ => None,
+                    };
+                    let at = at.ok_or_else(|| bad("has no `at` that is an offset date-time"))?;
+                    VersionState::Archived(ArchivedBy::Engineer { at })
+                }
+                other => VersionState::Unknown(format!(
+                    "the state \"{other}\" of {version} in {} is not one this zaf knows: update zaf",
+                    path.display()
+                )),
+            };
+            Ok((version.clone(), state))
+        })
+        .collect()
+}
+
+/// The instant of a TOML offset date-time; none for a date, a time or a local date-time.
+fn system_time_of(at: &toml::value::Datetime) -> Option<SystemTime> {
+    let (date, time, offset) = (at.date?, at.time?, at.offset?);
+    let (year, month, day) = (
+        i64::from(date.year),
+        i64::from(date.month),
+        i64::from(date.day),
+    );
+    // Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let minutes = match offset {
+        toml::value::Offset::Z => 0,
+        toml::value::Offset::Custom { minutes } => i64::from(minutes),
+    };
+    let seconds = days * 86_400
+        + i64::from(time.hour) * 3_600
+        + i64::from(time.minute) * 60
+        + i64::from(time.second.unwrap_or(0))
+        - minutes * 60;
+    let nanos = std::time::Duration::from_nanos(u64::from(time.nanosecond.unwrap_or(0)));
+    let base = if seconds >= 0 {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds.unsigned_abs())
+    } else {
+        SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(seconds.unsigned_abs())
+    };
+    Some(base + nanos)
+}
+
 /// A version's numeric parts, so `0.9.0` sorts before `0.10.0`; the text breaks a tie.
 fn version_key(version: &str) -> (Vec<u64>, String) {
     let numbers = version
@@ -415,6 +543,17 @@ fn version_key(version: &str) -> (Vec<u64>, String) {
         .filter_map(|part| part.parse().ok())
         .collect();
     (numbers, version.to_owned())
+}
+
+/// `version_state(released, archived_at)`: the state of a version from its two answers. A released
+/// version is archived by its release; else an entry in the versions file (`archived_at`, when the
+/// Engineer archived it) archives it by the Engineer; neither means active. No I/O.
+pub fn version_state(released: bool, archived_at: Option<SystemTime>) -> VersionState {
+    match (released, archived_at) {
+        (true, _) => VersionState::Archived(ArchivedBy::Release),
+        (false, Some(at)) => VersionState::Archived(ArchivedBy::Engineer { at }),
+        (false, None) => VersionState::Active,
+    }
 }
 
 /// `is_released(root, manifest, vcs, version)`: whether the version is released, which is when
@@ -426,6 +565,45 @@ pub fn is_released(root: &Path, manifest: &Manifest, vcs: Option<&dyn Vcs>, vers
     };
     let tag = pattern.replace(VERSION_PLACEHOLDER, version);
     vcs.has_tag(root, &tag).unwrap_or(false)
+}
+
+/// `is_released_by(state_dir, root, manifest, vcs, forge, version)`: whether the version is
+/// released. With `[release] tag` named, the tag alone answers ([`is_released`]). Without it, the
+/// version is released when its integration branch (`[branches] integration`) has a merged pull
+/// request into the forge's default branch; one closed unmerged is no release. A merge once seen
+/// is kept in `state_dir` ([`released::keep`]) and the forge is not asked again. A forge that
+/// cannot say, or no forge, reads as not released.
+pub fn is_released_by(
+    state_dir: &Path,
+    root: &Path,
+    manifest: &Manifest,
+    vcs: Option<&dyn Vcs>,
+    forge: Option<&dyn Forge>,
+    version: &str,
+) -> bool {
+    if manifest.release.tag.is_some() {
+        return is_released(root, manifest, vcs, version);
+    }
+    let release = ReleaseVersion::from(version);
+    if released::seen(state_dir, &release) {
+        return true;
+    }
+    let Some(forge) = forge else {
+        return false;
+    };
+    let pattern: &str = manifest.branches.integration.as_ref();
+    let head = pattern.replace(VERSION_PLACEHOLDER, version);
+    let Ok(base) = forge.default_branch() else {
+        return false;
+    };
+    match forge.merged_from(&BranchName::from(head), &base) {
+        Ok(Some(_)) => {
+            // Not keeping it only costs another question next time.
+            let _ = released::keep(state_dir, &release);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Why a version was not selected ([`select_version`]). Each message is one line.
@@ -519,7 +697,7 @@ pub fn next_version(root: &Path, manifest: &Manifest, vcs: Option<&dyn Vcs>) -> 
 }
 
 /// The version text of each tag of `vcs` that the `[release] tag` pattern matches.
-fn tag_versions(root: &Path, manifest: &Manifest, vcs: Option<&dyn Vcs>) -> Vec<String> {
+pub(crate) fn tag_versions(root: &Path, manifest: &Manifest, vcs: Option<&dyn Vcs>) -> Vec<String> {
     let (Some(pattern), Some(vcs)) = (&manifest.release.tag, vcs) else {
         return Vec::new();
     };

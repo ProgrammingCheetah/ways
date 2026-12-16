@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use super::{baseline, measure};
 use crate::domain::plan::{
-    Behaviour, Measures, Name, Node, NodeId, NodeKind, Optimised, Order, PlanInput, Size, Weight,
+    Behaviour, Measures, Name, Node, NodeId, NodeKind, Optimised, Order, PlanInput, Size, WaitKind,
+    Weight,
 };
 
 fn names(texts: &[&str]) -> BTreeSet<Name> {
@@ -30,11 +31,12 @@ fn node(id: &str, size: u32, provides: &[&str], needs: &[&str]) -> Node {
 }
 
 fn order(from: &str, to: &str) -> Order {
-    Order {
-        from: NodeId::from(from),
-        to: NodeId::from(to),
-        needs: Name::from("n"),
-    }
+    Order::new(
+        NodeId::from(from),
+        NodeId::from(to),
+        Name::from("n"),
+        WaitKind::Name,
+    )
 }
 
 fn plan(nodes: Vec<Node>, orders: &[(&str, &str)]) -> Optimised {

@@ -1,39 +1,51 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
-use super::{Bounded, bookkeeper_facts, bounded, entries, fix_command, last_line, tabs};
-use crate::app::chair::{Fix, FixVerb};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+use super::{Bounded, bookkeeper_facts, bounded, fix_command, last_line, project_at};
+use crate::app::chair::gatherer::GatherEvent;
+use crate::app::chair::load::{Had, Load};
+use crate::app::chair::{ChairState, Fix, FixVerb, snapshot};
 use crate::app::hub::state::{WatchState, gather_project};
 use crate::app::projects::ProjectEntry;
+use crate::cli::chair::draw::draw;
+use crate::cli::chair::model::{Chair, Project};
+use crate::cli::chair::support::{root, ways};
+use crate::cli::chair::theme::Theme;
 use crate::composition::Composition;
 use crate::domain::{NewEpic, TicketTitle, WaitsOn};
+use crate::manifest::ProjectName;
 use crate::ports::NewQuestion;
 
 #[test]
-fn the_project_here_is_a_tab_even_when_the_machine_does_not_list_it() {
+fn chair_reads_only_the_project_it_was_opened_in() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("home");
     let project = dir.path().join("ways");
+    // The machine lists two other projects; the chair is not told of them.
+    for other in ["dapple", "quill"] {
+        let folder = dir.path().join(other);
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join(".zaf.toml"), "[project]\nname = \"x\"\n").expect("manifest");
+        let _ = crate::app::projects::Projects::add(&home, &folder);
+    }
+    let listed = crate::app::projects::Projects::read(&home);
 
-    let (found, active) = entries(Some(&project), Some(&home));
+    let opened = project_at(&project);
 
-    assert_eq!(found.len(), 1);
-    assert_eq!(active, 0);
-    assert_eq!(found[0].folder, project);
-    assert_eq!(found[0].name, "ways");
-    assert_eq!(tabs(&found)[0].name.as_str(), "ways");
-    assert!(tabs(&found)[0].state.is_none(), "not read yet");
-}
-
-#[test]
-fn outside_a_project_the_machine_lists_the_tabs() {
-    let (found, active) = entries(None, None);
-
-    assert!(found.is_empty());
-    assert_eq!(active, 0);
-    let (found, _) = entries(None, Some(Path::new("/nowhere/at/all")));
-    assert!(found.is_empty());
+    assert_eq!(opened.root, project);
+    assert_eq!(opened.name.as_str(), "ways");
+    assert!(opened.state.is_none(), "not read yet");
+    assert_eq!(
+        crate::app::projects::Projects::read(&home),
+        listed,
+        "the machine's list is not touched"
+    );
+    let chair = Chair::new(opened, Theme::new(true), (80, 24));
+    assert_eq!(chair.project.root, project, "the one project it holds");
 }
 
 #[test]
@@ -121,6 +133,7 @@ const BOOKKEEPER_ON: &str = "[project]\nname = \"ways\"\n[board]\nkind = \"local
 /// The scheduler as the hub reads its lock: running for `version`.
 fn running_for(version: &str) -> WatchState {
     WatchState {
+        end: None,
         running: true,
         pid: Some(4242),
         since: None,
@@ -186,43 +199,168 @@ fn the_chair_gives_the_bookkeeper_only_the_questions_of_the_version_a_running_sc
     );
 }
 
-/// A registry that lists these folders, already pruned.
-struct Listed(Vec<PathBuf>);
-
-impl super::Registry for Listed {
-    fn pruned(&self) -> Vec<ProjectEntry> {
-        self.0
-            .iter()
-            .map(|folder| ProjectEntry {
-                folder: folder.clone(),
-                name: folder
-                    .file_name()
-                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
-                missing: false,
-                version: None,
-            })
-            .collect()
+/// A chair over the project at `support::root()`, its last-known screen, if any, saved in
+/// `state_dir` before it starts; no read ever ends (a board that takes thirty seconds).
+fn slow_board_chair(state_dir: &Path, saved: Option<&ChairState>) -> Chair {
+    if let Some(state) = saved {
+        snapshot::save(state_dir, state).expect("saved");
     }
+    let mut project = Project::new(ProjectName::from("ways"), root());
+    super::show_last_known_in(&mut project, |_| state_dir.to_path_buf());
+    Chair::new(project, Theme::new(true), (80, 24))
+}
+
+fn drawn(chair: &Chair, wall: SystemTime) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("a test terminal");
+    terminal
+        .draw(|frame| draw(chair, frame, Instant::now(), wall))
+        .expect("draws");
+    let buffer = terminal.backend().buffer().clone();
+    (0..24)
+        .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+        .collect()
 }
 
 #[test]
-fn chair_draws_one_tab_per_registered_project() {
-    let listed = Listed(vec![
-        PathBuf::from("/srv/ways"),
-        PathBuf::from("/srv/dapple"),
-        PathBuf::from("/srv/quill"),
-    ]);
+fn epics_are_on_screen_within_two_seconds_of_a_slow_board() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let saved = ways();
+    let started = Instant::now();
 
-    let (found, active) = super::entries_of(None, &listed);
-    let names: Vec<_> = tabs(&found)
-        .iter()
-        .map(|tab| tab.name.as_str().to_owned())
-        .collect();
-    assert_eq!(names, ["ways", "dapple", "quill"]);
-    assert_eq!(active, 0);
+    let chair = slow_board_chair(dir.path(), Some(&saved));
+    let shown = drawn(&chair, saved.gathered_at + Duration::from_secs(5));
 
-    // The project the chair runs in is one of them, not one more.
-    let (found, active) = super::entries_of(Some(Path::new("/srv/dapple")), &listed);
-    assert_eq!(tabs(&found).len(), 3);
-    assert_eq!(active, 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the screen is drawn before any read"
+    );
+    assert!(
+        shown.iter().any(|row| row.contains("Epics of 0.5.2")),
+        "{}",
+        shown.join("\n")
+    );
+    assert!(matches!(chair.project.load, Load::LastKnown { .. }));
+}
+
+#[test]
+fn last_known_screen_shows_its_age_then_refreshes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let saved = ways();
+    let mut chair = slow_board_chair(dir.path(), Some(&saved));
+
+    let shown = drawn(&chair, saved.gathered_at + Duration::from_secs(180));
+    assert!(
+        shown[22].contains("last known, 3m old"),
+        "the age shows: {}",
+        shown[22]
+    );
+
+    let mut fresh = ways();
+    fresh.gathered_at += Duration::from_secs(200);
+    let at = fresh.gathered_at;
+    chair.gathered(GatherEvent::Gathered(Box::new(fresh)));
+
+    let shown = drawn(&chair, at + Duration::from_secs(2));
+    assert_eq!(chair.project.load, Load::Fresh { at });
+    assert!(!shown[22].contains("last known"), "{}", shown[22]);
+    assert!(shown[22].contains("read 2s ago"), "{}", shown[22]);
+}
+
+#[test]
+fn last_known_screen_is_written_after_a_good_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let good = ways();
+
+    super::save_after_read(dir.path(), &good);
+    let (at, saved) = snapshot::load(dir.path(), &good.root).expect("saved after a good read");
+    assert_eq!(at, good.gathered_at);
+    assert_eq!(saved.epics.len(), good.epics.len());
+
+    // A failed read saves nothing: the earlier screen stays.
+    let mut failed = ways();
+    failed.reason = Some("the board is slow".to_owned());
+    failed.gathered_at += Duration::from_secs(60);
+    super::save_after_read(dir.path(), &failed);
+    let (at, _) = snapshot::load(dir.path(), &good.root).expect("still there");
+    assert_eq!(at, good.gathered_at);
+
+    // A save that fails changes nothing and does not panic.
+    let file = dir.path().join("not-a-folder");
+    std::fs::write(&file, "x").expect("written");
+    super::save_after_read(&file, &good);
+}
+
+#[test]
+fn with_no_last_known_screen_the_chair_is_loading() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let chair = slow_board_chair(dir.path(), None);
+
+    assert!(chair.project.state.is_none());
+    assert_eq!(chair.project.load, Load::Loading);
+}
+
+#[test]
+fn failed_read_keeps_the_last_good_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let saved = ways();
+    let mut chair = slow_board_chair(dir.path(), Some(&saved));
+    let epics = saved.epics.len();
+
+    // Last known, then a failed read: the screen stays, with what it had.
+    chair.gathered(GatherEvent::Failed("the board is down".to_owned()));
+    assert_eq!(
+        chair.project.state.as_ref().map(|state| state.epics.len()),
+        Some(epics)
+    );
+    assert_eq!(
+        chair.project.load,
+        Load::Failed {
+            why: "the board is down".to_owned(),
+            had: Had::LastKnown {
+                at: saved.gathered_at
+            },
+        }
+    );
+
+    // A good read, then a failed one: the fresh state stays and may still act.
+    let mut fresh = ways();
+    fresh.gathered_at += Duration::from_secs(200);
+    let at = fresh.gathered_at;
+    chair.gathered(GatherEvent::Gathered(Box::new(fresh)));
+    chair.gathered(GatherEvent::Failed("the board is slow".to_owned()));
+    assert_eq!(
+        chair.project.state.as_ref().map(|state| state.gathered_at),
+        Some(at)
+    );
+    assert_eq!(
+        chair.project.load,
+        Load::Failed {
+            why: "the board is slow".to_owned(),
+            had: Had::Fresh { at },
+        }
+    );
+    assert!(chair.project.load.may_act());
+    assert!(chair.project.reading.is_none());
+}
+
+#[test]
+fn chair_says_why_it_could_not_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let saved = ways();
+    let mut chair = slow_board_chair(dir.path(), Some(&saved));
+
+    chair.gathered(GatherEvent::Failed("the board is down".to_owned()));
+
+    let shown = drawn(&chair, saved.gathered_at + Duration::from_secs(5));
+    assert!(
+        shown[22].contains("could not load: the board is down"),
+        "{}",
+        shown[22]
+    );
+    assert!(
+        shown.iter().any(|row| row.contains("Epics of 0.5.2")),
+        "the last good screen stays: {}",
+        shown.join("\n")
+    );
 }

@@ -15,6 +15,7 @@ use crate::domain::{
 };
 use crate::ports::{
     AccessCheck, Board, ClaimOutcome, ClaimRecord, IssueTypes, Login, NewQuestion, PortError,
+    RaisedQuestion,
 };
 
 /// A comment on an in-memory issue, with the login that posted it.
@@ -72,6 +73,8 @@ struct Issue {
     escalations: Vec<(Login, Escalation)>,
     /// Each plan-again mark and who posted it, stamped by the board's clock, oldest first.
     plan_again: Vec<(Login, PlanAgain)>,
+    /// The issues it was made to depend on ([`FakeBoard::add_dependency`]).
+    dependencies: std::collections::BTreeSet<TicketId>,
 }
 
 impl Issue {
@@ -100,6 +103,7 @@ impl Issue {
             closed_at: None,
             escalations: Vec::new(),
             plan_again: Vec::new(),
+            dependencies: std::collections::BTreeSet::new(),
         }
     }
 
@@ -232,6 +236,23 @@ impl FakeBoard {
         }
     }
 
+    /// Makes `issue` depend on `on`, as adding a dependency on the forge would: while `on` is
+    /// open, [`Board::close_epic`] refuses the epic `issue`.
+    pub fn add_dependency(&self, issue: TicketId, on: TicketId) {
+        if let Some(issue) = self.state().issues.get_mut(&issue) {
+            issue.dependencies.insert(on);
+        }
+    }
+
+    /// The open issues `epic` depends on, without counting a call.
+    fn open_dependencies_of(&self, epic: TicketId) -> Vec<TicketId> {
+        let state = self.state();
+        let open = |on: &TicketId| state.issues.get(on).is_some_and(|issue| !issue.closed);
+        state.issues.get(&epic).map_or_else(Vec::new, |issue| {
+            issue.dependencies.iter().copied().filter(open).collect()
+        })
+    }
+
     /// Puts an open epic on the board, as [`Board::epics`] lists it.
     pub fn add_epic(&self, number: TicketId, title: &str) {
         self.add_ticket(Ticket {
@@ -338,12 +359,13 @@ impl FakeBoard {
         }
     }
 
-    /// Makes every read of the questions raised on one ticket ([`Board::questions_on`]) fail.
+    /// Makes every read of the questions raised on tickets ([`Board::questions_on_each`]) fail.
     pub fn fail_question_reads(&self) {
         self.state().question_reads_fail = true;
     }
 
-    /// How many times the questions raised on one ticket were read ([`Board::questions_on`]).
+    /// How many times the questions raised on tickets were read, one ticket or many at once
+    /// ([`Board::questions_on_each`]).
     pub fn question_reads(&self) -> usize {
         self.state().question_reads
     }
@@ -850,6 +872,15 @@ impl Board for FakeBoard {
         Ok(id)
     }
 
+    fn replace_epic(&self, epic: TicketId, new: &NewEpic) -> Result<(), PortError> {
+        self.calls.record("replace_epic");
+        let mut state = self.state();
+        let issue = state.issue_mut(epic)?;
+        issue.ticket.title = new.title.clone();
+        issue.ticket.body = new.body.clone();
+        Ok(())
+    }
+
     fn sign(&self, epic: TicketId, signature: &Signature) -> Result<(), PortError> {
         self.calls.record("sign");
         let mut state = self.state();
@@ -870,12 +901,23 @@ impl Board for FakeBoard {
         Ok(())
     }
 
+    fn open_dependencies(&self, epic: TicketId) -> Result<Vec<TicketId>, PortError> {
+        self.calls.record("open_dependencies");
+        Ok(self.open_dependencies_of(epic))
+    }
+
     fn close_epic(&self, epic: TicketId) -> Result<(), PortError> {
         self.calls.record("close_epic");
+        let open = self.open_dependencies_of(epic);
         let mut state = self.state();
         let issue = state.issue_mut(epic)?;
         if !issue.epic {
             return Err(PortError::Rejected(format!("{epic} is not an epic")));
+        }
+        if !issue.closed && !open.is_empty() {
+            return Err(PortError::Rejected(format!(
+                "{epic} still has open dependencies"
+            )));
         }
         // A closed one keeps how it was closed: `not_planned` is not touched.
         issue.closed = true;
@@ -1124,21 +1166,28 @@ impl Board for FakeBoard {
         Ok(issue.question && issue.door)
     }
 
-    fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
+    fn questions_on(&self, task: TicketId) -> Result<Vec<RaisedQuestion>, PortError> {
+        Ok(self.questions_on_each(&[task])?.pop().unwrap_or_default())
+    }
+
+    /// One read, whatever the number of `tasks`, as the boards that list every question make it.
+    fn questions_on_each(&self, tasks: &[TicketId]) -> Result<Vec<Vec<RaisedQuestion>>, PortError> {
         self.calls.record("questions_on");
         let mut state = self.state();
         state.question_reads += 1;
         if state.question_reads_fail {
             return Err(PortError::Unavailable("the board is down".to_owned()));
         }
-        let raised = state
-            .issues
-            .values()
-            .filter(|issue| issue.question)
-            .filter(|issue| NewQuestion::raised_on(issue.ticket.body.as_str()) == Some(task))
-            .map(|issue| (issue.ticket.clone(), issue.ruling.clone()))
-            .collect();
-        Ok(raised)
+        let on = |task: TicketId| {
+            state
+                .issues
+                .values()
+                .filter(|issue| issue.question)
+                .filter(|issue| NewQuestion::raised_on(issue.ticket.body.as_str()) == Some(task))
+                .map(|issue| (issue.ticket.clone(), issue.ruling.clone()))
+                .collect()
+        };
+        Ok(tasks.iter().copied().map(on).collect())
     }
 
     fn open_question(&self, question: &NewQuestion) -> Result<TicketId, PortError> {

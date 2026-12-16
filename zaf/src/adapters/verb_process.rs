@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::adapters::process::CleanSignals;
 use crate::domain::{Cancel, Pid, Tick, without_deleted};
 use crate::ports::{VerbOutcome, VerbRun, VerbRunner};
 
@@ -200,6 +201,7 @@ impl VerbProcess {
             .stderr(Stdio::piped())
             // Its own process group, so a cancel takes its descendants down too.
             .process_group(0);
+        command.clean_signals();
         if let Some(dir) = dir {
             command.current_dir(dir);
         }

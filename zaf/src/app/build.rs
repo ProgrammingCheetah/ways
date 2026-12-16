@@ -33,6 +33,7 @@ use super::container::{BuildContainer, container_name, prepared_spec};
 use super::deliver::{DeliverRefusal, Delivered, deliver_with_home};
 use super::isolate::copy_instructions;
 use super::release::{Phase, ReleaseFolder, phase_due};
+use super::spawn::start_record::StartStep;
 use crate::composition::Composition;
 use crate::manifest::IsolatedSection;
 use crate::ports::{BranchName, ContainerRuntime, PrNumber};
@@ -160,6 +161,19 @@ pub fn start(composition: &Composition, version: &str) -> Result<Started, BuildE
     start_with_home(composition, version, &actions_home(composition))
 }
 
+/// [`start`], telling `before` each later step of the start before it runs it (0.6.5 design D1):
+/// [`StartStep::CheckingBase`] once the branch is open, then [`StartStep::PlacingPapers`], which
+/// `[isolated]` mode has not. An error `before` answers stops the start there, with that error.
+pub fn start_stepped(
+    composition: &Composition,
+    version: &str,
+    before: &mut dyn FnMut(StartStep) -> Result<(), BuildError>,
+) -> Result<Started, BuildError> {
+    let runtime = composition.container_runtime();
+    let home = actions_home(composition);
+    start_on_stepped(composition, version, &home, runtime.as_deref(), before)
+}
+
 /// The home whose actions are the project's machine tier: `[state] home` when it names one, else
 /// the machine's zaf home (0.6.1 D8), made absolute.
 fn actions_home(composition: &Composition) -> PathBuf {
@@ -183,6 +197,17 @@ fn start_on(
     version: &str,
     home: &Path,
     runtime: Option<&dyn ContainerRuntime>,
+) -> Result<Started, BuildError> {
+    start_on_stepped(composition, version, home, runtime, &mut |_| Ok(()))
+}
+
+/// [`start_on`], telling `before` each step as [`start_stepped`] says.
+fn start_on_stepped(
+    composition: &Composition,
+    version: &str,
+    home: &Path,
+    runtime: Option<&dyn ContainerRuntime>,
+    before: &mut dyn FnMut(StartStep) -> Result<(), BuildError>,
 ) -> Result<Started, BuildError> {
     let root = composition.root();
     let folder = ReleaseFolder::of(root, composition.manifest(), version);
@@ -211,9 +236,15 @@ fn start_on(
     let (opened, committed) = match &composition.manifest().isolated {
         None => {
             let opened = run.action(OPEN_ACTION)?;
+            before(StartStep::CheckingBase)?;
+            before(StartStep::PlacingPapers)?;
             (opened, run.action(COMMIT_ACTION)?)
         }
-        Some(isolated) => (open_isolated(&run, isolated, root)?, String::new()),
+        Some(isolated) => {
+            let opened = open_isolated(&run, isolated, root)?;
+            before(StartStep::CheckingBase)?;
+            (opened, String::new())
+        }
     };
     if let Some(runtime) = runtime {
         // The bind sources are made first (D71), and the profiles copied (D69).
@@ -464,6 +495,8 @@ impl Runs<'_> {
             input: None,
             ready: None,
             deliverable: None,
+            lock: None,
+            header: None,
         });
         Ok(run_action(&request))
     }

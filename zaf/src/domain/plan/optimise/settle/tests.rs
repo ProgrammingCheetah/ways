@@ -6,7 +6,8 @@ use crate::domain::plan::names::normalise;
 use crate::domain::plan::optimise::Working;
 use crate::domain::plan::optimise::derive::derive;
 use crate::domain::plan::{
-    Area, Behaviour, Filed, Name, Node, NodeId, NodeKind, Options, Order, PlanInput, Size, Weight,
+    Area, Behaviour, Filed, Name, Node, NodeId, NodeKind, Options, Order, PlanInput, Size,
+    WaitKind, Weight,
 };
 
 fn node(id: &str, size: u32, writes: &[&str]) -> Node {
@@ -35,11 +36,17 @@ fn filed(mut node: Node) -> Node {
 }
 
 fn order(from: &str, to: &str, needs: &str) -> Order {
-    Order {
-        from: NodeId::from(from),
-        to: NodeId::from(to),
-        needs: Name::from(needs),
-    }
+    let kind = if needs.starts_with("turn:") {
+        WaitKind::Turn
+    } else {
+        WaitKind::Name
+    };
+    Order::new(
+        NodeId::from(from),
+        NodeId::from(to),
+        Name::from(needs),
+        kind,
+    )
 }
 
 fn working(nodes: Vec<Node>, orders: &[Order]) -> Working {

@@ -22,6 +22,8 @@ fn holding(pid: u32) -> Holding {
         zaf: "0.5.1".to_owned(),
         version: "0.5.2".to_owned(),
         hub: false,
+        end: None,
+        ended: None,
     }
 }
 
@@ -149,6 +151,27 @@ fn starting_runs_the_verb_detached_in_the_project_with_its_log_under_zaf_logs() 
         said.starts_with("the build of 0.5.2 started (pid 5150); its log is .zaf/logs/"),
         "{said}"
     );
+}
+
+#[test]
+fn chair_start_lifts_the_stop_mark_on_a_yes() {
+    use crate::app::spawn::stop::mark::{Stopped, mark_stopped, stopped};
+    let dir = tempfile::tempdir().expect("root");
+    let state_dir = crate::composition::state_dir_of(dir.path());
+    let marked = Stopped {
+        version: "0.6.5".to_owned(),
+        at: std::time::SystemTime::now(),
+    };
+    mark_stopped(&state_dir, &marked).expect("marked");
+
+    let machine = Machine::with(None, Fake::default());
+    machine
+        .start(dir.path(), &ReleaseVersion::from("0.6.5"))
+        .expect("started");
+
+    assert_eq!(stopped(&state_dir), None, "the mark is lifted");
+    let launched = machine.processes.launched.lock().expect("not poisoned");
+    assert_eq!(launched.len(), 1);
 }
 
 #[test]
@@ -340,73 +363,111 @@ fn a_detached_process_inherits_no_descriptor_beyond_its_stdio() {
     }
 }
 
-/// Runs git in `dir` with no user config and a test identity, failing the test when it fails.
-fn git(dir: &Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=zaf test",
-            "-c",
-            "user.email=test@zaf.invalid",
-        ])
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .expect("git runs");
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+/// The chair's `b` and `zaf spawn start` launch the same process: the same program, arguments,
+/// folder and log folder, through the same app function.
+#[test]
+fn chair_and_spawn_start_take_the_same_road() {
+    let root = Path::new("/srv/ways");
+    let chair = Machine::with(None, Fake::default());
+    chair
+        .start(root, &ReleaseVersion::from("0.6.0"))
+        .expect("the chair starts");
+    let verb = Fake::default();
+    // The state dir of `/srv/ways` is not there to lift a stop mark from; the verb's own path is
+    // the same `start` the chair calls.
+    crate::app::spawn::scheduler::start(root, &ReleaseVersion::from("0.6.0"), &verb)
+        .expect("the verb starts");
+
+    let launched = |fake: &Fake| fake.launched.lock().expect("not poisoned").clone();
+    let (chair, verb) = (launched(&chair.processes), launched(&verb));
+    let [from_chair] = chair.as_slice() else {
+        panic!("one launch: {chair:?}");
+    };
+    let [from_verb] = verb.as_slice() else {
+        panic!("one launch: {verb:?}");
+    };
+    assert_eq!(from_chair.program, from_verb.program);
+    assert_eq!(from_chair.args, from_verb.args);
+    assert_eq!(from_chair.folder, from_verb.folder);
+    assert_eq!(from_chair.dropped, from_verb.dropped);
+    assert_eq!(from_chair.log.parent(), from_verb.log.parent());
 }
 
-/// The chair's `b` runs the refusals `spawn start` runs (D17): a signed design naming an
-/// `existing` path the integration branch does not hold starts nothing.
+/// `b` runs no base check and watches nothing: it launches at once, and the process it launched
+/// goes on running with nothing left of the chair.
 #[test]
-fn chair_start_refuses_a_missing_existing_path() {
-    use crate::domain::DocumentSignature;
-    use std::time::UNIX_EPOCH;
-
-    let temp = tempfile::tempdir().expect("a folder");
-    let root = temp.path();
-    git(root, &["init", "-q"]);
-    std::fs::write(root.join("README.md"), "hello\n").expect("readme");
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-q", "-m", "Start"]);
-    git(root, &["branch", "feature/0.6.0"]);
-    std::fs::write(
-        root.join(".zaf.toml"),
-        "[project]\nname = \"b\"\n\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\n\
-         [vcs]\nkind = \"git\"\n",
-    )
-    .expect("manifest");
-    let folder = root.join(".teams/releases/0.6.0");
-    std::fs::create_dir_all(&folder).expect("folder");
-    let design = "# Design\n\n```toml vocabulary\n[names.\"cli\"]\nno_signature = true\n\
-                  existing = \"zaf/src/cli.rs\"\n```\n";
-    std::fs::write(
-        folder.join("design.md"),
-        DocumentSignature::sign(design, UNIX_EPOCH),
-    )
-    .expect("design");
+fn quitting_the_chair_during_the_base_check_leaves_the_start_running() {
+    // The start launched, with no check in the chair: a root with no project to check at all.
     let machine = Machine::with(None, Fake::default());
-
-    let refused = machine.start(root, &ReleaseVersion::from("0.6.0"));
-
-    assert!(
-        matches!(&refused, Err(Failure::Refused(why)) if why.contains("zaf/src/cli.rs")),
-        "{refused:?}"
-    );
-    assert!(
+    machine
+        .start(
+            Path::new("/nonexistent/project"),
+            &ReleaseVersion::from("0.6.0"),
+        )
+        .expect("launched with no check of the chair's own");
+    assert_eq!(
         machine
             .processes
             .launched
             .lock()
             .expect("not poisoned")
-            .is_empty(),
-        "nothing started"
+            .len(),
+        1
     );
+
+    // The real detach returns at once, however long the start takes, and the start survives.
+    let folder = tempfile::tempdir().expect("a folder");
+    let slow = launch(folder.path(), "exec sleep 30");
+    let began = std::time::Instant::now();
+    let pid = super::Real.detach(&slow).expect("it launched");
+    let quick = began.elapsed() < Duration::from_millis(1000);
+    let pid_t = libc::pid_t::try_from(pid).expect("a pid");
+    // SAFETY: signal 0 only asks whether the process exists; `kill` takes plain values.
+    let alive = unsafe { libc::kill(pid_t, 0) } == 0;
+    // SAFETY: as above.
+    unsafe { libc::kill(pid_t, libc::SIGKILL) };
+    assert!(quick, "the launch waited for the start");
+    assert!(alive, "the start runs on its own");
+}
+
+/// The chair's close drops everything it holds; the build it started, and the task that build is
+/// running, are in a session of their own and go on.
+#[test]
+fn quitting_the_chair_with_a_task_running_leaves_the_build_running() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let task_pid = folder.path().join("task.pid");
+    // The build: it runs a task (a child) and waits on it.
+    let script = format!("sleep 30 & echo $! > {}; wait", task_pid.display());
+    let build = launch(folder.path(), &script);
+    let machine = Machine::with(None, super::Real);
+    let build_pid = machine
+        .processes
+        .detach(&build)
+        .expect("the build launched");
+
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !task_pid.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let task: libc::pid_t = std::fs::read_to_string(&task_pid)
+        .expect("the task started")
+        .trim()
+        .parse()
+        .expect("a pid");
+    let build_pid = libc::pid_t::try_from(build_pid).expect("a pid");
+
+    // The chair quits: what it held is dropped.
+    drop(machine);
+    std::thread::sleep(Duration::from_millis(200));
+
+    // SAFETY: signal 0 only asks whether the process exists; `kill` takes plain values.
+    let alive = |pid| unsafe { libc::kill(pid, 0) } == 0;
+    let (build_alive, task_alive) = (alive(build_pid), alive(task));
+    // SAFETY: as above; both are ours, ended so the test leaves nothing behind.
+    unsafe {
+        libc::kill(task, libc::SIGKILL);
+        libc::kill(build_pid, libc::SIGKILL);
+    }
+    assert!(build_alive, "the build ended with the chair");
+    assert!(task_alive, "the task ended with the chair");
 }

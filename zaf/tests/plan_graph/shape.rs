@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use zaf::domain::plan::read::{Filed, KeptRead, PlanGraph, PlanNode, WaitTarget};
 use zaf::domain::plan::record::{FilingMark, PlanRecord};
 use zaf::domain::plan::shape::{Change, ShapeFailure, ShapeRule, Waited, check_shape};
-use zaf::domain::plan::{Area, Name, NodeId, NodeKind, Order, Vocabulary, WaitOn, Weight};
+use zaf::domain::plan::{
+    Area, Name, NodeId, NodeKind, Order, Vocabulary, WaitKind, WaitOn, Weight,
+};
 use zaf::domain::{BodyHash, EpicRecord, Standing, TicketBody, TicketId};
 use zaf::fakes::FakeBoard;
 use zaf::ports::Board;
@@ -40,11 +42,17 @@ fn interface(id: &str) -> PlanNode {
 }
 
 fn order(from: &str, to: &str, needs: &str) -> Order {
-    Order {
-        from: NodeId::from(from),
-        to: NodeId::from(to),
-        needs: Name::from(needs),
-    }
+    let kind = if needs.starts_with("turn:") {
+        WaitKind::Turn
+    } else {
+        WaitKind::Name
+    };
+    Order::new(
+        NodeId::from(from),
+        NodeId::from(to),
+        Name::from(needs),
+        kind,
+    )
 }
 
 fn graph(nodes: Vec<PlanNode>, orders: Vec<Order>, kept: Vec<KeptRead>) -> PlanGraph {
@@ -119,6 +127,52 @@ fn shape_fails_a_signature_wait_not_through_an_interface() {
         failures[0].to_string(),
         "signature-through-interface: C waits on A for mcp.catalog, a name with a signature, \
          and A is not an interface ticket"
+    );
+}
+
+fn behaviour_order(from: &str, to: &str, needs: &str) -> Order {
+    Order {
+        kind: WaitKind::Behaviour,
+        ..order(from, to, needs)
+    }
+}
+
+#[test]
+fn shape_accepts_a_behaviour_wait_on_the_implementer() {
+    let nodes = vec![body("A"), body("C")];
+    let graph = graph(
+        nodes,
+        vec![behaviour_order("A", "C", "mcp.catalog")],
+        vec![],
+    );
+
+    assert_eq!(check_shape(&graph, &vocabulary(), &[]), []);
+}
+
+#[test]
+fn shape_refuses_a_behaviour_wait_on_an_interface() {
+    let nodes = vec![interface("I"), body("C")];
+    let graph = graph(
+        nodes,
+        vec![behaviour_order("I", "C", "mcp.catalog")],
+        vec![],
+    );
+
+    let failures = check_shape(&graph, &vocabulary(), &[]);
+
+    assert_eq!(
+        failures,
+        [ShapeFailure::BehaviourWaitOnInterface {
+            to: NodeId::from("C"),
+            on: NodeId::from("I"),
+            name: Name::from("mcp.catalog"),
+        }]
+    );
+    assert_eq!(failures[0].rule(), ShapeRule::BehaviourWaitOnInterface);
+    let line = failures[0].to_string();
+    assert!(
+        line.contains("C waits on") && line.contains("at I,"),
+        "{line}"
     );
 }
 

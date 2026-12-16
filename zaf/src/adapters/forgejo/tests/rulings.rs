@@ -490,3 +490,68 @@ fn forgejo_is_door_reads_a_closed_questions_own_label() {
         Err(PortError::NotFound(_))
     ));
 }
+
+#[test]
+fn forgejo_questions_on_each_lists_the_questions_once() {
+    let fake = FakeCurl::new();
+    fake.on(
+        "GET */api/v1/user",
+        200,
+        &json!({ "id": 5, "login": "zaf-bot" }),
+    );
+    fake.on(
+        &format!("GET {API}/issues?state=*"),
+        200,
+        &json!([
+            question(40, 3, "First?"),
+            question(41, 4, "Second?"),
+            question(42, 3, "Third?"),
+            question(43, 99, "Of another ticket?"),
+        ]),
+    );
+    for number in [40, 41, 42] {
+        fake.on(
+            &format!("GET {API}/issues/{number}/blocks?*"),
+            200,
+            &json!([]),
+        );
+        fake.on(
+            &format!("GET {API}/issues/{number}/comments"),
+            200,
+            &json!([listed(
+                number,
+                number,
+                "zaf-bot",
+                &format!("<!-- zaf:ruling -->\nAnswer {number}."),
+                "2026-11-12T10:00:00Z"
+            )]),
+        );
+    }
+    let each = fake
+        .board()
+        .questions_on_each(&[3, 4, 5].map(TicketId::from))
+        .expect("the questions read");
+    let read: Vec<Vec<(u64, Option<String>)>> = each
+        .into_iter()
+        .map(|on| {
+            on.into_iter()
+                .map(|(ticket, ruling)| (ticket.id.get(), ruling))
+                .collect()
+        })
+        .collect();
+    let answer = |number: u64| (number, Some(format!("Answer {number}.")));
+    assert_eq!(
+        read,
+        [vec![answer(40), answer(42)], vec![answer(41)], vec![]]
+    );
+    // #43, raised on a ticket nobody asked about, has neither its epic nor its comments read.
+    let calls = fake.calls();
+    let to = |part: &str| {
+        calls
+            .iter()
+            .filter(|call| call.asked().contains(part))
+            .count()
+    };
+    assert_eq!(to("labels=question"), 1);
+    assert_eq!(to("/issues/43"), 0);
+}

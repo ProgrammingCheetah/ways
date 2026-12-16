@@ -284,6 +284,36 @@ fn usage_errors_and_help_keep_clap_codes() {
 }
 
 #[test]
+fn plan_again_help_says_which_ruling_replans() {
+    let mut command = Cli::command();
+    let again = command
+        .find_subcommand_mut("plan")
+        .and_then(|plan| plan.find_subcommand_mut("again"))
+        .expect("`plan again` is a command");
+    let help = again.render_long_help().to_string();
+    // The words, however clap wraps them.
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for said in [
+        "A ruling of yours asks for no re-plan by itself",
+        "only a Bookkeeper's ruling with a `Re-plan scope:` line does",
+        "The note ends the re-plan brief",
+    ] {
+        assert!(help.contains(said), "missing {said:?} in: {help}");
+    }
+}
+
+#[test]
+fn begin_help_names_understanding() {
+    let mut command = Cli::command();
+    let begin = command.find_subcommand_mut("begin").unwrap();
+    let help = begin.render_long_help().to_string();
+    assert!(
+        help.contains("understanding|objectives|design"),
+        "begin's --phase help names Understanding: {help}"
+    );
+}
+
+#[test]
 fn init_verb_is_gone() {
     assert_eq!(run(["zaf", "init"]), 2, "an unknown verb exits 2");
     assert_eq!(run(["zaf", "init", "--from-teams"]), 2);

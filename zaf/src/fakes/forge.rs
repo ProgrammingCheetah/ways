@@ -429,6 +429,30 @@ impl Forge for FakeForge {
             .unwrap_or_else(|| BranchName::from("main")))
     }
 
+    /// The latest pull request opened from `head` into `base` that merged; none when there is
+    /// none, a closed unmerged one included.
+    fn merged_from(
+        &self,
+        head: &BranchName,
+        base: &BranchName,
+    ) -> Result<Option<PrRef>, PortError> {
+        self.calls.record("merged_from");
+        let state = self.state();
+        if state.merged_fails {
+            return Err(PortError::Backend("the forge is down".to_owned()));
+        }
+        Ok(state
+            .pulls
+            .iter()
+            .rev()
+            .find(|(_, pull)| {
+                pull.merged
+                    && pull.request.slice.as_ref() == head.as_ref()
+                    && pull.request.base.as_ref() == base.as_ref()
+            })
+            .map(|(number, _)| PrRef::new(*number, link_of(*number))))
+    }
+
     /// The head becomes the slice and the base its line, as [`PrRequest`] holds them.
     fn open_pull_request(&self, request: &NewPullRequest) -> Result<Opened, PortError> {
         self.calls.record("open_pull_request");

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::Working;
 use crate::domain::plan::graph::Dag;
-use crate::domain::plan::{MovedWait, NodeId, Order, WaitMove};
+use crate::domain::plan::{MovedWait, NodeId, Order, WaitKind, WaitMove};
 
 /// Thins `working.orders` to the waits of the reduction, one per pair of nodes.
 ///
@@ -21,7 +21,22 @@ use crate::domain::plan::{MovedWait, NodeId, Order, WaitMove};
 /// waits on the same node.
 pub fn thin(working: &mut Working) -> Vec<MovedWait> {
     let ids: Vec<NodeId> = working.plan.nodes.iter().map(|n| n.id.clone()).collect();
-    let kept = thinned(&ids, &working.orders);
+    let mut kept = thinned(&ids, &working.orders);
+    // A behaviour wait is carried as it stands (D13): another path never implies it away, and it
+    // stands for its pair beside any name wait the reduction kept there.
+    let behaviour: BTreeSet<Order> = working
+        .orders
+        .iter()
+        .filter(|order| order.kind == WaitKind::Behaviour)
+        .cloned()
+        .collect();
+    kept.retain(|order| {
+        order.kind == WaitKind::Behaviour
+            || !behaviour
+                .iter()
+                .any(|b| b.from == order.from && b.to == order.to)
+    });
+    kept.extend(behaviour);
     let pairs: BTreeSet<(&NodeId, &NodeId)> = kept.iter().map(|o| (&o.from, &o.to)).collect();
     let implied = working
         .orders

@@ -459,6 +459,7 @@ mod tests {
             problems: Vec::new(),
             instances: Vec::new(),
             watch: Some(WatchState {
+                end: None,
                 running: true,
                 pid: None,
                 since: since.map(str::to_owned),
@@ -466,6 +467,7 @@ mod tests {
                 version: None,
                 last_tick: None,
             }),
+            start: None,
             last_tick: None,
             orphaned: Vec::new(),
             releases_due: Vec::new(),

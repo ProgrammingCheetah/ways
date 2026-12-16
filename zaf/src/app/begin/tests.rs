@@ -1339,3 +1339,179 @@ fn older_folder_objectives_skip_the_trace() {
     let done = complete_traced("objectives.md", "Objectives.\n", None);
     assert!(matches!(done, Completion::Signed(_)), "{done:?}");
 }
+
+/// A box that marks each command it wraps with `ZAF_TEST_BOX=yes` and notes its plan; none when
+/// it holds `refuse`.
+struct MarkLock {
+    wrapped: std::sync::Mutex<Vec<crate::ports::LockPlan>>,
+    refuse: Option<&'static str>,
+}
+
+impl MarkLock {
+    fn new(refuse: Option<&'static str>) -> Self {
+        Self {
+            wrapped: std::sync::Mutex::new(Vec::new()),
+            refuse,
+        }
+    }
+}
+
+impl crate::ports::SessionLock for MarkLock {
+    fn wrap(
+        &self,
+        mut command: std::process::Command,
+        plan: &crate::ports::LockPlan,
+    ) -> Result<std::process::Command, crate::ports::NoLock> {
+        if let Some(reason) = self.refuse {
+            return Err(crate::ports::NoLock(reason.to_owned()));
+        }
+        self.wrapped.lock().expect("lock").push(plan.clone());
+        command.env("ZAF_TEST_BOX", "yes");
+        Ok(command)
+    }
+}
+
+/// [`run_phase_in_box`] with the real action runner in the project at `root`, the box `lock` and
+/// `fetch`.
+fn run_boxed(
+    root: &Path,
+    folder: &ReleaseFolder,
+    lock: &std::sync::Arc<MarkLock>,
+    fetch: &dyn Fn() -> Result<(), String>,
+) -> SessionRun {
+    let home = root.join("home");
+    let opening = SessionOpening {
+        lock: crate::app::actions::SessionBox(lock.clone()),
+        fetch,
+        commit: &|| Ok("abc1234".to_owned()),
+    };
+    let run = |name: &str, env: PhaseEnv| {
+        run_action(
+            &RunRequest {
+                name,
+                args: &[],
+                cwd: root,
+                project_root: Some(root),
+                places: None,
+                home: &home,
+                timeout_minutes: 1,
+                minute: crate::app::actions::MINUTE,
+                nesting: Nesting::default(),
+                caller: Caller::Engineer,
+                only: None,
+                slice: None,
+                env: std::collections::BTreeMap::new(),
+                manifest: None,
+                terminal: Terminal::Absent,
+                run: None,
+                phase: None,
+                vcs: None,
+                settings: std::collections::BTreeMap::new(),
+            }
+            .with_phase(env),
+        )
+    };
+    run_phase_in_box(folder, VERSION, Phase::Objectives, None, &opening, &run).expect("runs")
+}
+
+const BOX_RECORD: &str = "echo \"${ZAF_TEST_BOX-open}\" > \"$ZAF_ROOT/boxed\"\nif test -f \"$ZAF_ROOT/fetched\"; then echo yes > \"$ZAF_ROOT/after-fetch\"; fi";
+
+#[test]
+fn begin_in_a_terminal_runs_in_the_box() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    project_action(dir.path(), "objectives", BOX_RECORD);
+    let lock = std::sync::Arc::new(MarkLock::new(None));
+
+    let ran = run_boxed(dir.path(), &folder, &lock, &|| Ok(()));
+
+    assert_eq!(ran, SessionRun::Ran(PhaseRun::Done));
+    let boxed = std::fs::read_to_string(dir.path().join("boxed")).expect("boxed");
+    assert_eq!(boxed.trim(), "yes", "the action's body ran in the box");
+    let plans = lock.wrapped.lock().expect("lock");
+    let plan = plans.last().expect("a plan");
+    assert!(
+        plan.writable.contains(&folder.path().to_owned()),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn begin_without_a_box_opens_no_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    project_action(dir.path(), "objectives", BOX_RECORD);
+    let lock = std::sync::Arc::new(MarkLock::new(Some("install bubblewrap")));
+
+    let ran = run_boxed(dir.path(), &folder, &lock, &|| Ok(()));
+
+    assert!(
+        matches!(&ran, SessionRun::Refused(SessionRefusal::NoBox(_))),
+        "{ran:?}"
+    );
+    assert!(!dir.path().join("boxed").exists(), "the action never ran");
+}
+
+#[test]
+fn project_is_fetched_before_the_session_opens() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    project_action(dir.path(), "objectives", BOX_RECORD);
+    let lock = std::sync::Arc::new(MarkLock::new(None));
+    let root = dir.path().to_owned();
+    let fetch = move || std::fs::write(root.join("fetched"), "").map_err(|error| error.to_string());
+
+    let ran = run_boxed(dir.path(), &folder, &lock, &fetch);
+
+    assert_eq!(ran, SessionRun::Ran(PhaseRun::Done));
+    assert!(
+        dir.path().join("after-fetch").exists(),
+        "the session opened after the fetch"
+    );
+}
+
+#[test]
+fn project_that_cannot_be_fetched_opens_no_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    project_action(dir.path(), "objectives", BOX_RECORD);
+    let lock = std::sync::Arc::new(MarkLock::new(None));
+
+    let ran = run_boxed(dir.path(), &folder, &lock, &|| Err("no route".to_owned()));
+
+    assert_eq!(
+        ran,
+        SessionRun::Refused(SessionRefusal::NotFetched("no route".to_owned()))
+    );
+    assert!(!dir.path().join("boxed").exists(), "the action never ran");
+}
+
+#[test]
+fn phase_header_names_the_commit_and_the_lock() {
+    let header = phase_header("abc1234");
+    assert!(header.contains("abc1234"), "{header}");
+    assert!(header.contains("read-only"), "{header}");
+    assert!(header.contains("refused"), "{header}");
+}
+
+#[test]
+fn phase_header_says_how_to_read_history_without_writing() {
+    let header = phase_header("abc1234");
+    assert!(header.contains("jj --ignore-working-copy log"), "{header}");
+}
+
+#[test]
+fn boxed_session_carries_the_header_in_its_environment() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(dir.path());
+    project_action(
+        dir.path(),
+        "objectives",
+        "printf '%s' \"$ZAF_PHASE_HEADER\" > \"$ZAF_ROOT/header\"",
+    );
+    let lock = std::sync::Arc::new(MarkLock::new(None));
+    let ran = run_boxed(dir.path(), &folder, &lock, &|| Ok(()));
+    assert_eq!(ran, SessionRun::Ran(PhaseRun::Done));
+    let header = std::fs::read_to_string(dir.path().join("header")).expect("header");
+    assert_eq!(header, phase_header("abc1234"));
+}

@@ -87,7 +87,7 @@ fn node_of(ticket: &PlannedTicket, filed: Filed, key: &EpicKey) -> Node {
                 writes: section.writes.clone(),
                 provides: section.provides.clone(),
                 needs: section.needs.union(&section.implements).cloned().collect(),
-                behaviour_needs: BTreeSet::new(),
+                behaviour_needs: section.behaviour_needs.clone(),
                 implements: section.implements.clone(),
             })
             .collect(),

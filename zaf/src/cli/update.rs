@@ -298,6 +298,9 @@ struct Tally {
     actions: Vec<String>,
     /// The actions kept as the Engineer has them, in the order met.
     kept: Vec<String>,
+    /// The actions among `kept` that differ from the pack's but whose difference could not be
+    /// shown, so no later `zaf update` can ask about them until `git diff` works.
+    unshown: Vec<String>,
     /// The pack line was raised.
     pack: bool,
     /// Each step that failed: its name and its words.
@@ -436,7 +439,7 @@ fn run_core(
     if failures > 0 {
         let _ = writeln!(
             out,
-            "\n{} {failures} step(s) failed; {} runs them again.\n",
+            "\n{} {failures} step(s) failed; fix what each says above, then {} runs them again.\n",
             screen.paint(Meaning::Failed, "✗"),
             screen.paint(Meaning::Verb, "zaf update"),
         );
@@ -448,13 +451,31 @@ fn run_core(
         screen.paint(Meaning::Done, "✓"),
         screen.program("zaf is up to date.")
     );
-    if kept > 0 {
+    // A declined action is asked about again by the next update; one whose difference could not
+    // be shown is not, until `git diff` works, so each has the hint that clears it.
+    let unshown = tally.unshown.len();
+    let declined = kept - unshown;
+    if declined > 0 {
         let _ = write!(
             out,
             " {}{}{}",
-            screen.paint(Meaning::Dim, &format!("{kept} action(s) kept as yours; ")),
+            screen.paint(
+                Meaning::Dim,
+                &format!("{declined} action(s) kept as yours; ")
+            ),
             screen.paint(Meaning::Verb, "zaf update"),
             screen.paint(Meaning::Dim, " shows them again."),
+        );
+    }
+    if unshown > 0 {
+        let said = format!("{unshown} action(s) differ and git could not show how; ");
+        let _ = write!(
+            out,
+            " {}{}{}{}",
+            screen.paint(Meaning::Dim, &said),
+            screen.paint(Meaning::Dim, "make `git diff --no-index` work, then "),
+            screen.paint(Meaning::Verb, "zaf update"),
+            screen.paint(Meaning::Dim, " asks about them."),
         );
     }
     let _ = writeln!(out);
@@ -522,6 +543,7 @@ fn actions_step(
     match result {
         Ok(done) => {
             tally.kept.extend(done.unshown.iter().cloned());
+            tally.unshown.extend(done.unshown.iter().cloned());
             tally.actions = done
                 .replaced
                 .iter()

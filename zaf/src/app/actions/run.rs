@@ -40,6 +40,7 @@ use crate::app::environment::{Consumer, Env, environment_for};
 use crate::composition::{ZAF_HOME_VAR, default_state_dir};
 use crate::domain::{DeliverableId, TicketId, without_deleted};
 use crate::manifest::{Manifest, VcsKind, VcsSection};
+use crate::ports::{LockPlan, SessionLock};
 
 /// The exit code of a body that never ran; no action may declare it.
 pub const NOT_RUN_EXIT: u8 = 125;
@@ -450,12 +451,15 @@ pub const PHASE_VAR: &str = "ZAF_PHASE";
 /// The release's folder, absolute.
 pub const RELEASE_DIR_VAR: &str = "ZAF_RELEASE_DIR";
 
-/// The file a phase reads its input from; set only when the phase has one (design).
+/// The file a phase reads its input from; set only when the phase has one (objectives and design).
 pub const PHASE_INPUT_VAR: &str = "ZAF_PHASE_INPUT";
 
 /// The file `zaf begin ready` writes when the session judges its document done; set only when
 /// someone watches for it (the chair's phase pane), which then ends the session.
 pub const READY_VAR: &str = "ZAF_READY";
+
+/// The header of a boxed phase session's opening prompt (0.6.5 D40); set only on such a session.
+pub const HEADER_VAR: &str = "ZAF_PHASE_HEADER";
 
 /// The Deliverable a reopened Understanding changes, as `DL<n>`; set only on a reopen.
 pub const DELIVERABLE_VAR: &str = "ZAF_DELIVERABLE";
@@ -479,9 +483,49 @@ pub struct PhaseEnv {
     /// The Deliverable a reopened Understanding changes: `ZAF_DELIVERABLE`, as `DL<n>`; unset
     /// when none (0.6.4 D12, I5).
     pub deliverable: Option<DeliverableId>,
+    /// The box a planning phase's session runs in (0.6.5 D37); `None` runs it unboxed.
+    pub lock: Option<SessionBox>,
+    /// The header of the session's opening prompt: `ZAF_PHASE_HEADER`, set only on a boxed
+    /// session (0.6.5 D40).
+    pub header: Option<String>,
 }
 
+/// The lock that puts a phase action in its box, shared by every run that carries it.
+#[derive(Clone)]
+pub struct SessionBox(pub std::sync::Arc<dyn SessionLock + Send + Sync>);
+
+impl std::fmt::Debug for SessionBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionBox")
+    }
+}
+
+impl PartialEq for SessionBox {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SessionBox {}
+
+/// The phases whose session runs in the box (D37): the planning ones.
+const BOXED_PHASES: [&str; 3] = ["understanding", "objectives", "design"];
+
 impl PhaseEnv {
+    /// This phase's environment with `lock` putting its action in the box.
+    #[must_use]
+    pub fn with_lock(mut self, lock: SessionBox) -> Self {
+        self.lock = Some(lock);
+        self
+    }
+
+    /// This phase's environment with `ZAF_PHASE_HEADER` holding `header`.
+    #[must_use]
+    pub fn with_header(mut self, header: String) -> Self {
+        self.header = Some(header);
+        self
+    }
+
     /// This phase's environment with `ZAF_READY` naming `file`, which the caller watches for.
     #[must_use]
     pub fn with_ready(mut self, file: PathBuf) -> Self {
@@ -516,6 +560,10 @@ impl PhaseEnv {
         match &self.deliverable {
             Some(id) => command.env(DELIVERABLE_VAR, id.as_str()),
             None => command.env_remove(DELIVERABLE_VAR),
+        };
+        match &self.header {
+            Some(header) => command.env(HEADER_VAR, header),
+            None => command.env_remove(HEADER_VAR),
         };
     }
 }
@@ -1233,37 +1281,6 @@ fn spawn_body(request: &RunRequest<'_>, body: Body<'_>, slice_env: &SliceEnv) ->
         .env(DEPTH_VAR, nesting.above.to_string())
         .env(CHAIN_VAR, chain_with(nesting, name))
         .env(LOG_VAR, log);
-    match plan {
-        StdioPlan::Logged => {
-            command
-                .stdin(if input.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::from(log_file.try_clone()?))
-                .stderr(Stdio::from(log_file))
-                .process_group(0);
-        }
-        // A hook is never on the terminal, so there is no `input` to tell.
-        StdioPlan::OnTerminal => {
-            log_file.write_all(on_terminal_line(name).as_bytes())?;
-            command
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
-        }
-        StdioPlan::OnPty(side) => {
-            log_file.write_all(on_pty_line(name).as_bytes())?;
-            command
-                .stdin(Stdio::from(side.copy()?))
-                .stdout(Stdio::from(side.copy()?))
-                .stderr(Stdio::from(side.copy()?));
-            let limit = process::descriptor_limit();
-            // SAFETY: the hook makes only async-signal-safe calls (`take_pty_as_terminal`).
-            unsafe { command.pre_exec(move || take_pty_as_terminal(limit)) };
-        }
-    }
     // A parent's settings are the parent's: a nested run starts from none and gets its own.
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with(SETTING_PREFIX) {
@@ -1300,6 +1317,63 @@ fn spawn_body(request: &RunRequest<'_>, body: Body<'_>, slice_env: &SliceEnv) ->
     slice_env.apply(&mut command);
     if let Some(phase) = &request.phase {
         phase.apply(&mut command);
+        // A planning phase's action runs in the box, a project's own included (D37). With no
+        // box there is no session (D41): the error stops the run.
+        if let Some(lock) = phase
+            .lock
+            .as_ref()
+            .filter(|_| BOXED_PHASES.contains(&phase.phase.as_str()))
+        {
+            let release = std::path::absolute(&phase.release_dir)
+                .unwrap_or_else(|_| phase.release_dir.clone());
+            let plan = LockPlan {
+                root: request.project_root.unwrap_or(request.cwd).to_owned(),
+                writable: vec![release],
+                read_only: Vec::new(),
+                hidden: request
+                    .state_dir()
+                    .into_iter()
+                    .chain([request.home.to_owned()])
+                    .collect(),
+                unset: Vec::new(),
+            };
+            command = lock
+                .0
+                .wrap(command, &plan)
+                .map_err(|no| io::Error::other(no.to_string()))?;
+        }
+    }
+    // After the wrap, which makes a command of its own.
+    match plan {
+        StdioPlan::Logged => {
+            command
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::from(log_file.try_clone()?))
+                .stderr(Stdio::from(log_file))
+                .process_group(0);
+        }
+        // A hook is never on the terminal, so there is no `input` to tell.
+        StdioPlan::OnTerminal => {
+            log_file.write_all(on_terminal_line(name).as_bytes())?;
+            command
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        }
+        StdioPlan::OnPty(side) => {
+            log_file.write_all(on_pty_line(name).as_bytes())?;
+            command
+                .stdin(Stdio::from(side.copy()?))
+                .stdout(Stdio::from(side.copy()?))
+                .stderr(Stdio::from(side.copy()?));
+            let limit = process::descriptor_limit();
+            // SAFETY: the hook makes only async-signal-safe calls (`take_pty_as_terminal`).
+            unsafe { command.pre_exec(move || take_pty_as_terminal(limit)) };
+        }
     }
     spawn_when_free(&mut command).map(|child| {
         if own_group {

@@ -4,7 +4,7 @@
 //! catches the stop signals and only then takes what an earlier scheduler left in the request
 //! file, so a stop that lands at any moment after hands every request back. Each turn, at the top:
 //!
-//! 1. A stop signal (SIGINT, SIGTERM) that has arrived ends the loop. One that arrives during a
+//! 1. A stop signal (SIGINT, SIGTERM, SIGHUP) that has arrived ends the loop. One that arrives during a
 //!    tick waits for the tick to end; the loop never ends a phase, which runs as its own process.
 //! 2. With no request taken and waiting for its tick, and no question being asked at the
 //!    terminal ([`Host::asking`]: the restart waits until it is answered or skipped), the binary
@@ -44,6 +44,7 @@ use std::time::{Duration, Instant, SystemTime};
 use semver::Version;
 
 use crate::app::build::Released;
+use crate::app::schedule::lock::SchedulerEnd;
 use crate::domain::BatchDue;
 use crate::domain::schedule::Placement;
 
@@ -143,7 +144,16 @@ pub enum Ended {
     /// The request file could not be used when the loop began, and nothing was taken from it;
     /// why, in words.
     Failed(String),
+    /// The version is archived: the scheduler ended at the top of a tick, before it launched or
+    /// merged anything (0.6.5 design D36, D16).
+    Archived {
+        /// Who asked for a tick that never ran.
+        unserved: Vec<String>,
+    },
 }
+
+/// The reason a scheduler of an archived version ends with.
+pub const ARCHIVED: &str = "the version is archived";
 
 /// How a built version was released: the release pull request `release-open` handed back, or in
 /// isolated mode the branch delivered (0.6.1 D7).
@@ -159,6 +169,26 @@ pub struct Opened {
 /// `zaf built 0.6.1: delivered feature/0.6.1 at <commit>`.
 pub fn built_line(version: &Version, released: &Released) -> String {
     format!("zaf built {version}: {released}")
+}
+
+/// The stop's name when the person at the terminal stopped it: a Ctrl-C.
+pub const INTERRUPT: &str = "SIGINT";
+
+/// The stop's name when its terminal closed.
+pub const HANG_UP: &str = "SIGHUP";
+
+/// The stop's name when the live view ended with its end screen: the version is built.
+pub const END_SCREEN: &str = "the end screen";
+
+/// The end a scheduler writes for the stop named `stop` ([`Ended::Stopped`]): any stop but the
+/// three named above asked it to end (SIGTERM, a hub's stop, the build's stop mark).
+pub fn end_of(stop: &str) -> SchedulerEnd {
+    match stop {
+        INTERRUPT => SchedulerEnd::StoppedByHand,
+        HANG_UP => SchedulerEnd::TerminalClosed,
+        END_SCREEN => SchedulerEnd::Built,
+        _ => SchedulerEnd::Asked,
+    }
 }
 
 /// The world the loop acts in.
@@ -193,6 +223,11 @@ pub trait Host {
     fn requests(&mut self) -> Vec<String>;
     /// Whether another process holds `spawn.lock` now.
     fn held(&mut self) -> bool;
+    /// Whether the version is archived, read from its state now (design D36). An archived version
+    /// is ticked no more: the loop ends before a tick launches or merges anything.
+    fn archived(&mut self) -> bool {
+        false
+    }
     /// Runs tick number `number` for `asked`, with what the loop keeps, and gives its exit code.
     fn tick(&mut self, number: u64, asked: &Asked, memory: &mut Memory) -> u8;
     /// Whether every epic whose release is the version is done, read from the board now. One that
@@ -315,6 +350,11 @@ pub fn run(host: &mut dyn Host, interval: Duration, first: Vec<String>) -> Ended
             continue;
         }
         waiting = false;
+        // The top of the tick, before any launch or merge (D36).
+        if host.archived() {
+            host.say(ARCHIVED);
+            return Ended::Archived { unserved: pending };
+        }
         ticks += 1;
         let asked = Asked::new(std::mem::take(&mut pending));
         let code = host.tick(ticks, &asked, &mut memory);

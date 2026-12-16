@@ -425,6 +425,21 @@ fn board_opened_at_defaults_to_none() {
 }
 
 #[test]
+fn board_that_cannot_replace_an_epic_says_so() {
+    let board = TaskOnly(Vec::new());
+    let epic = NewEpic {
+        title: "tickets".into(),
+        body: "Release: 0.6.0\n\nGoal.".into(),
+    };
+
+    let replaced = board.replace_epic(TicketId::from(4), &epic);
+    assert!(
+        matches!(&replaced, Err(PortError::Rejected(sentence)) if sentence.contains("cannot replace")),
+        "{replaced:?}"
+    );
+}
+
+#[test]
 fn board_without_file_epic_rejects() {
     let board = TaskOnly(Vec::new());
     let epic = NewEpic {

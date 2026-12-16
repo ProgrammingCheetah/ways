@@ -101,10 +101,19 @@ impl Shell for RecordingShell {
             });
         }
         self.lines.lock().expect("lock").push(line.to_string());
-        if text.contains(" claude plugin install ") {
+        // As Claude Code does: an install over an installed plugin changes nothing, and an update
+        // brings the plugin to the marketplace's version (#2848).
+        let updating = text.contains(" claude plugin update ");
+        if text.contains(" claude plugin install ") || updating {
             let mut quoted = text.split('\'');
             if let (Some(home), Some(id)) = (quoted.nth(1), quoted.nth(1)) {
                 let home = Path::new(home);
+                if !updating && profile::installed_version(home, id).is_some() {
+                    return Ok(GateRun {
+                        verdict: GateVerdict::Passed,
+                        output: String::new(),
+                    });
+                }
                 fs::create_dir_all(home.join("plugins")).expect("plugins dir");
                 let mut entry = serde_json::json!({ "scope": "user", "version": self.version });
                 if let Some(path) = &self.install_path {
@@ -2144,4 +2153,149 @@ fn a_page_the_project_lacks_is_a_plan_row() {
         verbs(&plan(&root, Some(&home), Some(&home), false)),
         ["Install", "Check"]
     );
+}
+
+/// A project with a pack at `vendor/kit` (marketplace `shelf`, plugin `kit`, version 2.1.0, one
+/// action `ci-wait`), and a shell whose installs record that pack's folder, as Claude does.
+fn kit_project() -> (tempfile::TempDir, PathBuf, PathBuf, RecordingShell) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, root, home) = places();
+    let kit = root.join("vendor/kit");
+    fs::create_dir_all(kit.join(".claude-plugin")).expect("plugin dir");
+    fs::create_dir_all(kit.join("actions")).expect("actions dir");
+    fs::write(
+        kit.join(".claude-plugin/plugin.json"),
+        r#"{"name":"kit","version":"2.1.0"}"#,
+    )
+    .expect("plugin.json");
+    let action = kit.join("actions/ci-wait");
+    fs::write(
+        &action,
+        "#!/bin/sh\n# zaf description: wait\n# zaf 1: failed\ntrue\n",
+    )
+    .expect("action");
+    fs::set_permissions(&action, fs::Permissions::from_mode(0o755)).expect("mode");
+    fs::create_dir_all(root.join(".claude-plugin")).expect("marketplace dir");
+    fs::write(
+        root.join(profile::MARKETPLACE_FILE),
+        r#"{"name":"shelf","plugins":[{"name":"kit","source":"./vendor/kit"}]}"#,
+    )
+    .expect("marketplace");
+    let shell = RecordingShell::installing_at(&kit);
+    (dir, root, home, shell)
+}
+
+/// Every hint of the doctor rows that `zaf profile init` and `zaf setup` name is applied in a
+/// scratch project, and the row it was printed beside is gone (#2848). The shell does only what
+/// Claude Code does: an install over an installed pack changes nothing, an update brings it to
+/// the marketplace's version.
+#[test]
+fn each_doctor_hint_clears_its_row() {
+    use crate::app::doctor::doctor_with;
+
+    let (_dir, root, home, shell) = kit_project();
+    let manifest = manifest("[pack]\npath = \"vendor/kit\"\n");
+    let state = manifest.state.root_in(&root);
+    let report = || {
+        doctor_with(
+            &root,
+            Some(&home),
+            &manifest,
+            &FakeCommands::new(),
+            None,
+            std::time::SystemTime::now(),
+        )
+    };
+    let init =
+        || profile::init_for(&root, &state, &manifest, &shell, None, false).expect("profile init");
+    let pack_lines = |report: &crate::app::doctor::Report| -> Vec<String> {
+        report.packs.iter().map(|pack| pack.line()).collect()
+    };
+
+    // Pack missing, in a profile not generated yet: `zaf profile init` installs it.
+    let before = report();
+    assert!(
+        pack_lines(&before)
+            .iter()
+            .any(|line| line.contains("pack missing") && line.contains("zaf profile init")),
+        "{:?}",
+        pack_lines(&before)
+    );
+    init();
+    let after = report();
+    assert!(
+        after.packs.iter().all(|pack| pack.ok),
+        "{:?}",
+        pack_lines(&after)
+    );
+
+    // Pack stale (a `[pack] path` at another version): `zaf profile init` updates it.
+    let build = profile::home(&state, crate::domain::Profile::Build);
+    let installed = build.join(profile::INSTALLED_PLUGINS_FILE);
+    let record = read(&installed);
+    fs::write(&installed, record.replace("2.1.0", "1.0.0")).expect("an older install");
+    let stale = report();
+    assert!(
+        pack_lines(&stale)
+            .iter()
+            .any(|line| line.contains("is stale") && line.contains("zaf profile init")),
+        "{:?}",
+        pack_lines(&stale)
+    );
+    init();
+    let after = report();
+    assert!(
+        after.packs.iter().all(|pack| pack.ok),
+        "{:?}",
+        pack_lines(&after)
+    );
+
+    // A deny rule the profile lacks: `zaf profile init` writes it again.
+    let settings = build.join("settings.json");
+    let mut written: serde_json::Value =
+        serde_json::from_str(&read(&settings)).expect("settings parse");
+    written["permissions"]["deny"]
+        .as_array_mut()
+        .expect("a deny list")
+        .pop();
+    fs::write(&settings, written.to_string()).expect("settings");
+    let gapped = report();
+    assert!(
+        !gapped.profile_gaps.is_empty()
+            && gapped
+                .profile_gaps
+                .iter()
+                .all(|gap| gap.line().contains("zaf profile init")),
+        "{:?}",
+        gapped.lines()
+    );
+    init();
+    assert!(report().profile_gaps.is_empty());
+
+    // Pack actions missing from the zaf home: `zaf setup` installs them.
+    let home_actions = || {
+        crate::app::doctor::home_actions_check(&root, &manifest, &home)
+            .expect("a pack is installed")
+    };
+    let missing = home_actions();
+    assert_eq!(missing.missing, ["ci-wait"]);
+    assert!(
+        format!("{:?}", missing.painted()).contains("zaf setup"),
+        "{:?}",
+        missing.painted()
+    );
+    super::setup_with(
+        &root,
+        Some(&home),
+        Some(&home),
+        &manifest,
+        &FakeCommands::new(),
+        &shell,
+        None,
+        None,
+    )
+    .expect("sets up");
+    let ok = home_actions();
+    assert!(ok.ok(), "{:?}", ok.missing);
 }

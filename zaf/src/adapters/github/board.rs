@@ -26,8 +26,9 @@ use crate::adapters::notes::{
 };
 use crate::domain::schedule::Priority;
 use crate::domain::{
-    Epic, EpicTask, Escalated, Escalation, Instance, NewEpic, NewTask, OpenTicket, RuledQuestion,
-    RulingRecord, Signature, Standing, StandingAt, Ticket, TicketId, TicketState, TicketType,
+    ClosedEpic, Epic, EpicTask, Escalated, Escalation, Instance, NewEpic, NewTask, OpenTicket,
+    ReleaseVersion, RuledQuestion, RulingRecord, Signature, Standing, StandingAt, Ticket, TicketId,
+    TicketState, TicketType,
 };
 use crate::manifest::RepoName;
 use crate::ports::{Board, ClaimOutcome, ClaimRecord, IssueTypes, Login, NewQuestion, PortError};
@@ -406,6 +407,29 @@ impl IssueRow {
 }
 
 impl<S: StateStore> Board for GithubBoard<S> {
+    /// One list call of the closed epics without their comments: number, title and body only.
+    fn closed_epics(&self, versions: &[ReleaseVersion]) -> Result<Vec<ClosedEpic>, PortError> {
+        let mut rows: Vec<IssueRow> = self.gh.json(&[
+            "issue",
+            "list",
+            "--label",
+            EPIC_LABEL,
+            "--state",
+            "closed",
+            "--limit",
+            LIST_LIMIT,
+            "--json",
+            "number,title,body",
+        ])?;
+        rows.sort_by_key(|row| row.number);
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                ClosedEpic::of(TicketId::from(row.number), &row.title, &row.body, versions)
+            })
+            .collect())
+    }
+
     /// Two list calls: the open epics with their bodies and comments, then every task, open
     /// and closed, filed under its parent. The latest signature comment is the signature; a
     /// status report by a challenger instance means the epic was challenged.
@@ -573,6 +597,21 @@ impl<S: StateStore> Board for GithubBoard<S> {
             EPIC_LABEL,
         ])?;
         Ok(TicketId::from(number_from_url(&stdout)?))
+    }
+
+    /// One `gh issue edit` with the new title and body.
+    fn replace_epic(&self, epic: TicketId, new: &NewEpic) -> Result<(), PortError> {
+        let number = epic.get().to_string();
+        self.gh.text(&[
+            "issue",
+            "edit",
+            &number,
+            "--title",
+            new.title.as_str(),
+            "--body",
+            new.body.as_str(),
+        ])?;
+        Ok(())
     }
 
     /// One comment on the epic: the signature's marker over a line a person reads.

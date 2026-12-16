@@ -31,11 +31,17 @@ fn node(id: &str, provides: &[&str], needs: &[&str]) -> Node {
 }
 
 fn order(from: &str, to: &str, needs: &str) -> Order {
-    Order {
-        from: NodeId::from(from),
-        to: NodeId::from(to),
-        needs: Name::from(needs),
-    }
+    let kind = if needs.starts_with("turn:") {
+        WaitKind::Turn
+    } else {
+        WaitKind::Name
+    };
+    Order::new(
+        NodeId::from(from),
+        NodeId::from(to),
+        Name::from(needs),
+        kind,
+    )
 }
 
 /// The plan after split, derive and lift, as the optimiser runs them.
@@ -97,7 +103,11 @@ fn lift_keeps_a_behaviour_wait_on_its_provider() {
     user.behaviours[0].behaviour_needs = names(&["a.api"]);
     let plan = PlanInput::of(vec![node("A", &["a.api"], &[]), user]);
     let working = lifted(plan, one());
-    assert!(working.orders.contains(&order("A", "B", "a.api")));
+    let behaviour = Order {
+        kind: crate::domain::plan::WaitKind::Behaviour,
+        ..order("A", "B", "a.api")
+    };
+    assert!(working.orders.contains(&behaviour));
     assert!(
         working
             .plan

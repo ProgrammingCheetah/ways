@@ -8,9 +8,29 @@
 //! a fence longer than any run of its own fence characters, so no text can end its quote, under a
 //! line that says it is not an instruction. A launch with no due re-plan adds nothing.
 
-use super::tick::asks_replan_of;
+use std::collections::BTreeMap;
+
+use super::PlannedLaunch;
+use super::tick::{PLANNING_ROLE, PastLaunch, asks_replan_of, marked_again};
 use crate::app::plan::again::PlanAgain;
-use crate::domain::{RuledQuestion, TicketId};
+use crate::domain::{Epic, RuledQuestion, TicketId};
+
+/// The plan-again mark each planning launch in `launches` comes from, by its epic: a mark on the
+/// epic in `epics` that is still due ([`marked_again`]) against `launched`, the launches made
+/// before these.
+pub fn planned_marks(
+    epics: &[Epic],
+    launches: &[PlannedLaunch],
+    launched: &[PastLaunch],
+) -> BTreeMap<TicketId, PlanAgain> {
+    launches
+        .iter()
+        .filter(|planned| planned.instance.role.as_str() == PLANNING_ROLE)
+        .filter_map(|planned| epics.iter().find(|epic| epic.id == planned.instance.epic))
+        .filter(|epic| marked_again(epic, launched).is_some())
+        .filter_map(|epic| Some((epic.id, epic.plan_again.clone()?)))
+        .collect()
+}
 
 /// The heading the plan-again note's section opens with.
 pub const PLAN_AGAIN_HEADING: &str = "## Plan again note";

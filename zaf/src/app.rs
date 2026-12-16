@@ -46,4 +46,5 @@ pub mod status;
 pub mod steps;
 pub mod test;
 pub mod update;
+pub mod versions;
 pub mod workspaces;

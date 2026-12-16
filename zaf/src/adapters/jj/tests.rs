@@ -611,6 +611,14 @@ fn vcs_path_at_reads_a_bookmark_where_origin_has_it() {
 }
 
 #[test]
+fn vcs_file_at_a_link_is_none() {
+    let fixture = Fixture::new(true);
+    std::os::unix::fs::symlink("notes.txt", fixture.root.join("link")).expect("link");
+    jj(&fixture.root, &["commit", "-m", "Add a link"]);
+    assert_eq!(JjVcs::new().file_at(&fixture.root, "@-", "link"), Ok(None));
+}
+
+#[test]
 fn vcs_path_at_unknown_revision_is_an_error() {
     let (fixture, _before) = fixture_with_a_deleted_file();
     let vcs = JjVcs::new();

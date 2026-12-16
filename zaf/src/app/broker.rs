@@ -45,8 +45,8 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ use crate::app::schedule::record::record_led_group;
 use crate::composition::Composition;
 use crate::domain::{
     BookkeeperState, Cancel, CommandPath, ForbiddenSection, Instance, McpCaller, McpVerdict,
-    Policy, RoleName, TicketId,
+    Policy, ReleaseVersion, RoleName, TicketId,
 };
 use crate::ports::{RUN_VAR, VerbOutcome, VerbRun, VerbRunner};
 
@@ -204,6 +204,9 @@ pub struct LaunchRecord {
     /// this launch run with, so a question raised through it is recorded in that run (D14);
     /// none for a launch made outside a phase run.
     pub phase_run: Option<PathBuf>,
+    /// The version a planning session is bound to (0.6.5 D39): a key whose record names one is
+    /// answered as [`McpCaller::Planning`] of that version, whatever its role says.
+    pub planning: Option<ReleaseVersion>,
 }
 
 /// The record as the file holds it, before it is checked.
@@ -217,6 +220,8 @@ struct RecordFile {
     workspace: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phase_run: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planning: Option<String>,
 }
 
 /// The one field read of a record that may not be the key's.
@@ -237,6 +242,7 @@ impl LaunchRecord {
             task: self.task.get(),
             workspace: self.workspace.clone(),
             phase_run: self.phase_run.clone(),
+            planning: self.planning.as_ref().map(ToString::to_string),
         };
         let text = toml::to_string(&file).map_err(|error| BrokerError::Record {
             path: path.clone(),
@@ -290,6 +296,11 @@ impl LaunchRecord {
             task: TicketId::from(file.task),
             workspace: file.workspace,
             phase_run: file.phase_run,
+            planning: match file.planning.as_deref() {
+                None => None,
+                Some("") => return Err(bad("its planning version is empty".to_owned())),
+                Some(version) => Some(ReleaseVersion::from(version)),
+            },
         })
     }
 
@@ -420,16 +431,94 @@ pub enum BrokerError {
     },
 }
 
+/// The keys of the sessions being served, each with the caller it names (0.6.5 D39).
+///
+/// A session's opener opens its key here ([`Sessions::open`]) and holds the [`SessionKey`] it gets
+/// back for as long as it serves the session's tools. When that is dropped, because serving ended
+/// or its handle was let go, the key and its caller go with it, so a later call with the key names
+/// no caller. Nothing here ends a process.
+#[derive(Debug, Clone, Default)]
+pub struct Sessions {
+    table: Arc<Mutex<Vec<(LaunchKey, McpCaller)>>>,
+}
+
+impl Sessions {
+    /// Opens `key` as the key of `caller`'s session; it names `caller` until the returned handle
+    /// is dropped.
+    pub fn open(&self, key: LaunchKey, caller: McpCaller) -> SessionKey {
+        self.locked().push((key.clone(), caller));
+        SessionKey {
+            sessions: self.clone(),
+            key,
+        }
+    }
+
+    /// The caller `key` names: none for an unknown key and for the key of a session that ended.
+    pub fn caller(&self, key: &LaunchKey) -> Option<McpCaller> {
+        self.locked()
+            .iter()
+            .find(|(open, _)| open.matches(key))
+            .map(|(_, caller)| caller.clone())
+    }
+
+    /// The table, whatever a panicking holder left: a list of pairs is never half-written.
+    fn locked(&self) -> std::sync::MutexGuard<'_, Vec<(LaunchKey, McpCaller)>> {
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// An open session's key, held by its opener; dropping it ends the key.
+#[derive(Debug)]
+pub struct SessionKey {
+    sessions: Sessions,
+    key: LaunchKey,
+}
+
+impl SessionKey {
+    /// The key, for the session's environment.
+    pub fn key(&self) -> &LaunchKey {
+        &self.key
+    }
+}
+
+impl Drop for SessionKey {
+    fn drop(&mut self) {
+        self.sessions
+            .locked()
+            .retain(|(open, _)| !open.matches(&self.key));
+    }
+}
+
 /// Builds the runner of one call for the launch its key names.
 type RunnerFor = dyn Fn(&LaunchRecord) -> Box<dyn VerbRunner> + Send + Sync;
 
 /// What answers a request: the keys, the line checker, the manifest's `[forbidden]` and the
 /// runner of a launch's calls.
 struct Service {
-    keys: Keys,
+    /// The launches' keys; none for the broker of one session, which knows its own key alone.
+    keys: Option<Keys>,
+    /// The one session this service answers, when it is a session's (0.6.5 D39).
+    session: Option<SessionAccess>,
     checker: Arc<dyn LineChecker>,
     forbidden: ForbiddenSection,
     runner_for: Box<RunnerFor>,
+    /// The release the body of an epic names, or none when it names none or cannot be read:
+    /// what a planning session's `epic show` is judged by.
+    epic_release: Box<EpicRelease>,
+}
+
+/// Reads the release of an epic off the board.
+type EpicRelease = dyn Fn(TicketId) -> Option<String> + Send + Sync;
+
+/// What a session's service holds: the key it was given and the version it plans, in memory only
+/// (0.6.5 I6), and the runner of its verbs in the project's root.
+struct SessionAccess {
+    key: LaunchKey,
+    version: ReleaseVersion,
+    root: PathBuf,
+    runner: Box<dyn VerbRunner>,
 }
 
 /// One request on the wire (I8).
@@ -646,7 +735,17 @@ impl Service {
                 );
             }
         };
-        let record = match request.key.parse().map(|key| self.keys.find(&key)) {
+        let key = request.key.parse::<LaunchKey>();
+        if let (Ok(key), Some(session)) = (&key, &self.session)
+            && session.key.matches(key)
+        {
+            return self.answer_session(session, request.tool, request.args, request.stdin, cancel);
+        }
+        let found = key.map(|key| match &self.keys {
+            Some(keys) => keys.find(&key),
+            None => Ok(None),
+        });
+        let record = match found {
             Ok(Ok(Some(record))) => record,
             Err(NotAKey) | Ok(Ok(None)) => {
                 return Reply::says(
@@ -658,11 +757,19 @@ impl Service {
         };
         let mut argv = vec![PROGRAM.to_owned(), request.tool];
         argv.extend(request.args);
-        let path = match self.checker.check(&argv) {
+        let mut path = match self.checker.check(&argv) {
             Ok(path) => path,
             Err(message) => return Reply::says(USAGE_EXIT, message),
         };
-        if let Some(refusal) = self.refusal(&record.role, &path) {
+        // A planning session's call on an epic is judged by that epic's version, read off the
+        // board here, never taken from the caller.
+        if record.planning.is_some()
+            && path.version.is_none()
+            && let Some(epic) = path.epic
+        {
+            path.version = (self.epic_release)(epic);
+        }
+        if let Some(refusal) = self.refusal(&record, &path) {
             return Reply::says(REFUSED_EXIT, refusal);
         }
         let run = VerbRun {
@@ -673,10 +780,56 @@ impl Service {
         (self.runner_for)(&record).run(run, &|_| {}, cancel).into()
     }
 
+    /// The reply to a call of the session's own key: judged as a planning session of its
+    /// version (0.6.5 D39), then run in the project's root.
+    fn answer_session(
+        &self,
+        session: &SessionAccess,
+        tool: String,
+        args: Vec<String>,
+        stdin: Option<String>,
+        cancel: &Cancel,
+    ) -> Reply {
+        let mut argv = vec![PROGRAM.to_owned(), tool];
+        argv.extend(args);
+        let mut path = match self.checker.check(&argv) {
+            Ok(path) => path,
+            Err(message) => return Reply::says(USAGE_EXIT, message),
+        };
+        // The epic's version is read off the board here, never taken from the caller.
+        if path.version.is_none()
+            && let Some(epic) = path.epic
+        {
+            path.version = (self.epic_release)(epic);
+        }
+        if NEVER_BROKERED.iter().any(|never| names(&path, never)) {
+            return Reply::says(
+                REFUSED_EXIT,
+                format!(
+                    "zaf {} is refused through the broker: signing and rulings are the Engineer's, in zaf's chair",
+                    path.words.join(" ")
+                ),
+            );
+        }
+        let caller = McpCaller::Planning(session.version.clone());
+        if let McpVerdict::Refuse { what, way_on } =
+            Policy::judge(&caller, &path, &self.forbidden, BookkeeperState::Off)
+        {
+            return Reply::says(REFUSED_EXIT, format!("{what} is refused: {way_on}"));
+        }
+        let run = VerbRun {
+            argv,
+            stdin,
+            cwd: session.root.clone(),
+        };
+        session.runner.run(run, &|_| {}, cancel).into()
+    }
+
     /// The one line that refuses `path` to `role`, if anything does. `NEVER_BROKERED` holds for
     /// every role, the Bookkeeper's included; `bookkeeper file` runs only for the Bookkeeper's
     /// key, and then only as far as the policy table lets it.
-    fn refusal(&self, role: &RoleName, path: &CommandPath) -> Option<String> {
+    fn refusal(&self, record: &LaunchRecord, path: &CommandPath) -> Option<String> {
+        let role = &record.role;
         if NEVER_BROKERED.iter().any(|never| names(path, never)) {
             return Some(format!(
                 "zaf {} is refused through the broker: signing and rulings are the Engineer's, in zaf's chair",
@@ -689,8 +842,13 @@ impl Service {
                 path.words.join(" ")
             ));
         }
-        let caller = McpCaller::Instance(role.clone());
-        // The broker's caller is always an instance, which the Bookkeeper's state never judges.
+        // The key's record names the caller: a planning session of a version, or an instance.
+        let caller = record.planning.as_ref().map_or_else(
+            || McpCaller::Instance(role.clone()),
+            |version| McpCaller::Planning(version.clone()),
+        );
+        // The broker's caller is never the outside one, which is the Bookkeeper's state's only
+        // concern.
         match Policy::judge(&caller, path, &self.forbidden, BookkeeperState::Off) {
             McpVerdict::Run => None,
             McpVerdict::Refuse { what, way_on } => Some(format!("{what} is refused: {way_on}")),
@@ -788,8 +946,16 @@ pub fn serve_running(
     let commands = &composition.manifest().forbidden.commands;
     let version = version.map(str::to_owned);
     let root = composition.root().to_path_buf();
+    let epic_root = root.clone();
     let service = Service {
-        keys,
+        epic_release: Box::new(move |epic| {
+            let composition = Composition::discover(&epic_root).ok()?;
+            let board = composition.board().ok()?;
+            let epic = board.epic(epic).ok()?;
+            epic.release().map(str::to_owned)
+        }),
+        keys: Some(keys),
+        session: None,
         checker,
         forbidden: ForbiddenSection::new(commands.iter().map(AsRef::as_ref)),
         runner_for: Box::new(move |record: &LaunchRecord| -> Box<dyn VerbRunner> {
@@ -800,6 +966,47 @@ pub fn serve_running(
                 version.as_deref(),
             ))
         }),
+    };
+    listen(socket, service)
+}
+
+/// Serves the tools of one planning session of `version` on `socket` (mode 600) to the caller
+/// that holds `key`, which only this process knows (0.6.5 D39, I6): no launch record names it.
+/// Its verbs run by `process` in the project's root, with `ZAF_ROOT`, `ZAF_VERSION` and the
+/// mark that they came through the broker. `checker` parses a call's line as the binary would.
+pub fn serve_for_session(
+    composition: &Composition,
+    socket: &Path,
+    key: LaunchKey,
+    version: &ReleaseVersion,
+    checker: Arc<dyn LineChecker>,
+    process: VerbProcess,
+) -> Result<Broker, BrokerError> {
+    let commands = &composition.manifest().forbidden.commands;
+    let root = composition.root().to_path_buf();
+    let epic_root = root.clone();
+    let vars = vec![
+        (ROOT_VAR.into(), root.as_os_str().to_owned()),
+        (VERSION_VAR.into(), version.as_str().into()),
+        (BROKERED_VAR.into(), BROKERED.into()),
+    ];
+    let runner = process.without(vec![RUN_VAR.into()]).brokered(vars);
+    let service = Service {
+        epic_release: Box::new(move |epic| {
+            let composition = Composition::discover(&epic_root).ok()?;
+            let board = composition.board().ok()?;
+            board.epic(epic).ok()?.release().map(str::to_owned)
+        }),
+        keys: None,
+        session: Some(SessionAccess {
+            key,
+            version: version.clone(),
+            root,
+            runner: Box::new(runner),
+        }),
+        checker,
+        forbidden: ForbiddenSection::new(commands.iter().map(AsRef::as_ref)),
+        runner_for: Box::new(|_| Box::new(VerbProcess::new())),
     };
     listen(socket, service)
 }

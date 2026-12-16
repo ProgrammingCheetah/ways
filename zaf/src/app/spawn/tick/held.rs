@@ -144,7 +144,13 @@ mod tests {
             holds.into_iter().collect::<Vec<_>>(),
             [
                 (id(2), EpicHold::Questioned(id(9))),
-                (id(3), EpicHold::PlannedNothing { runs: 1 }),
+                (
+                    id(3),
+                    EpicHold::PlannedNothing {
+                        runs: 1,
+                        said: None,
+                    }
+                ),
                 (id(4), EpicHold::PlanningFailed { runs: 2 }),
                 (id(5), EpicHold::ReplanCap { runs: 3 }),
                 (id(6), EpicHold::Questioned(id(12))),
@@ -156,6 +162,55 @@ mod tests {
                     }
                 ),
             ]
+        );
+    }
+
+    /// The hold carries the last message of the newest planning run, not of an earlier one.
+    #[test]
+    fn planned_nothing_carries_the_planners_last_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let board = every_hold(dir.path());
+        let epic = TicketId::from(3);
+        let report = |run: &std::path::Path, text: &str| {
+            std::fs::write(run.join(crate::app::spawn::REPORT_FILE), text).expect("report");
+        };
+        let earlier = crate::app::spawn::runs::read_all(dir.path())
+            .expect("runs")
+            .into_iter()
+            .find(|run| run.instance().is_some_and(|i| i.epic == epic))
+            .expect("the planner's run");
+        report(&earlier.dir, "An earlier message.\n");
+        let instance = Instance {
+            role: crate::domain::RoleName::from(super::super::PLANNING_ROLE),
+            epic,
+            number: crate::domain::InstanceNumber::from(8),
+        };
+        let holder = crate::ports::Holder {
+            pid: 4243,
+            start: "1000".to_owned(),
+        };
+        let later = crate::app::spawn::runs::reserve(
+            dir.path(),
+            &super::super::PlannedLaunch { instance },
+            &holder,
+            "2026-12-01T01:08:00Z",
+        )
+        .expect("reserves");
+        crate::app::spawn::runs::finish(&later, "0").expect("finishes");
+        report(&later, "I read the design.\nThere is nothing to plan.\n\n");
+
+        let runs = crate::app::spawn::runs::read_all(dir.path()).expect("runs");
+        let epics = crate::ports::Board::epics(&board).expect("epics");
+        let questions = crate::ports::Board::questions(&board).expect("questions");
+        let holds = crate::app::spawn::epic_holds(&board, &runs, &epics, &questions, &|_| false)
+            .expect("holds");
+
+        assert_eq!(
+            holds.get(&epic),
+            Some(&EpicHold::PlannedNothing {
+                runs: 2,
+                said: Some("There is nothing to plan.".to_owned()),
+            })
         );
     }
 

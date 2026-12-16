@@ -1,6 +1,8 @@
 //! Whether the project's zaf home holds the pack's actions (0.6.1 D8, QA C8): `zaf setup` and
 //! `zaf update` install them into that home, the project's own when `[state] home` names one, and
-//! doctor names each one missing from it.
+//! doctor names each one missing from it. The fix is `zaf setup`: it copies the actions of the pack
+//! installed in the project's profiles, the very pack this row reads, while `zaf update` brings
+//! those of the Engineer's own Claude home, which may not hold them (#2848).
 
 use std::path::{Path, PathBuf};
 
@@ -53,7 +55,7 @@ impl HomeActionsCheck {
                 ),
             ),
             piece(Meaning::Dim, " (fix: "),
-            piece(Meaning::Verb, "zaf update"),
+            piece(Meaning::Verb, "zaf setup"),
             piece(Meaning::Dim, " installs them)"),
         ]
     }

@@ -1361,6 +1361,8 @@ fn phase_env_reaches_the_action() {
             input: Some(PathBuf::from("/in/brief.md")),
             ready: None,
             deliverable: None,
+            lock: None,
+            header: None,
         }),
     );
     assert_eq!(seen[0], "0.5.0");
@@ -1382,6 +1384,8 @@ fn objectives_phase_has_no_input() {
             input: None,
             ready: None,
             deliverable: None,
+            lock: None,
+            header: None,
         }),
     );
     assert_eq!(seen[1], "objectives");
@@ -1403,6 +1407,8 @@ fn the_ready_file_reaches_the_action_when_someone_watches() {
                 input: None,
                 ready: None,
                 deliverable: None,
+                lock: None,
+                header: None,
             }
             .with_ready(ready.clone()),
         ),
@@ -1437,6 +1443,8 @@ fn phase_env_carries_the_deliverable() {
         input: None,
         ready: None,
         deliverable: None,
+        lock: None,
+        header: None,
     };
     let seen = phase_env_seen(&place, Some(phase.clone()));
     assert_eq!(seen[5], "unset", "no Deliverable: {seen:?}");
@@ -1445,6 +1453,62 @@ fn phase_env_carries_the_deliverable() {
         Some(phase.with_deliverable(crate::domain::DeliverableId::from("DL3"))),
     );
     assert_eq!(seen[5], "DL3", "{seen:?}");
+}
+
+/// A lock that runs the command through `env BOXED=yes`, and records its plan.
+struct MarkLock(std::sync::Mutex<Vec<crate::ports::LockPlan>>);
+
+impl crate::ports::SessionLock for MarkLock {
+    fn wrap(
+        &self,
+        command: std::process::Command,
+        plan: &crate::ports::LockPlan,
+    ) -> Result<std::process::Command, crate::ports::NoLock> {
+        self.0.lock().expect("plans").push(plan.clone());
+        let mut boxed = std::process::Command::new("env");
+        boxed.arg("BOXED=yes").arg(command.get_program());
+        boxed.args(command.get_args());
+        if let Some(dir) = command.get_current_dir() {
+            boxed.current_dir(dir);
+        }
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => boxed.env(key, value),
+                None => boxed.env_remove(key),
+            };
+        }
+        Ok(boxed)
+    }
+}
+
+#[test]
+fn projects_own_phase_action_runs_in_the_box() {
+    let place = Tiers::new();
+    script(
+        &place.root.join(".zaf/actions/design"),
+        "",
+        "printf '%s\\n' \"${BOXED-unset}\" >\"$ZAF_ROOT/seen\"",
+    );
+    let lock = std::sync::Arc::new(MarkLock(std::sync::Mutex::new(Vec::new())));
+    let phase = PhaseEnv {
+        version: "0.6.5".to_owned(),
+        phase: "design".to_owned(),
+        release_dir: place.root.join("release"),
+        input: None,
+        ready: None,
+        deliverable: None,
+        lock: None,
+        header: None,
+    }
+    .with_lock(SessionBox(lock.clone()));
+    let request = request(&place, "design", Terminal::Absent, MINUTE).with_phase(phase);
+    let outcome = run_action(&request);
+    assert_eq!(outcome.result, RunResult::Ok, "{outcome:?}");
+    let seen = std::fs::read_to_string(place.root.join("seen")).expect("seen");
+    assert_eq!(seen.trim(), "yes", "the project's action ran in the box");
+    let plans = lock.0.lock().expect("plans");
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].writable, vec![place.root.join("release")]);
 }
 
 /// Runs the project action `probe` under a manifest whose `[env]` sets `FROM_ENV` and whose
@@ -1531,4 +1595,112 @@ fn gate_slot_wait_extends_the_runs_time_bound() {
     let mut idles = request(&place, "idles", Terminal::Absent, second);
     idles.run = Some(step(&idles_dir));
     assert_eq!(run_action(&idles).result, RunResult::Fail);
+}
+
+/// A box that wraps a command in `sh`, which leaves a mark before it runs the command: a stand-in
+/// for an adapter of the port, to see that a session is started through it.
+struct MarkingBox(PathBuf);
+
+impl crate::ports::SessionLock for MarkingBox {
+    fn wrap(
+        &self,
+        command: std::process::Command,
+        _: &crate::ports::LockPlan,
+    ) -> Result<std::process::Command, crate::ports::NoLock> {
+        let mut wrapped = std::process::Command::new("/bin/sh");
+        wrapped
+            .arg("-c")
+            .arg("echo boxed > \"$1\"; shift; exec \"$@\"")
+            .arg("box")
+            .arg(&self.0)
+            .arg(command.get_program())
+            .args(command.get_args());
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => wrapped.env(key, value),
+                None => wrapped.env_remove(key),
+            };
+        }
+        if let Some(dir) = command.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        Ok(wrapped)
+    }
+}
+
+/// A box that cannot be made.
+struct NoBox;
+
+impl crate::ports::SessionLock for NoBox {
+    fn wrap(
+        &self,
+        _: std::process::Command,
+        _: &crate::ports::LockPlan,
+    ) -> Result<std::process::Command, crate::ports::NoLock> {
+        Err(crate::ports::NoLock("no box here".to_owned()))
+    }
+}
+
+/// Runs the action `session`, which leaves `ran`, in `place` with `lock` as its box.
+fn boxed_run(
+    place: &Tiers,
+    lock: std::sync::Arc<dyn crate::ports::SessionLock + Send + Sync>,
+    terminal: Terminal,
+) -> RunOutcome {
+    script(
+        &place.root.join(".zaf/actions/design"),
+        "",
+        &format!("echo ran > {}", place.root.join("ran").display()),
+    );
+    let phase = PhaseEnv {
+        version: "0.6.5".to_owned(),
+        phase: "design".to_owned(),
+        release_dir: place.root.join("release"),
+        input: None,
+        ready: None,
+        deliverable: None,
+        lock: None,
+        header: None,
+    }
+    .with_lock(SessionBox(lock));
+    run_action(&request(place, "design", terminal, MINUTE).with_phase(phase))
+}
+
+#[test]
+fn window_session_runs_in_the_box() {
+    let place = Tiers::new();
+    let mark = place.root.join("mark");
+    let outcome = boxed_run(
+        &place,
+        std::sync::Arc::new(MarkingBox(mark.clone())),
+        Terminal::Present,
+    );
+    assert_eq!(outcome.result, RunResult::Ok, "{outcome:?}");
+    assert!(mark.exists(), "the session was started through the box");
+    assert!(place.root.join("ran").exists(), "and it ran");
+}
+
+#[test]
+fn pane_session_runs_in_the_box() {
+    let place = Tiers::new();
+    let mark = place.root.join("mark");
+    let outcome = boxed_run(
+        &place,
+        std::sync::Arc::new(MarkingBox(mark.clone())),
+        Terminal::Absent,
+    );
+    assert_eq!(outcome.result, RunResult::Ok, "{outcome:?}");
+    assert!(mark.exists(), "the session was started through the box");
+    assert!(place.root.join("ran").exists(), "and it ran");
+}
+
+#[test]
+fn a_session_that_cannot_be_boxed_does_not_run() {
+    let place = Tiers::new();
+    let outcome = boxed_run(&place, std::sync::Arc::new(NoBox), Terminal::Absent);
+    assert_eq!(outcome.result, RunResult::NotRun, "{outcome:?}");
+    assert!(
+        !place.root.join("ran").exists(),
+        "it never ran outside the box"
+    );
 }

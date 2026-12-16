@@ -96,7 +96,10 @@ fn epic(stage: EpicStage) -> EpicView {
         done: 0,
         total: 1,
         question: None,
+        hold: None,
+        hold_way_out: None,
         squares: vec![square(TASK)],
+        closed: false,
     }
 }
 
@@ -111,6 +114,8 @@ fn state(stage: EpicStage) -> ChairState {
         problems: Vec::new(),
         now: NowView::default(),
         epics: vec![epic(stage)],
+        versions: Vec::new(),
+        closed: Vec::new(),
         bookkeeper: crate::app::chair::BookkeeperView::default(),
     }
 }
@@ -222,6 +227,7 @@ fn asked_of_a_version(stage: EpicStage) -> ChairState {
 /// The scheduler as the chair's state shows it: running for `version`, or stopped with none.
 fn scheduler(version: Option<&str>) -> crate::app::chair::WatchView {
     crate::app::chair::WatchView {
+        end: None,
         running: version.is_some(),
         pid: version.map(|_| 4242),
         version: version.map(crate::app::chair::ReleaseVersion::from),

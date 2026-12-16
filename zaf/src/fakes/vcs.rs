@@ -44,6 +44,8 @@ struct State {
     remote: bool,
     /// The paths in the tree at a revision, as [`FakeVcs::set_paths`] recorded them.
     tree_paths: BTreeMap<String, BTreeSet<String>>,
+    /// The bytes of the files at a revision and a path, as [`FakeVcs::set_file`] recorded them.
+    tree_files: BTreeMap<(String, String), Vec<u8>>,
     /// The repository's root, once [`FakeVcs::set_root`] names it; until then any directory is
     /// the repository.
     root: Option<PathBuf>,
@@ -197,7 +199,19 @@ impl FakeVcs {
     /// one the repository does not hold.
     pub fn set_paths(&self, revision: &str, paths: &[&str]) {
         let paths = paths.iter().map(|path| (*path).to_owned()).collect();
-        self.state().tree_paths.insert(revision.to_owned(), paths);
+        let mut state = self.state();
+        state.tree_files.retain(|(at, _), _| at != revision);
+        state.tree_paths.insert(revision.to_owned(), paths);
+    }
+
+    /// Records a file and its bytes in the tree at a revision, beside what is recorded there:
+    /// `file_at` reads them, and `path_at` answers `true` for the path.
+    pub fn set_file(&self, revision: &str, path: &str, content: &[u8]) {
+        let mut state = self.state();
+        let paths = state.tree_paths.entry(revision.to_owned()).or_default();
+        paths.insert(path.to_owned());
+        let file = (revision.to_owned(), path.to_owned());
+        state.tree_files.insert(file, content.to_vec());
     }
 
     /// Names the repository's root: the reads that take a root then answer
@@ -344,6 +358,18 @@ impl Vcs for FakeVcs {
         let state = self.state();
         state.at_root(root)?;
         Ok(state.tags.iter().cloned().collect())
+    }
+
+    fn file_at(
+        &self,
+        root: &Path,
+        revision: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        let state = self.state();
+        state.at_root(root)?;
+        let file = (revision.to_owned(), path.to_owned());
+        Ok(state.tree_files.get(&file).cloned())
     }
 
     fn path_at(&self, root: &Path, revision: &str, path: &str) -> Result<bool, PortError> {

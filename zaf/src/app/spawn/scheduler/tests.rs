@@ -30,6 +30,8 @@ fn holding(pid: u32) -> Holding {
         zaf: "0.5.1".to_owned(),
         version: "0.5.5".to_owned(),
         hub: false,
+        end: None,
+        ended: None,
     }
 }
 
@@ -279,6 +281,7 @@ fn scheduler_serves_the_broker_while_running() {
         task: TicketId::from(1677),
         workspace: state.join("workspaces").join("team-1"),
         phase_run: None,
+        planning: None,
     };
     let run = state.join("runs").join("team-1");
     fs::create_dir_all(&run).expect("a run folder");
@@ -326,4 +329,33 @@ fn scheduler_removes_the_broker_socket_on_exit() {
     assert!(socket.exists());
     drop(next);
     assert!(fs::symlink_metadata(&socket).is_err(), "the socket is gone");
+}
+
+#[test]
+fn refused_start_names_the_failing_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("gate.log");
+    fs::write(
+        &file,
+        "running 2 tests\ntest a::passes ... ok\ntest a::breaks ... FAILED\n\nfailures:\n    a::breaks\n\ntest result: FAILED. 1 passed; 1 failed\n",
+    )
+    .unwrap();
+    let (why, failing) = super::base_refusal("0.6.5", Some(&file));
+    let names: Vec<&str> = failing.iter().map(AsRef::as_ref).collect();
+    assert_eq!(names, ["a::breaks"]);
+    assert!(why.starts_with("red base:"), "{why}");
+    assert!(!why.contains("no failing test is named"), "{why}");
+}
+
+#[test]
+fn refused_start_with_no_test_named_quotes_the_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("gate.log");
+    let lines: Vec<String> = (1..=40).map(|n| format!("line {n}")).collect();
+    fs::write(&file, lines.join("\n")).unwrap();
+    let (why, failing) = super::base_refusal("0.6.5", Some(&file));
+    assert!(failing.is_empty());
+    assert!(why.contains("line 40"), "{why}");
+    assert!(why.contains("line 26"), "{why}");
+    assert!(!why.contains("line 25\n"), "{why}");
 }

@@ -4,17 +4,39 @@
 //! layer. The split and the due time are the domain's own rules, [`waits_on`](crate::domain::waits_on)
 //! through [`Waits`] and [`due`](crate::domain::due); nothing here decides them again.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::SystemTime;
 
 use super::ReleaseVersion;
 use crate::app::bookkeeper::bookkeeper_runs_ruled;
-use crate::app::bookkeeper::rulings::read_cached;
+use crate::app::bookkeeper::rulings::{read_cached, version_questions};
 use crate::app::bookkeeper::runs::failure_of;
 use crate::app::bookkeeper::waits::Waits;
-use crate::domain::{BatchDue, BatchRule, TicketId, WaitsOn, due};
+use crate::domain::{BatchDue, BatchRule, TicketId, VersionState, WaitsOn, due};
 use crate::manifest::BookkeeperSection;
 use crate::ports::{Board, Holder};
+
+/// The open and answered questions of every archived version among `releases`, as `state` reads
+/// each one (design D36): the questions Waiting on You leaves out.
+///
+/// # Errors
+///
+/// A board that cannot list a version's questions, in plain words.
+pub fn archived_questions(
+    board: &dyn Board,
+    releases: &[ReleaseVersion],
+    state: &dyn Fn(&ReleaseVersion) -> VersionState,
+) -> Result<BTreeSet<TicketId>, String> {
+    let mut archived = BTreeSet::new();
+    for release in releases {
+        if matches!(state(release), VersionState::Archived(_)) {
+            let questions = version_questions(board, release).map_err(|error| error.to_string())?;
+            archived.extend(questions);
+        }
+    }
+    Ok(archived)
+}
 
 /// Who each question waits on, whether a Bookkeeper runs, and what the batch rule says.
 #[derive(Debug, Clone, PartialEq, Eq)]

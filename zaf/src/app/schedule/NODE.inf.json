@@ -42,7 +42,7 @@
     },
     {
       "name": "lock.rs",
-      "role": "`.zaf/scheduler.lock` held with flock for life, its one line naming the holder; running() for readers, which never lock",
+      "role": "`.zaf/scheduler.lock` held with flock for life, its one line naming the holder; running() for readers, which never lock; scheduler_life() and the end it gives (0.6.5 D16), a stand-in until its task",
       "node": false
     },
     {

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use super::model::{Chair, Tab};
+use super::model::{Chair, Project};
 use super::theme::Theme;
 use crate::app::chair::gatherer::GatherEvent;
 use crate::app::chair::{
@@ -201,7 +201,9 @@ pub fn ways() -> ChairState {
                 phase: "design".to_owned(),
                 command: "zaf begin --version 0.5.3".to_owned(),
             }],
+            start: None,
             watch: Some(WatchView {
+                end: None,
                 running: true,
                 pid: Some(4242),
                 version: Some(ReleaseVersion::from("0.5.2")),
@@ -224,7 +226,10 @@ pub fn ways() -> ChairState {
                 done: 1,
                 total: 7,
                 question: None,
+                hold: None,
+                hold_way_out: None,
                 squares: squares_224(),
+                closed: false,
             },
             EpicView {
                 number: TicketId::from(226),
@@ -235,24 +240,26 @@ pub fn ways() -> ChairState {
                 done: 1,
                 total: 2,
                 question: None,
+                hold: None,
+                hold_way_out: None,
                 squares: vec![
                     square(255, SquareState::Done),
                     square(257, SquareState::Ready),
                 ],
+                closed: false,
             },
         ],
+        versions: Vec::new(),
+        closed: Vec::new(),
         bookkeeper: BookkeeperView::default(),
     }
 }
 
-/// The chair over ways and an empty dapple, ways read, in a terminal of `size`.
+/// The chair over ways, read, in a terminal of `size`.
 pub fn chair(size: (u16, u16)) -> Chair {
-    let tabs = vec![
-        Tab::new(ProjectName::from("ways"), root()),
-        Tab::new(ProjectName::from("dapple"), PathBuf::from("/srv/dapple")),
-    ];
-    let mut chair = Chair::new(tabs, 0, Theme::new(true), size);
-    chair.gathered(0, GatherEvent::Gathered(Box::new(ways())));
+    let project = Project::new(ProjectName::from("ways"), root());
+    let mut chair = Chair::new(project, Theme::new(true), size);
+    chair.gathered(GatherEvent::Gathered(Box::new(ways())));
     chair
 }
 
@@ -273,11 +280,12 @@ pub fn node(id: &str, ticket: u64, title: &str, kind: NodeKind) -> ViewNode {
 
 /// A wait of `to` on `from`, on `name`.
 pub fn order(from: &str, to: &str, name: &str) -> Order {
-    Order {
-        from: NodeId::from(from),
-        to: NodeId::from(to),
-        needs: Name::from(name),
-    }
+    Order::new(
+        NodeId::from(from),
+        NodeId::from(to),
+        Name::from(name),
+        crate::domain::plan::WaitKind::Name,
+    )
 }
 
 /// Fixture 12's epic as its plan record wrote it, before optimising: A, B, C and D, no ticket

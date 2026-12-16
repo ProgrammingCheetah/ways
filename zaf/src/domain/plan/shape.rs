@@ -51,12 +51,9 @@ use super::read::{PlanGraph, PlanNode, WaitTarget};
 use super::record::GraphHash;
 use super::{
     Area, Behaviour, Filed, Interfaces, KeptWait, Lift, Name, Node, NodeId, NodeKind, Options,
-    Order, PlanInput, RefusalCode, Size, Turn, Vocabulary, Weight,
+    Order, PlanInput, RefusalCode, Size, Turn, Vocabulary, WaitKind, Weight,
 };
 use crate::domain::{EpicRecord, Standing, TicketId};
-
-/// The prefix of the label of a wait that a turn gives (D12).
-const TURN_PREFIX: &str = "turn:";
 
 /// The options the verbs run the optimiser with in production (I4): `plan check`'s own.
 const PRODUCTION: Options = Options {
@@ -72,6 +69,8 @@ pub enum ShapeRule {
     SignatureThroughInterface,
     /// A wait, not through an interface, on a name that is not known to have no signature.
     UnsignedWait,
+    /// A behaviour wait on an interface ticket, which has no behaviour to wait on.
+    BehaviourWaitOnInterface,
     /// A body node over the limit.
     BodyLimit,
     /// Waits that go round.
@@ -136,6 +135,15 @@ pub enum ShapeFailure {
         to: NodeId,
         /// What it waits on.
         on: Waited,
+        /// The name.
+        name: Name,
+    },
+    /// A node waits on the behaviour of a name, and what it waits on is the name's interface.
+    BehaviourWaitOnInterface {
+        /// The node that waits.
+        to: NodeId,
+        /// The interface ticket it waits on.
+        on: NodeId,
         /// The name.
         name: Name,
     },
@@ -213,6 +221,7 @@ impl ShapeFailure {
         match self {
             Self::SignatureThroughInterface { .. } => ShapeRule::SignatureThroughInterface,
             Self::UnsignedWait { .. } => ShapeRule::UnsignedWait,
+            Self::BehaviourWaitOnInterface { .. } => ShapeRule::BehaviourWaitOnInterface,
             Self::BodyLimit { .. } => ShapeRule::BodyLimit,
             Self::Cycle { .. } => ShapeRule::Cycle,
             Self::UnorderedWriters { .. } => ShapeRule::UnorderedWriters,
@@ -238,6 +247,7 @@ impl ShapeFailure {
                 }
                 nodes
             }
+            Self::BehaviourWaitOnInterface { to, on, .. } => vec![to, on],
             Self::BodyLimit { node, .. } => vec![node],
             Self::Cycle { nodes } => nodes.iter().collect(),
             Self::UnorderedWriters { first, second, .. } => vec![first, second],
@@ -274,6 +284,11 @@ impl fmt::Display for ShapeFailure {
                 formatter,
                 "{rule}: {to} waits on {on} for {name}, which is not a turn or a name with no \
                  signature"
+            ),
+            Self::BehaviourWaitOnInterface { to, on, name } => write!(
+                formatter,
+                "{rule}: {to} waits on the behaviour of {name} at {on}, which is the interface \
+                 ticket of {name}: wait on the ticket that implements or provides it"
             ),
             Self::BodyLimit {
                 node,
@@ -394,7 +409,19 @@ fn check_waits(graph: &PlanGraph, names: &Names, out: &mut Vec<ShapeFailure>) {
             .any(|node| node.id == *id && node.kind == NodeKind::Interface)
     };
     for order in &graph.orders {
-        if order.needs.as_str().starts_with(TURN_PREFIX) {
+        if order.kind == WaitKind::Turn {
+            continue;
+        }
+        // A behaviour wait is on the real work: an implementer or provider passes, an interface
+        // ticket is refused, and the name's signature plays no part.
+        if order.kind == WaitKind::Behaviour {
+            out.extend(
+                interface(&order.from).then(|| ShapeFailure::BehaviourWaitOnInterface {
+                    to: order.to.clone(),
+                    on: order.from.clone(),
+                    name: order.needs.clone(),
+                }),
+            );
             continue;
         }
         let failure = if names.signature.contains(&order.needs) {
@@ -610,7 +637,7 @@ fn rerun_input(graph: &PlanGraph, names: &Names) -> PlanInput {
         if !taken.contains(&order.from) || !taken.contains(&order.to) {
             continue;
         }
-        if let Some(area) = order.needs.as_str().strip_prefix(TURN_PREFIX) {
+        if let Some(area) = order.turn_area() {
             ties.entry(&order.to)
                 .or_default()
                 .turns
@@ -770,12 +797,29 @@ fn check_rerun(graph: &PlanGraph, names: &Names, out: &mut Vec<ShapeFailure>) {
     let changed: BTreeSet<&NodeId> = dropped.iter().chain(&added).collect();
     out.extend(node_failures(&dropped, &added));
 
-    let held: BTreeSet<&Order> = graph
+    // The rerun's input carries no kind of wait, so a wait is compared by its nodes and name: the
+    // kind is the first rule's, and a behaviour wait reads back as a name wait; a turn stays one.
+    let by_name = |order: &Order| {
+        let kind = match order.kind {
+            WaitKind::Turn => WaitKind::Turn,
+            WaitKind::Name | WaitKind::Behaviour => WaitKind::Name,
+        };
+        Order::new(
+            order.from.clone(),
+            order.to.clone(),
+            order.needs.clone(),
+            kind,
+        )
+    };
+    let held_orders: Vec<Order> = graph
         .orders
         .iter()
         .filter(|order| given.contains(&order.from) && given.contains(&order.to))
+        .map(by_name)
         .collect();
-    let rerun: BTreeSet<&Order> = optimised.orders.iter().collect();
+    let rerun_orders: Vec<Order> = optimised.orders.iter().map(by_name).collect();
+    let held: BTreeSet<&Order> = held_orders.iter().collect();
+    let rerun: BTreeSet<&Order> = rerun_orders.iter().collect();
     let moved = |order: &Order| changed.contains(&order.from) || changed.contains(&order.to);
     for (change, orders) in [
         (Change::Add, rerun.difference(&held)),

@@ -154,6 +154,7 @@ fn ways() -> ProjectState {
             unclear: Vec::new(),
         }],
         watch: Some(WatchState {
+            end: None,
             running: true,
             pid: Some(4242),
             since: None,
@@ -161,6 +162,7 @@ fn ways() -> ProjectState {
             version: Some("0.5.2".to_owned()),
             last_tick: None,
         }),
+        start: None,
         last_tick: None,
         status: StatusState::default(),
     }
@@ -369,6 +371,7 @@ fn now_counts_from_the_queue_and_names_what_runs_and_is_due() {
     assert_eq!(
         state.now.watch,
         Some(WatchView {
+            end: None,
             running: true,
             pid: Some(4242),
             version: Some(ReleaseVersion::from("0.5.2")),
@@ -1074,4 +1077,47 @@ fn chair_shows_the_pretty_phase() {
         .expect("a square");
     assert_eq!(square.phase.as_deref(), Some("pretty"));
     assert_eq!((square.phases_done, square.phases_total), (1, 6));
+}
+
+#[test]
+fn questions_of_an_archived_version_leave_waiting_on_you() {
+    use crate::app::chair::archived_questions;
+    use crate::domain::{ArchivedBy, VersionState};
+    use crate::fakes::FakeBoard;
+
+    let project = escalated_ways();
+    let next = next_for_project(&project);
+    let state = build_with(&project, &next, &BookkeeperFacts::off());
+    assert!(state.question(TicketId::from(285)).is_some(), "waiting now");
+    assert!(state.question(TicketId::from(278)).is_some());
+
+    // The question #285 is raised on an epic of 0.6.2, which is archived.
+    let board = FakeBoard::default();
+    board.add_epic(TicketId::from(10), "an epic");
+    board.set_body(TicketId::from(10), "Release: 0.6.2\n\nWhat it does.");
+    board.add_question(crate::domain::Ticket {
+        id: TicketId::from(285),
+        epic: None,
+        title: "Question".to_owned().into(),
+        body: "Raised on #10.\n\nWhy?".to_owned().into(),
+        state: None,
+        url: "".into(),
+        kind: None,
+    });
+    let releases = [ReleaseVersion::from("0.6.2")];
+    let archived = archived_questions(&board, &releases, &|_| {
+        VersionState::Archived(ArchivedBy::Release)
+    })
+    .expect("reads");
+    assert_eq!(archived.len(), 1);
+
+    let shown = state.without_archived(&archived);
+    assert!(shown.question(TicketId::from(285)).is_none(), "left out");
+    assert!(
+        shown.question(TicketId::from(278)).is_some(),
+        "the rest stay"
+    );
+
+    let active = archived_questions(&board, &releases, &|_| VersionState::Active).expect("reads");
+    assert!(active.is_empty(), "an active version's stay");
 }

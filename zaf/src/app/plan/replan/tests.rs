@@ -491,3 +491,77 @@ fn replan_knows_the_names_an_earlier_record_added() {
     .expect("verified");
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+/// A section of the plan that needs `needs` as behaviour.
+fn behaviour_section(node: &str, writes: &str, provides: &str, needs: &str) -> String {
+    section(node, writes, provides, "none").replace(
+        "Needs: none\n",
+        &format!("Needs: none\nNeeds behaviour: {needs}\n"),
+    )
+}
+
+/// The nodes whose filed ticket provides or implements `name`.
+fn givers(board: &FakeBoard, name: &str) -> Vec<String> {
+    filed(board)
+        .into_iter()
+        .filter(|(_, (_, body))| {
+            body.lines().any(|line| {
+                ["Provides: ", "Implements: "].iter().any(|label| {
+                    line.strip_prefix(label)
+                        .is_some_and(|value| value.split(", ").any(|n| n == name))
+                })
+            })
+        })
+        .map(|(node, _)| node)
+        .collect()
+}
+
+#[test]
+fn rerun_of_a_filed_epic_with_a_behaviour_wait_changes_nothing() {
+    let temp = project();
+    let board = board();
+    let plan = [
+        section("P", "store", "s", "none"),
+        behaviour_section("A", "cli", "none", "s"),
+    ]
+    .concat();
+    run(temp.path(), &board, &plan).expect("the first plan is filed");
+    let before = filed(&board);
+    assert_eq!(
+        before.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["A", "P"]
+    );
+
+    let second = run(temp.path(), &board, &section("Z", "docs", "none", "none"))
+        .expect("the re-plan is not refused");
+
+    let nodes: Vec<&str> = second.filed.iter().map(|(node, _)| node.as_str()).collect();
+    assert_eq!(nodes, ["Z"], "no interface for s is filed a second time");
+    let after = filed(&board);
+    for (node, held) in &before {
+        assert_eq!(after.get(node), Some(held), "{node} is unchanged");
+    }
+}
+
+#[test]
+fn replan_beside_a_behaviour_wait_keeps_one_provider() {
+    let temp = project();
+    let board = board();
+    let plan = [
+        section("P", "store", "s", "none"),
+        behaviour_section("A", "cli", "none", "s"),
+    ]
+    .concat();
+    run(temp.path(), &board, &plan).expect("the first plan is filed");
+
+    let second = run(
+        temp.path(),
+        &board,
+        &behaviour_section("C", "docs", "none", "s"),
+    )
+    .expect("the re-plan is filed");
+
+    let nodes: Vec<&str> = second.filed.iter().map(|(node, _)| node.as_str()).collect();
+    assert_eq!(nodes, ["C"]);
+    assert_eq!(givers(&board, "s"), ["P"], "one provider of s");
+}

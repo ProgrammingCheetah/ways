@@ -117,7 +117,12 @@ impl Replayed {
             // `Replayed::of` takes the first; a second is no change.
             ChangeKind::Open { .. } => {}
             ChangeKind::Label { add, remove } => self.relabel(&add, &remove),
-            ChangeKind::Edit => self.body = change.body,
+            ChangeKind::Edit { title } => {
+                self.body = change.body;
+                if let Some(title) = title {
+                    self.title = title;
+                }
+            }
             ChangeKind::Comment | ChangeKind::Sign => self.note(change.body, at, login, None),
             ChangeKind::Report { reporter } => {
                 // The latest of a reporter stands, as an issue board edits its one comment.

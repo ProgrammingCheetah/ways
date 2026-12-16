@@ -148,6 +148,7 @@ fn state_with(questions: Vec<QuestionState>) -> ProjectState {
         problems: Vec::new(),
         instances: Vec::new(),
         watch: None,
+        start: None,
         last_tick: None,
         orphaned: Vec::new(),
         releases_due: Vec::new(),

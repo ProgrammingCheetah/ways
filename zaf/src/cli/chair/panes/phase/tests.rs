@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{Ask, Ending, PhaseCommand, Routed, bytes_of, first_due, route, version_of};
+use super::{Ending, PhaseCommand, Routed, bytes_of, first_due, route, version_of};
 use crate::app::chair::ReleaseVersion;
 use crate::cli::chair::keys::Key;
 use crate::cli::chair::support::ways;
@@ -140,40 +140,6 @@ fn the_phase_item_names_its_version() {
     let mut nameless = by_command;
     nameless.command = None;
     assert_eq!(version_of(&nameless), None);
-}
-
-#[test]
-fn the_questions_read_as_the_design_has_them() {
-    assert_eq!(
-        Ask::Sign(".teams/releases/0.5.3/objectives.md".to_owned())
-            .question("objectives")
-            .to_string(),
-        "Sign it? [Y/n]  .teams/releases/0.5.3/objectives.md"
-    );
-    assert_eq!(
-        Ask::Leave.question("design").to_string(),
-        "Claude has not marked the design ready. End the session? [y/N]"
-    );
-    assert!(Ask::Quit.question("design").to_string().ends_with("[y/N]"));
-}
-
-#[test]
-fn the_status_line_asks_as_it_does_before_a_control() {
-    use crate::cli::chair::theme::Theme;
-    let text = |ask: &Ask| {
-        super::spans(&ask.question("design"), Theme::new(true))
-            .iter()
-            .map(|span| span.content.to_string())
-            .collect::<String>()
-    };
-    assert_eq!(
-        text(&Ask::Sign("design.md".to_owned())),
-        "? Sign it? [Y/n]  design.md"
-    );
-    assert_eq!(
-        text(&Ask::Quit),
-        "? Quit? The Claude session ends with zaf. [y/N]"
-    );
 }
 
 /// The chair drawn into a buffer of its size, as text rows.

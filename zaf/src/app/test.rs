@@ -13,13 +13,9 @@ use crate::app::actions::VERSION_VAR;
 use crate::app::check::task::named_test_line;
 use crate::composition::Composition;
 use crate::manifest::CommandLine;
-use crate::newtype::text_newtype;
 use crate::ports::{GateRun, PortError, Shell};
 
-text_newtype! {
-    /// A test's name, as a task's `Tests:` field and `zaf test` give it.
-    TestName
-}
+pub use crate::domain::TestName;
 
 /// Runs the test `name` names through `[gate] tests`, in the current directory (the caller's
 /// workspace; the broker runs a verb there), with the manifest's `[env]` set and the gate's

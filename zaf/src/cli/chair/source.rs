@@ -1,9 +1,10 @@
-//! Where the chair's tabs, states and writes come from: the machine's projects, a gatherer thread
-//! per project over the hub's own read (`gather_one`, under machine.rs's guard against hung
+//! Where the chair's project, states and writes come from: the one project of the folder, a
+//! gatherer thread over the hub's own read (`gather_one`, under machine.rs's guard against hung
 //! reads), the reads a key asks for on that same thread ([`look`]), and the app paths of the verbs
 //! that write. Names no terminal crate: the runtime hands what comes from here to the
 //! [`Chair`](super::model::Chair).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::CommandExt;
@@ -15,126 +16,94 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::build::Control;
 use super::build::machine::dropped;
-use super::model::Tab;
+use super::model::Project;
 use crate::adapters::process;
 use crate::app::chair::gatherer::{Cadence, GatherEvent, Gatherer, floor_of};
 use crate::app::chair::look::{self, Look, Looked};
+use crate::app::chair::snapshot;
 use crate::app::chair::{
     BookkeeperFacts, BudgetView, ChairAction, ChairActions, ChairState, Fix, Outcome,
-    ReleaseVersion, Ruling, Signing, build_with, slots_source,
+    ReleaseVersion, Ruling, Signing, VersionSigning, VersionView, archived_questions, build_with,
+    slots_source,
 };
+use crate::app::epic::sign_version::{VersionSigned, sign_version};
 use crate::app::epic::{self, EpicError, SignGuard, SignOutcome};
 use crate::app::hub::Mark;
 use crate::app::hub::controls::Failure;
 use crate::app::hub::next::next_for_project;
 use crate::app::hub::state::machine::{READ_BOUND, Reader, budget_of};
 use crate::app::hub::state::{ProjectState, WatchState, gather_one, gather_project};
-use crate::app::projects::{ProjectEntry, Projects, prune};
+use crate::app::projects::ProjectEntry;
+use crate::app::release::{ReleaseFolder, phase_due, release_versions};
 use crate::app::schedule::request;
+use crate::app::versions::{Versions, current_version};
 use crate::cli::{BoardAction, Verb, board, hub};
 use crate::composition::{Composition, ZAF_HOME_VAR, state_dir_of, zaf_home};
-use crate::domain::TicketId;
+use crate::domain::{ClosedEpic, EpicStage, TicketId, VersionState, printable};
 use crate::manifest::{Manifest, ProjectName};
 use crate::ports::live_use;
 
 /// What the runtime hears from the threads.
 #[derive(Debug)]
 pub enum Update {
-    /// Tab `index`'s gatherer said this.
-    Gathered(usize, GatherEvent<ChairState>),
-    /// Tab `index`'s gatherer read what a key asked for.
-    Looked(usize, Looked),
+    /// The project's gatherer said this.
+    Gathered(GatherEvent<ChairState>),
+    /// The project's gatherer read what a key asked for.
+    Looked(Looked),
     /// This was written, with this outcome.
     Written(ChairAction, Outcome),
     /// This control ran: what it did, or why it did not.
     Controlled(Control, Result<String, String>),
+    /// A version's epics were signed, or why they were not.
+    VersionSigned(
+        crate::domain::ReleaseVersion,
+        Result<crate::app::epic::sign_version::VersionSigned, String>,
+    ),
 }
 
-/// The machine's list of projects as the chair reads it (release 0.6.3, D49): the list already
-/// pruned, so the chair draws what it is given and never touches the registry file.
-pub trait Registry {
-    /// Every project on the list, in the order they joined, a gone folder already dropped.
-    fn pruned(&self) -> Vec<ProjectEntry>;
+/// The project the chair opens on, from the folder it was typed in: named by the folder, not
+/// read yet. Nothing here consults the machine's list of projects.
+pub fn project_at(folder: &Path) -> Project {
+    let name = folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    Project::new(ProjectName::from(name.as_str()), folder.to_owned())
 }
 
-/// The registry in the zaf home: pruned through [`prune`], then read.
-struct Machine<'a>(&'a Path);
+/// Shows on `project` the last-known screen of it, when one was kept (D24): the epics are on
+/// screen before any read ends, with the age of the screen, until the first read replaces it.
+/// With none it stays loading.
+pub fn show_last_known(project: &mut Project) {
+    show_last_known_in(project, state_dir_of);
+}
 
-impl Registry for Machine<'_> {
-    fn pruned(&self) -> Vec<ProjectEntry> {
-        // A list that cannot be pruned is still read: the chair never fails on it.
-        let _ = prune(self.0);
-        Projects::read(self.0)
+/// [`show_last_known`] with `state_dir_of` naming the project's state folder.
+fn show_last_known_in(project: &mut Project, state_dir_of: impl Fn(&Path) -> PathBuf) {
+    let state_dir = state_dir_of(&project.root);
+    if let Some((at, state)) = snapshot::load(&state_dir, &project.root) {
+        project.show_last_known(at, state);
     }
 }
 
-/// The projects the chair shows and the one on screen first: the machine's projects, with
-/// `project` among them (added at the end when the machine does not list it) and on screen.
-pub fn entries(project: Option<&Path>, home: Option<&Path>) -> (Vec<ProjectEntry>, usize) {
-    match home {
-        Some(home) => entries_of(project, &Machine(home)),
-        None => entries_of(project, &Nothing),
-    }
-}
-
-/// No registry: a machine with no zaf home lists no project.
-struct Nothing;
-
-impl Registry for Nothing {
-    fn pruned(&self) -> Vec<ProjectEntry> {
-        Vec::new()
-    }
-}
-
-/// [`entries`] over any registry: one entry for each project it lists, and `project` among them.
-pub fn entries_of(project: Option<&Path>, registry: &impl Registry) -> (Vec<ProjectEntry>, usize) {
-    let mut entries = registry.pruned();
-    let Some(project) = project else {
-        return (entries, 0);
-    };
-    let same = |folder: &Path| {
-        // Two folders that cannot be resolved are not the same one.
-        folder == project
-            || std::fs::canonicalize(folder)
-                .ok()
-                .zip(std::fs::canonicalize(project).ok())
-                .is_some_and(|(a, b)| a == b)
-    };
-    let at = entries.iter().position(|entry| same(&entry.folder));
-    let at = at.unwrap_or_else(|| {
-        entries.push(ProjectEntry {
-            folder: project.to_owned(),
-            name: project.file_name().map_or_else(
-                || project.display().to_string(),
-                |name| name.to_string_lossy().into_owned(),
-            ),
-            missing: false,
-            version: None,
-        });
-        entries.len() - 1
-    });
-    (entries, at)
-}
-
-/// The tabs of `entries`, none read yet.
-pub fn tabs(entries: &[ProjectEntry]) -> Vec<Tab> {
-    entries
-        .iter()
-        .map(|entry| Tab::new(ProjectName::from(entry.name.as_str()), entry.folder.clone()))
-        .collect()
-}
-
-/// Starts tab `index`'s gatherer over `entry` at `cadence`, telling `updates` each read. It reads
-/// the project as the hub's page does and builds the chair's state on its own thread; a change to
+/// Starts the gatherer of `project` at `cadence`, telling `updates` each read. It reads the
+/// project as the hub's page does and builds the chair's state on its own thread; a change to
 /// the project's `.zaf/hub/reports` starts a read soon after.
 pub fn gatherer(
-    index: usize,
-    entry: ProjectEntry,
+    project: &Project,
     cadence: Cadence,
     updates: Sender<Update>,
 ) -> std::io::Result<Gatherer> {
+    // The hub's read takes its own record of a project; this one is built from the folder alone.
+    let entry = ProjectEntry {
+        folder: project.root.clone(),
+        name: project.name.as_str().to_owned(),
+        missing: false,
+        version: None,
+    };
     let reader: Arc<Reader> = Arc::new(|root: &Path, now: SystemTime| gather_project(root, now));
     let state_dir = state_dir_of(&entry.folder);
+    let save_dir = state_dir.clone();
     let mut mark = Mark::read(&state_dir);
     let name = format!("chair-read-{}", entry.name);
     // A GitHub board is rationed: its project is read at most every 20 s, whatever asks. A
@@ -147,14 +116,22 @@ pub fn gatherer(
         floor,
         move |at| {
             let project = gather_one(&entry, at, READ_BOUND, &reader);
+            // A project that could not be read says why; the chair keeps what it last knew.
+            if let Some(why) = &project.reason {
+                return Err(why.clone());
+            }
             let facts = bookkeeper_facts(&entry, &project, at);
             let mut state = build_with(&project, &next_for_project(&project), &facts);
+            state = state.without_archived(&archived_of(&entry, &project));
             state.now.budget = Some(budget());
+            gather_versions(&entry, &mut state);
+            state = state.with_ready_to_sign();
             // Read again each time: a slots change in the local layer shows on the next read.
             state.now.slots_source = Manifest::load_layers(&entry.folder, zaf_home().as_deref())
                 .ok()
                 .map(|manifest| slots_source(&manifest, &entry.folder));
-            state
+            save_after_read(&save_dir, &state);
+            Ok(state)
         },
         move || {
             let now = Mark::read(&state_dir);
@@ -162,8 +139,120 @@ pub fn gatherer(
             mark = now;
             changed
         },
-        move |event| updates.send(Update::Gathered(index, event)).is_ok(),
+        move |event| updates.send(Update::Gathered(event)).is_ok(),
     )
+}
+
+/// Saves `state` in `state_dir` as the last-known screen (D24) when the read ended well: a read
+/// that left a reason saves nothing. Runs on the gatherer's thread, so the screen never waits for
+/// the disk; a save that fails goes to stderr, which is the chair's log, and changes nothing shown.
+fn save_after_read(state_dir: &Path, state: &ChairState) {
+    if state.reason.is_some() {
+        return;
+    }
+    if let Err(error) = snapshot::save(state_dir, state) {
+        crate::eprintln_zaf!("zaf: the last-known screen was not saved: {error}");
+    }
+}
+
+/// The versions of `entry`'s project, each with its state, and the closed epics of the active
+/// ones, read with every refresh (D30): the archived versions' are read when `h` is first
+/// pressed. A version is one with a release folder or an open epic. What cannot be read leaves
+/// the lists as they were and says so in the state's reason; the open epics still show.
+fn gather_versions(entry: &ProjectEntry, state: &mut ChairState) {
+    let read = || -> Result<(Vec<VersionView>, Vec<ClosedEpic>), String> {
+        let composition = Composition::discover_with_home(&entry.folder, zaf_home().as_deref())
+            .map_err(|error| error.to_string())?;
+        let manifest = composition.manifest();
+        let vcs = composition.vcs().ok();
+        let versions = Versions::read(&entry.folder, manifest, vcs.as_deref(), None);
+        let mut names: BTreeSet<String> = release_versions(&entry.folder, manifest)
+            .into_iter()
+            .collect();
+        names.extend(state.epics.iter().filter_map(|epic| {
+            epic.release
+                .as_ref()
+                .map(|version| version.as_str().to_owned())
+        }));
+        let mut views: Vec<VersionView> = names
+            .into_iter()
+            .map(|name| {
+                let folder = ReleaseFolder::of(&entry.folder, manifest, &name);
+                let due = phase_due(&folder, &[], &name);
+                let version = ReleaseVersion::from(printable(&name));
+                VersionView {
+                    state: versions.state(&version),
+                    version,
+                    phase: due.phase,
+                    current: false,
+                    unsigned: state
+                        .epics
+                        .iter()
+                        .filter(|epic| {
+                            epic.stage == EpicStage::Unsigned
+                                && epic.release.as_ref().map(|r| r.as_str()) == Some(name.as_str())
+                        })
+                        .map(|epic| epic.number)
+                        .collect(),
+                }
+            })
+            .collect();
+        let current = current_version(&composition.state_dir(), &views);
+        for view in &mut views {
+            view.current = current.as_ref() == Some(&view.version);
+        }
+        let active: Vec<ReleaseVersion> = views
+            .iter()
+            .filter(|view| matches!(view.state, VersionState::Active))
+            .map(|view| view.version.clone())
+            .collect();
+        let closed = if active.is_empty() {
+            Vec::new()
+        } else {
+            look::read_closed_epics(&entry.folder, &active)?
+        };
+        Ok((views, closed))
+    };
+    match read() {
+        Ok((views, closed)) => {
+            state.versions = views;
+            state.closed = closed;
+        }
+        Err(why) => {
+            state
+                .reason
+                .get_or_insert_with(|| printable(&format!("the versions cannot be read: {why}")));
+        }
+    }
+}
+
+/// The questions of the archived versions among the releases `project`'s epics name: Waiting on
+/// You leaves them out (design D36). Whatever cannot be read leaves every question shown.
+fn archived_of(entry: &ProjectEntry, project: &ProjectState) -> BTreeSet<TicketId> {
+    let read = || -> Result<BTreeSet<TicketId>, String> {
+        let composition = Composition::discover_with_home(&entry.folder, zaf_home().as_deref())
+            .map_err(|error| error.to_string())?;
+        let board = composition.board().map_err(|error| error.to_string())?;
+        let vcs = composition.vcs().ok();
+        let versions = Versions::read(
+            composition.root(),
+            composition.manifest(),
+            vcs.as_deref(),
+            None,
+        );
+        let mut releases: Vec<ReleaseVersion> = project
+            .epics
+            .iter()
+            .filter_map(|epic| epic.release.as_deref())
+            .map(ReleaseVersion::from)
+            .collect();
+        releases.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        releases.dedup();
+        archived_questions(board.as_ref(), &releases, &|version| {
+            versions.state(version)
+        })
+    };
+    read().unwrap_or_default()
 }
 
 /// Who each question of `entry`'s project waits on, whether a Bookkeeper runs and when the next
@@ -208,14 +297,14 @@ fn budget() -> BudgetView {
 }
 
 /// Reads `look` in the project at `root` off the draw loop, telling `updates` what it read: an
-/// epic on tab `index`'s gatherer thread, as every board read is (D3), so it waits for the read
+/// epic on the project's gatherer thread, as every board read is (D3), so it waits for the read
 /// under way; a ticket's reports and log, which are the state folder's files only, on a thread of
 /// its own, so Live does not wait the length of a board read for them.
-pub fn look(gatherer: &Gatherer, index: usize, root: PathBuf, look: Look, updates: Sender<Update>) {
+pub fn look(gatherer: &Gatherer, root: PathBuf, look: Look, updates: Sender<Update>) {
     let on_gatherer = !matches!(look, Look::Ticket(_));
     let job = move || {
         let looked = look::read(&root, &state_dir_of(&root), look, &process::alive);
-        let _ = updates.send(Update::Looked(index, looked));
+        let _ = updates.send(Update::Looked(looked));
     };
     if on_gatherer {
         gatherer.run(Box::new(job));
@@ -429,6 +518,29 @@ impl ChairActions for Writes {
             }
             Err(error) => Err(Failure::Failed(error.to_string())),
         }
+    }
+
+    fn sign_version(&self, signing: &VersionSigning) -> Result<VersionSigned, Failure> {
+        let composition = Composition::discover_with_home(&signing.root, self.home.as_deref())
+            .map_err(|error| Failure::Failed(error.to_string()))?;
+        let board = composition
+            .board()
+            .map_err(|error| Failure::Failed(error.to_string()))?;
+        let state_dir = composition.state_dir();
+        // Only the Engineer signs: each epic is refused when an instance runs above the chair.
+        let ancestors = process::ancestors();
+        let guard = SignGuard {
+            state_dir: &state_dir,
+            ancestors: &ancestors,
+            alive: &process::alive,
+        };
+        let result = sign_version(board.as_ref(), &signing.shown, &guard, SystemTime::now());
+        if !result.signed.is_empty() {
+            // As a single signature does: the running scheduler is asked for a tick at once.
+            let who = format!("sign {}", signing.version);
+            let _ = request::ask(&state_dir, &who, SystemTime::now(), &process::alive);
+        }
+        Ok(result)
     }
 }
 

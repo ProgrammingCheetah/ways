@@ -5,7 +5,9 @@
 use ratatui::text::Line;
 
 use super::{Context, Cursor, Effect, Hint, Pane, Title, View, hint, step};
-use crate::app::chair::{NowView, RunningLine, WatchView};
+use crate::app::chair::{NowView, RunningLine, StartOutcome, StartView, WatchView};
+use crate::app::hub::state::WatchEnd;
+use crate::app::schedule::lock::SchedulerEnd;
 use crate::cli::chair::keys::Key;
 use crate::cli::chair::text::{fit, width};
 use crate::domain::screen::Meaning;
@@ -42,6 +44,46 @@ fn running(view: &View<'_>, line: &RunningLine, selected: bool, cells: usize) ->
     ])
 }
 
+/// What the row says of a scheduler that does not run: how it ended, when it wrote that or died.
+fn ended(end: Option<&WatchEnd>) -> String {
+    match end {
+        None => "no scheduler runs".to_owned(),
+        Some(WatchEnd::Ended(end)) => format!(
+            "the scheduler {}",
+            match end {
+                SchedulerEnd::StoppedByHand => "was stopped by hand",
+                SchedulerEnd::Asked => "ended when asked",
+                SchedulerEnd::TerminalClosed => "ended when its terminal closed",
+                SchedulerEnd::Built => "ended: the version was built",
+                SchedulerEnd::Archived => "ended: the version was archived",
+            }
+        ),
+        Some(WatchEnd::Died(None)) => "the scheduler died".to_owned(),
+        Some(WatchEnd::Died(Some(line))) => format!("the scheduler died; its last line: {line}"),
+    }
+}
+
+/// The build's last start: the step it is at, why it was refused (with the failing tests it
+/// names), or that it died while at a step (0.6.5 design D2). Only drawing: the record's own
+/// reader decides what died.
+fn start(view: &View<'_>, start: &StartView, cells: usize) -> Line<'static> {
+    let (meaning, text) = match &start.outcome {
+        StartOutcome::Running => (Meaning::Verb, format!("start: {}", start.step)),
+        StartOutcome::Up => (Meaning::Done, "start: up".to_owned()),
+        StartOutcome::Refused { why, failing } if failing.is_empty() => {
+            (Meaning::Waiting, format!("start refused: {why}"))
+        }
+        StartOutcome::Refused { why, failing } => (
+            Meaning::Waiting,
+            format!("start refused: {why} ({})", failing.join(", ")),
+        ),
+    };
+    Line::from(vec![
+        View::plain("  "),
+        view.paint(meaning, fit(&text, cells.saturating_sub(2))),
+    ])
+}
+
 /// Whether the project's scheduler runs, and the key that starts or stops it when the row has
 /// room for it: the key bar shows both keys whatever the row's width.
 fn scheduler(view: &View<'_>, watch: Option<&WatchView>, cells: usize) -> Line<'static> {
@@ -60,10 +102,13 @@ fn scheduler(view: &View<'_>, watch: Option<&WatchView>, cells: usize) -> Line<'
             ],
             ("B", " stops it"),
         ),
-        Some(_) => (
+        Some(watch) => (
             vec![
                 View::plain("  "),
-                view.paint(Meaning::Dim, "no scheduler runs"),
+                view.paint(
+                    Meaning::Dim,
+                    fit(&ended(watch.end.as_ref()), cells.saturating_sub(2)),
+                ),
             ],
             ("b", " starts one"),
         ),
@@ -167,7 +212,7 @@ impl Pane for Now {
         let mut lines: Vec<Line<'static>> = Vec::new();
         // The counts, the releases due, the scheduler and the limits take a row each below what
         // runs.
-        let below = 3 + now.due.len();
+        let below = 3 + now.due.len() + usize::from(now.start.is_some());
         let room = usize::from(rows).saturating_sub(below).max(1);
         let selected = view.cursor.running.min(now.running.len().saturating_sub(1));
         lines.extend(
@@ -178,7 +223,9 @@ impl Pane for Now {
                 .map(|(at, line)| running(view, line, at == selected, cells)),
         );
         if now.running.is_empty() {
-            lines.push(Line::from(view.paint(Meaning::Dim, "  nothing running")));
+            lines.extend(view.empty(vec![Line::from(
+                view.paint(Meaning::Dim, "  nothing running"),
+            )]));
         }
         lines.push(Line::from(vec![
             View::plain("  "),
@@ -194,6 +241,9 @@ impl Pane for Now {
                 view.paint(Meaning::Noun, due.version.to_string()),
                 View::plain(format!(" {} due", due.phase)),
             ]));
+        }
+        if let Some(record) = &now.start {
+            lines.push(start(view, record, cells));
         }
         lines.push(scheduler(view, now.watch.as_ref(), cells));
         // The limits come last: the scheduler and its keys keep their row when a short pane

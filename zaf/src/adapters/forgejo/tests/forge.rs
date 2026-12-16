@@ -528,6 +528,44 @@ fn open_hands_back_the_open_pull_request_of_the_branch_in_this_repository() {
     assert!(fake.asked().iter().all(|asked| asked.starts_with("GET")));
 }
 
+fn merged_from_main(fake: &FakeCurl) -> Result<Option<PrRef>, PortError> {
+    the_forge(fake).merged_from(&BranchName::from(HEAD), &BranchName::from("main"))
+}
+
+#[test]
+fn forgejo_names_the_merged_pull_request_of_a_branch() {
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/pulls[?]state=closed*"),
+        200,
+        &json!([
+            pull(4, "feature/v1-1-9", "closed", true),
+            pull_from(6, HEAD, 77, "closed", true),
+            pull(7, HEAD, "closed", true),
+        ]),
+    );
+    assert_eq!(merged_from_main(&fake), Ok(Some(handed(7))));
+    assert!(fake.asked().iter().all(|asked| asked.starts_with("GET")));
+}
+
+#[test]
+fn forgejo_names_none_for_a_closed_unmerged_pull_request() {
+    let fake = FakeCurl::new();
+    fake.on(
+        &format!("GET {API}/pulls[?]state=closed*"),
+        200,
+        &json!([pull(7, HEAD, "closed", false)]),
+    );
+    assert_eq!(merged_from_main(&fake), Ok(None));
+}
+
+#[test]
+fn forgejo_names_none_where_no_pull_request_was_opened() {
+    let fake = FakeCurl::new();
+    fake.on(&format!("GET {API}/pulls[?]state=closed*"), 200, &json!([]));
+    assert_eq!(merged_from_main(&fake), Ok(None));
+}
+
 #[test]
 fn open_creates_the_pull_request_when_none_is_open_for_the_branch() {
     let fake = FakeCurl::new();

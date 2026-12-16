@@ -57,8 +57,12 @@ pub enum ChangeKind {
         /// The labels it loses.
         remove: Vec<Label>,
     },
-    /// Edits its body; the change's body is the new one.
-    Edit,
+    /// Edits its body; the change's body is the new one. `title` is the new title, when it
+    /// changes that too.
+    Edit {
+        /// The title it takes, if the edit replaces it.
+        title: Option<TicketTitle>,
+    },
     /// A comment, the body.
     Comment,
     /// An instance's status report, the body; the latest of a `reporter` stands.
@@ -98,7 +102,7 @@ impl ChangeKind {
         match self {
             Self::Open { .. } => "open",
             Self::Label { .. } => "label",
-            Self::Edit => "edit",
+            Self::Edit { .. } => "edit",
             Self::Comment => "comment",
             Self::Report { .. } => "report",
             Self::Claim { .. } => "claim",
@@ -184,9 +188,10 @@ impl Change {
                 holder: holder.to_string(),
             }),
             ChangeKind::Close { reason } => to_toml(&CloseFields { reason: *reason }),
-            ChangeKind::Edit | ChangeKind::Comment | ChangeKind::Ruling | ChangeKind::Sign => {
-                String::new()
-            }
+            ChangeKind::Edit { title } => to_toml(&EditFields {
+                title: title.as_ref().map(|title| title.as_str().to_owned()),
+            }),
+            ChangeKind::Comment | ChangeKind::Ruling | ChangeKind::Sign => String::new(),
         };
         format!(
             "{FENCE}\n{}{fields}{FENCE}\n{}",
@@ -226,7 +231,12 @@ impl Change {
                     remove: labels(fields.remove),
                 }
             }
-            "edit" => none(table, ChangeKind::Edit)?,
+            "edit" => {
+                let fields: EditFields = fields(table)?;
+                ChangeKind::Edit {
+                    title: fields.title.map(TicketTitle::from),
+                }
+            }
             "comment" => none(table, ChangeKind::Comment)?,
             "report" => {
                 let fields: ReporterFields = fields(table)?;
@@ -285,6 +295,14 @@ struct OpenFields {
     epic: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     labels: Vec<String>,
+}
+
+/// The fields of an `edit`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
 
 /// The fields of a `label`.

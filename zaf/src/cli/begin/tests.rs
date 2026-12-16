@@ -12,6 +12,38 @@ fn plain() -> Screen {
 const FILE: &str = ".zaf/releases/0.1.0/objectives.md";
 
 #[test]
+fn closing_the_window_ends_everything_in_the_box() {
+    use std::os::unix::process::CommandExt;
+    // A session that starts a child of its own, in a group of its own, as a box's command does.
+    let mut session = std::process::Command::new("/bin/sh");
+    session
+        .arg("-c")
+        .arg("sleep 600 & echo $! ; wait")
+        .stdout(std::process::Stdio::piped())
+        .process_group(0);
+    let mut session = session.spawn().expect("the session starts");
+    let mut line = String::new();
+    io::BufRead::read_line(
+        &mut io::BufReader::new(session.stdout.take().expect("piped")),
+        &mut line,
+    )
+    .expect("the child's pid");
+    let child: i32 = line.trim().parse().expect("a pid");
+    let alive = |pid: i32| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        !stat.is_empty() && !stat.contains(") Z ")
+    };
+    assert!(alive(child), "the box holds a process");
+    end_box(session.id());
+    session.wait().expect("the session ended");
+    let from = std::time::Instant::now();
+    while alive(child) && from.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!alive(child), "nothing is left in the box");
+}
+
+#[test]
 fn begin_draws_five_stages_at_objectives() {
     let text = stages_text(&plain(), "0.1.0", 1);
     let expected = "
@@ -360,4 +392,76 @@ fn begin_draws_five_stages_with_understanding_first() {
     assert!(lines[0].ends_with(line), "{text}");
     assert!(lines[1].starts_with("    2. Objectives"), "{text}");
     assert!(lines[4].starts_with("    5. Build"), "{text}");
+}
+
+#[test]
+fn begin_refuses_an_archived_version() {
+    let version = crate::app::chair::ReleaseVersion::from("0.5.5");
+    let archived = crate::domain::StateAnswers {
+        shown: crate::domain::Shown::Always,
+        may_start_work: false,
+        may_ask: false,
+        is_final: true,
+    };
+
+    let why = crate::app::versions::start_refusal(archived, &version).expect("refused");
+
+    assert!(why.contains("0.5.5") && why.contains("archived"), "{why}");
+}
+
+/// A machine that records what it was asked to start detached.
+#[derive(Default)]
+struct Detaching {
+    launched: std::sync::Mutex<Vec<crate::app::spawn::scheduler::Launch>>,
+}
+
+impl Processes for Detaching {
+    fn program(&self) -> Result<std::path::PathBuf, String> {
+        Ok(std::path::PathBuf::from("/usr/local/bin/zaf"))
+    }
+
+    fn scheduler(&self, _state_dir: &Path) -> Option<crate::app::schedule::lock::Holding> {
+        None
+    }
+
+    fn terminate(&self, _holder: &crate::ports::Holder) {}
+
+    fn detach(&self, launch: &crate::app::spawn::scheduler::Launch) -> Result<u32, String> {
+        self.launched
+            .lock()
+            .expect("not poisoned")
+            .push(launch.clone());
+        Ok(5150)
+    }
+
+    fn ask_tick(
+        &self,
+        _state_dir: &Path,
+    ) -> Result<Option<crate::app::schedule::lock::Holding>, String> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn begin_starts_the_build_in_its_own_process() {
+    let root = tempfile::tempdir().expect("root");
+    let machine = Detaching::default();
+    let mut followed = Vec::new();
+
+    let code = start_detached_build(root.path(), "0.6.5", &machine, &mut |pid| {
+        followed.push(pid);
+        OK
+    });
+
+    assert_eq!(code, OK);
+    assert_eq!(
+        followed,
+        [5150],
+        "the launched process's record is followed"
+    );
+    let launched = machine.launched.lock().expect("not poisoned");
+    let [launch] = launched.as_slice() else {
+        panic!("one detached launch: {launched:?}");
+    };
+    assert_eq!(launch.args, ["spawn", "--watch", "--version", "0.6.5"]);
 }

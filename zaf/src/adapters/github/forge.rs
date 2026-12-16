@@ -137,6 +137,14 @@ impl From<AlertRow> for ScanningAlert {
 }
 
 impl Forge for GithubForge {
+    fn merged_from(
+        &self,
+        _head: &crate::ports::BranchName,
+        _base: &crate::ports::BranchName,
+    ) -> Result<Option<crate::ports::PrRef>, PortError> {
+        Err(crate::ports::cannot_tell_a_merge())
+    }
+
     fn checks(&self, pr: PrNumber) -> Result<Vec<Check>, PortError> {
         let number = bare(pr);
         let rows: Vec<CheckRow> =

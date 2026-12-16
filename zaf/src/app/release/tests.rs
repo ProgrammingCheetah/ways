@@ -383,6 +383,42 @@ fn older_folder_with_a_design_older_than_its_objectives_reads_as_today() {
 }
 
 #[test]
+fn older_folder_with_edited_objectives_has_objectives_due() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    write_signed(&folder, "objectives.md", "Objectives.\n");
+    let path = folder.path().join("objectives.md");
+    let text = std::fs::read_to_string(&path).expect("read");
+    std::fs::write(&path, format!("{text}One more objective.\n")).expect("edit");
+    let due = phase_due(&folder, &[], VERSION);
+    assert_eq!(due.phase, Phase::Objectives);
+    assert!(due.malformed.is_empty());
+}
+
+#[test]
+fn older_folder_with_a_malformed_block_names_its_line() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    write(
+        &folder,
+        "objectives.md",
+        "---\nsigned: yesterday\nhash: nope\n---\nBody.\n",
+    );
+    let due = phase_due(&folder, &[], VERSION);
+    assert_eq!(due.phase, Phase::Objectives);
+    assert_eq!(due.malformed.len(), 1);
+    assert_eq!(due.malformed[0].line, 2);
+}
+
+#[test]
+fn new_folder_with_a_draft_header_still_has_understanding_due() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = folder_in(temp.path(), "");
+    write(&folder, "objectives.md", "---\nstatus: draft\n---\nBody.\n");
+    assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Understanding);
+}
+
+#[test]
 fn signed_at_reads_a_documents_signed_time() {
     let temp = tempfile::tempdir().expect("temp dir");
     let folder = folder_in(temp.path(), "");
@@ -767,4 +803,136 @@ fn design_sign_refuses_a_missing_existing_path() {
         ),
         None
     );
+}
+
+fn forge_with_release_pull(merged: bool, closed: bool) -> crate::fakes::FakeForge {
+    let forge = crate::fakes::FakeForge::default();
+    let pr = forge
+        .open_pr(&crate::fakes::PrRequest {
+            slice: "feature/0.6.0".into(),
+            base: "main".into(),
+            title: "Release 0.6.0".to_owned(),
+            body: String::new(),
+        })
+        .expect("opens");
+    if merged {
+        forge.merge(pr).expect("merges");
+    }
+    if closed {
+        forge.close(pr).expect("closes");
+    }
+    forge
+}
+
+struct Scene {
+    dir: tempfile::TempDir,
+    state: tempfile::TempDir,
+}
+
+impl Scene {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().expect("dir"),
+            state: tempfile::tempdir().expect("state"),
+        }
+    }
+
+    fn released(
+        &self,
+        manifest: &Manifest,
+        vcs: Option<&dyn Vcs>,
+        forge: &crate::fakes::FakeForge,
+        version: &str,
+    ) -> bool {
+        let (root, state) = (self.dir.path(), self.state.path());
+        is_released_by(state, root, manifest, vcs, Some(forge), version)
+    }
+
+    fn seen(&self, version: &str) -> bool {
+        released::seen(self.state.path(), &ReleaseVersion::from(version))
+    }
+}
+
+#[test]
+fn merged_release_pull_request_means_released_without_a_tag_pattern() {
+    let (scene, manifest) = (Scene::new(), manifest(""));
+    let forge = forge_with_release_pull(true, false);
+    assert!(scene.released(&manifest, None, &forge, "0.6.0"));
+    assert!(!scene.released(&manifest, None, &forge, "0.7.0"));
+}
+
+#[test]
+fn closed_unmerged_pull_request_is_no_release() {
+    let (scene, manifest) = (Scene::new(), manifest(""));
+    let forge = forge_with_release_pull(false, true);
+    assert!(!scene.released(&manifest, None, &forge, "0.6.0"));
+    assert!(!scene.seen("0.6.0"));
+}
+
+#[test]
+fn tag_pattern_is_the_only_answer_when_there_is_one() {
+    let scene = Scene::new();
+    let manifest = manifest("[release]\ntag = \"v{version}\"\n");
+    let forge = forge_with_release_pull(true, false);
+    let vcs = FakeVcs::default();
+    assert!(!scene.released(&manifest, Some(&vcs), &forge, "0.6.0"));
+    assert_eq!(forge.calls("merged_from"), 0, "the forge is not asked");
+    vcs.tag("v0.6.0");
+    assert!(scene.released(&manifest, Some(&vcs), &forge, "0.6.0"));
+}
+
+#[test]
+fn merge_once_seen_is_not_asked_again() {
+    let (scene, manifest) = (Scene::new(), manifest(""));
+    let forge = forge_with_release_pull(true, false);
+    for _ in 0..3 {
+        assert!(scene.released(&manifest, None, &forge, "0.6.0"));
+    }
+    assert_eq!(forge.calls("merged_from"), 1);
+    assert!(scene.seen("0.6.0"));
+    assert!(!scene.seen("0.7.0"));
+}
+
+#[test]
+fn released_version_is_archived_by_its_release() {
+    assert_eq!(
+        version_state(true, None),
+        VersionState::Archived(ArchivedBy::Release)
+    );
+    assert_eq!(
+        version_state(true, Some(UNIX_EPOCH)),
+        VersionState::Archived(ArchivedBy::Release)
+    );
+}
+
+#[test]
+fn version_in_the_file_is_archived_by_the_engineer() {
+    assert_eq!(
+        version_state(false, Some(UNIX_EPOCH)),
+        VersionState::Archived(ArchivedBy::Engineer { at: UNIX_EPOCH })
+    );
+}
+
+#[test]
+fn version_with_neither_is_active() {
+    assert_eq!(version_state(false, None), VersionState::Active);
+}
+
+#[test]
+fn each_state_answers_every_question() {
+    use crate::domain::Shown;
+    let active = VersionState::Active.answers();
+    assert_eq!(active.shown, Shown::Always);
+    assert!(active.may_start_work && active.may_ask && !active.is_final);
+    for state in [
+        VersionState::Archived(ArchivedBy::Release),
+        VersionState::Archived(ArchivedBy::Engineer { at: UNIX_EPOCH }),
+    ] {
+        let answers = state.answers();
+        assert_eq!(answers.shown, Shown::WithSwitch);
+        assert!(!answers.may_start_work && !answers.may_ask && answers.is_final);
+    }
+    let unknown = VersionState::Unknown("unread".to_owned()).answers();
+    assert_eq!(unknown.shown, Shown::Always);
+    assert!(!unknown.may_start_work && !unknown.may_ask && !unknown.is_final);
 }

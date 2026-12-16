@@ -2,7 +2,7 @@
   "path": "plugins/teams/skills",
   "charted": "2026-11-03",
   "short": "the design session's routines",
-  "is": "Five slash commands the Engineer runs in the design session: release objectives, the queue, catch-up briefings, doc comments and retrospectives, each usable without the zaf instances.",
+  "is": "Six slash commands the Engineer runs in the design session: release understanding, release objectives, the queue, catch-up briefings, doc comments and retrospectives, each usable without the zaf instances.",
   "type": "code",
   "tags": [
     "category:source",

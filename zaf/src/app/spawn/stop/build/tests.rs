@@ -100,6 +100,8 @@ impl Table {
             zaf: "0.6.1".to_owned(),
             version: "0.6.1".to_owned(),
             hub,
+            end: None,
+            ended: None,
         }
         .line();
         file.write_all(line.as_bytes()).expect("line");

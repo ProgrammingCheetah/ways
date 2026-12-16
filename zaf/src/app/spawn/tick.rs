@@ -33,7 +33,8 @@
 //! An epic read as done has its tasks' recorded workspaces cleaned by [`sweep`], through the
 //! `clean` it is handed (D15).
 //!
-//! Each epic the selection it is handed names as done is closed by [`close_done`] (D25).
+//! Each epic the selection it is handed names as done is closed by [`close_done`] (D25), unless
+//! it depends on an open issue (0.6.5 design D7).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -89,6 +90,10 @@ pub struct Snapshot {
     /// The releases whose planning a vocabulary refusal holds, each with the refusing epic and
     /// the open question that holds it (0.6.3 design D9).
     pub version_holds: BTreeMap<ReleaseVersion, (TicketId, TicketId)>,
+    /// The releases whose signed papers are missing from or differ on their integration branch,
+    /// each with why (0.6.5 design D5); their planning waits. Read by
+    /// [`crate::app::spawn::papers::planning_waits`].
+    pub papers_waiting: BTreeMap<ReleaseVersion, String>,
 }
 
 /// A launch as its run folder records it: the instance and when the tick reserved it.
@@ -162,6 +167,9 @@ pub enum EpicSkip {
     /// Planning of its release waits on the open question of another epic's vocabulary refusal
     /// (0.6.3 design D9).
     VersionHeld,
+    /// The signed papers of its release are missing from or differ on the integration branch
+    /// (0.6.5 design D5): planning waits until the branch holds them.
+    PapersNotPlaced,
     /// A planning instance ran on it since it was signed, exited 0 and filed no task, and no
     /// ruling since its end lets it plan again.
     PlannedNothing,
@@ -660,6 +668,14 @@ fn next_launch(
     };
     match epic_hold(&facts) {
         Some(EpicHold::VersionHeld { .. }) => Err(EpicSkip::VersionHeld),
+        _ if epic.release().is_some_and(|release| {
+            snapshot
+                .papers_waiting
+                .contains_key(&ReleaseVersion::from(release))
+        }) =>
+        {
+            Err(EpicSkip::PapersNotPlaced)
+        }
         _ => Ok(next),
     }
 }
@@ -935,7 +951,16 @@ pub struct Closing {
     /// The epic.
     pub epic: TicketId,
     /// Whether it closed, or why it did not.
-    pub outcome: Result<(), String>,
+    pub outcome: Result<(), Unclosed>,
+}
+
+/// Why a done epic was not closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unclosed {
+    /// It depends on these issues, still open, so no close was asked (0.6.5 design D7).
+    HeldOpen(Vec<TicketId>),
+    /// The board did not say what it depends on, or refused the close.
+    Failed(String),
 }
 
 impl Closing {
@@ -943,7 +968,15 @@ impl Closing {
     pub fn line(&self) -> String {
         match &self.outcome {
             Ok(()) => format!("closed epic {}: every task done", self.epic),
-            Err(error) => format!("could not close epic {}: {error}", self.epic),
+            Err(Unclosed::HeldOpen(open)) => {
+                let named: Vec<String> = open.iter().map(ToString::to_string).collect();
+                format!(
+                    "epic {} is not closed: it depends on {}, still open",
+                    self.epic,
+                    named.join(", ")
+                )
+            }
+            Err(Unclosed::Failed(error)) => format!("could not close epic {}: {error}", self.epic),
         }
     }
 }
@@ -974,21 +1007,30 @@ fn epic_tasks(epics: &[Epic], questioned: &BTreeSet<TicketId>) -> Vec<EpicTasks>
         .collect()
 }
 
-/// Closes, through `close`, each epic of `epics` that `select` names as done (D25). A failure is
-/// that epic's own result and stops no other; the epic stays open, so the next tick tries it again.
+/// Closes, through `close`, each epic of `epics` that `select` names as done (D25) and that has no
+/// open dependency, as `open_dependencies` reads it: no close is asked while one is open
+/// (0.6.5 design D7). A failure is that epic's own result and stops no other; the epic stays open,
+/// so the next tick tries it again.
 ///
-/// The tick passes `done_epics` as `select` and `Board::close_epic` as `close`.
+/// The tick passes `done_epics` as `select`, `Board::open_dependencies` as `open_dependencies` and
+/// `Board::close_epic` as `close`.
 pub fn close_done(
     epics: &[Epic],
     questioned: &BTreeSet<TicketId>,
     select: &dyn Fn(&[EpicTasks]) -> Vec<TicketId>,
+    open_dependencies: &dyn Fn(TicketId) -> Result<Vec<TicketId>, PortError>,
     close: &dyn Fn(TicketId) -> Result<(), PortError>,
 ) -> Vec<Closing> {
+    let failed = |error: PortError| Unclosed::Failed(error.to_string());
     select(&epic_tasks(epics, questioned))
         .into_iter()
         .map(|epic| Closing {
             epic,
-            outcome: close(epic).map_err(|error| error.to_string()),
+            outcome: match open_dependencies(epic) {
+                Ok(open) if open.is_empty() => close(epic).map_err(failed),
+                Ok(open) => Err(Unclosed::HeldOpen(open)),
+                Err(error) => Err(failed(error)),
+            },
         })
         .collect()
 }

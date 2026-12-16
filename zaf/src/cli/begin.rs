@@ -36,28 +36,33 @@ use serde_json::json;
 
 use super::Cli;
 use super::do_action::{print_outcome, run_named_phase, run_named_window, this_terminal};
-use super::epic::{build_question, exec_spawn_watch};
+use super::epic::build_question;
 use super::exit::{self, BACKEND, OK, REFUSED};
 use super::json::{or_say, print_json};
 use super::screen::{DefaultAnswer, Screen, ask_yes};
+use super::spawn_start::{follow_real, start_said};
 use crate::adapters::process::{self, Signal};
-use crate::app::actions::{PhaseEnv, READY_VAR, Terminal};
-use crate::app::begin::window::WindowRefusal;
-use crate::app::begin::window::resume::resume_ended;
+use crate::app::actions::{PhaseEnv, READY_VAR, SessionBox, Terminal};
+use crate::app::begin::window::resume::{resume_ended, running_session};
 use crate::app::begin::window::session::{WindowOutcome, WindowRequest, run_window};
+use crate::app::begin::window::{WindowEnd, WindowRefusal, project_of};
 use crate::app::begin::{
-    self, BeginOutcome, BeginRequest, CompleteError, Completion, PhaseRun, ReadyError, phase_word,
+    self, BeginOutcome, BeginRequest, CompleteError, Completion, PhaseRun, ReadyError, SessionRun,
+    phase_word,
 };
 use crate::app::build::{BuildError, ReleasePullRequest, Released, open_release};
 use crate::app::epic::{EpicError, SignGuard};
 use crate::app::release::{
     Design, EpicToSign, Phase, ReleaseFolder, Stage, missing_paths_refusal, next_version, stage,
 };
+use crate::app::spawn::scheduler::Processes;
 use crate::composition::Composition;
 use crate::domain::DeliverableId;
 use crate::domain::screen::{Meaning, clean};
 use crate::manifest::Manifest;
 use crate::ports::Board;
+
+mod bubblewrap;
 
 /// The phases `--phase` may name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -87,6 +92,20 @@ pub fn run(cli: &Cli, version: &str, phase: Option<BeginPhase>, deliverable: Opt
         Ok(composition) => composition,
         Err(error) => return exit::fail_composition(&path, &error),
     };
+    if let Some(why) = super::spawn_start::archived_refusal(&composition, version) {
+        crate::eprintln_zaf!("zaf {path}: {why}");
+        return REFUSED;
+    }
+    if let Some((record, running)) =
+        running_session(&composition.state_dir(), version, &process::alive)
+    {
+        crate::eprintln_zaf!(
+            "zaf {path}: a {} session of {version} is still running (record {}); end it, then begin again",
+            phase_word(running.phase),
+            record.display()
+        );
+        return REFUSED;
+    }
     let board = match composition.board() {
         Ok(board) => board,
         Err(error) => return exit::fail_composition(&path, &error),
@@ -206,7 +225,12 @@ const WINDOW_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 /// Signs nothing; the chair asks for the signature. Exits with the action's code.
 pub fn window(cli: &Cli, record: &Path) -> u8 {
     let path = cli.verb.path();
-    let composition = match Composition::discover_here() {
+    // The project is the record's, not the folder this is typed in (D20).
+    let loaded = match project_of(record) {
+        Ok(root) => Composition::load(&root).map_err(crate::composition::CompositionError::from),
+        Err(_) => Composition::discover_here(),
+    };
+    let composition = match loaded {
         Ok(composition) => composition,
         Err(error) => return exit::fail_composition(&path, &error),
     };
@@ -221,6 +245,7 @@ pub fn window(cli: &Cli, record: &Path) -> u8 {
         record,
         terminal: this_terminal(),
         guard: &guard,
+        holder_of: &process::holder_of,
         grace: WINDOW_GRACE,
         poll: WINDOW_POLL,
     };
@@ -229,8 +254,14 @@ pub fn window(cli: &Cli, record: &Path) -> u8 {
         return BACKEND;
     }
     let terminal = this_terminal();
+    // The session's process, which leads the group the box and all it started are in.
+    let session = std::sync::atomic::AtomicU32::new(0);
     let run = |name: &str, root: &Path, env: PhaseEnv, started: &dyn Fn(u32)| {
-        run_named_window(root, name, terminal, env, started)
+        let note = |pid: u32| {
+            session.store(pid, std::sync::atomic::Ordering::SeqCst);
+            started(pid);
+        };
+        run_named_window(root, name, terminal, env, &note)
     };
     let hang_up = |pid: u32| {
         if let Some(holder) = process::holder_of(pid) {
@@ -238,7 +269,18 @@ pub fn window(cli: &Cli, record: &Path) -> u8 {
             process::signal(&holder, group, Signal::Hangup);
         }
     };
-    match run_window(&request, &run, &hang_up, &process::closing) {
+    let ran = run_window(&request, &run, &hang_up, &process::closing);
+    if matches!(
+        ran,
+        Ok(WindowOutcome::Ended {
+            end: WindowEnd::HungUp,
+            ..
+        })
+    ) {
+        // The window was closed: whatever the box still holds goes with it (D38).
+        end_box(session.load(std::sync::atomic::Ordering::SeqCst));
+    }
+    match ran {
         Ok(WindowOutcome::Refused(refusal)) => {
             crate::eprintln_zaf!("zaf {path}: {refusal}");
             BACKEND
@@ -269,6 +311,14 @@ pub fn window(cli: &Cli, record: &Path) -> u8 {
             crate::eprintln_zaf!("zaf {path}: {error}");
             BACKEND
         }
+    }
+}
+
+/// Ends every process of the session `pid` led: the group its command made. Nothing when no
+/// session started (`pid` 0).
+fn end_box(pid: u32) {
+    if pid != 0 {
+        process::signal_group(pid, Signal::Kill);
     }
 }
 
@@ -366,8 +416,30 @@ fn pass(
                 }
             }
             let terminal = this_terminal();
+            // The session runs in the box, the project fetched first (0.6.5 D37, D40).
+            let opening = begin::SessionOpening {
+                lock: SessionBox(std::sync::Arc::new(bubblewrap::Bubblewrap::from_path())),
+                fetch: &|| bubblewrap::fetch_project(place.root),
+                commit: &|| bubblewrap::head_commit(place.root),
+            };
             let run = |name: &str, env| run_named_phase(name, terminal, env);
-            match begin::run_phase(folder, version, phase, request.deliverable.as_ref(), &run) {
+            let ran = begin::run_phase_in_box(
+                folder,
+                version,
+                phase,
+                request.deliverable.as_ref(),
+                &opening,
+                &run,
+            );
+            let ran = match ran {
+                Ok(SessionRun::Refused(refusal)) => {
+                    crate::eprintln_zaf!("zaf {path}: {refusal}");
+                    return Pass::Over(REFUSED);
+                }
+                Ok(SessionRun::Ran(ran)) => Ok(ran),
+                Err(error) => Err(error),
+            };
+            match ran {
                 Ok(PhaseRun::Done) => {
                     let file = document_shown(folder, place.root, phase);
                     let ask_sign = |prompt: &str| -> io::Result<String> {
@@ -466,7 +538,7 @@ fn pass(
                     Ok(Stage::Build)
                 )
             {
-                return Pass::Over(build_stage(&Screen::detect(), version));
+                return Pass::Over(build_stage(&Screen::detect(), place.root, version));
             }
             if cli.json {
                 or_say(print_json(&nothing_due_json(version, &epics)));
@@ -743,24 +815,14 @@ fn epics_stage_text(screen: &Screen, version: &str, here: usize, epics: &[EpicTo
     out
 }
 
-/// What `phase`'s session is called on the screen.
-fn session_word(phase: Phase) -> &'static str {
-    match phase {
-        Phase::Understanding => "understanding",
-        Phase::Objectives => "objectives interview",
-        Phase::Design => "design",
-        Phase::Nothing => "nothing",
-    }
-}
-
 /// What zaf says before it opens Claude Code, up to the question.
-fn preface_text(screen: &Screen, phase: Phase) -> String {
+pub(super) fn preface_text(screen: &Screen, phase: Phase) -> String {
     format!(
         "\n{}\n{}\n\n",
         screen.program(&format!(
             "zaf now opens {} for the {}.",
             screen.paint(Meaning::Bold, "Claude Code"),
-            session_word(phase)
+            phase.words()
         )),
         screen.paint(
             Meaning::Dim,
@@ -816,10 +878,10 @@ fn open_it<R: BufRead, W: Write>(
     Ok(false)
 }
 
-/// The build stage: the stages with the last marked, then Q5's question. Yes becomes
-/// `zaf spawn --watch --version <version>` in this process's place (exit 2 when that cannot
-/// start); no, or closed input, prints the spawn line and exits 0.
-fn build_stage(screen: &Screen, version: &str) -> u8 {
+/// The build stage: the stages with the last marked, then Q5's question. Yes starts the build in
+/// a process of its own ([`start_detached_build`], 0.6.5 design E4) and follows its record; no, or
+/// closed input, prints the spawn line and exits 0.
+fn build_stage(screen: &Screen, root: &Path, version: &str) -> u8 {
     let yes = {
         let mut out = io::stdout().lock();
         start_build_question(screen, version, &mut io::stdin().lock(), &mut out)
@@ -828,12 +890,34 @@ fn build_stage(screen: &Screen, version: &str) -> u8 {
         Ok(false) => OK,
         Err(_) => BACKEND,
         Ok(true) => {
-            let error = exec_spawn_watch(version);
-            crate::eprintln_zaf!(
-                "zaf begin: cannot start `zaf spawn --watch --version {version}`: {error}"
-            );
-            BACKEND
+            let machine = super::chair::build::machine::Real;
+            let state_dir = crate::composition::state_dir_of(root);
+            start_detached_build(root, version, &machine, &mut |pid| {
+                follow_real(&state_dir, version, pid)
+            })
         }
+    }
+}
+
+/// Starts the build of `version` through the detached start ([`start_said`], which records the
+/// start) and, when a new process was launched, hands its pid to `follow`; this process never
+/// becomes the scheduler. Exits with what the start or its follow gives.
+fn start_detached_build(
+    root: &Path,
+    version: &str,
+    processes: &dyn Processes,
+    follow: &mut dyn FnMut(u32) -> u8,
+) -> u8 {
+    let said = start_said(root, version, processes, false);
+    if let Some(out) = &said.out {
+        println!("{out}");
+    }
+    if let Some(err) = &said.err {
+        crate::eprintln_zaf!("zaf begin: {err}");
+    }
+    match (said.launched, said.code) {
+        (Some(pid), OK) => follow(pid),
+        _ => said.code,
     }
 }
 

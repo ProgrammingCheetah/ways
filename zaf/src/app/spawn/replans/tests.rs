@@ -1,5 +1,9 @@
+use std::time::{Duration, SystemTime};
+
 use super::*;
-use crate::domain::{InstanceName, Replan, RulingBy, RulingRecord};
+use crate::domain::{Instance, InstanceName, Replan, RulingBy, RulingRecord};
+use crate::fakes::FakeBoard;
+use crate::ports::Board;
 
 fn bookkeepers(question: u64, epic: u64, asked: &str, ruling: &str, scope: &str) -> RuledQuestion {
     RuledQuestion {
@@ -70,6 +74,36 @@ fn quoted_text_cannot_end_its_fence() {
         text.contains(&format!("{fence}text\n{hostile}\n{fence}\n")),
         "{text}"
     );
+}
+
+#[test]
+fn an_answered_mark_is_given_to_no_later_launch() {
+    let marked_at = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+    let board = FakeBoard::default();
+    board.add_challenged_epic(TicketId::from(2), "Issue 2");
+    let mut epic = board.epic(TicketId::from(2)).expect("the epic");
+    epic.plan_again = Some(PlanAgain {
+        at: marked_at,
+        note: None,
+    });
+    let planning = Instance {
+        role: PLANNING_ROLE.into(),
+        epic: epic.id,
+        number: 2.into(),
+    };
+    let launches = [PlannedLaunch {
+        instance: planning.clone(),
+    }];
+    let answered = PastLaunch {
+        instance: planning,
+        reserved_at: marked_at,
+        graph: None,
+        exit: None,
+        from_ruling: false,
+    };
+    let epics = [epic];
+    assert_eq!(planned_marks(&epics, &launches, &[]).len(), 1);
+    assert!(planned_marks(&epics, &launches, &[answered]).is_empty());
 }
 
 #[test]

@@ -5,7 +5,7 @@
 //! objectives (or scope) and design from the release folder, without their signature blocks,
 //! scrollable with `j`/`k` and Space. The body and the documents are read on the tab's gatherer
 //! thread ([`crate::app::chair::look`]), never in the draw loop; until they come back the page
-//! says it is reading.
+//! says it is reading. A held epic's reading opens with its planner's `report.md`.
 //!
 //! `s` signs the epic through `app::epic::sign`, refused inside an instance, after the same 5 s
 //! undo as a ruling (`ChairAction::Sign`); while it waits the epic shows as signing. Once every
@@ -80,7 +80,7 @@ fn head(page: &mut Page<'_, '_>, state: &ChairState, epic: &EpicView) {
     if view.looks.signs(&state.root, epic.number) {
         page.line(Line::from(vec![
             view.paint(Meaning::Waiting, "signing…"),
-            view.paint(Meaning::Dim, format!("{release} · u takes it back")),
+            view.paint(Meaning::Dim, release),
         ]));
     } else {
         page.text(
@@ -90,6 +90,9 @@ fn head(page: &mut Page<'_, '_>, state: &ChairState, epic: &EpicView) {
         if let Some(way) = epic.way_on() {
             page.text(Some(Meaning::Waiting), &way);
         }
+    }
+    if let Some(hold) = &epic.hold {
+        page.text(Some(Meaning::Waiting), &format!("Held: {hold}"));
     }
 }
 
@@ -178,6 +181,17 @@ fn document(
     page.blank();
 }
 
+/// The planner's report of a held epic, above what else is read of it.
+fn planner_report(page: &mut Page<'_, '_>, read: &EpicRead) {
+    page.text(Some(Meaning::Bold), "The planner's report · report.md");
+    match &read.report {
+        Ok(report) if report.is_empty() => page.text(Some(Meaning::Dim), "It is empty."),
+        Ok(report) => page.text(None, report),
+        Err(why) => page.text(Some(Meaning::Failed), why),
+    }
+    page.blank();
+}
+
 /// The read epic's body and its release's documents.
 fn read_body(page: &mut Page<'_, '_>, read: &EpicRead) {
     page.text(Some(Meaning::Bold), &format!("The epic · {}", read.epic));
@@ -231,7 +245,12 @@ pub fn read_page(page: &mut Page<'_, '_>, state: &ChairState, cursor: &Cursor) {
     sign_foot(page, state, epic);
     page.blank();
     match view.looks.epic(epic.number) {
-        Some(read) => read_body(page, read),
+        Some(read) => {
+            if epic.hold.is_some() {
+                planner_report(page, read);
+            }
+            read_body(page, read);
+        }
         None => {
             page.line(Line::from(vec![
                 view.paint(Meaning::Verb, view.spinner()),

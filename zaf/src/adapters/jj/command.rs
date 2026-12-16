@@ -44,6 +44,12 @@ impl JjCommand {
     /// Runs `jj` with `args`, snapshotting the working copy first as jj does unless the runner is
     /// [`JjCommand::read_only`]; its stdout, or [`PortError::Backend`] carrying its stderr.
     pub(super) fn run(&self, args: &[&str]) -> Result<String, PortError> {
+        let stdout = self.run_bytes(args)?;
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    /// [`JjCommand::run`], with stdout as the bytes jj printed.
+    pub(super) fn run_bytes(&self, args: &[&str]) -> Result<Vec<u8>, PortError> {
         let mut command = Command::new("jj");
         command.args(["--no-pager", "--color=never"]);
         if self.ignore_working_copy {
@@ -65,7 +71,7 @@ impl JjCommand {
             let failure = format!("jj {}: {}", args.join(" "), stderr.trim());
             return Err(PortError::Backend(failure));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output.stdout)
     }
 
     /// The commits a revset names, newest first; an empty revset is an empty list.

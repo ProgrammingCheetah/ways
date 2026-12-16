@@ -26,7 +26,7 @@ use crate::app::bookkeeper::waits::Waits;
 use crate::app::chair::ReleaseVersion;
 use crate::app::schedule::scheduler::until_batch;
 use crate::composition::Composition;
-use crate::domain::{BatchDue, BatchRule, TicketId, WaitsOn, due};
+use crate::domain::{BatchDue, BatchRule, TicketId, VersionState, WaitsOn, due};
 use crate::manifest::BookkeeperSection;
 use crate::ports::{Board, Holder};
 
@@ -35,6 +35,8 @@ use crate::ports::{Board, Holder};
 pub struct DueStep<'a> {
     /// The release the scheduler builds: only its questions are batched.
     pub version: &'a ReleaseVersion,
+    /// The version's state: an archived version's questions are never batched (design D36).
+    pub state: VersionState,
     /// `[bookkeeper]`'s `start_at`, `quiet_seconds` and `longest_wait_minutes`.
     pub rule: BatchRule,
     /// Whether the holder of a run folder is alive.
@@ -59,10 +61,18 @@ impl<'a> DueStep<'a> {
     ) -> Option<Self> {
         (under_broker && section.enabled).then(|| Self {
             version,
+            state: VersionState::Active,
             rule: section.rule(),
             alive,
             launch,
         })
+    }
+
+    /// The step for a version in `state`.
+    #[must_use]
+    pub fn in_state(mut self, state: VersionState) -> Self {
+        self.state = state;
+        self
     }
 }
 
@@ -103,10 +113,20 @@ pub fn next_batch(
         return None;
     }
     let board = composition.board().ok()?;
+    let version = ReleaseVersion::from(version);
+    let vcs = composition.vcs().ok();
+    let state = crate::app::versions::Versions::read(
+        composition.root(),
+        composition.manifest(),
+        vcs.as_deref(),
+        None,
+    )
+    .state(&version);
     let waiting = waiting(
         board.as_ref(),
         &composition.state_dir(),
-        &ReleaseVersion::from(version),
+        &version,
+        &state,
         &process::alive,
         ticked_at,
     )
@@ -126,9 +146,17 @@ pub fn waiting(
     board: &dyn Board,
     state_dir: &Path,
     version: &ReleaseVersion,
+    state: &VersionState,
     alive: &dyn Fn(&Holder) -> bool,
     now: SystemTime,
 ) -> Result<Waiting, String> {
+    // An archived version's questions are left out of the batch (design D36, E8 part 4).
+    if matches!(state, VersionState::Archived(_)) {
+        return Ok(Waiting {
+            questions: Vec::new(),
+            running: false,
+        });
+    }
     let waits = Waits::read(board, true, version).map_err(|error| error.to_string())?;
     // The runs' rulings through the cache, never every ruling on the board each tick.
     let runs = bookkeeper_runs_ruled(state_dir, board, alive, &|| {
@@ -203,7 +231,7 @@ pub fn launch_due(
     step: &mut DueStep<'_>,
     now: SystemTime,
 ) -> Result<Option<BatchLaunched>, String> {
-    let waiting = waiting(board, state_dir, step.version, step.alive, now)?;
+    let waiting = waiting(board, state_dir, step.version, &step.state, step.alive, now)?;
     if waiting.due(&step.rule, now) != BatchDue::Now {
         return Ok(None);
     }

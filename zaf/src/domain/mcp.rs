@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::RoleName;
 use super::epic::{CHALLENGER_ROLE, PLANNING_ROLE};
+use super::{ReleaseVersion, RoleName, TicketId};
 
 /// The role of the release instance, which files fix tasks as a re-plan (D20).
 const RELEASE_ROLE: &str = "release";
@@ -48,6 +48,34 @@ const BOOKKEEPER_MAY_RUN: &[&[&str]] = &[
     &["bookkeeper", "check"],
 ];
 
+/// What a planning session may run besides `epic file` (0.6.5 D39): the verbs that only read,
+/// and `begin ready`. An allowlist, closed unless named, so a verb added later is refused to it
+/// until it is named here.
+const PLANNING_MAY_RUN: &[&[&str]] = &[
+    &["board", "ready"],
+    &["board", "lint"],
+    &["epic", "list"],
+    &["epic", "show"],
+    &["epic", "wait"],
+    &["plan", "check"],
+    &["plan", "show"],
+    &["plan", "verify"],
+    &["spawn", "trace"],
+    &["changes"],
+    &["status"],
+    &["asklog"],
+    &["report"],
+    &["guard"],
+    &["doctor"],
+    &["begin", "ready"],
+];
+
+/// Why a planning session's call is refused, one sentence (0.6.5 D39).
+const PLANNING_REFUSED: &str = "A planning session reads, files its own version's epic with `epic file` and runs `begin ready`; raise anything else with the Engineer.";
+
+/// Why a planning session's replace of another version's epic is refused (0.6.5 D39).
+const PLANNING_OWN_VERSION: &str = "A planning session files, reads and replaces only epics of its own version; raise it with the Engineer.";
+
 /// Whether the Bookkeeper is on for the project (0.6.2 D15, D22): a fact the composition hands
 /// the policy, which never reads the manifest itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,6 +97,8 @@ pub enum McpCaller {
     Outside,
     /// An instance of this role, named by `ZAF_INSTANCE`.
     Instance(RoleName),
+    /// A planning session of this version, in its box (0.6.5 D39).
+    Planning(ReleaseVersion),
 }
 
 /// One tool the server lists: a verb of the binary.
@@ -184,6 +214,17 @@ pub struct CommandPath {
     pub watch: bool,
     /// Whether `hub` serves (`--port` was given).
     pub serves: bool,
+    /// The epic the command names (`epic show <epic>`), if it names one.
+    pub epic: Option<TicketId>,
+    /// The version the command names or, for a command on an epic, the version that epic builds
+    /// toward: `epic file --version`, or the release the broker read off `epic`. A planning
+    /// session's policy reads it (0.6.5 D39).
+    pub version: Option<String>,
+    /// Whether `epic file` was given `--replace`.
+    pub replaces: bool,
+    /// The version of the epic `--replace` names, as the composition read it from the board;
+    /// `None` when it could not tell, which a planning session is refused.
+    pub replaced_version: Option<ReleaseVersion>,
 }
 
 impl CommandPath {
@@ -197,6 +238,10 @@ impl CommandPath {
             words: words.into_iter().map(Into::into).collect(),
             watch: false,
             serves: false,
+            epic: None,
+            version: None,
+            replaces: false,
+            replaced_version: None,
         }
     }
 }
@@ -285,6 +330,8 @@ impl Refused {
     fn applies(self, caller: &McpCaller, bookkeeper: BookkeeperState) -> bool {
         match (self, caller) {
             (Self::Everyone, _) | (Self::Instance, McpCaller::Instance(_)) => true,
+            // A planning session is judged before the rows (`Policy::judge_planning`).
+            (_, McpCaller::Planning(_)) => false,
             (Self::Roles(roles), McpCaller::Instance(role)) => roles.contains(&role.as_str()),
             (Self::AllInstancesBut(roles), McpCaller::Instance(role)) => {
                 !roles.contains(&role.as_str())
@@ -504,6 +551,11 @@ impl Policy {
         forbidden: &ForbiddenSection,
         bookkeeper: BookkeeperState,
     ) -> Verdict {
+        // A planning session is judged by its own allow-list, never by the rows: a command it
+        // does not name is refused, so a verb no row names does not run.
+        if let McpCaller::Planning(version) = caller {
+            return Self::judge_planning(version, path);
+        }
         for row in &ROWS {
             if row.refused.applies(caller, bookkeeper)
                 && row.names.iter().any(|names| names.hits(path, forbidden))
@@ -515,6 +567,39 @@ impl Policy {
             }
         }
         Verdict::Run
+    }
+
+    /// A planning session's call (0.6.5 D39): closed unless named, so a verb added later is
+    /// refused. `epic file` and `epic show` run for the session's own version only (the version
+    /// the command names, or the broker read off the epic), and `--replace` only on an epic of
+    /// that version.
+    fn judge_planning(version: &ReleaseVersion, path: &CommandPath) -> Verdict {
+        let starts = |prefix: &[&str]| {
+            path.words.len() >= prefix.len() && path.words.iter().zip(prefix).all(|(w, p)| w == p)
+        };
+        let refuse = |way_on| Verdict::Refuse {
+            what: Self::what(path),
+            way_on,
+        };
+        let own = path.version.as_deref() == Some(version.as_str());
+        if starts(&["epic", "file"]) {
+            // A file that names no version is the session's own; one that names another is not.
+            if path.version.is_some() && !own {
+                return refuse(PLANNING_OWN_VERSION);
+            }
+            if path.replaces && path.replaced_version.as_ref() != Some(version) {
+                return refuse(PLANNING_OWN_VERSION);
+            }
+            return Verdict::Run;
+        }
+        if starts(&["epic", "show"]) && !own {
+            return refuse(PLANNING_OWN_VERSION);
+        }
+        if PLANNING_MAY_RUN.iter().any(|prefix| starts(prefix)) {
+            Verdict::Run
+        } else {
+            refuse(PLANNING_REFUSED)
+        }
     }
 
     /// The command line that was refused.
@@ -1127,6 +1212,74 @@ mod tests {
             }
             assert_eq!(judge_with(&McpCaller::Outside, &path, state), Verdict::Run);
         }
+    }
+
+    fn planning() -> McpCaller {
+        McpCaller::Planning(ReleaseVersion::from("0.6.5"))
+    }
+
+    fn refused_to_planning(words: &[&str]) {
+        let path = CommandPath::new(words.iter().copied());
+        assert_eq!(
+            judge(&planning(), &path),
+            refuse(&Policy::what(&path), PLANNING_REFUSED),
+            "{words:?}"
+        );
+    }
+
+    #[test]
+    fn planning_session_cannot_start_a_build() {
+        refused_to_planning(&["spawn", "start"]);
+        refused_to_planning(&["spawn"]);
+    }
+
+    #[test]
+    fn planning_session_cannot_rule_on_a_question() {
+        refused_to_planning(&["board", "ruling"]);
+        refused_to_planning(&["epic", "sign"]);
+    }
+
+    #[test]
+    fn planning_session_cannot_release() {
+        refused_to_planning(&["do", "release"]);
+        refused_to_planning(&["do", "ship"]);
+        refused_to_planning(&["forge", "merge"]);
+    }
+
+    #[test]
+    fn verb_not_on_the_list_is_refused_to_a_planning_session() {
+        for words in [
+            &["verb", "added", "later"][..],
+            &["board", "file"],
+            &["plan", "file"],
+            &["begin"],
+            &["launch"],
+        ] {
+            refused_to_planning(words);
+        }
+        for words in [&["status"][..], &["begin", "ready"]] {
+            let path = CommandPath::new(words.iter().copied());
+            assert_eq!(judge(&planning(), &path), Verdict::Run, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn planning_session_cannot_replace_an_epic_of_another_version() {
+        let replace = |version: Option<&str>| CommandPath {
+            replaces: true,
+            replaced_version: version.map(ReleaseVersion::from),
+            ..CommandPath::new(["epic", "file"])
+        };
+        assert_eq!(judge(&planning(), &replace(Some("0.6.5"))), Verdict::Run);
+        for other in [Some("0.6.4"), None] {
+            assert_eq!(
+                judge(&planning(), &replace(other)),
+                refuse("zaf epic file", PLANNING_OWN_VERSION),
+                "{other:?}"
+            );
+        }
+        let plain = CommandPath::new(["epic", "file"]);
+        assert_eq!(judge(&planning(), &plain), Verdict::Run);
     }
 
     #[test]

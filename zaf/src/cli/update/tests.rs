@@ -364,6 +364,59 @@ fn a_failed_step_does_not_stop_the_rest() {
     assert_eq!(scene.merge(), NEW_MERGE);
 }
 
+/// Each hint `zaf update` ends on is followed, and the warning it came with is gone on the next
+/// update (#2856).
+#[test]
+fn each_update_hint_clears_its_warning() {
+    let working = || {
+        FakeCommands::new()
+            .with("claude", MARKETPLACE)
+            .with("git", DIFF)
+    };
+
+    // "kept as yours; zaf update shows them again": the next update asks, and a yes clears it.
+    let scene = Scene::new();
+    let (_, out) = scene.run("\nn\n", true);
+    assert!(
+        out.contains("kept as yours; zaf update shows them again."),
+        "{out}"
+    );
+    let (code, out) = scene.run("\ny\n", true);
+    assert_eq!(code, OK, "{out}");
+    assert!(!out.contains("kept as yours"), "{out}");
+    assert_eq!(scene.merge(), NEW_MERGE);
+
+    // A difference git cannot show is not asked again; the hint names git, and with git working
+    // the next update asks and the warning is gone.
+    let mut scene = Scene::with_commands(FakeCommands::new().with("claude", MARKETPLACE));
+    let (_, out) = scene.run("\n", true);
+    let hint =
+        "git could not show how; make `git diff --no-index` work, then zaf update asks about them.";
+    assert!(out.contains(hint), "{out}");
+    assert!(!out.contains("shows them again"), "{out}");
+    scene.commands = working();
+    let (code, out) = scene.run("\ny\n", true);
+    assert_eq!(code, OK, "{out}");
+    assert!(!out.contains("could not show how"), "{out}");
+    assert_eq!(scene.merge(), NEW_MERGE);
+
+    // "step(s) failed; fix what each says above, then zaf update runs them again": with the cause
+    // fixed, the next update runs the step and nothing fails.
+    let mut scene = Scene::with_commands(
+        FakeCommands::new()
+            .failing("claude", "claude: not logged in")
+            .with("git", DIFF),
+    );
+    let (code, out) = scene.run("\n\n\n", true);
+    assert_eq!(code, BACKEND, "{out}");
+    let hint = "1 step(s) failed; fix what each says above, then zaf update runs them again.";
+    assert!(out.contains(hint), "{out}");
+    scene.commands = working();
+    let (code, out) = scene.run("\n\n\n", true);
+    assert_eq!(code, OK, "{out}");
+    assert!(!out.contains("failed"), "{out}");
+}
+
 #[test]
 fn nothing_to_do_says_it_is_up_to_date() {
     let scene = Scene::new();

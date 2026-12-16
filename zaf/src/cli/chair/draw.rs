@@ -16,8 +16,19 @@ use super::palette;
 use super::panes::{Tone, first_shown, pane};
 use super::text::{fit, width};
 use crate::app::chair::ChairState;
+use crate::app::chair::load::Load;
 use crate::cli::steps::FRAMES;
 use crate::domain::screen::Meaning;
+
+/// An age in its largest whole unit: `45s`, `3m`, `5h`, `2d`.
+fn age_words(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
 
 /// The palette's width.
 const PALETTE_WIDTH: u16 = 40;
@@ -44,7 +55,7 @@ pub fn draw_into(chair: &Chair, buffer: &mut Buffer, area: Rect, now: Instant, w
         return;
     }
     let state = chair.shown();
-    tab_bar(chair, buffer, area, state.as_ref());
+    header(chair, buffer, area, state.as_ref());
     let dim = chair.theme.style(Meaning::Dim);
     let panes_area = chair.panes_area();
     for (x, y, glyph) in chair.layout.borders(panes_area) {
@@ -63,6 +74,7 @@ pub fn draw_into(chair: &Chair, buffer: &mut Buffer, area: Rect, now: Instant, w
     if let Mode::Reopen(selected) = chair.mode {
         reopen_list(chair, buffer, area, selected);
     }
+    question_box(chair, buffer, area);
 }
 
 /// Writes `spans` at `(x, y)`, cut at `width` cells.
@@ -87,30 +99,25 @@ fn joined(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> 
     spans
 }
 
-fn tab_bar(chair: &Chair, buffer: &mut Buffer, area: Rect, state: Option<&ChairState>) {
+/// The title row: the program, the project it was opened on and what waits on the Engineer
+/// there. One project, so there is nothing to pick and nothing to click.
+fn header(chair: &Chair, buffer: &mut Buffer, area: Rect, state: Option<&ChairState>) {
     let theme = chair.theme;
     let mut left = vec![
         Span::raw(" "),
         Span::styled("zaf", theme.style(Meaning::Program)),
         Span::raw("  "),
+        Span::styled(chair.project.name.to_string(), theme.style(Meaning::Noun)),
     ];
-    for (index, tab) in chair.tabs.iter().enumerate() {
-        let style = if index == chair.active {
-            theme.current()
-        } else {
-            theme.style(Meaning::Dim)
-        };
-        left.push(Span::styled(tab.name.to_string(), style));
-        let badge = chair.badge(index);
-        if badge > 0 {
-            left.push(Span::raw(" "));
-            left.push(Span::styled(
-                format!("?{badge}"),
-                theme.style(Meaning::Waiting),
-            ));
-        }
-        left.push(Span::raw("   "));
+    let badge = chair.badge();
+    if badge > 0 {
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            format!("?{badge}"),
+            theme.style(Meaning::Waiting),
+        ));
     }
+    left.push(Span::raw("   "));
     if let Some(pane) = chair.layout.maximised() {
         left.push(Span::styled(
             format!(" max: {} ", pane.name()),
@@ -227,14 +234,30 @@ fn status_line(chair: &Chair, buffer: &mut Buffer, area: Rect, now: Instant, wal
     let theme = chair.theme;
     let y = area.bottom().saturating_sub(2);
     let paint = |meaning: Meaning, text: &str| Span::styled(text.to_owned(), theme.style(meaning));
-    let tab = chair.tab();
+    let tab = &chair.project;
     // The age of what is shown, and the spinner while a read runs: both when both are true.
     let mut right = Vec::new();
     if tab.reading.is_some() {
         right.push(paint(Meaning::Verb, FRAMES[chair.frame % FRAMES.len()]));
         right.push(Span::raw(" "));
     }
+    // A read that failed says why, ahead of the age of what is still shown.
+    if let Load::Failed { why, .. } = &tab.load {
+        let said = super::text::fit(&format!("could not load: {why}"), 60);
+        right.push(paint(Meaning::Failed, &format!("{said} ")));
+    }
     match &tab.state {
+        // The screen an earlier run left: its age shows until the first read replaces it.
+        Some(_) if matches!(tab.load, Load::LastKnown { .. }) => {
+            let Load::LastKnown { at } = tab.load else {
+                unreachable!("matched above");
+            };
+            let seconds = wall.duration_since(at).map_or(0, |age| age.as_secs());
+            right.push(paint(
+                Meaning::Dim,
+                &format!("last known, {} old ", age_words(seconds)),
+            ));
+        }
         Some(state) => {
             let seconds = wall
                 .duration_since(state.gathered_at)
@@ -281,19 +304,12 @@ fn status_line(chair: &Chair, buffer: &mut Buffer, area: Rect, now: Instant, wal
             });
         }
         Status::Ask(ask) => left.extend(super::build::spans(ask, theme)),
-        Status::Phase(question) => left.extend(super::panes::phase::spans(&question, theme)),
         Status::Idle => {
-            let mut reminders = vec![
+            let reminders = vec![
                 vec![paint(Meaning::Dim, "Closing zaf never stops the build")],
                 vec![paint(Meaning::Verb, ":"), paint(Meaning::Dim, " actions")],
                 vec![paint(Meaning::Verb, "^w"), paint(Meaning::Dim, " windows")],
             ];
-            if chair.tabs.len() > 1 {
-                reminders.push(vec![
-                    paint(Meaning::Verb, &format!("1-{}", chair.tabs.len().min(9))),
-                    paint(Meaning::Dim, " projects"),
-                ]);
-            }
             for (index, reminder) in reminders.into_iter().enumerate() {
                 let mut next = left.clone();
                 if index > 0 {
@@ -475,6 +491,88 @@ fn reopen_list(chair: &Chair, buffer: &mut Buffer, area: Rect, selected: usize) 
         rule(('└', '┘'), None, None, verb),
         PALETTE_WIDTH,
     );
+}
+
+/// The question box (D45): the question shown, centred over every pane, its title on the top
+/// border with "n of m" when more wait, its lines and then the words of each key that answers it.
+fn question_box(chair: &Chair, buffer: &mut Buffer, area: Rect) {
+    let Some((question, at, total)) = chair.questions.shown() else {
+        return;
+    };
+    let theme = chair.theme;
+    let verb = theme.style(Meaning::Verb);
+    let mut rows: Vec<Vec<Span<'static>>> = question
+        .lines
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|(meaning, text)| Span::styled(text.to_string(), theme.style(*meaning)))
+                .collect()
+        })
+        .collect();
+    rows.push(Vec::new());
+    rows.extend(
+        question
+            .keys
+            .iter()
+            .map(|answer| vec![Span::raw(answer.words.to_string())]),
+    );
+    let widest = rows.iter().map(|row| cells(row)).max().unwrap_or(0);
+    let title = format!(" {} ", question.title);
+    let count = (total > 1).then(|| format!(" {at} of {total} "));
+    let heading = width(&title) + count.as_ref().map_or(0, |words| width(words));
+    let wanted = widest.max(heading + 2).max(30) + 2;
+    let room = usize::from(area.width).saturating_sub(2).max(4);
+    let inside = wanted.min(room - 2);
+    let total_width = u16::try_from(inside + 2).unwrap_or(u16::MAX);
+    let height = u16::try_from(rows.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let x = area.x + area.width.saturating_sub(total_width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let fill = inside.saturating_sub(heading + 1);
+    let mut top = vec![
+        Span::styled("┌─", verb),
+        Span::styled(fit(&title, inside.saturating_sub(1)), theme.bold()),
+        Span::styled("─".repeat(fill), verb),
+    ];
+    if let Some(words) = count {
+        top.push(Span::styled(words, theme.style(Meaning::Dim)));
+    }
+    top.push(Span::styled("┐", verb));
+    clear(buffer, Rect::new(x, y, total_width, height));
+    put(buffer, x, y, top, total_width);
+    for (row, spans) in rows.into_iter().enumerate() {
+        let row_y = y + 1 + u16::try_from(row).unwrap_or(0);
+        if row_y + 1 >= y + height {
+            break;
+        }
+        let gap = inside.saturating_sub(1 + cells(&spans));
+        let mut line = vec![Span::styled("│", verb), Span::raw(" ")];
+        line.extend(cut(spans, inside.saturating_sub(1)));
+        line.push(Span::raw(" ".repeat(gap)));
+        line.push(Span::styled("│", verb));
+        put(buffer, x, row_y, line, total_width);
+    }
+    let bottom = format!("└{}┘", "─".repeat(inside));
+    put(
+        buffer,
+        x,
+        y + height - 1,
+        vec![Span::styled(bottom, verb)],
+        total_width,
+    );
+}
+
+/// Blanks `rect`, so what is under the box does not show through.
+fn clear(buffer: &mut Buffer, rect: Rect) {
+    for y in rect.top()..rect.bottom() {
+        for x in rect.left()..rect.right() {
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                cell.reset();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

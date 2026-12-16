@@ -1,10 +1,11 @@
 #!/bin/sh
-# zaf description: commit the release folder (ZAF_RELEASE_DIR), as the working copy holds it, in one commit on the version's integration branch (ZAF_BASE) and push the branch, printing `committed <id>`; a branch that already holds the folder as it stands is quiet; the working copy never moves and files outside the folder are never committed
+# zaf description: commit the release folder (ZAF_RELEASE_DIR), and the versions file beside it (versions.toml, when there is one), as the working copy holds them, in one commit on the version's integration branch (ZAF_BASE) and push the branch, printing `committed <id>`; a branch that already holds both as they stand is quiet; the working copy never moves and no other file is committed
 # zaf 1: refused: ZAF_VERSION, ZAF_BASE or ZAF_RELEASE_DIR is unset or unusable, or the integration branch is not on the remote
 # zaf 2: a backend failed (jj is missing or refused, the fetch failed, or the push failed)
 # zaf mode: 750
 # zaf group: release
 # zaf vcs: jj
+# changed: takes the versions file (versions.toml) beside the release folders along in its commit, when the working copy has one
 # changed: runs the jj `[vcs] program` names (ZAF_VCS_PROGRAM), else jj on PATH
 # changed: marked `vcs: jj`: a git project takes a `papers-commit.git` and never this file
 
@@ -50,7 +51,17 @@ case $dir in
         exit 1
         ;;
 esac
-folder="root:\"$dir\""
+# The versions file sits beside the release folders.
+case $dir in
+    */*) versions=${dir%/*}/versions.toml ;;
+    *) versions=versions.toml ;;
+esac
+# The paths the commit takes, as filesets. Only a versions file that is there is named, so the
+# branch never loses the one it holds.
+set -- "root:\"$dir\""
+if [ -f "$ZAF_ROOT/$versions" ]; then
+    set -- "$@" "root:\"$versions\""
+fi
 
 jj_run() {
     jj --no-pager --color=never --ignore-working-copy -R "$ZAF_ROOT" "$@"
@@ -95,8 +106,8 @@ if [ -z "$head" ]; then
     exit 1
 fi
 
-# Nothing differs between the branch and the working copy in the folder: nothing to commit.
-if ! changed=$(jj_run diff --summary --from "$head" --to "$wc_commit" -- "$folder" 2>&1); then
+# Nothing differs between the branch and the working copy in those paths: nothing to commit.
+if ! changed=$(jj_run diff --summary --from "$head" --to "$wc_commit" -- "$@" 2>&1); then
     printf '%s\n' "$changed" >&2
     exit 2
 fi
@@ -119,7 +130,7 @@ elif [ "$local_head" != "$head" ]; then
 fi
 
 # A new commit beside the working copy (never edited into it), holding the folder as the working
-# copy does: restoring the folder's paths takes in a file added, changed or removed there. It is
+# copy does: restoring those paths takes in a file added, changed or removed there. It is
 # named by its change id, which a rewrite keeps.
 message="zaf: the papers of $ZAF_VERSION"
 if ! created=$(jj_run new --no-edit -r "$head" -m "$message" 2>&1); then
@@ -136,7 +147,7 @@ undo() {
     jj_run abandon "$new" >/dev/null 2>&1
 }
 
-if ! restored=$(jj_run restore --from "$wc_commit" --into "$new" -- "$folder" 2>&1); then
+if ! restored=$(jj_run restore --from "$wc_commit" --into "$new" -- "$@" 2>&1); then
     printf '%s\n' "$restored" >&2
     undo
     exit 2

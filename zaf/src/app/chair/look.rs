@@ -23,16 +23,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::ReleaseVersion;
+use crate::adapters::runner::REPORT_FILE;
 use crate::app::hub::{Report, reports_file};
+use crate::app::login::run_failed_on_login;
 use crate::app::plan::show::{PlanView, ShowError, show, show_before};
 use crate::app::plan::verify::verify;
 use crate::app::release::ReleaseFolder;
 use crate::app::schedule::record::{OUTPUT_FILE, PHASES_DIR, read_run, read_text};
+use crate::app::spawn::{RUNS_DIR, runs};
 use crate::composition::Composition;
 use crate::domain::plan::shape::ShapeFailure;
 use crate::domain::schedule::RunRecord;
 use crate::domain::{
-    DeliverableId, DocumentSignature, TicketId, deliverables, printable, unclear_lines,
+    BodyHash, ClosedEpic, DeliverableId, DocumentSignature, PLANNING_ROLE, TicketId, deliverables,
+    printable, unclear_lines,
 };
 use crate::manifest::Manifest;
 use crate::ports::Holder;
@@ -57,6 +61,10 @@ pub enum Look {
     Graph(TicketId),
     /// The Deliverables of a release's `understanding.md`, flagged ones first (D12).
     Deliverables(ReleaseVersion),
+    /// The text of a version's unsigned epics, hashed as the box asks to sign them (D50).
+    Version(ReleaseVersion, Vec<TicketId>),
+    /// The closed epics of these archived versions, read when `h` is first pressed (D30).
+    ArchivedClosed(Vec<ReleaseVersion>),
 }
 
 /// What a look read.
@@ -70,6 +78,24 @@ pub enum Looked {
     Graph(Box<GraphRead>),
     /// A release's Deliverables.
     Deliverables(DeliverablesRead),
+    /// A version's epics as the box asks about them.
+    Version(VersionRead),
+    /// The closed epics of the archived versions, or why they could not be read.
+    ArchivedClosed(Result<Vec<ClosedEpic>, String>),
+}
+
+/// What one epic of a version's question read: its title and the hash of its text, or why it could
+/// not be read.
+pub type EpicReadForSigning = Result<(String, BodyHash), String>;
+
+/// A version's epics read when the box asks to sign them (D50): each with its title and the hash
+/// of its text then, which the yes passes on to `sign_version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionRead {
+    /// The version.
+    pub version: ReleaseVersion,
+    /// Each epic asked about, with what was read of it.
+    pub epics: Vec<(TicketId, EpicReadForSigning)>,
 }
 
 /// A release's Deliverables as the palette's reopen entry lists them (D12).
@@ -116,6 +142,9 @@ pub struct EpicRead {
     pub body: Result<String, String>,
     /// Its release's documents, when its body names a release.
     pub release: Option<ReleaseRead>,
+    /// The `report.md` of its last planning run, or why there is none to show: what a held epic's
+    /// reading opens with (design 0.6.5 D6).
+    pub report: Result<String, String>,
 }
 
 /// A release's documents, read from its folder.
@@ -190,11 +219,60 @@ impl RunTail {
 /// a recorded process still runs.
 pub fn read(root: &Path, state_dir: &Path, look: Look, alive: &dyn Fn(&Holder) -> bool) -> Looked {
     match look {
-        Look::Epic(epic) => Looked::Epic(read_epic(root, epic)),
+        Look::Epic(epic) => Looked::Epic(read_epic(root, state_dir, epic)),
         Look::Ticket(ticket) => Looked::Ticket(read_ticket(state_dir, ticket, alive)),
         Look::Graph(epic) => Looked::Graph(Box::new(read_graph(root, epic))),
         Look::Deliverables(version) => Looked::Deliverables(read_deliverables(root, version)),
+        Look::Version(version, epics) => Looked::Version(read_version(root, version, &epics)),
+        Look::ArchivedClosed(versions) => {
+            Looked::ArchivedClosed(read_closed_epics(root, &versions))
+        }
     }
+}
+
+/// The titles and the hashed text of `epics`, read from the board of the project at `root` now.
+pub fn read_version(root: &Path, version: ReleaseVersion, epics: &[TicketId]) -> VersionRead {
+    let board = Composition::load(root)
+        .map_err(|error| format!("the manifest cannot be read: {error}"))
+        .and_then(|composition| composition.board().map_err(|error| error.to_string()));
+    let epics = epics
+        .iter()
+        .map(|epic| {
+            let read = match &board {
+                Ok(board) => board
+                    .epic(*epic)
+                    .map(|read| (printable(read.title.as_str()), BodyHash::of(&read.body)))
+                    .map_err(|error| printable(&error.to_string())),
+                Err(why) => Err(printable(why)),
+            };
+            (*epic, read)
+        })
+        .collect();
+    VersionRead { version, epics }
+}
+
+/// The closed epics of `versions` on the board of the project at `root`, printable, or why they
+/// could not be read. No comment and no dependency is read.
+pub fn read_closed_epics(
+    root: &Path,
+    versions: &[ReleaseVersion],
+) -> Result<Vec<ClosedEpic>, String> {
+    let composition = Composition::load(root)
+        .map_err(|error| printable(&format!("the manifest cannot be read: {error}")))?;
+    let board = composition
+        .board()
+        .map_err(|error| printable(&error.to_string()))?;
+    let closed = board
+        .closed_epics(versions)
+        .map_err(|error| printable(&error.to_string()))?;
+    Ok(closed
+        .into_iter()
+        .map(|epic| ClosedEpic {
+            title: printable(&epic.title),
+            version: ReleaseVersion::from(printable(epic.version.as_str())),
+            ..epic
+        })
+        .collect())
 }
 
 /// The Deliverables of `version`'s `understanding.md` in the project at `root`: those a flag line
@@ -294,8 +372,10 @@ pub fn read_graph(root: &Path, epic: TicketId) -> GraphRead {
 }
 
 /// The epic `epic` of the project at `root`: its body from the board, and its release's
-/// documents from the folder `[release] folder` names.
-pub fn read_epic(root: &Path, epic: TicketId) -> EpicRead {
+/// documents from the folder `[release] folder` names; and, from the run folders of
+/// `state_dir`, its planner's report.
+pub fn read_epic(root: &Path, state_dir: &Path, epic: TicketId) -> EpicRead {
+    let report = planner_report(state_dir, epic);
     let composition = match Composition::load(root) {
         Ok(composition) => composition,
         Err(error) => {
@@ -303,6 +383,7 @@ pub fn read_epic(root: &Path, epic: TicketId) -> EpicRead {
                 epic,
                 body: Err(printable(&format!("the manifest cannot be read: {error}"))),
                 release: None,
+                report,
             };
         }
     };
@@ -321,7 +402,37 @@ pub fn read_epic(root: &Path, epic: TicketId) -> EpicRead {
         epic,
         body,
         release: version.map(|version| release_read(root, composition.manifest(), &version)),
+        report,
     }
+}
+
+/// The `report.md` of the last planning run of `epic` under `state_dir`, printable: the run whose
+/// launch the tick reads last, so one that failed on the model login is passed over. Else why
+/// there is none to show.
+fn planner_report(state_dir: &Path, epic: TicketId) -> Result<String, String> {
+    let runs = runs::read_all(state_dir)
+        .map_err(|error| printable(&format!("the run folders cannot be read: {error}")))?;
+    let last = runs
+        .iter()
+        .filter(|run| {
+            run.instance().is_some_and(|instance| {
+                instance.epic == epic && instance.role.as_str() == PLANNING_ROLE
+            }) && !run_failed_on_login(&run.dir)
+        })
+        .max_by_key(|run| {
+            let record = run.record.as_ref()?;
+            humantime::parse_rfc3339_weak(&record.reserved_at).ok()
+        })
+        .ok_or_else(|| "No planning run of this epic is recorded.".to_owned())?;
+    let report = last.dir.join(REPORT_FILE);
+    read_log(&report, &state_dir.join(RUNS_DIR), End::Tail)
+        .map(|text| printable(text.trim_end()))
+        .ok_or_else(|| {
+            printable(&format!(
+                "The last planning run left no report: {} is not there, or cannot be read.",
+                report.display()
+            ))
+        })
 }
 
 /// The documents of `version`'s release folder under `root`.

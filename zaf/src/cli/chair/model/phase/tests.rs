@@ -9,7 +9,7 @@ use crate::cli::chair::keys::Key;
 use crate::cli::chair::layout::PaneId;
 use crate::cli::chair::palette;
 use crate::cli::chair::panes::Tone;
-use crate::cli::chair::panes::phase::{PhaseCommand, PhaseEvent, QUIET_FOR, Question, Stage};
+use crate::cli::chair::panes::phase::{PhaseCommand, PhaseEvent, QUIET_FOR, Stage};
 use crate::cli::chair::support::{chair, root, start, ways};
 
 const SIZE: (u16, u16) = (100, 30);
@@ -38,12 +38,24 @@ fn running(now: Instant) -> Chair {
     chair
 }
 
-/// The question on the status line about the session, as plain words.
+/// The question about the session, as plain words: the sign question is in the box, the others
+/// on the status line.
 fn asked(chair: &Chair, now: Instant) -> Option<String> {
-    match chair.status(now) {
-        Status::Phase(question) => Some(question.to_string()),
-        _ => None,
-    }
+    let _ = now;
+    chair
+        .questions
+        .shown()
+        .map(|(question, _, _)| said(question))
+}
+
+/// The text of every line of `question`, one string.
+fn said(question: &crate::cli::chair::modal::Question) -> String {
+    question
+        .lines
+        .iter()
+        .flat_map(|line| line.iter().map(|(_, text)| text.to_string()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn stage(chair: &Chair) -> Option<Stage> {
@@ -129,9 +141,9 @@ fn ctrl_w_c_asks_first_when_the_phase_is_not_ready() {
     let mut chair = running(now);
 
     assert!(press(&mut chair, &[Key::CtrlW, Key::Char('c')], now).is_empty());
-    assert_eq!(
-        asked(&chair, now).as_deref(),
-        Some("Claude has not marked the design ready. End the session? [y/N]")
+    assert!(
+        asked(&chair, now)
+            .is_some_and(|words| words.contains("Claude has not marked the design ready"))
     );
     assert!(!chair.typing_to_claude(), "the question takes the keys");
 
@@ -216,14 +228,9 @@ fn the_end_closes_the_pane_and_the_sign_question_follows() {
     );
     // The pane closed on its own: a second passes before a key counts (R1).
     let now = now + QUIET_FOR;
-    assert_eq!(
-        chair.status(now),
-        Status::Phase(Question {
-            words: "Sign it?".to_owned(),
-            yes: true,
-            aside: Some(".teams/releases/0.5.3/design.md".to_owned()),
-        })
-    );
+    let (question, _, _) = chair.questions.shown().expect("the box asks");
+    assert_eq!(question.title, "Sign the design?");
+    assert!(said(question).contains(".teams/releases/0.5.3/design.md"));
     assert!(
         press(&mut chair, &[Key::Char('j')], now).is_empty(),
         "j answers nothing"
@@ -241,9 +248,26 @@ fn the_end_closes_the_pane_and_the_sign_question_follows() {
         },
         now,
     );
-    assert_eq!(commands, [Command::ReadNow(0)]);
+    assert_eq!(commands, [Command::ReadNow]);
     assert!(chair.phase.session.is_none());
     assert!(!chair.phase.follow);
+}
+
+#[test]
+fn signing_papers_asks_in_the_box() {
+    let now = start();
+    let mut chair = running(now);
+    chair.phase_event(
+        PhaseEvent::Asked("Sign /srv/ways/.teams/releases/0.5.3/design.md? [Y/n] ".to_owned()),
+        now,
+    );
+    let (question, _, _) = chair.questions.shown().expect("the box asks");
+    assert_eq!(question.title, "Sign the design?");
+    assert_eq!(
+        press(&mut chair, &[Key::Enter], now + QUIET_FOR),
+        [Command::Phase(PhaseCommand::Answer("y\n".to_owned()))]
+    );
+    assert!(!chair.questions.is_up());
 }
 
 #[test]
@@ -283,7 +307,7 @@ fn signed_objectives_lead_on_to_the_design_item() {
     );
     assert!(chair.phase.follow);
 
-    chair.gathered(0, GatherEvent::Gathered(Box::new(ways())));
+    chair.gathered(GatherEvent::Gathered(Box::new(ways())));
 
     assert!(!chair.phase.follow);
     assert_eq!(chair.focus, PaneId::Inbox);
@@ -297,9 +321,8 @@ fn q_asks_first_while_a_session_runs() {
     chair.set_focus(PaneId::Inbox);
 
     assert!(press(&mut chair, &[Key::Char('q')], now).is_empty());
-    assert_eq!(
-        asked(&chair, now).as_deref(),
-        Some("Quit? The Claude session ends with zaf. [y/N]")
+    assert!(
+        asked(&chair, now).is_some_and(|words| words.contains("Quit? The Claude session ends"))
     );
     assert!(press(&mut chair, &[Key::Char('n')], now).is_empty());
     assert_eq!(
@@ -386,18 +409,68 @@ fn the_palette_starts_the_due_phase_and_leaves_its_pane_from_anywhere() {
 
     chair.mode = Mode::Palette(at("Leave the phase pane"));
     assert!(press(&mut chair, &[Key::Enter], now).is_empty());
-    assert_eq!(
-        asked(&chair, now).as_deref(),
-        Some("Claude has not marked the design ready. End the session? [y/N]")
+    assert!(
+        asked(&chair, now)
+            .is_some_and(|words| words.contains("Claude has not marked the design ready"))
     );
     assert_eq!(press(&mut chair, &[Key::Char('y')], now), [typed(b"\x0c")]);
 
     // The palette's q asks first too while the session runs.
     chair.mode = Mode::Palette(at("Quit (the build goes on)"));
     assert!(press(&mut chair, &[Key::Enter], now).is_empty());
+    assert!(
+        asked(&chair, now).is_some_and(|words| words.contains("Quit? The Claude session ends"))
+    );
+}
+
+#[test]
+fn leaving_a_session_asks_in_the_box() {
+    let now = start();
+    let mut chair = running(now);
+    assert!(press(&mut chair, &[Key::CtrlW, Key::Char('c')], now).is_empty());
+    let (question, _, _) = chair.questions.shown().expect("the box asks");
+    assert!(said(question).contains("Claude has not marked the design ready"));
+    assert!(!chair.typing_to_claude());
+    // Enter goes on; a later y ends it.
+    assert!(press(&mut chair, &[Key::Enter], now).is_empty());
+    assert!(!chair.questions.is_up());
+    assert_eq!(stage(&chair), Some(Stage::Running));
+    press(&mut chair, &[Key::CtrlW, Key::Char('c')], now);
+    assert_eq!(press(&mut chair, &[Key::Char('y')], now), [typed(b"\x0c")]);
+    assert!(!chair.questions.is_up());
+}
+
+#[test]
+fn quitting_asks_in_the_box() {
+    let now = start();
+    let mut chair = running(now);
+    chair.set_focus(PaneId::Inbox);
+    assert!(press(&mut chair, &[Key::Char('q')], now).is_empty());
+    let (question, _, _) = chair.questions.shown().expect("the box asks");
+    assert!(said(question).contains("Quit? The Claude session ends"));
+    assert!(press(&mut chair, &[Key::Esc], now).is_empty());
+    assert!(!chair.questions.is_up());
     assert_eq!(
-        asked(&chair, now).as_deref(),
-        Some("Quit? The Claude session ends with zaf. [y/N]")
+        press(&mut chair, &[Key::Char('q'), Key::Char('y')], now),
+        [Command::Quit]
+    );
+}
+
+#[test]
+fn status_line_asks_nothing() {
+    let now = start();
+    let mut chair = running(now);
+    press(&mut chair, &[Key::CtrlW, Key::Char('c')], now);
+    assert!(chair.questions.is_up());
+    assert!(matches!(chair.status(now), Status::Idle), "leaving");
+    press(&mut chair, &[Key::Enter], now);
+    chair.set_focus(PaneId::Inbox);
+    press(&mut chair, &[Key::Char('q')], now);
+    assert!(chair.questions.is_up());
+    // What is left of the answer to leaving is a result, never a question.
+    assert!(
+        matches!(chair.status(now), Status::Idle | Status::Note(_)),
+        "quitting"
     );
 }
 
@@ -646,17 +719,24 @@ fn chair_build_question_y_does_not_sign() {
     let (mut chair, now) = closed(start());
     let mut state = ways();
     state.now.watch = Some(WatchView {
+        end: None,
         running: false,
         pid: None,
         version: None,
     });
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     press(&mut chair, &[Key::Char('b')], now);
-    assert!(matches!(chair.mode, Mode::Ask(_)), "{:?}", chair.mode);
+    assert_eq!(chair.box_asks.len(), 1, "{:?}", chair.box_asks);
     asks_to_sign(&mut chair, now);
-    assert_eq!(asked(&chair, now), None, "the sign question waits");
 
-    let commands = press(&mut chair, &[Key::Char('y')], now);
+    let question = chair.box_asks[0].0.clone();
+    let commands = chair.box_answered(
+        crate::cli::chair::modal::Answered::Chosen {
+            question,
+            key: Key::Char('y'),
+        },
+        now,
+    );
 
     assert!(!answers_sign(&commands), "{commands:?}");
     assert!(matches!(
@@ -753,7 +833,7 @@ fn chair_palette_reopens_understanding_on_a_picked_deliverable() {
     let version = ReleaseVersion::from("0.5.3");
     assert_eq!(
         commands,
-        [Command::Look(0, Look::Deliverables(version.clone()))]
+        [Command::Look(Look::Deliverables(version.clone()))]
     );
     assert!(
         chair.phase.session.is_none(),
@@ -766,13 +846,10 @@ fn chair_palette_reopens_understanding_on_a_picked_deliverable() {
         words: format!("words of {id}"),
         flag: flag.map(str::to_owned),
     };
-    chair.looked(
-        0,
-        Looked::Deliverables(DeliverablesRead {
-            version: version.clone(),
-            picks: Ok(vec![pick("DL2", Some("unclear")), pick("DL1", None)]),
-        }),
-    );
+    chair.looked(Looked::Deliverables(DeliverablesRead {
+        version: version.clone(),
+        picks: Ok(vec![pick("DL2", Some("unclear")), pick("DL1", None)]),
+    }));
     let commands = press(&mut chair, &[Key::Enter], now);
     let (rows, columns) = chair.phase_size().expect("laid out");
     assert_eq!(
@@ -786,4 +863,48 @@ fn chair_palette_reopens_understanding_on_a_picked_deliverable() {
         })]
     );
     assert_eq!(chair.focus, PaneId::Phase);
+}
+
+#[test]
+fn enter_on_a_flagged_deliverable_reopens_understanding_on_it() {
+    use crate::app::chair::InboxItem;
+    use crate::app::hub::next::NextKind;
+    use crate::domain::DeliverableId;
+
+    let now = start();
+    let mut state = ways();
+    state.inbox.insert(
+        0,
+        InboxItem {
+            kind: NextKind::Phase,
+            title: "Release 0.5.3: the design flags DL2 as unclear".to_owned(),
+            blocks: 0,
+            how: "Reopen it.".to_owned(),
+            command: Some(
+                "cd /srv/ways && zaf begin --version 0.5.3 --phase understanding --deliverable DL2"
+                    .to_owned(),
+            ),
+            link: None,
+            number: None,
+            question: None,
+            begins: None,
+        },
+    );
+    let mut chair = chair(SIZE);
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
+    chair.focus = PaneId::Inbox;
+
+    let commands = press(&mut chair, &[Key::Enter], now);
+
+    let (rows, columns) = chair.phase_size().expect("laid out");
+    assert_eq!(
+        commands,
+        [Command::Phase(PhaseCommand::Start {
+            root: root(),
+            version: ReleaseVersion::from("0.5.3"),
+            deliverable: Some(DeliverableId::from("DL2")),
+            rows,
+            columns,
+        })]
+    );
 }

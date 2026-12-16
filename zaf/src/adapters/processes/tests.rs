@@ -2,6 +2,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Stdio};
 
 use super::*;
+use crate::adapters::process::CleanSignals;
 
 #[test]
 fn a_stat_line_with_a_terminal_says_so() {
@@ -133,12 +134,17 @@ fn end_refuses_pid_zero_one_and_its_own_without_signalling() {
 #[test]
 fn end_stops_a_process_with_term() {
     let dir = tempfile::tempdir().expect("a folder");
-    let mut child = Command::new("sleep")
-        .arg("30")
-        .current_dir(dir.path())
-        .stdin(Stdio::null())
-        .spawn()
-        .expect("sleep starts");
+    // Started from a thread that holds the stop signals, as the scheduler's are.
+    let mut child = crate::adapters::process::with_stop_held(|| {
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .clean_signals();
+        command.spawn().expect("sleep starts")
+    })
+    .expect("held");
     let pid = Pid::from(child.id());
     MachineProcesses
         .end(&[pid], Duration::from_millis(200))

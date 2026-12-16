@@ -76,7 +76,7 @@ fn a_write_that_ends_is_handed_to_the_chair() {
 
     let commands = on_update(&mut chair, Update::Written(ruling(285), outcome));
 
-    assert_eq!(commands, [Command::ReadNow(0)]);
+    assert_eq!(commands, [Command::ReadNow]);
     assert_eq!(
         chair.note.as_ref().map(|note| note.words.as_str()),
         Some("#285 ruled")
@@ -103,6 +103,14 @@ impl Controls for Starter {
         Err(Failure::Refused("no scheduler runs now".to_owned()))
     }
 
+    fn keep(
+        &self,
+        _root: &std::path::Path,
+        version: &crate::app::chair::ReleaseVersion,
+    ) -> Result<String, Failure> {
+        Ok(format!("{version} is the current version"))
+    }
+
     fn select(&self, _root: &std::path::Path, version: &str) -> Result<String, Failure> {
         Ok(format!("{version} is the current version"))
     }
@@ -121,6 +129,14 @@ impl Controls for Starter {
 
     fn resume_bookkeeper(&self, _root: &std::path::Path) -> Result<String, Failure> {
         Ok("resumed".to_owned())
+    }
+
+    fn archive(
+        &self,
+        _root: &std::path::Path,
+        _version: &ReleaseVersion,
+    ) -> Result<String, Failure> {
+        Ok("archived".to_owned())
     }
 }
 
@@ -146,7 +162,7 @@ fn a_control_runs_on_its_own_thread_and_its_outcome_reaches_the_chair() {
         Ok("the build of 0.5.2 started (pid 5150)".to_owned())
     );
     let mut chair = chair((80, 24));
-    assert_eq!(on_update(&mut chair, update), [Command::ReadNow(0)]);
+    assert_eq!(on_update(&mut chair, update), [Command::ReadNow]);
 }
 
 #[test]
@@ -260,7 +276,7 @@ fn a_write_the_writer_cannot_take_is_said_and_its_question_comes_back() {
 
     let commands = hand_on(&mut chair, &to_write, action);
 
-    assert_eq!(commands, [Command::ReadNow(0)]);
+    assert_eq!(commands, [Command::ReadNow]);
     let words = chair.note.as_ref().map(|note| note.words.clone());
     assert_eq!(
         words.as_deref(),

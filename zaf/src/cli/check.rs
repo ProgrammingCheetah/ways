@@ -880,6 +880,14 @@ HOME = "/overridden"
     struct SharedForge(Arc<crate::fakes::FakeForge>);
 
     impl Forge for SharedForge {
+        fn merged_from(
+            &self,
+            head: &crate::ports::BranchName,
+            base: &crate::ports::BranchName,
+        ) -> Result<Option<crate::ports::PrRef>, PortError> {
+            self.0.merged_from(head, base)
+        }
+
         fn checks(&self, pr: PrNumber) -> Result<Vec<crate::ports::Check>, PortError> {
             self.0.checks(pr)
         }

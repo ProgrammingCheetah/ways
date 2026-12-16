@@ -13,7 +13,7 @@ use crate::app::check::{CheckRecord, Verdict};
 
 mod gather;
 
-pub use gather::{PhaseUnreadable, gather_phase_facts};
+pub use gather::{PhaseUnreadable, gather_phase_facts, gather_phase_facts_held};
 
 mod live;
 

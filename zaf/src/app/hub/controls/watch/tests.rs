@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::app::projects::Projects;
 use crate::app::spawn::watch::{Started, Stopped};
+use crate::domain::ArchivedBy;
 
 /// A watcher that answers what it is told to and keeps what it was asked.
 struct Fake {
@@ -62,11 +63,54 @@ fn home_with_project() -> (tempfile::TempDir, tempfile::TempDir, String) {
 }
 
 fn post(home: &Path, watcher: &Fake, body: serde_json::Value) -> (&'static str, serde_json::Value) {
-    let answer = run(Some(home), watcher, body.to_string().as_bytes());
+    post_in(
+        home,
+        &|_: &Path, _: &str| VersionState::Active,
+        watcher,
+        body,
+    )
+}
+
+fn post_in(
+    home: &Path,
+    versions: &VersionReader,
+    watcher: &Fake,
+    body: serde_json::Value,
+) -> (&'static str, serde_json::Value) {
+    let answer = run(
+        Some(home),
+        Some(versions),
+        watcher,
+        body.to_string().as_bytes(),
+    );
     (
         answer.status,
         serde_json::from_str(&answer.body).expect("JSON"),
     )
+}
+
+#[test]
+fn browser_start_refuses_an_archived_version() {
+    let (home, _project, root) = home_with_project();
+    let watcher = Fake::new();
+    let archived = |_: &Path, _: &str| VersionState::Archived(ArchivedBy::Release);
+
+    let (status, body) = post_in(
+        home.path(),
+        &archived,
+        &watcher,
+        serde_json::json!({ "project": root, "action": "start", "version": "0.4.0" }),
+    );
+
+    assert_eq!(status, "409 Conflict", "{body}");
+    assert!(
+        body["refused"]
+            .as_str()
+            .unwrap()
+            .contains("0.4.0 is archived"),
+        "{body}"
+    );
+    assert!(watcher.asked().is_empty(), "nothing was started");
 }
 
 #[test]
@@ -182,7 +226,7 @@ fn a_body_that_is_not_a_watch_is_refused_and_nothing_runs() {
         (outside.to_string(), "404 Not Found"),
     ];
     for (ask, status) in asks {
-        let answer = run(Some(home.path()), &watcher, ask.as_bytes());
+        let answer = run(Some(home.path()), None, &watcher, ask.as_bytes());
         assert_eq!(answer.status, status, "{ask}");
         let body: serde_json::Value = serde_json::from_str(&answer.body).expect("JSON");
         assert!(body["refused"].is_string(), "{ask}: {body}");

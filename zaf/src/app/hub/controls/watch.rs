@@ -16,8 +16,11 @@
 use std::path::{Path, PathBuf};
 
 use super::project::{self, Refusal};
-use super::{Answer, Failure, Watcher};
+use super::{Answer, Failure, VersionReader, Watcher};
 use crate::app::spawn::watch::Stopped;
+use crate::app::versions::Versions;
+use crate::domain::{ReleaseVersion, VersionState};
+use crate::manifest::Manifest;
 
 /// What a body that is not a watch is told.
 const NEEDS: &str = "a watch needs a JSON body with \"project\" (a listed project) and \"action\" \
@@ -29,7 +32,12 @@ enum Action {
     Stop,
 }
 
-pub(super) fn run(home: Option<&Path>, watcher: &dyn Watcher, body: &[u8]) -> Answer {
+pub(super) fn run(
+    home: Option<&Path>,
+    versions: Option<&VersionReader>,
+    watcher: &dyn Watcher,
+    body: &[u8],
+) -> Answer {
     let Some((project, action)) = parse(body) else {
         return Answer::refused("400 Bad Request", NEEDS);
     };
@@ -56,6 +64,19 @@ pub(super) fn run(home: Option<&Path>, watcher: &dyn Watcher, body: &[u8]) -> An
                 Ok(version) => version,
                 Err(Refusal { status, why }) => return Answer::refused(status, &why),
             };
+            // The one check every start makes (D36): the version's state answers; the hub
+            // builds none of its own.
+            let state = versions.map_or_else(
+                || read_state(home, &entry.folder, &version),
+                |read| read(&entry.folder, &version),
+            );
+            // Until version states are built, an open version reads as unknown, so only an
+            // archived one is refused here.
+            if matches!(state, VersionState::Archived(_))
+                && let Some(why) = state.start_refusal(&version)
+            {
+                return Answer::refused("409 Conflict", &why);
+            }
             match watcher.start(&entry.folder, &version) {
                 Ok(started) => Answer::done(
                     "200 OK",
@@ -87,6 +108,16 @@ pub(super) fn run(home: Option<&Path>, watcher: &dyn Watcher, body: &[u8]) -> An
             ),
             Err(failure) => failed(failure),
         },
+    }
+}
+
+/// The state of `version` from the project's own manifest.
+fn read_state(home: &Path, root: &Path, version: &str) -> VersionState {
+    match Manifest::load_layers(root, Some(home)) {
+        Ok(manifest) => {
+            Versions::read(root, &manifest, None, None).state(&ReleaseVersion::from(version))
+        }
+        Err(error) => VersionState::Unknown(error.to_string()),
     }
 }
 

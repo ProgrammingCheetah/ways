@@ -80,6 +80,7 @@ use crate::app::actions::{
 };
 use crate::app::bookkeeper::due::{BatchLaunched, DueStep};
 use crate::app::chair::ReleaseVersion;
+use crate::app::plan::again::PlanAgain;
 use crate::app::preflight::{PreflightCheck, PreflightFailure, preflight};
 use crate::app::profile;
 use crate::app::schedule::gather::Gathered;
@@ -608,6 +609,18 @@ fn tick(
         &holder,
         &|| tick_rulings(&path, composition, version),
         &read_login_hold,
+        &|versions| match composition.vcs() {
+            Ok(vcs) => {
+                // The branch and the papers first, so a start that died half-way, another
+                // version's scheduler and papers signed again are met at this tick (D5).
+                for failure in spawn::papers::place_missing(composition, versions) {
+                    crate::eprintln_zaf!("zaf {path}: warning: {failure}");
+                }
+                spawn::papers::planning_waits(composition.root(), manifest, vcs.as_ref(), versions)
+            }
+            // A project with no version control keeps no papers on a branch.
+            Err(_) => BTreeMap::new(),
+        },
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -627,6 +640,12 @@ fn tick(
         let line = format!("no model starts: {}", schedule_tick::LOGIN_FAILED);
         block.warnings.push(line);
     }
+    block.warnings.extend(
+        prepared
+            .papers_waiting
+            .iter()
+            .map(|(version, why)| format!("planning of {version} waits: {why}")),
+    );
     block
         .did
         .extend(finished.iter().map(spawn::HalfFinished::line));
@@ -1280,13 +1299,17 @@ fn phase_tick(
         crate::app::bookkeeper::launch::launch_batch(composition, &release, batch)
             .map_err(|error| error.to_string())
     };
+    let version_state =
+        crate::app::versions::Versions::read(composition.root(), manifest, vcs.as_deref(), None)
+            .state(&release);
     let bookkeeper = DueStep::when_due(
         under_broker,
         &manifest.bookkeeper,
         &release,
         &process::alive,
         &mut launch_batch,
-    );
+    )
+    .map(|step| step.in_state(version_state));
     let (tick, code) = phase_steps(
         board,
         &state_dir,
@@ -1390,6 +1413,7 @@ fn phase_steps(
             // Reborrowed so the step's own lifetimes shrink to this call's.
             bookkeeper: bookkeeper.as_mut().map(|step| DueStep {
                 version: step.version,
+                state: step.state.clone(),
                 rule: step.rule,
                 alive: step.alive,
                 launch: &mut *step.launch,
@@ -1475,13 +1499,15 @@ fn detach_launch(root: &Path, run_dir: &Path, version: &str) -> Result<Holder, S
 
 /// What `instance`'s launch runs under: where its state is, its role's profile and the
 /// environment its verbs get. The brief keeps only the re-plan `replans` on the launch's own epic
-/// (`replans::section`).
+/// (`replans::section`), and ends with the note of the plan-again mark `marks` holds for that
+/// epic, when the launch comes from one.
 pub(super) fn launch_context(
     composition: &Composition,
     instance: &Instance,
     version: &str,
     project_env: &BTreeMap<String, String>,
     replans: Vec<RuledQuestion>,
+    marks: &BTreeMap<TicketId, PlanAgain>,
 ) -> LaunchContext {
     let manifest = composition.manifest();
     LaunchContext {
@@ -1490,7 +1516,7 @@ pub(super) fn launch_context(
         profile: spawn::role_profile(manifest, &instance.role),
         env: with_project_env(project_env, launch_env(instance, version)),
         replans,
-        plan_again: None,
+        plan_again: marks.get(&instance.epic).cloned(),
     }
 }
 
@@ -1512,6 +1538,7 @@ fn jobs<'a>(
                 version,
                 project_env,
                 prepared.replans.clone(),
+                &prepared.marks,
             );
             (planned, context)
         })
@@ -1812,6 +1839,82 @@ mod tests {
     use super::*;
     use crate::cli;
     use crate::domain::{InstanceNumber, RoleName, TicketId};
+
+    /// Ticks once over `board` in a project of its own and gives the brief of the one planning
+    /// launch, begun under the context the tick gives it ([`jobs`], [`launch_context`]).
+    fn planning_brief_of_a_tick(board: &crate::fakes::FakeBoard) -> String {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(
+            root.path().join(".zaf.toml"),
+            "[project]\nname = \"p\"\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n\
+             [roles.planning]\nmodel = \"opus\"\neffort = \"high\"\nprofile = \"build\"\nturns = 1\n",
+        )
+        .expect("writes the manifest");
+        let composition =
+            Composition::discover_with_home(root.path(), Some(root.path())).expect("a composition");
+        let holder = Holder {
+            pid: 1,
+            start: "1".to_owned(),
+        };
+        let prepared = spawn::prepare(
+            board,
+            &composition.state_dir(),
+            composition.manifest(),
+            &|_| true,
+            &holder,
+        )
+        .expect("prepares");
+        let jobs = jobs(&composition, &prepared, "0.6.5", &BTreeMap::new());
+        let [(planned, context)] = jobs.as_slice() else {
+            panic!("one launch, not {}", jobs.len());
+        };
+        assert_eq!(planned.instance.role.as_str(), "planning");
+        spawn::begin(board, context, planned).expect("begins");
+        std::fs::read_to_string(spawn::brief_file(context, planned)).expect("the brief")
+    }
+
+    #[test]
+    fn planning_launch_from_a_plan_again_mark_ends_its_brief_with_the_note() {
+        let board = crate::fakes::FakeBoard::default();
+        let epic = TicketId::from(2);
+        board.add_challenged_epic(epic, "Issue 2");
+        // With a task, the epic's stage calls for no planning: only the mark does.
+        board.add_ticket(crate::domain::Ticket {
+            id: TicketId::from(3),
+            epic: Some(epic),
+            title: "Issue 3".into(),
+            body: "".into(),
+            state: Some(crate::domain::TicketState::Ready),
+            url: "".into(),
+            kind: None,
+        });
+        let note = crate::domain::RulingText::from("The scope grew.");
+        crate::app::plan::again::plan_again(&board, epic, Some(&note)).expect("marked");
+
+        let brief = planning_brief_of_a_tick(&board);
+
+        assert!(
+            brief.contains(spawn::replans::PLAN_AGAIN_HEADING),
+            "{brief}"
+        );
+        assert!(
+            brief.ends_with("The note:\n\n~~~text\nThe scope grew.\n~~~\n"),
+            "{brief}"
+        );
+    }
+
+    #[test]
+    fn planning_launch_without_a_mark_has_no_note_section() {
+        let board = crate::fakes::FakeBoard::default();
+        board.add_challenged_epic(TicketId::from(2), "Issue 2");
+
+        let brief = planning_brief_of_a_tick(&board);
+
+        assert!(
+            !brief.contains(spawn::replans::PLAN_AGAIN_HEADING),
+            "{brief}"
+        );
+    }
 
     #[test]
     fn without_once_the_verb_refuses() {

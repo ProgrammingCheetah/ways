@@ -44,6 +44,38 @@ text_newtype! {
     ReleaseVersion
 }
 
+/// A closed epic, as far as the chair shows it: no comments and no dependencies are read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClosedEpic {
+    /// Its number.
+    pub id: TicketId,
+    /// Its title.
+    pub title: String,
+    /// The version its body names.
+    pub version: ReleaseVersion,
+}
+
+impl ClosedEpic {
+    /// The closed epic `number` as the chair lists it, when its body names one of `versions`.
+    ///
+    /// Interface: `ClosedEpic::of(number, title, body, versions)`, what each board reads
+    /// through, so none reads a closed epic's comments.
+    pub fn of(
+        number: TicketId,
+        title: &str,
+        body: &str,
+        versions: &[ReleaseVersion],
+    ) -> Option<Self> {
+        let named = release_of(body)?;
+        let version = versions.iter().find(|version| version.as_str() == named)?;
+        Some(Self {
+            id: number,
+            title: title.to_owned(),
+            version: version.clone(),
+        })
+    }
+}
+
 /// What the first line of an epic's body opens with when the epic is of a release.
 pub const RELEASE_PREFIX: &str = "Release: ";
 
@@ -79,6 +111,31 @@ pub fn of_version<'a>(epics: &'a [Epic], version: &'a str) -> impl Iterator<Item
 /// Interface: `all_signed(epics, version)`; consumed by the release stage and epic signing.
 pub fn all_signed(epics: &[Epic], version: &str) -> bool {
     of_version(epics, version).next().is_some() && of_version(epics, version).all(Epic::signed)
+}
+
+/// Why the text of an epic may not be replaced (0.6.5 I15).
+///
+/// Interface: `ReplaceRefusal`, what [`replace_rule`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReplaceRefusal {
+    /// The Engineer signed the epic as its text reads; a signed text is theirs to change.
+    #[error("it is signed; a signed epic's text is not replaced")]
+    Signed,
+    /// The epic is closed, or no epic.
+    #[error("it is closed or no open epic; only an open epic's text is replaced")]
+    Closed,
+}
+
+/// Whether the text of an epic may be replaced: the epic as the board read it open (`None` when
+/// it is closed or no epic) must be unsigned.
+///
+/// Interface: `replace_rule(open) -> Result<(), ReplaceRefusal>`, which `epic.replace` reads.
+pub fn replace_rule(open: Option<&Epic>) -> Result<(), ReplaceRefusal> {
+    match open {
+        None => Err(ReplaceRefusal::Closed),
+        Some(epic) if epic.signed() => Err(ReplaceRefusal::Signed),
+        Some(_) => Ok(()),
+    }
 }
 
 /// A task of an epic as the epic lists it, closed ones included.
@@ -199,6 +256,7 @@ impl Signature {
     strum::Display,
     strum::IntoStaticStr,
     serde::Serialize,
+    serde::Deserialize,
 )]
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]

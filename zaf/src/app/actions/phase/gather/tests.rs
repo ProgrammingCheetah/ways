@@ -529,6 +529,14 @@ impl Board for BrokenBoard<'_> {
 struct BrokenForge<'a>(&'a FakeForge);
 
 impl Forge for BrokenForge<'_> {
+    fn merged_from(
+        &self,
+        _head: &crate::ports::BranchName,
+        _base: &crate::ports::BranchName,
+    ) -> Result<Option<crate::ports::PrRef>, PortError> {
+        Err(crate::ports::cannot_tell_a_merge())
+    }
+
     fn checks(&self, pr: PrNumber) -> Result<Vec<Check>, PortError> {
         self.0.checks(pr)
     }

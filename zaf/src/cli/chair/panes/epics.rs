@@ -1,6 +1,7 @@
 //! Epics (D5): each open epic on one row, a square per ticket in the hub's colours with a symbol
 //! beside each colour, its tickets done of all, and its stage. `j`/`k` pick an epic, `←`/`→` a
-//! ticket; Enter reads the epic in Detail.
+//! ticket; Enter reads the epic in Detail. A held epic's line says why, and its reading opens
+//! with its planner's report.
 
 use ratatui::text::{Line, Span};
 
@@ -95,6 +96,18 @@ fn row(view: &View<'_>, epic: &EpicView, at: usize, columns: Columns) -> Line<'s
         View::plain(pad(&epic.title, columns.name)),
         View::plain(" "),
     ];
+    // A closed epic read only its number, title and version: nothing to count.
+    if epic.closed {
+        spans.push(view.paint(Meaning::Dim, format!("closed, {}", epic.version_text())));
+        return Line::from(spans);
+    }
+    // A held epic with no ticket has nothing to count: its hold takes the rest of the line.
+    if let Some(hold) = &epic.hold
+        && epic.squares.is_empty()
+    {
+        spans.push(view.paint(Meaning::Waiting, hold.clone()));
+        return Line::from(spans);
+    }
     let shown = if epic.squares.len() > columns.squares {
         columns.squares.saturating_sub(1)
     } else {
@@ -118,8 +131,15 @@ fn row(view: &View<'_>, epic: &EpicView, at: usize, columns: Columns) -> Line<'s
         Meaning::Dim,
         format!("{:>COUNT$}", format!("{}/{}", epic.done, epic.total)),
     ));
-    if columns.stage {
+    // With tickets, the hold stands where the stage would.
+    if let Some(hold) = &epic.hold {
+        spans.push(view.paint(Meaning::Waiting, format!("  {hold}")));
+    } else if columns.stage {
         spans.push(view.paint(Meaning::Dim, format!("  {}", epic.stage_text())));
+    }
+    // An epic of no version is marked, so it is not taken for one of the current version's.
+    if epic.release.is_none() {
+        spans.push(view.paint(Meaning::Waiting, format!("  {}", epic.version_text())));
     }
     Line::from(spans)
 }
@@ -166,10 +186,23 @@ fn release(state: &ChairState) -> Option<String> {
 
 impl Pane for Epics {
     fn title(&self, view: &View<'_>) -> Title {
-        let text = view.state.and_then(release).map_or_else(
+        let named = view.state.and_then(|state| {
+            state
+                .current()
+                .map(ToString::to_string)
+                .or_else(|| release(state))
+        });
+        let mut text = named.map_or_else(
             || "Epics".to_owned(),
             |version| format!("Epics of {version}"),
         );
+        // What the switches leave out, so a short list is not taken for the whole.
+        let switches = view.cursor.switches;
+        if switches.only_current {
+            text.push_str(", only the current version");
+        } else if !switches.archived {
+            text.push_str(", archived hidden");
+        }
         Title {
             text,
             after: Vec::new(),
@@ -182,7 +215,7 @@ impl Pane for Epics {
             return vec![view.reading()];
         };
         if state.epics.is_empty() {
-            return vec![
+            return view.empty(vec![
                 Line::from(view.paint(
                     Meaning::Dim,
                     format!("  {}: no epic is open", state.project),
@@ -192,7 +225,7 @@ impl Pane for Epics {
                     view.paint(Meaning::Program, "zaf"),
                     view.paint(Meaning::Verb, " begin"),
                 ]),
-            ];
+            ]);
         }
         let columns = Columns::of(state, usize::from(width));
         let legend_rows = usize::from(rows >= 7);
@@ -243,6 +276,8 @@ impl Pane for Epics {
                 cursor.scroll = 0;
                 Effect::Focus(PaneId::Detail)
             }
+            Key::Char('h') => Effect::ToggleArchived,
+            Key::Char('c') => Effect::ToggleOnlyCurrent,
             Key::Char('s') => {
                 selected(state, cursor).map_or(Effect::Done, |epic| Effect::Sign(epic.number))
             }
@@ -282,6 +317,9 @@ impl Pane for Epics {
             hint("←→", "ticket"),
             hint("Enter", "read"),
             hint("s", "sign"),
+            hint("A", "archive"),
+            hint("h", "archived"),
+            hint("c", "current"),
             hint("d", "graph"),
             hint("l", "live"),
             hint("w", "why"),

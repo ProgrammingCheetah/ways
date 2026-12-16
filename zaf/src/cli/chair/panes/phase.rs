@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::Widget;
 use tui_term::vt100;
 use tui_term::widget::{Cursor as TermCursor, PseudoTerminal};
@@ -31,7 +31,6 @@ use super::{Context, Cursor, Effect, Hint, Pane, Title, Tone, View, hint};
 use crate::app::chair::{ChairState, InboxItem, ReleaseVersion};
 use crate::app::hub::next::NextKind;
 use crate::cli::chair::keys::Key;
-use crate::cli::chair::theme::Theme;
 use crate::domain::DeliverableId;
 use crate::domain::screen::Meaning;
 
@@ -143,70 +142,6 @@ pub enum Ask {
     Quit,
 }
 
-impl Ask {
-    /// The question the status line asks, about `phase` (`objectives`, `design`).
-    pub fn question(&self, phase: &str) -> Question {
-        let (words, yes, aside) = match self {
-            Self::Sign(path) => ("Sign it?".to_owned(), true, Some(path.clone())),
-            Self::Leave => (
-                format!("Claude has not marked the {phase} ready. End the session?"),
-                false,
-                None,
-            ),
-            Self::Quit => (
-                "Quit? The Claude session ends with zaf.".to_owned(),
-                false,
-                None,
-            ),
-        };
-        Question { words, yes, aside }
-    }
-}
-
-/// A question about the session, as the status line asks it; as plain words,
-/// `Sign it? [Y/n]  <path>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Question {
-    /// The question.
-    pub words: String,
-    /// What Enter answers: yes for the signature, no for leaving and quitting.
-    pub yes: bool,
-    /// What it is about, after the answers: the document to sign.
-    pub aside: Option<String>,
-}
-
-impl std::fmt::Display for Question {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let answers = if self.yes { "[Y/n]" } else { "[y/N]" };
-        write!(formatter, "{} {answers}", self.words)?;
-        match &self.aside {
-            Some(aside) => write!(formatter, "  {aside}"),
-            None => Ok(()),
-        }
-    }
-}
-
-/// The status line while the chair asks about the session, as it asks before a control: the
-/// question, then `[Y/n]` with the answer Enter gives in capitals and colour, then what it is
-/// about.
-pub fn spans(question: &Question, theme: Theme) -> Vec<Span<'static>> {
-    let paint = |meaning: Meaning, text: &str| Span::styled(text.to_owned(), theme.style(meaning));
-    let mut spans = vec![
-        paint(Meaning::Waiting, "? "),
-        Span::styled(question.words.clone(), theme.bold()),
-        Span::raw(" ["),
-    ];
-    if question.yes {
-        spans.extend([paint(Meaning::Done, "Y"), Span::raw("/n]")]);
-    } else {
-        spans.extend([Span::raw("y/"), paint(Meaning::Done, "N"), Span::raw("]")]);
-    }
-    if let Some(aside) = &question.aside {
-        spans.extend([Span::raw("  "), paint(Meaning::Noun, aside)]);
-    }
-    spans
-}
-
 /// The release phase the chair runs, from `o` until its signature is settled.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -269,6 +204,9 @@ pub struct PhaseState {
     pub follow: bool,
     /// Until when no key counts, once the session's pane closed on its own ([`QUIET_FOR`]).
     pub quiet_until: Option<Instant>,
+    /// The version whose design was just signed: the next fresh read asks to sign the version's
+    /// epics, by itself, once (D47).
+    pub sign_epics: Option<ReleaseVersion>,
 }
 
 /// What the chair asks of the runtime about a session.
@@ -525,13 +463,20 @@ pub fn version_of(item: &InboxItem) -> Option<ReleaseVersion> {
         .map(ReleaseVersion::from)
 }
 
-/// The version `o` runs the phase of in `state`: its inbox's first release phase item's.
+/// The version `o` runs the phase of in `state`: the current version's release phase item when
+/// the inbox has one, else its first release phase item's.
 pub fn first_due(state: &ChairState) -> Option<ReleaseVersion> {
-    state
+    let due: Vec<ReleaseVersion> = state
         .inbox
         .iter()
         .filter(|item| item.kind == NextKind::Phase)
-        .find_map(version_of)
+        .filter_map(version_of)
+        .collect();
+    state
+        .current()
+        .and_then(|current| due.iter().find(|version| *version == current))
+        .or_else(|| due.first())
+        .cloned()
 }
 
 /// The phase pane.

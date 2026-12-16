@@ -57,9 +57,16 @@ pub fn run(cli: &Cli, run_folder: &Path) -> u8 {
                 return BACKEND;
             }
         };
-    // The brief keeps the re-plans the tick read: written before this process started.
-    let context =
-        super::spawn::launch_context(&composition, &instance, &version, &project_env, Vec::new());
+    // The brief holds the re-plans and the plan-again note the tick read: written before this
+    // process started.
+    let context = super::spawn::launch_context(
+        &composition,
+        &instance,
+        &version,
+        &project_env,
+        Vec::new(),
+        &std::collections::BTreeMap::new(),
+    );
     let planned = PlannedLaunch { instance };
     let runner = binary::path_to_start()
         .map_err(|why| format!("{why}, to start the launcher"))

@@ -865,10 +865,23 @@ fn apply_pack_with(
     if let Err(failed) = rewrite_line(change) {
         return StepOutcome::Failed(failed);
     }
+    // The pack step reads the new tag from the file, so the line is raised for it and put back
+    // when it fails: a record is written only once what it records is true.
+    let failed = |text: String| {
+        let back = PackChange {
+            file: change.file.clone(),
+            old: change.new.clone(),
+            new: change.old.clone(),
+        };
+        match rewrite_line(&back) {
+            Ok(()) => StepOutcome::Failed(format!("{text}; the old tag is back")),
+            Err(error) => StepOutcome::Failed(format!("{text}; the old tag is not back: {error}")),
+        }
+    };
     let composition = match Composition::load_with_home(root, home) {
         Ok(composition) => composition,
         Err(error) => {
-            return StepOutcome::Failed(format!(
+            return failed(format!(
                 "{} after the rewrite: {error}",
                 change.file.display()
             ));
@@ -886,8 +899,8 @@ fn apply_pack_with(
     });
     match generated {
         Ok(_) => StepOutcome::Done(format!("{}; profiles regenerated", change.new.trim())),
-        Err(error) => StepOutcome::Failed(format!(
-            "{} is rewritten, but the profiles were refused: {error}",
+        Err(error) => failed(format!(
+            "the profiles were refused: {error}; {} is not raised",
             change.file.display()
         )),
     }

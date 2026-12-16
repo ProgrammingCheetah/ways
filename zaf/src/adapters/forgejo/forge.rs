@@ -508,6 +508,30 @@ impl Forge for ForgejoForge {
         )))
     }
 
+    /// The closed pull requests are listed (Forgejo closes a merged one) and the merged one whose
+    /// head is `head` in this repository and whose base is `base` is handed back, the latest when
+    /// several; one closed unmerged, or none opened, is none.
+    fn merged_from(
+        &self,
+        head: &BranchName,
+        base: &BranchName,
+    ) -> Result<Option<PrRef>, PortError> {
+        let closed: Vec<PullRow> = self.api.list("pulls?state=closed")?;
+        closed
+            .iter()
+            .filter(|pull| {
+                pull.merged
+                    && pull.is_from(head.as_str())
+                    && pull
+                        .base
+                        .as_ref()
+                        .is_some_and(|row| row.name == base.as_str())
+            })
+            .max_by_key(|pull| pull.number)
+            .map(pull_ref)
+            .transpose()
+    }
+
     /// The latest status of each context at the head, its link the status's target. Forgejo
     /// Actions writes that as a path on the instance, which is made a whole URL.
     fn check_runs(&self, pr: PrNumber) -> Result<Vec<CheckRun>, PortError> {

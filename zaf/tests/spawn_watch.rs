@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{Project, Running, outcome, scheduler_up};
+use common::{Project, Running, interrupt_at_default, outcome, scheduler_up};
 
 const MANIFEST: &str = "[project]\nname = \"example\"\n\n\
     [board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n\
@@ -261,6 +261,136 @@ fn spawn_watch_starts_the_build_first() {
     assert!(made < committed && committed < tick, "{out}");
 }
 
+/// [`MANIFEST`] with the gate `full`, which the start runs on the base of the version.
+fn gated(full: &str) -> String {
+    format!("{MANIFEST}\n[gate]\nfull = \"{full}\"\n")
+}
+
+/// Waits until `done` holds, and fails saying `what` when it does not within a minute.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Ends the detached scheduler `pid` when dropped, and lets its gate go on first.
+struct Detached {
+    pid: String,
+    go: PathBuf,
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.go, "");
+        let _ = std::process::Command::new("kill").arg(&self.pid).status();
+    }
+}
+
+/// Gives `project` a `base-open` of its own, which opens the branch and gates nothing: the shipped
+/// one gates a branch it makes, so only the start's own check is left to refuse.
+fn open_without_a_check(project: &Project) {
+    let file = project.root.join(".zaf/actions/base-open");
+    let shipped = fs::read_to_string(&file).expect("base-open");
+    let check = "checked=$(zaf check base 2>&1)";
+    assert!(shipped.contains(check), "base-open no longer checks so");
+    fs::write(&file, shipped.replace(check, "checked=")).expect("base-open");
+}
+
+#[test]
+fn start_runs_the_base_check_in_its_own_process() {
+    let marks = tempfile::tempdir().expect("a folder");
+    let running = marks.path().join("gate-running");
+    let go = marks.path().join("gate-go");
+    let gate = format!(
+        "touch {}; while [ ! -e {} ]; do sleep 0.1; done",
+        running.display(),
+        go.display()
+    );
+    let project = project(&gated(&gate), 0);
+
+    // The gate waits for `gate-go`, so a caller that ran it itself would not come back. The verb
+    // follows the start's record until it is up, so its output is read as it comes.
+    let mut command = project.command_in(&project.root, &["spawn", "start", "--version", "0.3.0"]);
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().expect("run zaf");
+    let mut lines = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut lines, &mut first).expect("the started line");
+    let (pid, log) = first
+        .trim()
+        .strip_prefix("started scheduler pid ")
+        .and_then(|rest| rest.split_once("; log "))
+        .unwrap_or_else(|| panic!("no started line: {first}"));
+    let _scheduler = Detached {
+        pid: pid.to_owned(),
+        go: go.clone(),
+    };
+    let log = project.root.join(log);
+    wait_until("the gate to run", || running.exists());
+    assert!(!lock_is_free(&project), "the start is not running");
+    fs::write(&go, "").expect("the gate goes on");
+    wait_until("the papers to be committed", || {
+        fs::read_to_string(&log).is_ok_and(|said| said.contains("committed "))
+    });
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut lines, &mut rest).expect("the steps");
+    let status = child.wait().expect("the verb ends");
+    assert!(status.success(), "{status:?}: {rest}");
+}
+
+#[test]
+fn first_start_of_a_version_checks_the_base() {
+    // No integration branch yet: the start opens it, then has a tree to check.
+    let project = project(&gated("false"), 0);
+    open_without_a_check(&project);
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "--watch", "--version", "0.3.0"]));
+
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("red base: the gate fails on the base of 0.3.0"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("committed "), "{stdout}");
+    assert!(lock_is_free(&project), "the lock was not let go");
+    assert!(!project.root.join("ticked").exists(), "a tick ran");
+}
+
+#[test]
+fn start_is_refused_when_the_base_check_cannot_run() {
+    let project = project(&gated("true"), 0);
+    open_without_a_check(&project);
+    // The integration branch tracks a remote that does not answer, so its head cannot be read.
+    let gone = project.temp.path().join("gone.git");
+    for args in [
+        vec!["remote", "add", "gone", gone.to_str().expect("utf-8")],
+        vec!["config", "branch.feature/0.3.0.remote", "gone"],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&project.root)
+            .args(&args)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "--watch", "--version", "0.3.0"]));
+
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("the base of 0.3.0 could not be checked"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("committed "), "{stdout}");
+    assert!(lock_is_free(&project), "the lock was not let go");
+    assert!(!project.root.join("ticked").exists(), "a tick ran");
+}
+
 #[test]
 fn spawn_watch_restart_skips_the_start() {
     let project = project(MANIFEST, 0);
@@ -286,7 +416,10 @@ fn spawn_watch_restart_skips_the_start() {
 
 /// Starts the scheduler of `project` from the built binary.
 fn scheduler(project: &Project) -> Running {
-    Running::start(project.command_in(&project.root, &["spawn", "--watch", "--version", "0.3.0"]))
+    let mut command =
+        project.command_in(&project.root, &["spawn", "--watch", "--version", "0.3.0"]);
+    interrupt_at_default(&mut command);
+    Running::start(command)
 }
 
 /// Starts the scheduler from the zaf binary at `program`.
@@ -616,7 +749,6 @@ fn once_defers_to_a_running_scheduler() {
 #[test]
 fn the_scheduler_ends_cleanly_on_a_signal_and_releases_its_lock() {
     let project = project(MANIFEST, 0);
-    let lock = project.root.join(".zaf/scheduler.lock");
 
     // Between two ticks.
     let mut running = scheduler(&project);
@@ -630,7 +762,7 @@ fn the_scheduler_ends_cleanly_on_a_signal_and_releases_its_lock() {
         "{}",
         running.stdout()
     );
-    assert_eq!(fs::read_to_string(&lock).expect("the lock file"), "");
+    assert_eq!(end_written(&project), "asked");
 
     // During a tick: the tick ends first.
     let hook = project.root.join(".zaf/actions/hooks/pre-tick");
@@ -653,13 +785,50 @@ fn the_scheduler_ends_cleanly_on_a_signal_and_releases_its_lock() {
         out.find("next tick ") < out.find("scheduler stopped on SIGINT"),
         "{out}"
     );
-    assert_eq!(fs::read_to_string(&lock).expect("the lock file"), "");
+    assert_eq!(end_written(&project), "stopped-by-hand");
 
     // With none running, `--once` ticks here again.
     let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "--once", "--version", "0.3.0"]));
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(!stdout.contains("asked the running scheduler"), "{stdout}");
     assert_eq!(ticks(&project), 3);
+}
+
+/// The end on the lock line of a scheduler that ended, with when, which it checks is there.
+fn end_written(project: &Project) -> String {
+    let line = fs::read_to_string(project.root.join(".zaf/scheduler.lock")).expect("the lock file");
+    let line: serde_json::Value = serde_json::from_str(&line).expect("a line");
+    assert!(line["ended"].is_string(), "{line}");
+    line["end"].as_str().expect("an end").to_owned()
+}
+
+#[test]
+fn scheduler_stopped_by_hand_writes_its_end() {
+    let project = project(MANIFEST, 0);
+    let mut running = scheduler(&project);
+    first_tick(&running);
+
+    running.signal("INT");
+
+    assert_eq!(running.wait_exit(), Some(0), "{}", running.stderr());
+    assert_eq!(end_written(&project), "stopped-by-hand");
+    // The next start takes over nothing.
+    let running = scheduler(&project);
+    first_tick(&running);
+    let out = running.stdout();
+    assert!(out.contains("scheduler up: pid "), "{out}");
+}
+
+#[test]
+fn scheduler_asked_to_end_writes_its_end() {
+    let project = project(MANIFEST, 0);
+    let mut running = scheduler(&project);
+    first_tick(&running);
+
+    running.signal("TERM");
+
+    assert_eq!(running.wait_exit(), Some(0), "{}", running.stderr());
+    assert_eq!(end_written(&project), "asked");
 }
 
 #[test]
@@ -808,6 +977,7 @@ fn ctrl_c_ends_the_scheduler_after_the_tick_and_kills_none_of_its_children() {
     let mut command =
         project.command_in(&project.root, &["spawn", "--watch", "--version", "0.3.0"]);
     command.process_group(0);
+    interrupt_at_default(&mut command);
     let mut running = Running::start(command);
     let in_gh = project.root.join("in-gh");
     running.wait_for("the tick read the board", |_, _| in_gh.exists());
@@ -836,6 +1006,30 @@ fn ctrl_c_ends_the_scheduler_after_the_tick_and_kills_none_of_its_children() {
         "a read was cut short: {out}{err}"
     );
     assert_eq!(ticks(&project), 1);
+}
+
+/// The two tests that send the scheduler Ctrl-C's signal pass when whatever started them ignores
+/// it, as a shell that starts `&` jobs does (0.6.5 D42): each starts its scheduler with the
+/// signal at its default, not as the parent left it.
+#[test]
+fn spawn_watch_tests_pass_with_the_interrupt_ignored_by_their_parent() {
+    let this = std::env::current_exe().expect("this test binary");
+    let run = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "trap '' INT; exec \"$0\" --test-threads=1 --exact \"$@\"",
+            this.to_str().expect("a path"),
+            "the_scheduler_ends_cleanly_on_a_signal_and_releases_its_lock",
+            "ctrl_c_ends_the_scheduler_after_the_tick_and_kills_none_of_its_children",
+        ])
+        .output()
+        .expect("sh");
+    assert!(
+        run.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
 
 #[test]

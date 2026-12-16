@@ -119,6 +119,13 @@ Asking well:
   `not settled` and `conflict` are not yours to resolve: raise a question on the task.
 - A question asked recently is answered from the ask log without a run.
 
+The chair's keys (the Engineer's screen, bare `zaf` in a terminal; 0.6.5):
+- `A` archives the version of the epic under the cursor, after a question that lists what stops and says it is final; Enter answers no.
+- `h` shows or hides the archived versions' epics.
+- `c` shows only the current version's epics, and wins over `h`.
+- `1` to `9` are gone: the chair opens one project, so there are no tabs to pick, and the palette has no next tab.
+- A question zaf asks shows in one box in the middle of the screen; Esc and Ctrl-C dismiss it, and Ctrl-C no longer closes the chair there.
+
 ---
 
 # The team instance

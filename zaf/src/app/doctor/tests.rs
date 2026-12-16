@@ -1947,7 +1947,7 @@ fn doctor_names_pack_actions_missing_from_the_state_home() {
     let report = local_project(root, &extra, Some(&machine_home));
 
     let wanted = format!(
-        "pack actions missing from {}: ci-wait, slice-pr (fix: zaf update installs them)",
+        "pack actions missing from {}: ci-wait, slice-pr (fix: zaf setup installs them)",
         own.display()
     );
     assert!(report.lines().contains(&wanted), "{:?}", report.lines());
@@ -1964,7 +1964,7 @@ fn doctor_names_pack_actions_missing_from_the_state_home() {
 }
 
 /// A project action that shadows a pack action of the same name and differs from it is warned,
-/// naming both files and `zaf update` (0.6.3 D47); an equal copy, a project action the pack lacks
+/// naming both files (0.6.3 D47); an equal copy, a project action the pack lacks
 /// and a machine action are not, and the warning never fails the report.
 #[test]
 fn doctor_names_a_project_action_older_than_the_packs() {
@@ -1996,7 +1996,7 @@ fn doctor_names_a_project_action_older_than_the_packs() {
     let report = local_project(root, PACK, Some(&root.join("machine-home")));
 
     let wanted = format!(
-        "action merge (project): older than the pack's (warning): {} differs from the pack's {} (fix: zaf update brings the pack's in)",
+        "action merge (project): older than the pack's (warning): {} differs from the pack's {} (fix: the project keeps its own copy: compare the two, then port it to match the pack's, or delete it)",
         project.join("merge").display(),
         root.join("vendor/kit/actions/merge").display()
     );
@@ -2007,6 +2007,46 @@ fn doctor_names_a_project_action_older_than_the_packs() {
         .collect();
     assert_eq!(warned, [&wanted], "{lines:?}");
     assert_eq!(report.older_actions.len(), 1);
+}
+
+/// The hint of a project's older copy of a pack action says the project keeps its own copy, to
+/// be ported or deleted (D54), and doing either clears the warning.
+#[test]
+fn copied_action_hint_says_to_port_or_delete_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let (_, build) = profile_homes(root);
+    write_marketplace(root);
+    write_source_pack(root, None);
+    let pack = root.join("vendor/kit/actions");
+    let project = root.join(".zaf/actions");
+    for folder in [&pack, &project] {
+        fs::create_dir_all(folder).expect("actions folder");
+    }
+    for name in ["merge", "ci-wait"] {
+        fs::write(pack.join(name), "#!/bin/sh\nnew\n").expect("pack action");
+        fs::write(project.join(name), "#!/bin/sh\nold\n").expect("older");
+    }
+    let entry = serde_json::json!({
+        "scope": "user",
+        "version": "1.0.0",
+        "installPath": root.join("vendor/kit"),
+    });
+    write_installed(&build, &entry.to_string());
+    let machine = root.join("machine-home");
+
+    let report = local_project(root, PACK, Some(&machine));
+    let hint = "(fix: the project keeps its own copy: compare the two, then port it to match the \
+                pack's, or delete it)";
+    let lines = report.lines();
+    let hinted = lines.iter().filter(|line| line.ends_with(hint)).count();
+    assert_eq!(hinted, 2, "{lines:?}");
+
+    // Port one copy and delete the other.
+    fs::copy(pack.join("merge"), project.join("merge")).expect("ported");
+    fs::remove_file(project.join("ci-wait")).expect("deleted");
+    let report = local_project(root, PACK, Some(&machine));
+    assert_eq!(report.older_actions, [], "{:?}", report.lines());
 }
 
 /// An isolated project that sets no `[state] home` is warned (0.6.1 D8): a machine action such as
@@ -2104,6 +2144,39 @@ fn doctor_warns_a_month_before_the_login_ends() {
 }
 
 #[test]
+fn doctor_says_when_a_release_cannot_be_told() {
+    const FORGE: &str = "[forge]\nkind = \"github\"\nrepo = \"o/r\"\n";
+    const TAG: &str = "[release]\ntag = \"zaf-v{version}\"\n";
+    const ONE_BRANCH: &str = "[branches]\nintegration = \"develop\"\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let lines_of = |extra: &str| {
+        doctor(dir.path(), &manifest(extra), &FakeCommands::new())
+            .lines()
+            .into_iter()
+            .filter(|line| line.starts_with("release: "))
+            .collect::<Vec<_>>()
+    };
+
+    // No tag and no forge.
+    let lines = lines_of("");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("no tag pattern, no forge"), "{lines:?}");
+    // No tag, a forge, and one integration branch for every version.
+    let lines = lines_of(&format!("{FORGE}{ONE_BRANCH}"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("no tag pattern, one integration branch for all versions"),
+        "{lines:?}"
+    );
+    // A tag pattern tells a release; a forge with a branch per version answers for a merge.
+    assert!(lines_of(TAG).is_empty());
+    assert!(lines_of(FORGE).is_empty());
+    // The line is a warning: it never fails the report.
+    let report = doctor(dir.path(), &manifest(""), &FakeCommands::new());
+    assert!(report.release_untold.is_some());
+}
+
+#[test]
 fn doctor_warns_with_no_login_of_zafs_own() {
     let dir = tempfile::tempdir().expect("temp dir");
     let report = local_project(dir.path(), "", Some(dir.path()));
@@ -2113,4 +2186,45 @@ fn doctor_warns_with_no_login_of_zafs_own() {
         lines.contains(&"zaf has no login of its own: run zaf login save".to_owned()),
         "{lines:?}"
     );
+}
+
+struct FakeLock(Result<(), crate::ports::NoLock>);
+
+impl crate::ports::SessionLock for FakeLock {
+    fn wrap(
+        &self,
+        command: std::process::Command,
+        _plan: &crate::ports::LockPlan,
+    ) -> Result<std::process::Command, crate::ports::NoLock> {
+        self.0.clone().map(|()| command)
+    }
+}
+
+/// The report's `planning sessions` line for a box that answers `lock`, and whether the report
+/// passes as it did without it.
+fn session_lock_line(lock: FakeLock) -> (String, bool) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut report = local_project(dir.path(), "", Some(dir.path()));
+    let passed = report.passed();
+    report.session_lock = Some(SessionLockCheck::check(&lock));
+    let line = report
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("planning sessions:"))
+        .expect("a planning sessions line");
+    (line, report.passed() == passed)
+}
+
+#[test]
+fn doctor_says_whether_planning_sessions_are_locked() {
+    let (line, unchanged) = session_lock_line(FakeLock(Ok(())));
+    assert_eq!(line, "planning sessions: locked");
+    assert!(unchanged);
+    let no_box = crate::ports::NoLock("bubblewrap is not installed: install bubblewrap".to_owned());
+    let (line, unchanged) = session_lock_line(FakeLock(Err(no_box)));
+    assert_eq!(
+        line,
+        "planning sessions: unlocked (warning): bubblewrap is not installed: install bubblewrap"
+    );
+    assert!(unchanged);
 }

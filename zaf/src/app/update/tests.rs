@@ -300,7 +300,8 @@ fn plugin_step_names_the_first_error_line_of_a_failed_command() {
 }
 
 /// A shell that records the lines it is given. A passing one writes what Claude records for
-/// an install: the plugin at `installs` in the profile the line names.
+/// an install: the plugin at `installs` in the profile the line names. An install over an
+/// installed plugin passes and leaves that record as it is, as Claude Code does (D52).
 struct PackShell {
     installs: &'static str,
     passes: bool,
@@ -339,11 +340,10 @@ impl Shell for PackShell {
                 "plugins": { "teams@ways": [{ "scope": "user", "version": self.installs }] },
             });
             std::fs::create_dir_all(Path::new(home).join("plugins")).expect("plugins dir");
-            std::fs::write(
-                Path::new(home).join("plugins/installed_plugins.json"),
-                record.to_string(),
-            )
-            .expect("writes");
+            let installed = Path::new(home).join("plugins/installed_plugins.json");
+            if !installed.exists() {
+                std::fs::write(installed, record.to_string()).expect("writes");
+            }
         }
         let (verdict, output) = if !self.passes {
             (GateVerdict::Failed, "said no")
@@ -357,6 +357,24 @@ impl Shell for PackShell {
             output: output.to_owned(),
         })
     }
+}
+
+#[test]
+fn stand_in_install_over_an_installed_pack_changes_nothing() {
+    let home = tempfile::tempdir().expect("temp dir");
+    let line = CommandLine::from(format!(
+        "CLAUDE_CONFIG_DIR='{}' claude plugin install 'teams@ways'",
+        home.path().display()
+    ));
+    let record = home.path().join("plugins/installed_plugins.json");
+    let install = |version| {
+        let run = PackShell::new(version, true).run(&line).expect("runs");
+        assert_eq!(run.verdict, GateVerdict::Passed);
+        std::fs::read_to_string(&record).expect("a record")
+    };
+    let first = install("2.1.4");
+    assert!(first.contains("2.1.4"), "{first}");
+    assert_eq!(install("2.1.5"), first);
 }
 
 const PROJECT_HEAD: &str =
@@ -422,7 +440,7 @@ fn apply_pack_rewrites_only_that_line() {
 }
 
 #[test]
-fn a_refused_generation_fails_the_step_and_keeps_the_rewritten_line() {
+fn tag_is_raised_only_once_the_new_pack_is_in() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (_, manifest) = project(dir.path(), "[pack]\ntag = \"teams-v2.1.4\"\n", "");
     let change = stale_pack(dir.path(), &manifest, &version("2.1.5")).expect("stale");
@@ -432,6 +450,26 @@ fn a_refused_generation_fails_the_step_and_keeps_the_rewritten_line() {
     };
     assert!(text.contains("profiles were refused"), "{text}");
     assert!(text.contains("claude plugin"), "{text}");
+    let now = std::fs::read_to_string(dir.path().join(".zaf.toml")).expect("manifest");
+    assert!(now.contains("tag = \"teams-v2.1.4\""), "{now}");
+    assert!(!now.contains("teams-v2.1.5"), "{now}");
+}
+
+#[test]
+fn update_after_a_failed_pack_step_runs_it_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_, manifest) = project(dir.path(), "[pack]\ntag = \"teams-v2.1.4\"\n", "");
+    let change = stale_pack(dir.path(), &manifest, &version("2.1.5")).expect("stale");
+    let failing = PackShell::new("2.1.5", false);
+    assert!(matches!(
+        apply_pack_with(dir.path(), &change, &failing, None, None),
+        StepOutcome::Failed(_)
+    ));
+    let reread = Manifest::load_layers(dir.path(), None).expect("a valid manifest");
+    let again = stale_pack(dir.path(), &reread, &version("2.1.5")).expect("stale again");
+    let shell = PackShell::new("2.1.5", true);
+    let outcome = apply_pack_with(dir.path(), &again, &shell, None, None);
+    assert!(matches!(outcome, StepOutcome::Done(_)), "{outcome:?}");
     let now = std::fs::read_to_string(dir.path().join(".zaf.toml")).expect("manifest");
     assert!(now.contains("tag = \"teams-v2.1.5\""), "{now}");
 }

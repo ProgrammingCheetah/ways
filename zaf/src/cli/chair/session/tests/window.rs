@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::{ACTION, Phases, VERSION, chair_on, drive, ports_with, project, shim};
 use crate::app::actions::PhaseEnv;
@@ -156,6 +156,8 @@ fn leave_record(root: &Path, state: WindowState) -> PathBuf {
             input: Some(folder.join("understanding.md")),
             ready: Some(ready),
             deliverable: None,
+            lock: None,
+            header: None,
         },
         state: WindowState::Handed,
     };
@@ -168,7 +170,17 @@ fn leave_record(root: &Path, state: WindowState) -> PathBuf {
 fn ended() -> WindowState {
     WindowState::Ended {
         end: WindowEnd::Code(0),
-        at: SystemTime::now(),
+    }
+}
+
+/// A session running as `pid`, with the start the OS reports for it (a pid that is not there has
+/// a start no process has).
+fn running(pid: u32) -> WindowState {
+    WindowState::Running {
+        process: crate::adapters::process::holder_of(pid).unwrap_or(crate::ports::Holder {
+            pid,
+            start: "no such process".to_owned(),
+        }),
     }
 }
 
@@ -219,11 +231,7 @@ fn chair_adopts_a_running_window_session() {
     let (_dir, root, mut chair, mut phases) =
         chair_with(window_open(Err("no window".to_owned())), Duration::ZERO);
     let pid = std::process::id();
-    let running = WindowState::Running {
-        pid,
-        at: SystemTime::now(),
-    };
-    let path = leave_record(&root, running);
+    let path = leave_record(&root, running(pid));
     let mut seen = Vec::new();
     let limit = Duration::from_secs(30);
 
@@ -268,15 +276,13 @@ fn working_window(
         assert!(record.exists(), "the record is written before the window");
         commands.lock().expect("commands").push(command.to_vec());
         let folder = root.join(format!(".teams/releases/{VERSION}"));
+        let end = end.clone();
         std::thread::spawn(move || {
-            window::update(
-                &record,
-                WindowState::Running {
-                    pid,
-                    at: SystemTime::now(),
-                },
-            )
-            .expect("claimed");
+            let this = crate::adapters::process::holder_of(pid).unwrap_or(crate::ports::Holder {
+                pid,
+                start: "no such process".to_owned(),
+            });
+            window::claim(&record, this).expect("claimed");
             std::fs::write(
                 folder.join("objectives.md"),
                 "Objectives of the fake release.\n",
@@ -291,6 +297,65 @@ fn working_window(
     })
 }
 
+/// A `window-open` that opens a window as zaf does: the command line's record is run by the real
+/// `run_window`, which claims it, with a session that is a real `sleep` process kept in `session`.
+fn zaf_window(session: Arc<std::sync::Mutex<Option<std::process::Child>>>) -> Arc<WindowOf> {
+    use crate::app::actions::{RunOutcome, RunResult, Terminal};
+    use crate::app::begin::window::session::{WindowRequest, run_window};
+    use crate::app::epic::SignGuard;
+    Arc::new(move |root: &Path, _: &str, command: &[OsString]| {
+        let record = PathBuf::from(&command[3]);
+        let session = session.clone();
+        let state = crate::composition::state_dir_of(root);
+        std::thread::spawn(move || {
+            let guard = SignGuard {
+                state_dir: &state,
+                ancestors: &[],
+                alive: &|_| true,
+            };
+            let request = WindowRequest {
+                record: &record,
+                terminal: Terminal::Present,
+                guard: &guard,
+                holder_of: &crate::adapters::process::holder_of,
+                grace: Duration::from_secs(3600),
+                poll: Duration::from_millis(20),
+            };
+            let run = |name: &str, _: &Path, _: PhaseEnv, started: &dyn Fn(u32)| {
+                let child = std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .expect("sleep");
+                started(child.id());
+                *session.lock().expect("session") = Some(child);
+                let exit = loop {
+                    let code = session
+                        .lock()
+                        .expect("session")
+                        .as_mut()
+                        .and_then(|child| child.try_wait().ok().flatten());
+                    if let Some(code) = code {
+                        break u8::try_from(code.code().unwrap_or(1)).unwrap_or(1);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                RunOutcome {
+                    result: RunResult::Ok,
+                    name: name.to_owned(),
+                    tier: None,
+                    exit,
+                    meaning: None,
+                    seconds: 0.0,
+                    log: None,
+                    on_terminal: true,
+                }
+            };
+            let _ = run_window(&request, &run, &|_| {}, &|| false);
+        });
+        Ok(())
+    })
+}
+
 /// Presses `o`.
 fn press_o(chair: &mut Chair, phases: &mut Phases) {
     for command in chair.key(Key::Char('o'), Instant::now()) {
@@ -298,6 +363,44 @@ fn press_o(chair: &mut Chair, phases: &mut Phases) {
             phases.carry(command);
         }
     }
+}
+
+#[test]
+fn working_window_claims_its_record() {
+    let pid = std::process::id();
+    let window = working_window(pid, Duration::from_secs(60), None, Commands::default());
+    let (_dir, root, mut chair, mut phases) = chair_with(window, Duration::from_secs(10));
+    press_o(&mut chair, &mut phases);
+    let mut seen = Vec::new();
+    let words = format!("in its own window, pid {pid}");
+    let shown = drive(
+        &mut chair,
+        &mut phases,
+        &mut seen,
+        |chair| {
+            chair
+                .note
+                .as_ref()
+                .is_some_and(|note| note.words.contains(&words))
+        },
+        Duration::from_secs(30),
+    );
+    assert!(shown, "{seen:#?}");
+
+    // The real claim ran: the record is running as this process with the OS's start time, and
+    // a second claim is refused as taken.
+    let (path, record) = records(&root).remove(0);
+    let this = crate::adapters::process::holder_of(pid).expect("this process");
+    assert_eq!(
+        record.state,
+        WindowState::Running {
+            process: this.clone()
+        }
+    );
+    assert_eq!(
+        window::claim(&path, this),
+        Err(window::WindowRefusal::Taken)
+    );
 }
 
 #[test]
@@ -411,17 +514,9 @@ fn chair_reads_a_dead_window_as_ended() {
 }
 
 #[test]
-fn quitting_the_chair_leaves_a_window_session_running() {
-    let mut child = std::process::Command::new("sleep")
-        .arg("60")
-        .spawn()
-        .expect("sleep");
-    let window = working_window(
-        child.id(),
-        Duration::from_secs(60),
-        None,
-        Commands::default(),
-    );
+fn quitting_the_chair_leaves_a_session_it_opened_running() {
+    let session = Arc::new(std::sync::Mutex::new(None));
+    let window = zaf_window(session.clone());
     let (_dir, root, mut chair, mut phases) = chair_with(window, Duration::from_secs(10));
     press_o(&mut chair, &mut phases);
     let mut seen = Vec::new();
@@ -445,13 +540,14 @@ fn quitting_the_chair_leaves_a_window_session_running() {
     phases.end();
 
     assert!(started.elapsed() < Duration::from_secs(1), "no wait for it");
+    let mut held = session.lock().expect("session");
+    let child = held.as_mut().expect("the window ran a session");
     assert!(
         child.try_wait().expect("wait").is_none(),
         "the window's session still runs"
     );
     assert_eq!(records(&root).len(), 1, "its record stays");
     child.kill().expect("kill");
-    child.wait().expect("reaped");
 }
 
 #[test]
@@ -513,6 +609,8 @@ fn chair_asks_to_sign_an_ended_understanding_at_start() {
             input: None,
             ready: None,
             deliverable: None,
+            lock: None,
+            header: None,
         },
         state: WindowState::Handed,
     };
@@ -542,13 +640,7 @@ fn a_session_whose_pid_went_just_before_its_end_was_written_is_not_hung_up() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = project(dir.path());
     // No process has this pid: the session is gone, and its window has yet to write the end.
-    let path = leave_record(
-        &root,
-        WindowState::Running {
-            pid: u32::MAX - 1,
-            at: SystemTime::now(),
-        },
-    );
+    let path = leave_record(&root, running(u32::MAX - 1));
     let late = path.clone();
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
@@ -559,4 +651,39 @@ fn a_session_whose_pid_went_just_before_its_end_was_written_is_not_hung_up() {
 
     writer.join().expect("the writer");
     assert_eq!(end, WindowEnd::Code(0));
+}
+
+#[test]
+fn reused_process_number_is_not_a_running_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = project(dir.path());
+    // This process runs, but not as the one the record names: its number was handed out again.
+    let mut reused = crate::adapters::process::holder_of(std::process::id()).expect("this process");
+    reused.start.push_str(" earlier");
+    let path = leave_record(
+        &root,
+        WindowState::Running {
+            process: reused.clone(),
+        },
+    );
+
+    assert!(!crate::adapters::process::window_alive(&reused));
+    let end = crate::cli::chair::session::window::wait_end(&path);
+
+    assert_eq!(end, WindowEnd::HungUp);
+}
+
+#[test]
+fn old_window_record_counts_as_running_only_while_its_process_is_a_zaf() {
+    // No start time: this test process is running, but is no zaf.
+    let old = crate::ports::Holder {
+        pid: std::process::id(),
+        start: String::new(),
+    };
+    assert!(!crate::adapters::process::window_alive(&old));
+    let gone = crate::ports::Holder {
+        pid: u32::MAX - 1,
+        start: String::new(),
+    };
+    assert!(!crate::adapters::process::window_alive(&gone));
 }

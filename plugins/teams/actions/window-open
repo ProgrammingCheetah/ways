@@ -3,6 +3,7 @@
 # zaf 1: refused: no command was given; nothing was started
 # zaf 3: no window can open here: neither WAYLAND_DISPLAY nor DISPLAY is set, or no terminal is installed
 # zaf mode: 755
+# changed: `$TERMINAL` is started in its own terminal's command form, as the list's are, instead of `-e` for all
 # changed: new; a machine-tier action (release 0.6.4, D22), installed in ~/.zaf/actions/ and never in a project's
 
 # The contract is the arguments (the command, run as given) and the codes above: zaf never names a
@@ -38,14 +39,25 @@ start() {
     exit 0
 }
 
+# The words that go between the terminal named $1 (a name or a path) and the command it runs.
+# A terminal not listed here takes `-e`.
+form() {
+    case ${1##*/} in
+        kitty | foot) ;;
+        wezterm) printf '%s\n' start -- ;;
+        gnome-terminal) printf '%s\n' -- ;;
+        *) printf '%s\n' -e ;;
+    esac
+}
+
 # $TERMINAL may carry its own options ("kitty --single-instance"), so it is split into words.
 if [ -n "${TERMINAL:-}" ]; then
     set -f
     # shellcheck disable=SC2086
     for first in $TERMINAL; do break; done
     if command -v "$first" >/dev/null 2>&1; then
-        # shellcheck disable=SC2086
-        set -- $TERMINAL -e "$@"
+        # shellcheck disable=SC2046,SC2086
+        set -- $TERMINAL $(form "$first") "$@"
         start "$@"
     fi
     set +f
@@ -57,12 +69,8 @@ fi
 
 for terminal in ghostty kitty alacritty foot wezterm konsole gnome-terminal xterm; do
     command -v "$terminal" >/dev/null 2>&1 || continue
-    case $terminal in
-        ghostty | alacritty | konsole | xterm) start "$terminal" -e "$@" ;;
-        kitty | foot) start "$terminal" "$@" ;;
-        wezterm) start wezterm start -- "$@" ;;
-        gnome-terminal) start gnome-terminal -- "$@" ;;
-    esac
+    # shellcheck disable=SC2046
+    start "$terminal" $(form "$terminal") "$@"
 done
 
 echo "window-open: no window can open here, since no terminal is installed (set TERMINAL to one)" >&2

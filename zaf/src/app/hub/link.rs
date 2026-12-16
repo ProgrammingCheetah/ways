@@ -23,6 +23,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::adapters::process::{self, PeerCredentials};
+use crate::app::begin::window;
 use crate::app::epic::instance_above;
 use crate::app::projects::Projects;
 use crate::app::spawn::runs;
@@ -79,6 +80,10 @@ pub fn judge_over(home: PathBuf) -> Arc<Judge> {
             };
             if let Some(instance) = instance_above(&ancestors, &all, &process::alive) {
                 return Standing::Inside(instance);
+            }
+            if let Some(session) = window::session_above(&state_dir_of(&project.folder), &ancestors)
+            {
+                return Standing::Inside(session);
             }
         }
         Standing::Outside

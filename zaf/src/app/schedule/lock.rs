@@ -21,7 +21,11 @@
 //! and start stay, so the line stays true; the new image takes the lock again and keeps the line's
 //! `since` ([`Taken::Restarted`]). The line is rewritten in place, the new line over the old and
 //! then cut to its length, so a reader finds a whole line at the head of the file at every moment.
-//! A scheduler that stops clears the line ([`SchedulerLock::release`]).
+//!
+//! A scheduler that ends rewrites its line with how and when it ended ([`SchedulerLock::end`],
+//! 0.6.5 design D16). A line with an end is no scheduler's: a reader passes over it and a start
+//! takes the lock as a free one. One that ends on an error clears the line instead
+//! ([`SchedulerLock::release`]). [`scheduler_life`] reads what became of the scheduler.
 //!
 //! A hub's watch takes the lock in the hub's process ([`SchedulerLock::take_in_hub`]), and its line
 //! says so ([`Holding::hub`]): that process serves more than this project's build, so a build stop
@@ -34,10 +38,20 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::app::chair::ReleaseVersion;
+use crate::app::schedule::ticks;
+use crate::app::spawn::scheduler::log_name;
 use crate::ports::Holder;
 
 /// The lock's file name in the folder it is kept in.
 pub const LOCK_FILE: &str = "scheduler.lock";
+
+/// The log, in the same folder, of a scheduler that runs in a terminal; a detached one writes a
+/// log of its own beside it ([`log_name`]).
+pub const LOG_FILE: &str = "logs/scheduler.log";
+
+/// How much of a log's end is read for its last line.
+const TAIL: u64 = 8 * 1024;
 
 /// How many times a start tries a lock a reader may hold for a moment, and reads the line of a lock
 /// it found held while its holder may be writing it; and how long it waits between two tries.
@@ -67,6 +81,13 @@ pub struct Holding {
     /// line an older zaf wrote has none, which reads as no hub.
     #[serde(default, skip_serializing_if = "is_false")]
     pub hub: bool,
+    /// How the scheduler ended; none while it runs, when it died, and on a line an older zaf
+    /// wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<SchedulerEnd>,
+    /// When it ended, RFC 3339 (UTC); written with [`Holding::end`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
 }
 
 /// Whether `value` is false: a line that is no hub's leaves [`Holding::hub`] out.
@@ -116,7 +137,9 @@ impl Holding {
 /// say. It never waits for the lock, and holds it only for the moment of the try.
 pub fn running(dir: &Path, alive: &dyn Fn(&Holder) -> bool) -> Option<Holding> {
     let mut file = File::open(dir.join(LOCK_FILE)).ok()?;
-    let live = |file: &mut File| line_of(file).filter(|holding| alive(&holding.holder()));
+    let live = |file: &mut File| {
+        line_of(file).filter(|holding| holding.end.is_none() && alive(&holding.holder()))
+    };
     for look in 1..=LOOKS {
         if look > 1 {
             std::thread::sleep(READ_PAUSE);
@@ -138,6 +161,116 @@ pub fn running(dir: &Path, alive: &dyn Fn(&Holder) -> bool) -> Option<Holding> {
     None
 }
 
+/// Why a scheduler ended (0.6.5 design D16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SchedulerEnd {
+    /// Stopped by hand.
+    StoppedByHand,
+    /// Asked to end.
+    Asked,
+    /// Its terminal closed.
+    TerminalClosed,
+    /// The version was built.
+    Built,
+    /// The version was archived.
+    Archived,
+}
+
+/// What became of the scheduler of a lock (0.6.5 design D16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchedulerLife {
+    /// It runs.
+    Running,
+    /// It wrote why it ended.
+    Ended {
+        /// Why.
+        end: SchedulerEnd,
+        /// When.
+        at: SystemTime,
+    },
+    /// Its process is gone and it wrote no end.
+    Died {
+        /// When it last ticked, when known.
+        last_tick: Option<SystemTime>,
+        /// The last line of its log, when there is one.
+        last_line: Option<String>,
+    },
+    /// None has run.
+    Never,
+}
+
+/// The life of the scheduler of the lock in `dir`; `alive` says whether a process still runs, as
+/// for [`running`]. One that runs is [`SchedulerLife::Running`]; else its line says: an end it
+/// wrote, or, with none and its process gone, that it died, with when the trace's last tick began
+/// and the last line of its log. No file, a cleared line, or a line with no end whose process
+/// still runs (between a restart's two images) is [`SchedulerLife::Never`].
+#[must_use]
+pub fn scheduler_life(dir: &Path, alive: &dyn Fn(&Holder) -> bool) -> SchedulerLife {
+    if running(dir, alive).is_some() {
+        return SchedulerLife::Running;
+    }
+    let Some(holding) = File::open(dir.join(LOCK_FILE))
+        .ok()
+        .and_then(|mut file| line_of(&mut file))
+    else {
+        return SchedulerLife::Never;
+    };
+    let time = |text: &str| humantime::parse_rfc3339(text).ok();
+    if let Some(end) = holding.end
+        && let Some(at) = holding.ended.as_deref().and_then(time)
+    {
+        return SchedulerLife::Ended { end, at };
+    }
+    if alive(&holding.holder()) {
+        return SchedulerLife::Never;
+    }
+    SchedulerLife::Died {
+        last_tick: ticks::last_at(dir),
+        last_line: log_of(dir, &holding).and_then(|log| last_line(&log)),
+    }
+}
+
+/// The log of the scheduler of `holding`, under `dir`. There are two candidates, and the one
+/// written last is taken: the terminal's log, when it was written since the scheduler took the
+/// lock, and the detached log stamped last before it did.
+fn log_of(dir: &Path, holding: &Holding) -> Option<PathBuf> {
+    let since = humantime::parse_rfc3339(&holding.since).ok()?;
+    let written = |path: &Path| path.metadata().and_then(|meta| meta.modified()).ok();
+    // The line holds `since` to the second, and a file's time may lag the clock a little.
+    let terminal = Some(dir.join(LOG_FILE))
+        .filter(|log| written(log).is_some_and(|at| at + Duration::from_secs(1) >= since));
+    let latest = log_name(since, &ReleaseVersion::from(holding.version.as_str()));
+    let suffix = format!("_{}", latest.split_once('_')?.1);
+    let detached = dir.join(LOG_FILE).parent().and_then(|logs| {
+        std::fs::read_dir(logs)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(&suffix) && *name <= latest)
+            .max()
+            .map(|name| logs.join(name))
+    });
+    [terminal, detached]
+        .into_iter()
+        .flatten()
+        .max_by_key(|log| written(log))
+}
+
+/// The last line of `log` that says something; none when there is none, or it cannot be read.
+fn last_line(log: &Path) -> Option<String> {
+    let mut file = File::open(log).ok()?;
+    let from = file.metadata().ok()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::trim_end)
+        .rfind(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
 /// The line at the head of the open lock file; none when it does not read.
 fn line_of(file: &mut File) -> Option<Holding> {
     let mut text = String::new();
@@ -149,7 +282,7 @@ fn line_of(file: &mut File) -> Option<Holding> {
 /// How a start got the lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Taken {
-    /// It was free, with no line in it.
+    /// It was free, with no line in it, or the line of a scheduler that wrote its end.
     Fresh,
     /// It was this same process's, before it started again as a new image: `from` was the zaf
     /// version of the old one.
@@ -165,8 +298,8 @@ pub enum Taken {
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
     /// Another scheduler holds it; its line, when it reads.
-    #[error("a scheduler already runs here: {}", .0.as_ref().map_or_else(|| "its lock names no holder yet".to_owned(), Holding::whereabouts))]
-    Held(Option<Holding>),
+    #[error("a scheduler already runs here: {}", .0.as_ref().map_or_else(|| "its lock names no holder yet".to_owned(), |holding| holding.whereabouts()))]
+    Held(Option<Box<Holding>>),
     /// The lock file could not be opened, locked, read or written.
     #[error("cannot use the scheduler lock {}: {source}", path.display())]
     Io {
@@ -233,13 +366,15 @@ impl SchedulerLock {
             .open(&path)
             .map_err(io)?;
         try_lock(&file).map_err(|error| match error {
-            None => LockError::Held(held_line(&path)),
+            None => LockError::Held(held_line(&path).map(Box::new)),
             Some(source) => io(source),
         })?;
         let mut before = String::new();
         file.read_to_string(&mut before).map_err(io)?;
         let now = humantime::format_rfc3339_seconds(now).to_string();
-        let (taken, since) = match Holding::parse(&before) {
+        // A scheduler that wrote its end left nothing to take over.
+        let left = Holding::parse(&before).filter(|left| left.end.is_none());
+        let (taken, since) = match left {
             Some(before) if before.pid == me.pid && before.start == me.start => {
                 (Taken::Restarted { from: before.zaf }, before.since)
             }
@@ -253,6 +388,8 @@ impl SchedulerLock {
             zaf: zaf.to_owned(),
             version: version.to_owned(),
             hub,
+            end: None,
+            ended: None,
         };
         rewrite(&mut file, &holding.line()).map_err(io)?;
         Ok((Self { file, holding }, taken))
@@ -263,7 +400,16 @@ impl SchedulerLock {
         &self.holding
     }
 
-    /// Gives the lock up: the line is cleared, so no reader takes the stopped scheduler for a
+    /// Writes on the line that this scheduler ended as `end` at `now`, and lets the lock go. A
+    /// line that cannot be written is left with no end, and then reads as a scheduler that died.
+    pub fn end(mut self, end: SchedulerEnd, now: SystemTime) {
+        self.holding.end = Some(end);
+        self.holding.ended = Some(humantime::format_rfc3339_seconds(now).to_string());
+        let line = self.holding.line();
+        let _ = rewrite(&mut self.file, &line);
+    }
+
+    /// Gives the lock up with no end written: the line is cleared, so no reader takes the stopped scheduler for a
     /// running one, and the file is let go. A line that cannot be cleared is left; its process is
     /// gone soon after, and a reader then reads it as gone.
     pub fn release(mut self) {
@@ -308,6 +454,7 @@ fn held_line(path: &Path) -> Option<Holding> {
         if let Some(holding) = std::fs::read_to_string(path)
             .ok()
             .and_then(|text| Holding::parse(&text))
+            .filter(|holding| holding.end.is_none())
         {
             return Some(holding);
         }

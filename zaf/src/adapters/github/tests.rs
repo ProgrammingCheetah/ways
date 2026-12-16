@@ -2422,6 +2422,31 @@ fn github_filed_epic_is_listed_by_epics() {
 }
 
 #[test]
+fn github_replaces_an_epic_text() {
+    use crate::domain::NewEpic;
+
+    let fake = FakeGh::new();
+    fake.on("issue edit *", "");
+    let new = NewEpic {
+        title: "the new tickets".into(),
+        body: "Release: 0.5.0\nGoal: new.".into(),
+    };
+    assert_eq!(fake.board().replace_epic(TicketId::from(12), &new), Ok(()));
+    let expected_call = argv(&[
+        "issue",
+        "edit",
+        "12",
+        "--title",
+        "the new tickets",
+        "--body",
+        "Release: 0.5.0\nGoal: new.",
+        "--repo",
+        REPO,
+    ]);
+    assert_eq!(fake.calls(), [expected_call]);
+}
+
+#[test]
 fn github_file_epic_maps_a_gh_failure() {
     use crate::domain::NewEpic;
 
@@ -2884,6 +2909,56 @@ fn ci_filter_unreadable_unsure_github() {
         .workflows(&BranchName::from("main"))
         .expect("the workflows read");
     assert_eq!(found[0].filter, PullRequestFilter::Unsure);
+}
+
+/// The closed epics as `gh issue list` prints them.
+fn closed_epics_json() -> String {
+    serde_json::json!([
+        {"number": 30, "title": "first", "body": "Release: 0.6.5\n\nGoal: a."},
+        {"number": 31, "title": "second", "body": "Release: 0.6.4\n\nGoal: b."},
+        {"number": 32, "title": "third", "body": "Goal: no release."},
+        {"number": 33, "title": "fourth", "body": "Release: 0.6.6\n\nGoal: c."},
+    ])
+    .to_string()
+}
+
+#[test]
+fn github_lists_the_closed_epics_of_the_versions_asked() {
+    use crate::domain::ReleaseVersion;
+
+    let fake = FakeGh::new();
+    fake.on(
+        "issue list --label epic --state closed *",
+        &closed_epics_json(),
+    );
+    let versions = [ReleaseVersion::from("0.6.5"), ReleaseVersion::from("0.6.6")];
+    let listed = fake.board().closed_epics(&versions).expect("listed");
+    let seen: Vec<_> = listed
+        .iter()
+        .map(|epic| (epic.id.get(), epic.title.as_str(), epic.version.as_str()))
+        .collect();
+    assert_eq!(seen, [(30, "first", "0.6.5"), (33, "fourth", "0.6.6")]);
+}
+
+#[test]
+fn closed_epics_are_listed_without_their_comments() {
+    use crate::domain::ReleaseVersion;
+
+    let fake = FakeGh::new();
+    fake.on(
+        "issue list --label epic --state closed *",
+        &closed_epics_json(),
+    );
+    fake.board()
+        .closed_epics(&[ReleaseVersion::from("0.6.5")])
+        .expect("listed");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let at = calls[0].iter().position(|word| word == "--json");
+    let fields = at
+        .and_then(|at| calls[0].get(at + 1))
+        .expect("fields asked");
+    assert_eq!(fields, "number,title,body");
 }
 
 mod escalations;

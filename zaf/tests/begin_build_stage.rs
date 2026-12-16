@@ -168,10 +168,11 @@ fn begin_build_stage_yes_execs_spawn_watch() {
 
     let (code, shown) = begin_on_pty(&project, "y\n");
 
-    // The exec runs this binary, not the stub `zaf` first on PATH: `zaf spawn` answers (here it
-    // refuses, the manifest having no [vcs]) and the stub never ran.
-    assert_eq!(code, 2, "{shown}");
+    // The start is a process of its own that runs this binary, not the stub `zaf` first on PATH:
+    // its record says it was refused, which is the exit of `zaf spawn start`, and the stub never
+    // ran.
+    assert_eq!(code, 1, "{shown}");
     assert!(shown.contains(QUESTION), "{shown}");
-    assert!(shown.contains("zaf spawn:"), "{shown}");
+    assert!(shown.contains("refused: "), "{shown}");
     assert!(!spawned.exists(), "the stub on PATH ran: {shown}");
 }

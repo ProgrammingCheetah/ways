@@ -11,21 +11,23 @@ use ratatui::layout::Rect;
 use super::build::{self, Answered, Ask, Control};
 use super::keys::Key;
 use super::layout::{Axis, Direction, Layout, PaneId, STEP};
+use super::modal::{self, Questions};
 use super::palette::{self, Run};
 use super::panes::detail::AnswerView;
-use super::panes::phase::{PhaseCommand, PhaseState, Question};
+use super::panes::phase::{PhaseCommand, PhaseState};
 use super::panes::{
     self, AnswerBox, Context, Cursor, DetailView, Effect, Hint, Looks, Tone, View, hint, pane,
 };
 use super::pings::{self, Notice, Ping};
-use super::text::width;
 use super::theme::Theme;
+use super::version_question::VersionAsk;
 use crate::app::chair::gatherer::GatherEvent;
+use crate::app::chair::load::{Had, Load};
 use crate::app::chair::look::{Look, Looked};
 use crate::app::chair::pending::PendingQueue;
-use crate::app::chair::{ChairAction, ChairState, Outcome, Ruling, Signing};
+use crate::app::chair::{ChairAction, ChairState, Outcome, Ruling, Signing, VersionSigning};
 use crate::app::hub::next::NextKind;
-use crate::domain::{EpicStage, TicketId, printable};
+use crate::domain::{ClosedEpic, EpicStage, ReleaseVersion, TicketId, printable};
 use crate::manifest::ProjectName;
 
 /// The least columns the chair draws in.
@@ -34,31 +36,49 @@ pub const MIN_COLUMNS: u16 = 80;
 pub const MIN_ROWS: u16 = 24;
 /// How long a status line message stays.
 pub const NOTE_FOR: Duration = Duration::from_secs(6);
-/// Where the tabs begin on the tab bar, after ` zaf  `.
-pub const TABS_AT: u16 = 6;
 
-/// One project's tab.
+/// The one project the chair holds: what it reads of it and when.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Tab {
+pub struct Project {
     /// The project's name.
     pub name: ProjectName,
     /// The project's root.
     pub root: PathBuf,
     /// Its newest state; none before its first read ends.
     pub state: Option<ChairState>,
+    /// What `state` is: nothing yet, the last-known screen of an earlier run, or a read of this
+    /// run.
+    pub load: Load,
     /// When the read under way began; none while no read runs.
     pub reading: Option<SystemTime>,
+    /// The closed epics of the archived versions; none until `h` was first pressed and they came
+    /// back (D30).
+    pub archived_closed: Option<Vec<ClosedEpic>>,
+    /// Whether they were asked for, so `h` asks once.
+    pub archived_asked: bool,
 }
 
-impl Tab {
-    /// A tab for the project `name` at `root`, not read yet.
+impl Project {
+    /// The project `name` at `root`, not read yet.
     pub fn new(name: ProjectName, root: PathBuf) -> Self {
         Self {
             name,
             root,
             state: None,
+            load: Load::Loading,
             reading: None,
+            archived_closed: None,
+            archived_asked: false,
         }
+    }
+}
+
+impl Project {
+    /// Shows `state`, the screen an earlier run left (D24), of the time `at`, until the first
+    /// read of this run replaces it.
+    pub fn show_last_known(&mut self, at: SystemTime, state: ChairState) {
+        self.state = Some(state);
+        self.load = Load::LastKnown { at };
     }
 }
 
@@ -97,17 +117,10 @@ pub enum Command {
     Quit,
     /// Write this now.
     Write(ChairAction),
-    /// Read this tab's project again now.
-    ReadNow(usize),
-    /// Read this for this tab, on its gatherer's thread.
-    Look(usize, Look),
-    /// The tab on screen changed: read the new one often and the old one seldom.
-    Shown {
-        /// The tab that was on screen.
-        from: usize,
-        /// The tab on screen now.
-        to: usize,
-    },
+    /// Read the project again now.
+    ReadNow,
+    /// Read this on the project's gatherer's thread.
+    Look(Look),
     /// Ring the bell.
     Bell,
     /// Post a desktop notification (F10).
@@ -116,6 +129,8 @@ pub enum Command {
     Control(Control),
     /// Do this about the release phase's session (F8).
     Phase(PhaseCommand),
+    /// Sign a version's epics as the box showed them (D50).
+    SignVersion(VersionSigning),
 }
 
 /// What the status line says.
@@ -136,17 +151,13 @@ pub enum Status<'a> {
     Idle,
     /// A question before a control runs.
     Ask(&'a Ask),
-    /// A question about the release phase's session, which the next key answers (F8).
-    Phase(Question),
 }
 
 /// The chair.
 #[derive(Debug, Clone)]
 pub struct Chair {
-    /// One tab per project.
-    pub tabs: Vec<Tab>,
-    /// The tab on screen.
-    pub active: usize,
+    /// The project the chair was opened on.
+    pub project: Project,
     /// The focused pane.
     pub focus: PaneId,
     /// How the panes share the screen.
@@ -175,15 +186,40 @@ pub struct Chair {
     /// The fix running now, as its command reads (`zaf doctor`): one at a time, so a second
     /// Enter is refused until it has ended.
     pub fixing: Option<String>,
+    /// The questions the box holds.
+    pub questions: Questions,
+    /// What each build control's question in the box runs on a yes: the build controls keep it,
+    /// the box only holds the words.
+    pub box_asks: Vec<(modal::Question, Ask)>,
+    /// What each signing question in the box signs on a yes: the papers or an epic.
+    pub box_signs: Vec<(modal::Question, BoxSign)>,
+    /// The version question asked and not yet answered, with the hashes its yes passes on.
+    pub version_ask: Option<VersionAsk>,
+    /// The version whose question the chair asked for itself, until its text is read.
+    pub(super) by_itself: Option<ReleaseVersion>,
+    /// The titles of the questions the Engineer dismissed: none comes up by itself again for the
+    /// life of the chair (D47). Held in memory only; the question stays in Waiting on You.
+    pub(super) dismissed: BTreeSet<String>,
+}
+
+/// What a signing question in the box signs on a yes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxSign {
+    /// The release papers the phase session asks about.
+    Papers,
+    /// The epic.
+    Epic(TicketId),
+    /// Whether to end the session that Claude has not marked ready (`Ctrl-w c`).
+    Leave,
+    /// Whether to quit, which ends the session with the chair.
+    Quit,
 }
 
 impl Chair {
-    /// The chair over `tabs`, `active` on screen, in a terminal of `size` (columns, rows).
-    pub fn new(tabs: Vec<Tab>, active: usize, theme: Theme, size: (u16, u16)) -> Self {
-        let active = active.min(tabs.len().saturating_sub(1));
+    /// The chair over `project`, in a terminal of `size` (columns, rows).
+    pub fn new(project: Project, theme: Theme, size: (u16, u16)) -> Self {
         Self {
-            tabs,
-            active,
+            project,
             focus: PaneId::Inbox,
             layout: Layout::chair(),
             mode: Mode::Normal,
@@ -197,6 +233,12 @@ impl Chair {
             phase: PhaseState::default(),
             looks: Looks::default(),
             fixing: None,
+            questions: Questions::default(),
+            box_asks: Vec::new(),
+            box_signs: Vec::new(),
+            version_ask: None,
+            by_itself: None,
+            dismissed: BTreeSet::new(),
         }
     }
 
@@ -217,11 +259,6 @@ impl Chair {
         columns >= MIN_COLUMNS && rows >= MIN_ROWS && self.layout.fits(self.panes_area())
     }
 
-    /// The tab on screen.
-    pub fn tab(&self) -> &Tab {
-        &self.tabs[self.active]
-    }
-
     /// The questions of `root` kept out of its inbox.
     fn hidden_of(&self, root: &Path) -> BTreeSet<TicketId> {
         self.hidden
@@ -231,23 +268,23 @@ impl Chair {
             .collect()
     }
 
-    /// `tab`'s state as shown: its hidden questions taken out.
-    pub fn shown_of(&self, tab: usize) -> Option<ChairState> {
-        let tab = self.tabs.get(tab)?;
-        let state = tab.state.as_ref()?;
-        Some(state.without(&self.hidden_of(&tab.root)))
-    }
-
-    /// The state on screen, as shown.
+    /// The project's state as shown: its hidden questions taken out.
     pub fn shown(&self) -> Option<ChairState> {
-        self.shown_of(self.active)
+        let project = &self.project;
+        let state = project.state.as_ref()?;
+        let archived = project.archived_closed.as_deref().unwrap_or_default();
+        Some(
+            state
+                .without(&self.hidden_of(&project.root))
+                .listed(self.cursor.switches, archived),
+        )
     }
 
     /// The view `pane` draws from, over `state`.
     pub fn view<'a>(&'a self, state: Option<&'a ChairState>, pane: PaneId) -> View<'a> {
         View {
             state,
-            project: self.tab().name.as_str(),
+            project: self.project.name.as_str(),
             theme: self.theme,
             focused: pane == self.focus && !matches!(self.mode, Mode::Palette(_)),
             frame: self.frame,
@@ -258,32 +295,13 @@ impl Chair {
             },
             session: self.phase.session.as_ref(),
             looks: &self.looks,
+            load: &self.project.load,
         }
     }
 
-    /// The badge beside tab `index`: how many things wait on the Engineer there.
-    pub fn badge(&self, index: usize) -> usize {
-        self.shown_of(index).map_or(0, |state| state.waiting())
-    }
-
-    /// Each tab's columns on the tab bar, `[start, end)`.
-    pub fn tab_spans(&self) -> Vec<(u16, u16)> {
-        let mut at = TABS_AT;
-        (0..self.tabs.len())
-            .map(|index| {
-                let badge = self.badge(index);
-                let badge_cells = if badge > 0 {
-                    1 + 1 + badge.to_string().len()
-                } else {
-                    0
-                };
-                let cells = width(self.tabs[index].name.as_str()) + badge_cells;
-                let start = at;
-                let end = start.saturating_add(u16::try_from(cells).unwrap_or(u16::MAX));
-                at = end.saturating_add(3);
-                (start, end)
-            })
-            .collect()
+    /// How many things wait on the Engineer in the project.
+    pub fn badge(&self) -> usize {
+        self.shown().map_or(0, |state| state.waiting())
     }
 
     /// What the status line says at `now`.
@@ -293,9 +311,6 @@ impl Chair {
             && let Some(note) = &self.note
         {
             return Status::Note(note);
-        }
-        if let Some(question) = self.phase_question() {
-            return Status::Phase(question);
         }
         if let Mode::Ask(ask) = &self.mode {
             return Status::Ask(ask);
@@ -315,9 +330,6 @@ impl Chair {
 
     /// The keys the key bar shows.
     pub fn hints(&self) -> Vec<Hint> {
-        if let Some(hints) = self.phase_hints() {
-            return hints;
-        }
         let mut hints = match &self.mode {
             Mode::Window => vec![
                 hint("h/j/k/l", "focus"),
@@ -428,6 +440,11 @@ impl Chair {
         if self.hush(now) {
             return Vec::new();
         }
+        if self.questions.is_up() {
+            let mut commands = self.box_key(key, now);
+            commands.extend(self.follow(false));
+            return commands;
+        }
         if let Some(commands) = self.phase_key(key, now) {
             return commands;
         }
@@ -448,7 +465,7 @@ impl Chair {
     /// its newlines; Claude gets it as a paste; anywhere else it is dropped and the status line
     /// says so.
     pub fn paste(&mut self, text: &str, now: Instant) -> Vec<Command> {
-        if self.hush(now) {
+        if self.hush(now) || self.questions.is_up() {
             return Vec::new();
         }
         if let Some(commands) = self.phase_paste(text, now) {
@@ -481,7 +498,7 @@ impl Chair {
         match reading {
             Some(epic) if self.looks.epic.as_ref().map(|(asked, _)| *asked) != Some(epic) => {
                 self.looks.epic = Some((epic, None));
-                commands.push(Command::Look(self.active, Look::Epic(epic)));
+                commands.push(Command::Look(Look::Epic(epic)));
             }
             Some(_) => {}
             // Left, it is read again when Enter comes back to it.
@@ -494,7 +511,7 @@ impl Chair {
         match drawing {
             Some(epic) if self.looks.graph.as_ref().map(|(asked, _)| *asked) != Some(epic) => {
                 self.looks.graph = Some((epic, None));
-                commands.push(Command::Look(self.active, Look::Graph(epic)));
+                commands.push(Command::Look(Look::Graph(epic)));
             }
             Some(_) => {}
             None => self.looks.graph = None,
@@ -506,7 +523,7 @@ impl Chair {
                     self.looks.ticket = Some((ticket, None));
                 }
                 if new || again {
-                    commands.push(Command::Look(self.active, Look::Ticket(ticket)));
+                    commands.push(Command::Look(Look::Ticket(ticket)));
                 }
             }
             None => self.looks.ticket = None,
@@ -514,10 +531,15 @@ impl Chair {
         commands
     }
 
-    /// Tab `index`'s gatherer read what a key asked for: it is kept when it is still what the
-    /// screen asks for.
-    pub fn looked(&mut self, index: usize, looked: Looked) {
-        if index != self.active {
+    /// The gatherer read what a key asked for: it is kept when it is still what the screen asks
+    /// for.
+    pub fn looked(&mut self, looked: Looked) {
+        if let Looked::ArchivedClosed(read) = looked {
+            // One that failed is asked for again.
+            match read {
+                Ok(closed) => self.project.archived_closed = Some(closed),
+                Err(_) => self.project.archived_asked = false,
+            }
             return;
         }
         match looked {
@@ -542,12 +564,60 @@ impl Chair {
                     *kept = Some(*read);
                 }
             }
+            Looked::Version(read) => self.version_read(read, Instant::now()),
             Looked::Deliverables(read) => {
                 if matches!(self.mode, Mode::Reopen(_)) {
                     self.looks.deliverables = Some(read);
                 }
             }
+            Looked::ArchivedClosed(_) => {}
         }
+    }
+
+    /// Asks `ask`: in the box when it has a form there, else on the status line.
+    fn open(&mut self, ask: Ask, now: Instant) {
+        match build::question(&ask) {
+            Some(question) => {
+                self.questions.ask(question.clone(), now);
+                self.box_asks.push((question, ask));
+            }
+            None => self.mode = Mode::Ask(ask),
+        }
+    }
+
+    /// What `key` does to the question the box shows: a yes runs what the status line's yes ran.
+    fn box_key(&mut self, key: Key, now: Instant) -> Vec<Command> {
+        let answered = self.questions.key(key, now);
+        self.box_answered(answered, now)
+    }
+
+    /// What the box's answer does: a yes runs the control, a dismissal says it was not run.
+    fn box_answered(&mut self, answered: modal::Answered, now: Instant) -> Vec<Command> {
+        let (question, key) = match answered {
+            modal::Answered::Chosen { question, key } => (question, key),
+            modal::Answered::Dismissed(question) => {
+                self.dismissed.insert(question.title.clone());
+                (question, Key::Esc)
+            }
+            modal::Answered::Nothing => return Vec::new(),
+        };
+        if let Some(at) = self
+            .box_signs
+            .iter()
+            .position(|(held, _)| *held == question)
+        {
+            let (_, signs) = self.box_signs.remove(at);
+            let yes = match signs {
+                BoxSign::Leave | BoxSign::Quit => key == Key::Char('y'),
+                _ => matches!(key, Key::Char('y') | Key::Enter),
+            };
+            return self.sign_answered(signs, yes, now);
+        }
+        let Some(at) = self.box_asks.iter().position(|(held, _)| *held == question) else {
+            return Vec::new();
+        };
+        let (_, ask) = self.box_asks.remove(at);
+        self.ask(key, &ask, now)
     }
 
     /// What `key` answers while the status line asks.
@@ -559,7 +629,7 @@ impl Chair {
                 vec![Command::Control(control)]
             }
             Answered::Ask(next) => {
-                self.mode = Mode::Ask(next);
+                self.open(next, now);
                 Vec::new()
             }
             Answered::Cancelled(words) => {
@@ -588,13 +658,9 @@ impl Chair {
                 self.mode = Mode::Palette(0);
                 return Vec::new();
             }
-            Key::Char(digit @ '1'..='9') => {
-                let index = digit as usize - '1' as usize;
-                return self.switch(index);
-            }
             Key::Char('r') => {
                 self.say(Tone::Plain, "reading the board again", now);
-                return vec![Command::ReadNow(self.active)];
+                return vec![Command::ReadNow];
             }
             _ => {}
         }
@@ -605,14 +671,22 @@ impl Chair {
             return self.apply(effect, now);
         }
         let Some(state) = state else {
+            // Nothing is archived on a screen not read yet (D25): the key says it waits.
+            if key == Key::Char('A') {
+                self.say(
+                    Tone::Plain,
+                    "the first read is not in yet: A archives after it",
+                    now,
+                );
+            }
             return Vec::new();
         };
-        let effect = self.anywhere(key, &state);
+        let effect = self.anywhere(key, &state, now);
         self.apply(effect, now)
     }
 
     /// What the keys that work from any pane do.
-    fn anywhere(&mut self, key: Key, state: &ChairState) -> Effect {
+    fn anywhere(&mut self, key: Key, state: &ChairState, now: Instant) -> Effect {
         match key {
             Key::Char('a') => {
                 let Some(at) = state.inbox.iter().position(|item| item.answerable()) else {
@@ -632,12 +706,25 @@ impl Chair {
                     && panes::inbox::selected(state, &self.cursor)
                         .is_some_and(|item| item.kind == NextKind::Unticked) =>
             {
-                self.anywhere(Key::Char('b'), state)
+                self.anywhere(Key::Char('b'), state, now)
+            }
+            Key::Char('A') => {
+                let epic = panes::epics::selected(state, &self.cursor);
+                match build::archive(state, epic) {
+                    Ok(ask) => {
+                        self.open(ask, now);
+                        Effect::Done
+                    }
+                    Err(words) => Effect::Note(Tone::Plain, words),
+                }
             }
             Key::Char(control) if build::KEYS.contains(&control) => {
+                if self.waits_for_fresh_read(now) {
+                    return Effect::Done;
+                }
                 match build::asked(control, state, self.ticket(state)) {
                     Some(Ok(ask)) => {
-                        self.mode = Mode::Ask(ask);
+                        self.open(ask, now);
                         Effect::Done
                     }
                     Some(Err(words)) => Effect::Note(Tone::Plain, words),
@@ -731,7 +818,7 @@ impl Chair {
                         self.say(Tone::Plain, words, now);
                         return Vec::new();
                     }
-                    fix.root = self.tab().root.clone();
+                    fix.root = self.project.root.clone();
                     self.fixing = Some(format!("zaf {}", fix.args().join(" ")));
                 }
                 self.say(Tone::Plain, format!("{}…", action.done_words()), now);
@@ -742,6 +829,34 @@ impl Chair {
                 Vec::new()
             }
             Effect::RunPhase(version) => self.run_phase(version, None, now),
+            Effect::ToggleArchived => {
+                let switches = &mut self.cursor.switches;
+                switches.archived = !switches.archived;
+                let on = switches.archived;
+                self.cursor.epic = 0;
+                self.cursor.ticket = 0;
+                // The archived versions' closed epics are read when `h` is first pressed, not
+                // with every refresh (D30).
+                let versions = self
+                    .project
+                    .state
+                    .as_ref()
+                    .map(ChairState::archived_versions)
+                    .unwrap_or_default();
+                if on && !self.project.archived_asked && !versions.is_empty() {
+                    self.project.archived_asked = true;
+                    return vec![Command::Look(Look::ArchivedClosed(versions))];
+                }
+                Vec::new()
+            }
+            Effect::ToggleOnlyCurrent => {
+                let switches = &mut self.cursor.switches;
+                switches.only_current = !switches.only_current;
+                self.cursor.epic = 0;
+                self.cursor.ticket = 0;
+                Vec::new()
+            }
+            Effect::Reopen(version, id) => self.run_phase(version, Some(id), now),
         }
     }
 
@@ -862,7 +977,11 @@ impl Chair {
 
     /// Queues the ruling in `answer`, to be written once its time to be taken back has passed.
     fn rule(&mut self, mut answer: AnswerBox, now: Instant) -> Vec<Command> {
-        let root = self.tab().root.clone();
+        if self.waits_for_fresh_read(now) {
+            self.mode = Mode::Answer(answer);
+            return Vec::new();
+        }
+        let root = self.project.root.clone();
         match Ruling::new(root.clone(), answer.question, &answer.text) {
             Ok(ruling) => {
                 self.pending.push(ChairAction::Rule(ruling), now);
@@ -883,10 +1002,27 @@ impl Chair {
         Vec::new()
     }
 
-    /// Queues the signature on `epic`, to be written once its time to be taken back has passed;
-    /// an epic that is not open, already signed or already being signed is said so.
+    /// Whether the keys that sign, rule, start or stop a build must wait: the tab's `Load` may
+    /// not act yet. Says so on the status line when they do.
+    fn waits_for_fresh_read(&mut self, now: Instant) -> bool {
+        if self.project.load.may_act() {
+            return false;
+        }
+        self.say(
+            Tone::Plain,
+            "this key waits for the first fresh read of the project: nothing was done",
+            now,
+        );
+        true
+    }
+
+    /// Asks in the box whether to sign `epic`; a yes signs it at once (`sign_now`). An epic
+    /// that is not open, already signed or already being signed is said so, and asks nothing.
     fn sign(&mut self, epic: TicketId, now: Instant) {
-        let root = self.tab().root.clone();
+        if self.waits_for_fresh_read(now) {
+            return;
+        }
+        let root = self.project.root.clone();
         let Some(state) = self.shown() else {
             return;
         };
@@ -895,16 +1031,65 @@ impl Chair {
             return;
         };
         if self.looks.signs(&root, epic) {
-            self.say(
-                Tone::Plain,
-                format!("epic {epic} is already being signed; u takes it back"),
-                now,
-            );
+            let words = format!("epic {epic} is already being signed");
+            self.say(Tone::Plain, words, now);
             return;
         }
         if view.stage != EpicStage::Unsigned {
             self.say(Tone::Plain, format!("epic {epic} is already signed"), now);
             return;
+        }
+        let question = build::sign_question(
+            format!("Sign epic {epic}?"),
+            format!("Sign epic {epic}?"),
+            "A yes signs it at once.",
+            modal::Came::FromAKey,
+        );
+        self.questions.ask(question.clone(), now);
+        self.box_signs.push((question, BoxSign::Epic(epic)));
+    }
+
+    /// The answer to a signing question in the box: a yes signs, anything else leaves it unsigned.
+    fn sign_answered(&mut self, signs: BoxSign, yes: bool, now: Instant) -> Vec<Command> {
+        match signs {
+            BoxSign::Epic(epic) => {
+                if yes {
+                    self.sign_now(epic, now)
+                } else {
+                    self.say(Tone::Plain, format!("epic {epic} not signed"), now);
+                    Vec::new()
+                }
+            }
+            BoxSign::Papers => self.answer_sign(yes),
+            BoxSign::Leave | BoxSign::Quit => self.answer_session(&signs, yes, now),
+        }
+    }
+
+    /// Writes the signature on `epic` at once, with no time to take it back (D51); an epic that
+    /// is not open, already signed or already being signed is said so.
+    fn sign_now(&mut self, epic: TicketId, now: Instant) -> Vec<Command> {
+        if self.waits_for_fresh_read(now) {
+            return Vec::new();
+        }
+        let root = self.project.root.clone();
+        let Some(state) = self.shown() else {
+            return Vec::new();
+        };
+        let Some(view) = state.epic(epic) else {
+            self.say(Tone::Plain, format!("{epic} is not an open epic"), now);
+            return Vec::new();
+        };
+        if self.looks.signs(&root, epic) {
+            self.say(
+                Tone::Plain,
+                format!("epic {epic} is already being signed"),
+                now,
+            );
+            return Vec::new();
+        }
+        if view.stage != EpicStage::Unsigned {
+            self.say(Tone::Plain, format!("epic {epic} is already signed"), now);
+            return Vec::new();
         }
         let others: std::collections::BTreeSet<TicketId> = self
             .looks
@@ -915,17 +1100,15 @@ impl Chair {
             .chain([epic])
             .collect();
         let last = state.unsigned_of(view.release.as_ref(), &others) == 0;
-        self.pending.push(
-            ChairAction::Sign(Signing {
-                root: root.clone(),
-                epic,
-                version: view.release.clone(),
-                last,
-            }),
-            now,
-        );
+        let signing = Signing {
+            root: root.clone(),
+            epic,
+            version: view.release.clone(),
+            last,
+        };
         self.looks.signing.insert((root, epic));
         self.note = None;
+        vec![Command::Write(ChairAction::Sign(signing))]
     }
 
     /// Takes back the newest write that waits.
@@ -998,7 +1181,6 @@ impl Chair {
                         self.set_focus(pane);
                         self.normal(key, now)
                     }
-                    Some(Run::NextTab) => self.switch((self.active + 1) % self.tabs.len().max(1)),
                     Some(Run::Reopen) => self.open_reopen(now),
                     None => Vec::new(),
                 };
@@ -1022,7 +1204,7 @@ impl Chair {
         };
         self.looks.deliverables = None;
         self.mode = Mode::Reopen(0);
-        vec![Command::Look(self.active, Look::Deliverables(version))]
+        vec![Command::Look(Look::Deliverables(version))]
     }
 
     /// A key in the list of Deliverables: the picked one starts Understanding with it in the
@@ -1066,25 +1248,7 @@ impl Chair {
         Vec::new()
     }
 
-    /// Shows tab `index`.
-    pub fn switch(&mut self, index: usize) -> Vec<Command> {
-        if index >= self.tabs.len() || index == self.active {
-            return Vec::new();
-        }
-        let from = self.active;
-        self.active = index;
-        let detail = self.cursor.detail;
-        self.cursor = Cursor::default();
-        self.looks.epic = None;
-        self.looks.ticket = None;
-        self.set_focus(self.focus);
-        if matches!(detail, DetailView::Item | DetailView::Problem) {
-            self.cursor.detail = detail;
-        }
-        vec![Command::Shown { from, to: index }]
-    }
-
-    /// A click at `(x, y)`: a tab switches, a pane takes the focus and its row the selection.
+    /// A click at `(x, y)`: a pane takes the focus and its row the selection.
     pub fn click(&mut self, x: u16, y: u16, now: Instant) -> Vec<Command> {
         let waiting = self.sign_waits();
         let commands = self.click_at(x, y, now);
@@ -1093,7 +1257,8 @@ impl Chair {
     }
 
     fn click_at(&mut self, x: u16, y: u16, now: Instant) -> Vec<Command> {
-        if !self.fits() || self.quiet(now) {
+        // The box takes every click: one outside it does nothing.
+        if !self.fits() || self.quiet(now) || self.questions.is_up() {
             return Vec::new();
         }
         match self.mode {
@@ -1105,11 +1270,7 @@ impl Chair {
             Mode::Normal => {}
         }
         if y == 0 {
-            let index = self
-                .tab_spans()
-                .iter()
-                .position(|(start, end)| (*start..*end).contains(&x));
-            return index.map_or_else(Vec::new, |index| self.switch(index));
+            return Vec::new();
         }
         let area = self.panes_area();
         let Some((pane_id, rect)) = self
@@ -1133,7 +1294,7 @@ impl Chair {
 
     /// The wheel turned over `(x, y)`: the pane there takes the focus and moves a row.
     pub fn wheel(&mut self, x: u16, y: u16, down: bool, now: Instant) -> Vec<Command> {
-        if !self.fits() || self.mode != Mode::Normal {
+        if !self.fits() || self.mode != Mode::Normal || self.questions.is_up() {
             return Vec::new();
         }
         let Some(pane_id) = self.layout.pane_at(self.panes_area(), x, y) else {
@@ -1162,20 +1323,42 @@ impl Chair {
         commands
     }
 
-    /// Tab `index`'s gatherer said `event`.
-    pub fn gathered(&mut self, index: usize, event: GatherEvent<ChairState>) -> Vec<Command> {
-        let Some(tab) = self.tabs.get_mut(index) else {
-            return Vec::new();
-        };
+    /// The gatherer said `event`.
+    pub fn gathered(&mut self, event: GatherEvent<ChairState>) -> Vec<Command> {
+        let tab = &mut self.project;
         let state = match event {
             GatherEvent::Started(at) => {
                 tab.reading = Some(at);
                 return Vec::new();
             }
             GatherEvent::Gathered(state) => *state,
+            GatherEvent::Failed(why) => {
+                // The state on screen stays; only the read's kind changes, with what it had.
+                tab.reading = None;
+                let had = match &tab.load {
+                    Load::Loading => Had::Nothing,
+                    Load::LastKnown { at } => Had::LastKnown { at: *at },
+                    Load::Fresh { at } => Had::Fresh { at: *at },
+                    Load::Failed { had, .. } => *had,
+                };
+                tab.load = Load::Failed { why, had };
+                return Vec::new();
+            }
         };
         tab.reading = None;
-        let previous = tab.state.replace(state);
+        // A last-known screen is not what the chair saw change: nothing pings against it.
+        let was_last_known = matches!(
+            tab.load,
+            Load::LastKnown { .. }
+                | Load::Failed {
+                    had: Had::LastKnown { .. },
+                    ..
+                }
+        );
+        tab.load = Load::Fresh {
+            at: state.gathered_at,
+        };
+        let previous = tab.state.replace(state).filter(|_| !was_last_known);
         let root = tab.root.clone();
         let waiting: BTreeSet<TicketId> = self
             .pending
@@ -1183,8 +1366,7 @@ impl Chair {
             .filter(|pending| pending.action.root() == root)
             .filter_map(|pending| pending.action.question())
             .collect();
-        let tab = &self.tabs[index];
-        let fresh = tab.state.as_ref();
+        let fresh = self.project.state.as_ref();
         // A question stays hidden while its ruling waits or while the board still shows it; one
         // the board no longer shows needs hiding no more.
         self.hidden.retain(|(hidden_root, question)| {
@@ -1217,14 +1399,48 @@ impl Chair {
                 Ping::Notify(notice) => Command::Notify(notice),
             })
             .collect();
-        if index == self.active
-            && let Some(state) = self.shown()
-        {
+        if let Some(state) = self.shown() {
             self.cursor.clamp(&state);
             commands.extend(self.follow(true));
         }
-        self.follow_phase(index);
+        self.follow_phase();
+        self.drop_stale_questions(Instant::now());
+        commands.extend(self.sign_epics_by_itself());
         commands
+    }
+
+    /// Takes out of the box each signing question whose subject no longer holds on the state just
+    /// read: an epic no longer open and unsigned, papers the session no longer asks to sign. The
+    /// next question shows.
+    fn drop_stale_questions(&mut self, now: Instant) {
+        let state = self.project.state.as_ref();
+        let asks_papers = self.phase.session.as_ref().is_some_and(|session| {
+            matches!(
+                session.ask,
+                Some(crate::cli::chair::panes::phase::Ask::Sign(_))
+            )
+        });
+        let holds = |signs: &BoxSign| match signs {
+            BoxSign::Epic(epic) => state.is_some_and(|state| {
+                state
+                    .epic(*epic)
+                    .is_some_and(|view| view.stage == EpicStage::Unsigned)
+            }),
+            BoxSign::Papers => asks_papers,
+            BoxSign::Leave | BoxSign::Quit => true,
+        };
+        let gone: Vec<modal::Question> = self
+            .box_signs
+            .iter()
+            .filter(|(_, signs)| !holds(signs))
+            .map(|(question, _)| question.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.box_signs.retain(|(_, signs)| holds(signs));
+        self.questions
+            .drop_stale(|question| !gone.contains(question), now);
     }
 
     /// `control` ran with `outcome`: it is said, and its project is read again.
@@ -1238,10 +1454,8 @@ impl Chair {
             Ok(said) => self.say(Tone::Done, said.clone(), now),
             Err(why) => self.say(Tone::Failed, why.clone(), now),
         }
-        self.tabs
-            .iter()
-            .position(|tab| tab.root == control.root())
-            .map(Command::ReadNow)
+        (self.project.root == control.root())
+            .then_some(Command::ReadNow)
             .into_iter()
             .collect()
     }
@@ -1273,10 +1487,8 @@ impl Chair {
             Tone::Failed
         };
         self.say(tone, outcome.line(), now);
-        self.tabs
-            .iter()
-            .position(|tab| tab.root == action.root())
-            .map(Command::ReadNow)
+        (self.project.root == action.root())
+            .then_some(Command::ReadNow)
             .into_iter()
             .collect()
     }
@@ -1291,3 +1503,5 @@ fn pasted(text: &str) -> String {
 mod phase;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod versions_tests;

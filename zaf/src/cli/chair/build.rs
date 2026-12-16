@@ -28,13 +28,16 @@ use std::path::{Path, PathBuf};
 use ratatui::text::Span;
 
 use super::keys::Key;
+use super::modal::{AnswerKey, Came, Question};
 use super::panes::{Hint, hint};
 use super::theme::Theme;
-use crate::app::chair::{ChairState, ReleaseVersion, SquareState, WatchView};
+use crate::app::chair::{ChairState, EpicView, ReleaseVersion, SquareState, WatchView};
 use crate::app::hub::controls::{Failure, valid_version};
 #[cfg(test)]
 use crate::app::spawn::scheduler::{log_name, watch_args};
-use crate::domain::screen::Meaning;
+use crate::app::versions::archive::{ArchivePreview, preview};
+use crate::app::versions::{active_versions, version_order};
+use crate::domain::screen::{Line, Meaning};
 use crate::domain::{EpicStage, TicketId};
 
 /// The keys that ask for a control: start and stop the build, tick now, stop a task, select the
@@ -70,6 +73,14 @@ pub enum Control {
         /// The project's root.
         root: PathBuf,
     },
+    /// Keep `version`, one of the active versions, as the current one; nothing is made and
+    /// nothing that runs changes.
+    KeepVersion {
+        /// The project's root.
+        root: PathBuf,
+        /// The version picked.
+        version: ReleaseVersion,
+    },
     /// Select `version` as the current one: its release folder is made, so its objectives are due.
     SelectVersion {
         /// The project's root.
@@ -96,6 +107,13 @@ pub enum Control {
         /// The project's root.
         root: PathBuf,
     },
+    /// Archive `version`, which stops what runs under it (D35).
+    Archive {
+        /// The project's root.
+        root: PathBuf,
+        /// The version.
+        version: ReleaseVersion,
+    },
 }
 
 impl Control {
@@ -105,10 +123,12 @@ impl Control {
             Self::StartBuild { root, .. }
             | Self::StopBuild { root, .. }
             | Self::StopTask { root, .. }
+            | Self::KeepVersion { root, .. }
             | Self::SelectVersion { root, .. }
             | Self::SwitchBookkeeper { root, .. }
             | Self::SetSlots { root, .. }
             | Self::ResumeBookkeeper { root }
+            | Self::Archive { root, .. }
             | Self::Tick { root } => root,
         }
     }
@@ -120,12 +140,56 @@ impl Control {
             Self::StopBuild { pid, .. } => format!("stopping the scheduler (pid {pid})…"),
             Self::StopTask { task, .. } => format!("stopping {task}…"),
             Self::Tick { .. } => "asking the scheduler for a tick…".to_owned(),
+            Self::KeepVersion { version, .. } => format!("selecting {version}…"),
             Self::SelectVersion { version, .. } => format!("selecting {version}…"),
             Self::SwitchBookkeeper { on, .. } => {
                 format!("switching the Bookkeeper {}…", on_off(*on))
             }
             Self::SetSlots { slots, .. } => format!("setting the slots to {slots}…"),
             Self::ResumeBookkeeper { .. } => "resuming the Bookkeeper…".to_owned(),
+            Self::Archive { version, .. } => format!("archiving {version}…"),
+        }
+    }
+
+    /// The title of the question box that asks for it.
+    fn title(&self) -> &'static str {
+        match self {
+            Self::StartBuild { .. } => "Start the build",
+            Self::StopBuild { .. } => "Stop the build",
+            Self::StopTask { .. } => "Stop a task",
+            Self::Tick { .. } => "Tick now",
+            Self::KeepVersion { .. } | Self::SelectVersion { .. } => "Select the version",
+            Self::SwitchBookkeeper { .. } => "Switch the Bookkeeper",
+            Self::SetSlots { .. } => "Set the slots",
+            Self::ResumeBookkeeper { .. } => "Resume the Bookkeeper",
+            Self::Archive { .. } => "Archive a version",
+        }
+    }
+
+    /// What a yes does, for the question box.
+    fn yes_does(&self) -> String {
+        match self {
+            Self::StartBuild { version, .. } => {
+                format!("Starts the scheduler for {version}, detached from zaf.")
+            }
+            Self::StopBuild { pid, .. } => {
+                format!("Sends SIGTERM to the scheduler (pid {pid}); it stops after its tick.")
+            }
+            Self::StopTask { task, .. } => {
+                format!("Ends the instance running {task} and frees its claim.")
+            }
+            Self::Tick { .. } => "Asks the running scheduler for a tick.".to_owned(),
+            Self::KeepVersion { version, .. } => format!("Selects {version} as the current one."),
+            Self::SelectVersion { version, .. } => format!("Selects {version} as the current one."),
+            Self::SwitchBookkeeper { on, .. } => {
+                format!(
+                    "Writes the Bookkeeper {} to this machine's settings.",
+                    on_off(*on)
+                )
+            }
+            Self::SetSlots { slots, .. } => format!("Sets this machine's slots to {slots}."),
+            Self::ResumeBookkeeper { .. } => "Resumes the Bookkeeper's runs.".to_owned(),
+            Self::Archive { version, .. } => format!("Archives {version}. This is final."),
         }
     }
 
@@ -136,10 +200,11 @@ impl Control {
             Self::StopBuild { .. } => "the scheduler was not stopped".to_owned(),
             Self::StopTask { task, .. } => format!("{task} was not stopped"),
             Self::Tick { .. } => "no tick was asked for".to_owned(),
-            Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
+            Self::KeepVersion { .. } | Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
             Self::SwitchBookkeeper { .. } => "the Bookkeeper was not switched".to_owned(),
             Self::SetSlots { .. } => SLOTS_NOT_SET.to_owned(),
             Self::ResumeBookkeeper { .. } => "the Bookkeeper was not resumed".to_owned(),
+            Self::Archive { version, .. } => format!("{version} was not archived"),
         }
     }
 
@@ -150,12 +215,13 @@ impl Control {
             Self::StopBuild { .. } => "the scheduler was not stopped".to_owned(),
             Self::StopTask { task, .. } => format!("{task} was not stopped"),
             Self::Tick { .. } => "no tick was asked for".to_owned(),
-            Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
+            Self::KeepVersion { .. } | Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
             Self::SwitchBookkeeper { on, .. } => {
                 format!("the Bookkeeper was not switched {}", on_off(*on))
             }
             Self::SetSlots { .. } => SLOTS_NOT_SET.to_owned(),
             Self::ResumeBookkeeper { .. } => "the Bookkeeper did not resume".to_owned(),
+            Self::Archive { version, .. } => format!("{version} was not archived"),
         }
     }
 }
@@ -176,11 +242,25 @@ pub enum Ask {
         /// What Enter says: yes for a start or a tick, no for a stop.
         yes: bool,
     },
+    /// Whether to archive a version, which is final; Enter says no (D35).
+    Archive {
+        /// The project's root.
+        root: PathBuf,
+        /// What archiving would end and what it would leave.
+        preview: ArchivePreview,
+    },
     /// Which version to build, a digit each, lowest first.
     Version {
         /// The project's root.
         root: PathBuf,
         /// The versions whose epics are signed and open.
+        versions: Vec<ReleaseVersion>,
+    },
+    /// Which active version is the current one, a digit each, lowest first; `+` types a new one.
+    Pick {
+        /// The project's root.
+        root: PathBuf,
+        /// The active versions.
         versions: Vec<ReleaseVersion>,
     },
     /// Which version is the current one, typed on the status line.
@@ -240,6 +320,12 @@ pub fn answer(ask: &Ask, key: Key) -> Answered {
         (Ask::Confirm { control, .. }, Key::Char('n' | 'N') | Key::Esc | Key::Enter) => {
             Answered::Cancelled(control.not_words())
         }
+        (Ask::Archive { root, preview }, Key::Char('y' | 'Y')) => {
+            Answered::Run(archive_control(root, preview))
+        }
+        (Ask::Archive { root, preview }, Key::Char('n' | 'N') | Key::Esc | Key::Enter) => {
+            Answered::Cancelled(archive_control(root, preview).not_words())
+        }
         (Ask::Version { root, versions }, Key::Char(digit @ '1'..='9')) => {
             let index = digit as usize - '1' as usize;
             versions.get(index).map_or(Answered::Waiting, |version| {
@@ -249,6 +335,17 @@ pub fn answer(ask: &Ask, key: Key) -> Answered {
         (Ask::Version { .. }, Key::Esc | Key::Char('n' | 'N')) => {
             Answered::Cancelled("the build was not started".to_owned())
         }
+        (Ask::Pick { root, versions }, Key::Char(digit @ '1'..='9')) => {
+            let index = digit as usize - '1' as usize;
+            versions.get(index).map_or(Answered::Waiting, |version| {
+                Answered::Run(Control::KeepVersion {
+                    root: root.clone(),
+                    version: version.clone(),
+                })
+            })
+        }
+        (Ask::Pick { root, .. }, Key::Char('+')) => Answered::Ask(retyped(root, String::new())),
+        (Ask::Pick { .. }, Key::Esc) => Answered::Cancelled(NOT_SELECTED.to_owned()),
         (Ask::Select { .. }, Key::Esc) => Answered::Cancelled(NOT_SELECTED.to_owned()),
         (Ask::Select { root, typed }, Key::Enter) if !typed.is_empty() => {
             Answered::Run(Control::SelectVersion {
@@ -291,6 +388,162 @@ pub fn answer(ask: &Ask, key: Key) -> Answered {
     }
 }
 
+fn say(meaning: Meaning, words: impl AsRef<str>) -> Line {
+    vec![(meaning, words.as_ref().into())]
+}
+
+/// The question box's form of `ask`, or none for a question typed on the status line (the
+/// version selected and the slots). A key the box hands back answers through [`answer`], so a
+/// yes runs what the status line's yes ran.
+pub fn question(ask: &Ask) -> Option<Question> {
+    let key = |key: Key, words: &str| AnswerKey {
+        key,
+        words: words.into(),
+    };
+    match ask {
+        Ask::Confirm {
+            words,
+            control,
+            yes,
+        } => {
+            let mut keys = vec![key(Key::Char('y'), "yes"), key(Key::Char('n'), "no")];
+            keys.insert(
+                if *yes { 0 } else { 2 },
+                key(Key::Enter, if *yes { "yes" } else { "no" }),
+            );
+            Some(Question {
+                title: control.title().to_owned(),
+                lines: vec![
+                    say(Meaning::Bold, words),
+                    say(Meaning::Dim, control.yes_does()),
+                ],
+                keys,
+                came: Came::FromAKey,
+            })
+        }
+        Ask::Archive { root, preview } => Some(Question {
+            title: archive_control(root, preview).title().to_owned(),
+            lines: archive_lines(preview),
+            keys: vec![
+                key(Key::Char('y'), "archive"),
+                key(Key::Enter, "no"),
+                key(Key::Char('n'), "no"),
+            ],
+            came: Came::FromAKey,
+        }),
+        Ask::Version { versions, .. } => Some(Question {
+            title: "Build which version?".to_owned(),
+            lines: vec![
+                say(Meaning::Bold, "Which version should the build be for?"),
+                say(
+                    Meaning::Dim,
+                    "A digit starts the scheduler for that version.",
+                ),
+            ],
+            keys: versions
+                .iter()
+                .zip('1'..='9')
+                .map(|(version, digit)| key(Key::Char(digit), version.as_ref()))
+                .collect(),
+            came: Came::FromAKey,
+        }),
+        Ask::Pick { .. } | Ask::Select { .. } | Ask::Slots { .. } => None,
+    }
+}
+
+/// A yes-or-no question about the release phase's session, in the box: `y` does it, Enter and
+/// `n` leave things as they are.
+pub fn session_question(title: &str, words: &str, does: &str, yes: &str, no: &str) -> Question {
+    let key = |key: Key, words: &str| AnswerKey {
+        key,
+        words: words.into(),
+    };
+    Question {
+        title: title.to_owned(),
+        lines: vec![say(Meaning::Bold, words), say(Meaning::Dim, does)],
+        keys: vec![
+            key(Key::Char('y'), yes),
+            key(Key::Enter, no),
+            key(Key::Char('n'), no),
+        ],
+        came: Came::FromAKey,
+    }
+}
+
+/// A yes-or-no question about signing, in the box: Enter and `y` sign, `n` leaves it unsigned.
+pub fn sign_question(title: String, words: String, does: &str, came: Came) -> Question {
+    let key = |key: Key, words: &str| AnswerKey {
+        key,
+        words: words.into(),
+    };
+    Question {
+        title,
+        lines: vec![say(Meaning::Bold, words), say(Meaning::Dim, does)],
+        keys: vec![
+            key(Key::Enter, "sign"),
+            key(Key::Char('y'), "sign"),
+            key(Key::Char('n'), "leave it unsigned"),
+        ],
+        came,
+    }
+}
+
+fn archive_control(root: &Path, preview: &ArchivePreview) -> Control {
+    Control::Archive {
+        root: root.to_owned(),
+        version: preview.version.clone(),
+    }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// What the archive question says: the version, what stops, what stays, and that it is final.
+fn archive_lines(preview: &ArchivePreview) -> Vec<Line> {
+    let ArchivePreview {
+        version,
+        epics,
+        done,
+        running,
+        pull_requests,
+        questions,
+    } = preview;
+    let stops = if running.is_empty() {
+        "Stops: no task runs under it.".to_owned()
+    } else {
+        let tasks: Vec<String> = running.iter().map(ToString::to_string).collect();
+        format!(
+            "Stops: {} running: {}.",
+            plural(running.len(), "task", "tasks"),
+            tasks.join(", ")
+        )
+    };
+    vec![
+        say(Meaning::Bold, format!("Archive {version}?")),
+        say(
+            Meaning::Dim,
+            format!("{}, {done} done.", plural(*epics, "epic", "epics")),
+        ),
+        say(Meaning::Dim, stops),
+        say(
+            Meaning::Dim,
+            format!(
+                "Stays: {} stay open; the epics stay on the board.",
+                plural(*pull_requests, "pull request", "pull requests")
+            ),
+        ),
+        say(
+            Meaning::Dim,
+            format!(
+                "{} leave Waiting on You and stay open on the board.",
+                plural(*questions, "question", "questions")
+            ),
+        ),
+        say(Meaning::Bold, "This is final. Enter means no; y archives."),
+    ]
+}
+
 fn retyped(root: &Path, typed: String) -> Ask {
     Ask::Select {
         root: root.to_owned(),
@@ -310,13 +563,22 @@ pub fn slots(state: &ChairState) -> Ask {
     slots_typed(&state.root, String::new())
 }
 
-/// What `V` asks on `state`: the version to select, typed.
+/// What `V` asks on `state`: the active versions to pick from, or with none the version to
+/// select, typed. `+` types a new number.
 pub fn select(state: &ChairState) -> Ask {
-    retyped(&state.root, String::new())
+    let versions = active_versions(&state.versions);
+    if versions.is_empty() {
+        retyped(&state.root, String::new())
+    } else {
+        Ask::Pick {
+            root: state.root.clone(),
+            versions,
+        }
+    }
 }
 
 /// The versions whose epics are signed and open (signed, planned or challenged, a `Release:`
-/// line naming a version a command line may take), lowest first.
+/// line naming a version a command line may take), lowest first, the current one before them.
 pub fn versions(state: &ChairState) -> Vec<ReleaseVersion> {
     let mut versions: Vec<ReleaseVersion> = state
         .epics
@@ -330,20 +592,16 @@ pub fn versions(state: &ChairState) -> Vec<ReleaseVersion> {
         .filter_map(|epic| epic.release.clone())
         .filter(|version| valid_version(version.as_str()))
         .collect();
-    versions.sort_by_key(|version| order(version.as_str()));
+    versions.sort_by_key(|version| version_order(version.as_str()));
     versions.dedup();
+    if let Some(at) = state
+        .current()
+        .and_then(|current| versions.iter().position(|version| version == current))
+    {
+        let current = versions.remove(at);
+        versions.insert(0, current);
+    }
     versions
-}
-
-/// A version's order: its dotted parts, numbers by value and words after them.
-fn order(version: &str) -> Vec<(u64, String)> {
-    version
-        .split(['.', '-', '+'])
-        .map(|part| {
-            part.parse::<u64>()
-                .map_or_else(|_| (u64::MAX, part.to_owned()), |n| (n, String::new()))
-        })
-        .collect()
 }
 
 /// The pid `B` sends SIGTERM to: the one the scheduler's lock names, while one runs.
@@ -356,14 +614,45 @@ pub fn stop_target(watch: Option<&WatchView>) -> Option<u32> {
 const UNREAD: &str = "the scheduler could not be read; r reads again";
 
 fn confirm_start(root: &Path, version: &ReleaseVersion) -> Ask {
-    Ask::Confirm {
-        words: format!("Start the build of {version}? It runs on after zaf closes."),
-        control: Control::StartBuild {
-            root: root.to_owned(),
-            version: version.clone(),
+    let control = Control::StartBuild {
+        root: root.to_owned(),
+        version: version.clone(),
+    };
+    // A build stopped by hand starts nothing until its mark is lifted (0.6.5 design D4): the
+    // question says when it was stopped, and a yes lifts the mark as `zaf spawn start` does
+    // (`Machine::start`). Enter says no, since the stop was deliberate.
+    match crate::app::spawn::stop::mark::stopped(&crate::composition::state_dir_of(root)) {
+        Some(mark) => Ask::Confirm {
+            words: format!(
+                "The build was stopped by hand at {}. Lift the stop and start the build of \
+                 {version}? It runs on after zaf closes.",
+                humantime::format_rfc3339_seconds(mark.at)
+            ),
+            control,
+            yes: false,
         },
-        yes: true,
+        None => Ask::Confirm {
+            words: format!("Start the build of {version}? It runs on after zaf closes."),
+            control,
+            yes: true,
+        },
     }
+}
+
+/// What `A` asks about `epic`, the selected one, on `state`, or why there is nothing to ask: an
+/// epic with no version has nothing to archive (D35).
+pub fn archive(state: &ChairState, epic: Option<&EpicView>) -> Result<Ask, String> {
+    let epic = epic.ok_or_else(|| "no epic is selected".to_owned())?;
+    let version = epic.release.as_ref().ok_or_else(|| {
+        format!(
+            "epic {} has no version: there is nothing to archive",
+            epic.number
+        )
+    })?;
+    Ok(Ask::Archive {
+        root: state.root.clone(),
+        preview: preview(state, version),
+    })
 }
 
 /// What `b` asks on `state`, or why there is nothing to ask.
@@ -507,7 +796,13 @@ pub fn hints(ask: &Ask) -> Vec<Hint> {
     match ask {
         Ask::Confirm { yes: true, .. } => vec![hint("Enter/y", "yes"), hint("n/Esc", "no")],
         Ask::Confirm { yes: false, .. } => vec![hint("y", "yes"), hint("Enter/n/Esc", "no")],
+        Ask::Archive { .. } => vec![hint("y", "archive"), hint("Enter/n/Esc", "no")],
         Ask::Version { .. } => vec![hint("1-9", "build that version"), hint("Esc", "cancel")],
+        Ask::Pick { .. } => vec![
+            hint("1-9", "select that version"),
+            hint("+", "a new number"),
+            hint("Esc", "cancel"),
+        ],
         Ask::Select { .. } => vec![hint("Enter", "select"), hint("Esc", "cancel")],
         Ask::Slots { .. } => vec![hint("Enter", "set"), hint("Esc", "cancel")],
     }
@@ -531,6 +826,14 @@ pub fn spans(ask: &Ask, theme: Theme) -> Vec<Span<'static>> {
                 spans.push(Span::raw("]"));
             }
         }
+        Ask::Archive { preview, .. } => {
+            spans.push(Span::styled(
+                format!("Archive {}? This is final. [y/", preview.version),
+                theme.bold(),
+            ));
+            spans.push(paint(Meaning::Done, "N".to_owned()));
+            spans.push(Span::raw("]"));
+        }
         Ask::Version { versions, .. } => {
             spans.push(Span::styled(
                 "Build which version?".to_owned(),
@@ -543,6 +846,22 @@ pub fn spans(ask: &Ask, theme: Theme) -> Vec<Span<'static>> {
                 spans.push(paint(Meaning::Noun, version.to_string()));
             }
             spans.push(paint(Meaning::Dim, "  · Esc cancels".to_owned()));
+        }
+        Ask::Pick { versions, .. } => {
+            spans.push(Span::styled(
+                "Select current version:".to_owned(),
+                theme.bold(),
+            ));
+            for (index, version) in versions.iter().take(9).enumerate() {
+                spans.push(Span::raw("  "));
+                spans.push(paint(Meaning::Verb, (index + 1).to_string()));
+                spans.push(Span::raw(" "));
+                spans.push(paint(Meaning::Noun, version.to_string()));
+            }
+            spans.push(paint(
+                Meaning::Dim,
+                "  · + types a new one · Esc cancels".to_owned(),
+            ));
         }
         Ask::Select { typed, .. } => {
             spans.push(Span::styled(
@@ -581,6 +900,8 @@ pub trait Controls: Send + Sync {
     fn stop_task(&self, root: &Path, task: TicketId) -> Result<String, Failure>;
     /// Asks the running scheduler of the project at `root` for a tick.
     fn tick(&self, root: &Path) -> Result<String, Failure>;
+    /// Keeps `version`, an active one, as the current one of the project at `root`.
+    fn keep(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure>;
     /// Selects `version` as the current one of the project at `root`: makes its release folder.
     fn select(&self, root: &Path, version: &str) -> Result<String, Failure>;
     /// Writes `[bookkeeper] enabled = on` to the local layer of the project at `root`.
@@ -589,6 +910,8 @@ pub trait Controls: Send + Sync {
     fn set_slots(&self, root: &Path, slots: NonZeroU32) -> Result<String, Failure>;
     /// Resumes the failed Bookkeeper of the project at `root`.
     fn resume_bookkeeper(&self, root: &Path) -> Result<String, Failure>;
+    /// Archives `version` of the project at `root`, stopping what runs under it.
+    fn archive(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure>;
 }
 
 /// Runs `control` through `controls`: what it did, or why it did not, in a line.
@@ -598,10 +921,12 @@ pub fn carry_out(controls: &dyn Controls, control: &Control) -> Result<String, S
         Control::StopBuild { root, pid } => controls.stop(root, *pid),
         Control::StopTask { root, task } => controls.stop_task(root, *task),
         Control::Tick { root } => controls.tick(root),
+        Control::KeepVersion { root, version } => controls.keep(root, version),
         Control::SelectVersion { root, version } => controls.select(root, version),
         Control::SwitchBookkeeper { root, on } => controls.switch_bookkeeper(root, *on),
         Control::SetSlots { root, slots } => controls.set_slots(root, *slots),
         Control::ResumeBookkeeper { root } => controls.resume_bookkeeper(root),
+        Control::Archive { root, version } => controls.archive(root, version),
     };
     done.map_err(|(Failure::Refused(why) | Failure::Failed(why))| {
         format!("{}: {why}", control.failed_words())

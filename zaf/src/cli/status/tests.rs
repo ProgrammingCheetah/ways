@@ -179,6 +179,12 @@ fn status_output_unchanged() {
         "questions 1 (#102)\n\
          question  #102 why?\n\
          stuck: nothing can move\n\
+         \x20 because a question on #102 is open\n\
+         \x20 way out: the Engineer answers it: `zaf bookkeeper escalations` lists it, #102\n\
+         \x20 because #101 wait on an open question or a held epic\n\
+         \x20 way out: answer the open question or free the held epic they wait on\n\
+         \x20 because no scheduler runs\n\
+         \x20 way out: start it with `zaf spawn`\n\
          running   0\n\
          ready     0\n\
          waiting   1 (#101)\n\
@@ -199,6 +205,29 @@ fn status_output_unchanged() {
         r#"[{"epic":null,"number":102,"state":"question","title":"why?","type":null,"url":"https://board.invalid/tickets/102"}]"#
     );
     assert_eq!(json["lane"].to_string(), "[]");
+}
+
+#[test]
+fn status_json_lists_versions_and_their_state() {
+    let (dir, composition) = project();
+    let folder = dir.path().join(".teams/releases/0.6.5");
+    std::fs::create_dir_all(&folder).expect("release folder");
+    let board = board_with_a_question();
+    let screen = screen(&composition, &board).expect("status");
+    let json: serde_json::Value = serde_json::from_str(&screen.to_json()).expect("json");
+    let versions = json["versions"].as_array().expect("a versions list");
+    let one = versions
+        .iter()
+        .find(|entry| entry["version"] == "0.6.5")
+        .expect("0.6.5 is listed");
+    assert_eq!(one["state"], "active");
+    assert!(one["archived_by"].is_null());
+    assert!(one["phase"].is_string());
+    // The terse screen does not draw them.
+    assert_eq!(
+        screen.render_text(),
+        screen.clone().with_versions(Vec::new()).render_text()
+    );
 }
 
 const ESC: char = '\x1b';

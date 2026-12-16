@@ -33,8 +33,9 @@ use ratatui::text::{Line, Span};
 use super::keys::Key;
 use super::layout::PaneId;
 use super::theme::Theme;
+use crate::app::chair::load::Load;
 use crate::app::chair::look::{DeliverablesRead, EpicRead, GraphRead, TicketRead};
-use crate::app::chair::{ChairAction, ChairState, ReleaseVersion, SquareState};
+use crate::app::chair::{ChairAction, ChairState, ReleaseVersion, SquareState, Switches};
 use crate::cli::steps::FRAMES;
 use crate::domain::TicketId;
 use crate::domain::screen::Meaning;
@@ -60,6 +61,8 @@ pub struct Cursor {
     pub before: bool,
     /// The ticket Live follows; none follows the first that runs.
     pub live: Option<TicketId>,
+    /// The Epics pane's switches (D30); both are off when the chair opens.
+    pub switches: Switches,
 }
 
 impl Cursor {
@@ -209,6 +212,8 @@ pub struct View<'a> {
     pub session: Option<&'a phase::Session>,
     /// What keys asked to read, and the signatures that wait.
     pub looks: &'a Looks,
+    /// What the read of the project is: panes ask it before they say a section is empty.
+    pub load: &'a Load,
 }
 
 impl View<'_> {
@@ -245,6 +250,19 @@ impl View<'_> {
             SquareState::Question => self.paint(Meaning::Waiting, "?"),
             SquareState::Failed => self.paint(Meaning::Failed, "✗"),
             SquareState::Ready | SquareState::Waiting => self.paint(Meaning::Dim, "□"),
+        }
+    }
+
+    /// What an empty section says: `said` once a fresh read found nothing, else that the read is
+    /// not done or failed, since nothing is known to be empty.
+    pub fn empty(&self, said: Vec<Line<'static>>) -> Vec<Line<'static>> {
+        match self.load {
+            load if load.says_empty() => said,
+            Load::Failed { why, .. } => vec![Line::from(vec![
+                Self::plain("  "),
+                self.paint(Meaning::Failed, format!("the read failed: {why}")),
+            ])],
+            _ => vec![self.reading()],
         }
     }
 
@@ -313,6 +331,13 @@ pub enum Effect {
     Note(Tone, String),
     /// Run the release phase due of that version, in the phase pane.
     RunPhase(ReleaseVersion),
+    /// Show or hide the archived versions' epics (`h`).
+    ToggleArchived,
+    /// Show only the current version's epics, or all again (`c`).
+    ToggleOnlyCurrent,
+    /// Reopen Understanding of that version on one flagged Deliverable, as `zaf begin
+    /// --deliverable` does (D20).
+    Reopen(ReleaseVersion, crate::domain::DeliverableId),
 }
 
 /// What a key or a click is told besides the cursor.

@@ -83,7 +83,7 @@ use crate::domain::screen::{Line, Meaning, clean};
 use crate::domain::{BookkeeperState, TicketId, TypedRulingError, holds_a_zaf_line};
 
 /// The log the view's process writes to, under the state folder.
-pub const LOG_FILE: &str = "logs/scheduler.log";
+pub use crate::app::schedule::lock::LOG_FILE;
 
 /// How long the spinner stands on one step: the mock's.
 const FRAME_EVERY: Duration = Duration::from_millis(90);

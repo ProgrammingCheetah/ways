@@ -20,6 +20,11 @@ names a signature the behaviour writes the body of: it waits on the name's provi
 but it is no need of the behaviour (a signature's own waits come from the needs alone), and a
 name has one implementer. A re-plan's new task may implement a name whose implementer was dropped.
 
+Amended by the 0.6.5 design (D10 to D14): a behaviour may carry `behaviour_needs`, names among its
+needs whose wait is a behaviour wait. It is on the ticket that implements the name (else the body
+that provides it), never on an interface stand-in; lift leaves it where it is, and thin keeps it.
+An order of that kind is written `"kind": "behaviour"`. Another epic's name is a kept wait as ever.
+
 Usage: optimize.py <plan.json> [--lift all|none] [--interfaces each|one]
 """
 import copy
@@ -88,6 +93,8 @@ def normalise(plan):
             b.setdefault("size", 1)
             for field in ("writes", "provides", "needs"):
                 b[field] = sorted(set(b.get(field, [])))
+            if "behaviour_needs" in b:  # 0.6.5 D10: written only where a plan says it
+                b["behaviour_needs"] = sorted(set(b["behaviour_needs"]))
             if "implements" in b:  # D35: written only where a plan says it
                 b["implements"] = sorted(set(b["implements"]))
     read_blocked_by(plan)
@@ -244,6 +251,18 @@ def providers(plan):
     return {name: n["id"] for n in plan["nodes"] for name in names(n, "provides")}
 
 
+BEHAVIOUR = "behaviour:"
+
+
+def implementers(plan, name, provider):
+    """The body nodes whose real work gives `name`: those implementing it, else its body provider."""
+    body = [n for n in plan["nodes"] if n["kind"] == "body"]
+    implementing = [n["id"] for n in body if name in names(n, "implements")]
+    if implementing:
+        return implementing
+    return [n["id"] for n in body if provider.get(name) == n["id"]]
+
+
 def derive(plan):
     """The order edges: the provider of a name comes before each node that needs it."""
     provider = providers(plan)
@@ -254,7 +273,15 @@ def derive(plan):
         for after, area in node.get("turns", []):
             if after in ids:
                 orders.add((after, node["id"], "turn:" + area))
+        behaviour = names(node, "behaviour_needs")
         for name in waits(node):
+            if name in behaviour:
+                # 0.6.5 D11: on the real work, an implementer or else the body provider, never an
+                # interface; the name wait is not derived beside it.
+                for giver in implementers(plan, name, provider):
+                    if giver != node["id"]:
+                        orders.add((giver, node["id"], BEHAVIOUR + name))
+                continue
             if name not in provider:  # existing code, or another epic's task (D13)
                 continue
             if provider[name] != node["id"]:
@@ -439,6 +466,8 @@ def edge_key(edge):
 def thin(plan, orders):
     """Drop every wait that another path already implies. The node keeps the name in its needs."""
     for edge in sorted(orders, key=edge_key):
+        if edge[2].startswith(BEHAVIOUR):  # 0.6.5 D13: never implied away
+            continue
         orders.discard(edge)
         if edge[1] not in reach(plan, orders).get(edge[0], set()):
             orders.add(edge)
@@ -505,7 +534,9 @@ def as_plan(plan, orders):
     out = {k: plan[k] for k in ("limit", "lanes", "record", "shared", "no_signature", "existing", "outside")}
     out["nodes"] = sorted(plan["nodes"], key=lambda n: nat(n["id"]))
     out["orders"] = [
-        {"from": a, "to": b, "needs": name} for a, b, name in sorted(orders, key=edge_key)
+        {"from": a, "to": b, "needs": name[len(BEHAVIOUR):], "kind": "behaviour"}
+        if name.startswith(BEHAVIOUR) else {"from": a, "to": b, "needs": name}
+        for a, b, name in sorted(orders, key=edge_key)
     ]
     out["kept"] = kept(plan)
     return out

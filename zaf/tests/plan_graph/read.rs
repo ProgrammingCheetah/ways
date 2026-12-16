@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use zaf::domain::plan::read::{KeptRead, PlanGraph, PlanNode, WaitTarget};
 use zaf::domain::plan::record::{FilingMark, GraphHash, PlanRecord};
-use zaf::domain::plan::{Name, Node, NodeId, NodeKind, Order, WaitOn};
+use zaf::domain::plan::{Name, Node, NodeId, NodeKind, Order, WaitKind, WaitOn};
 use zaf::domain::{
     BodyHash, Epic, NewEpic, NewTask, SecurityTrigger, Standing, TaskModel, TaskSize, TaskTemplate,
     TicketBody, TicketId, TicketState, TicketType,
@@ -271,11 +271,12 @@ fn node_id(ticket: TicketId) -> NodeId {
 }
 
 fn order(from: TicketId, to: TicketId) -> Order {
-    Order {
-        from: node_id(from),
-        to: node_id(to),
-        needs: Name::from(from.to_string()),
-    }
+    Order::new(
+        node_id(from),
+        node_id(to),
+        Name::from(from.to_string()),
+        WaitKind::Name,
+    )
 }
 
 /// The kept wait of an older ticket `to` on the ticket `from` of another epic.

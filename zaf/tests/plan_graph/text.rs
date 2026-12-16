@@ -38,6 +38,10 @@ fn sayable(node: &Node) -> bool {
         && behaviour.writes.iter().all(|a| writable(a.as_str()))
         && behaviour.provides.iter().all(|n| writable(n.as_str()))
         && behaviour.needs.iter().all(|n| writable(n.as_str()))
+        && behaviour
+            .behaviour_needs
+            .iter()
+            .all(|n| writable(n.as_str()))
 }
 
 /// One section of a plan, as a planner writes it.
@@ -54,11 +58,21 @@ fn section(node: &Node) -> String {
             names.join(", ")
         }
     };
+    let behaviour_needs = if behaviour.behaviour_needs.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<&str> = behaviour
+            .behaviour_needs
+            .iter()
+            .map(|n| n.as_str())
+            .collect();
+        format!("Needs behaviour: {}\n", names.join(", "))
+    };
     format!(
         "Task: Build {id}\nNode: {id}\nGoal: {goal}\nScope: the part\nOut of scope: the rest\n\
          Interfaces: none\nDesign pages: D2\nAcceptance:\n- it works\nTests: it_works\n\
          Security trigger: no\nModel: sonnet\nSize: {size}\nWrites: {writes}\n\
-         Provides: {provides}\nNeeds: {needs}\n\n",
+         Provides: {provides}\nNeeds: {needs}\n{behaviour_needs}\n",
         id = node.id,
         goal = behaviour.text,
         writes = list(behaviour.writes.iter().map(|a| a.as_str()).collect()),
@@ -105,9 +119,9 @@ fn plan_text_parses_every_fixture_plan() {
         covered += 1;
         nodes_covered += expected.len();
     }
-    assert_eq!(covered, 21, "every other non-refused fixture is read");
+    assert_eq!(covered, 23, "every other non-refused fixture is read");
     // Fixture 30 adds B alone: A needs `store.Record`, a name no planner writes.
-    assert_eq!(nodes_covered, 55, "the nodes a plan can say");
+    assert_eq!(nodes_covered, 60, "the nodes a plan can say");
 }
 
 /// A plan of two sections, the second taking its extra lines.

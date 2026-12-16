@@ -25,6 +25,7 @@ fn project(name: &str) -> ProjectState {
         orphaned: Vec::new(),
         releases_due: Vec::new(),
         watch: Some(watching(true)),
+        start: None,
         last_tick: None,
         status: crate::app::hub::state::StatusState::default(),
     }
@@ -32,6 +33,7 @@ fn project(name: &str) -> ProjectState {
 
 fn watching(running: bool) -> WatchState {
     WatchState {
+        end: None,
         running,
         pid: None,
         since: None,
@@ -161,6 +163,21 @@ fn sign_item_command() {
         Some("cd /srv/ways && zaf epic sign 7")
     );
     assert_eq!(item.link.as_deref(), Some("https://board.invalid/issues/7"));
+}
+
+#[test]
+fn browser_page_still_lists_each_unsigned_epic() {
+    let mut ways = project("ways");
+    for number in [7, 8] {
+        let mut unsigned = epic(number, EpicStage::Unsigned, 0, 2);
+        unsigned.release = Some("0.6.6".to_owned());
+        ways.epics.push(unsigned);
+    }
+
+    let list = next_for_you(&machine(vec![ways]));
+
+    let titles: Vec<&str> = list.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(titles, ["Sign epic #7: Epic 7", "Sign epic #8: Epic 8"]);
 }
 
 #[test]

@@ -11,6 +11,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,9 @@ fn log_of(project: &Project) -> String {
 struct Terminal {
     child: Child,
     master: File,
+    /// Set to have the reader let go of its copy of the master.
+    closing: Arc<AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
     slave: File,
     /// The terminal's settings before the watch started.
     before: libc::termios,
@@ -116,20 +120,34 @@ impl Terminal {
         let drawn = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&drawn);
         let mut reader = master.try_clone().expect("master");
-        std::thread::spawn(move || {
+        let closing = Arc::new(AtomicBool::new(false));
+        let close = Arc::clone(&closing);
+        let reading = std::thread::spawn(move || {
             let mut buffer = [0_u8; 4096];
-            while let Ok(read) = reader.read(&mut buffer) {
-                if read == 0 {
-                    break;
+            while !close.load(Ordering::SeqCst) {
+                let mut ready = libc::pollfd {
+                    fd: reader.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `poll` reads and writes the one `pollfd`, which lives for the call.
+                if unsafe { libc::poll(&raw mut ready, 1, 20) } == 0 {
+                    continue;
                 }
-                sink.lock()
-                    .expect("sink")
-                    .extend_from_slice(&buffer[..read]);
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => sink
+                        .lock()
+                        .expect("sink")
+                        .extend_from_slice(&buffer[..read]),
+                }
             }
         });
         Self {
             child,
             master,
+            closing,
+            reader: Some(reading),
             slave,
             before,
             drawn,
@@ -138,6 +156,15 @@ impl Terminal {
 
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.drawn.lock().expect("drawn")).into_owned()
+    }
+
+    /// Closes the terminal, as closing its window does: both copies of the master are let go.
+    fn close(&mut self) {
+        self.closing.store(true, Ordering::SeqCst);
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("the reader");
+        }
+        self.master = File::open("/dev/null").expect("a stand-in");
     }
 
     /// Types Ctrl-C.
@@ -247,6 +274,8 @@ fn open_pty() -> (File, File) {
             (&raw const size).cast_mut(),
         );
         assert_eq!(made, 0, "openpty");
+        // No child may hold the master, or closing ours would not close the terminal.
+        assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
         (File::from_raw_fd(master), File::from_raw_fd(slave))
     }
 }
@@ -917,6 +946,58 @@ fn built_version_ends_view_with_release_pr() {
         "{text:?}"
     );
     assert!(log_of(&project).contains("zaf built 0.3.0: release pull request #12"));
+}
+
+/// The end on the project's lock line; none while it has none.
+fn end_written(project: &Project) -> Option<String> {
+    let line = fs::read_to_string(project.root.join(".zaf/scheduler.lock")).ok()?;
+    let line: serde_json::Value = serde_json::from_str(line.lines().next()?).ok()?;
+    line["end"].as_str().map(str::to_owned)
+}
+
+#[test]
+fn scheduler_of_a_built_version_writes_its_end() {
+    let project = built_project();
+    let mut terminal = Terminal::start(&project, &watch_args(false));
+
+    assert_eq!(terminal.exit(Duration::from_secs(30)), Some(0));
+
+    assert_eq!(end_written(&project).as_deref(), Some("built"));
+}
+
+/// Both ways it writes to a terminal: behind the view, and streaming, where the tick that runs
+/// when the terminal closes still has lines to print.
+#[test]
+fn scheduler_whose_terminal_closed_writes_its_end() {
+    for json in [false, true] {
+        let project = project(0);
+        let hook = project.root.join(".zaf/actions/hooks/pre-tick");
+        fs::write(
+            &hook,
+            "#!/bin/sh\n# zaf description: before each tick\n# zaf 1: failed\n\
+             echo tick >> ticked\nsleep 1\n",
+        )
+        .expect("a slow hook");
+        let mut terminal = Terminal::start(&project, &watch_args(json));
+        let ticked = project.root.join("ticked");
+        assert!(wait_until(Duration::from_secs(20), || ticked.exists()));
+
+        terminal.close();
+
+        assert_eq!(
+            terminal.exit(Duration::from_secs(30)),
+            Some(0),
+            "json {json}: {}",
+            log_of(&project)
+        );
+        assert_eq!(
+            end_written(&project).as_deref(),
+            Some("terminal-closed"),
+            "json {json}"
+        );
+        let log = log_of(&project);
+        assert!(log.contains("scheduler stopped on SIGHUP"), "{log}");
+    }
 }
 
 #[test]

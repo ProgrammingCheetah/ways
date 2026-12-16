@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{Chair, Command, Mode, Status};
+use super::{Chair, Command, Mode, Status, modal};
 use crate::app::chair::gatherer::GatherEvent;
 use crate::app::chair::look::{EpicRead, Look, Looked, TicketRead};
 use crate::app::chair::pending::UNDO_WINDOW;
@@ -12,7 +12,7 @@ use crate::cli::chair::build::{Ask, Control};
 use crate::cli::chair::keys::Key;
 use crate::cli::chair::layout::PaneId;
 use crate::cli::chair::palette;
-use crate::cli::chair::panes::{DetailView, Tone, hint};
+use crate::cli::chair::panes::{DetailView, Tone};
 use crate::cli::chair::pings::Notice;
 use crate::cli::chair::support::{chair, root, start, ways};
 use crate::domain::{EpicStage, TicketId};
@@ -21,6 +21,12 @@ const SMALL: (u16, u16) = (80, 24);
 
 fn press(chair: &mut Chair, keys: &[Key], now: std::time::Instant) -> Vec<Command> {
     keys.iter().flat_map(|key| chair.key(*key, now)).collect()
+}
+
+/// Presses `key` on the question the box shows, through the chair's own keys.
+fn box_press(chair: &mut Chair, key: Key, now: std::time::Instant) -> Vec<Command> {
+    assert!(chair.questions.is_up(), "a question in the box");
+    chair.key(key, now)
 }
 
 fn typed(text: &str) -> Vec<Key> {
@@ -191,7 +197,7 @@ fn a_ruling_waits_its_undo_window_then_is_written() {
         shown.question(TicketId::from(285)).is_none(),
         "it leaves the inbox"
     );
-    assert_eq!(chair.badge(0), 2);
+    assert_eq!(chair.badge(), 2);
     assert_eq!(
         chair.status(now + Duration::from_millis(1_200)),
         Status::Pending {
@@ -283,7 +289,7 @@ fn a_refused_ruling_comes_back_and_the_project_is_read_again() {
         now,
     );
 
-    assert_eq!(commands, [Command::ReadNow(0)]);
+    assert_eq!(commands, [Command::ReadNow]);
     assert!(chair.hidden.is_empty());
     assert_eq!(
         chair.note.as_ref().map(|note| note.tone),
@@ -300,46 +306,34 @@ fn a_read_without_the_ruled_question_stops_hiding_it() {
     assert_eq!(chair.hidden.len(), 1);
 
     let at = std::time::SystemTime::now();
-    assert!(chair.gathered(0, GatherEvent::Started(at)).is_empty());
-    assert_eq!(chair.tab().reading, Some(at));
-    chair.gathered(0, GatherEvent::Gathered(Box::new(ways())));
+    assert!(chair.gathered(GatherEvent::Started(at)).is_empty());
+    assert_eq!(chair.project.reading, Some(at));
+    chair.gathered(GatherEvent::Gathered(Box::new(ways())));
     assert_eq!(
         chair.hidden.len(),
         1,
         "a read that still shows it keeps it hidden"
     );
-    assert_eq!(chair.tab().reading, None);
+    assert_eq!(chair.project.reading, None);
 
     let mut ruled = ways();
     ruled.inbox.remove(0);
-    chair.gathered(0, GatherEvent::Gathered(Box::new(ruled)));
+    chair.gathered(GatherEvent::Gathered(Box::new(ruled)));
     assert!(chair.hidden.is_empty());
 }
 
 #[test]
-fn digits_and_clicks_on_the_tab_bar_switch_projects() {
+fn digits_and_clicks_on_the_title_row_do_nothing() {
     let mut chair = chair(SMALL);
     let now = start();
     chair.cursor.inbox = 2;
 
-    assert_eq!(
-        chair.key(Key::Char('2'), now),
-        [Command::Shown { from: 0, to: 1 }]
-    );
-    assert_eq!(chair.active, 1);
-    assert_eq!(
-        chair.cursor.inbox, 0,
-        "a project's cursor starts at the top"
-    );
-    assert!(
-        chair.key(Key::Char('7'), now).is_empty(),
-        "no seventh project"
-    );
-
-    let spans = chair.tab_spans();
-    assert_eq!(spans[0], (6, 6 + 4 + 3), "ways and its ?3");
-    let commands = chair.click(spans[0].0 + 1, 0, now);
-    assert_eq!(commands, [Command::Shown { from: 1, to: 0 }]);
+    for digit in ['1', '2', '7', '9'] {
+        assert!(chair.key(Key::Char(digit), now).is_empty(), "key {digit}");
+    }
+    assert_eq!(chair.cursor.inbox, 2, "the cursor stays");
+    assert!(chair.click(7, 0, now).is_empty(), "the title row");
+    assert_eq!(chair.badge(), 3, "what waits is the chair's own");
 }
 
 #[test]
@@ -489,16 +483,17 @@ fn idle(size: (u16, u16)) -> Chair {
     let mut chair = chair(size);
     let mut state = ways();
     state.now.watch = Some(WatchView {
+        end: None,
         running: false,
         pid: None,
         version: None,
     });
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     chair
 }
 
 #[test]
-fn b_asks_on_the_status_line_and_a_yes_starts_the_build() {
+fn starting_a_build_asks_in_the_box() {
     let mut chair = idle(SMALL);
     let now = start();
 
@@ -507,22 +502,66 @@ fn b_asks_on_the_status_line_and_a_yes_starts_the_build() {
         root: root(),
         version: ReleaseVersion::from("0.5.2"),
     };
+    assert_eq!(chair.mode, Mode::Normal, "the status line asks nothing");
+    assert!(matches!(chair.status(now), Status::Idle));
+    let [(question, ask)] = chair.box_asks.as_slice() else {
+        panic!("one question in the box: {:?}", chair.box_asks);
+    };
     assert!(
-        matches!(&chair.mode, Mode::Ask(Ask::Confirm { control, yes: true, .. }) if *control == start_build),
-        "{:?}",
-        chair.mode
+        matches!(ask, Ask::Confirm { control, yes: true, .. } if *control == start_build),
+        "{ask:?}"
     );
-    assert!(matches!(chair.status(now), Status::Ask(_)));
-    assert_eq!(chair.hints()[0], hint("Enter/y", "yes"));
+    assert_eq!(question.title, "Start the build");
+    assert_eq!(question.came, modal::Came::FromAKey);
+    assert_eq!(question.lines.len(), 2, "what it is about, what a yes does");
+    assert_eq!(question.keys[0].key, Key::Enter);
 
-    let commands = press(&mut chair, &[Key::Enter], now);
+    let commands = box_press(&mut chair, Key::Enter, now);
 
     assert_eq!(commands, [Command::Control(start_build)]);
+    assert!(chair.box_asks.is_empty());
     assert_eq!(chair.mode, Mode::Normal);
     assert_eq!(
         note(&chair),
         Some((Tone::Plain, "starting the build of 0.5.2…".to_owned()))
     );
+}
+
+#[test]
+fn picking_a_version_asks_in_the_box() {
+    let mut chair = idle(SMALL);
+    let mut state = chair.project.state.clone().expect("read");
+    state.epics[1].release = Some(ReleaseVersion::from("0.5.10"));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
+    let now = start();
+
+    assert_eq!(press(&mut chair, &[Key::Char('b')], now), []);
+    assert_eq!(chair.mode, Mode::Normal, "the status line asks nothing");
+    let [(question, Ask::Version { versions, .. })] = chair.box_asks.as_slice() else {
+        panic!("the versions in the box: {:?}", chair.box_asks);
+    };
+    assert_eq!(question.title, "Build which version?");
+    assert_eq!(versions.len(), 2);
+    assert_eq!(
+        question.keys.iter().map(|k| k.key).collect::<Vec<_>>(),
+        [Key::Char('1'), Key::Char('2')]
+    );
+
+    assert_eq!(box_press(&mut chair, Key::Char('2'), now), []);
+    assert!(
+        matches!(
+            chair.box_asks.as_slice(),
+            [(_, Ask::Confirm { control: Control::StartBuild { version, .. }, .. })]
+                if version.as_str() == "0.5.10"
+        ),
+        "the version picked is confirmed in the box: {:?}",
+        chair.box_asks
+    );
+    let commands = box_press(&mut chair, Key::Enter, now);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::Control(Control::StartBuild { .. })]
+    ));
 }
 
 #[test]
@@ -543,16 +582,17 @@ fn shift_b_needs_a_yes_and_enter_keeps_the_scheduler_running() {
 
     press(&mut chair, &[Key::Char('B')], now);
     assert!(matches!(
-        chair.mode,
-        Mode::Ask(Ask::Confirm { yes: false, .. })
+        chair.box_asks[0].1,
+        Ask::Confirm { yes: false, .. }
     ));
-    assert_eq!(press(&mut chair, &[Key::Enter], now), []);
+    assert_eq!(box_press(&mut chair, Key::Enter, now), []);
     assert_eq!(
         note(&chair).map(|(_, words)| words),
         Some("the scheduler was not stopped".to_owned())
     );
 
-    let commands = press(&mut chair, &[Key::Char('B'), Key::Char('y')], now);
+    press(&mut chair, &[Key::Char('B')], now);
+    let commands = box_press(&mut chair, Key::Char('y'), now);
     assert_eq!(
         commands,
         [Command::Control(Control::StopBuild {
@@ -563,13 +603,16 @@ fn shift_b_needs_a_yes_and_enter_keeps_the_scheduler_running() {
 }
 
 #[test]
-fn q_during_an_ask_does_not_quit_and_ctrl_c_does() {
+fn ctrl_c_on_a_question_in_the_box_dismisses_it_and_runs_nothing() {
     let mut chair = chair(SMALL);
     let now = start();
     press(&mut chair, &[Key::Char('B')], now);
-    assert_eq!(press(&mut chair, &[Key::Char('q')], now), []);
-    assert!(matches!(chair.mode, Mode::Ask(_)), "q is no answer");
-    assert_eq!(press(&mut chair, &[Key::CtrlC], now), [Command::Quit]);
+    assert_eq!(box_press(&mut chair, Key::CtrlC, now), []);
+    assert!(chair.box_asks.is_empty());
+    assert_eq!(
+        note(&chair).map(|(_, words)| words),
+        Some("the scheduler was not stopped".to_owned())
+    );
 }
 
 #[test]
@@ -577,11 +620,13 @@ fn t_asks_the_scheduler_for_a_tick_and_x_stops_the_run_selected_in_now() {
     let mut chair = chair(SMALL);
     let now = start();
 
-    let ticked = press(&mut chair, &[Key::Char('t'), Key::Char('y')], now);
+    press(&mut chair, &[Key::Char('t')], now);
+    let ticked = box_press(&mut chair, Key::Char('y'), now);
     assert_eq!(ticked, [Command::Control(Control::Tick { root: root() })]);
 
     chair.set_focus(PaneId::Now);
-    let stopped = press(&mut chair, &[Key::Char('x'), Key::Char('y')], now);
+    press(&mut chair, &[Key::Char('x')], now);
+    let stopped = box_press(&mut chair, Key::Char('y'), now);
     assert_eq!(
         stopped,
         [Command::Control(Control::StopTask {
@@ -612,8 +657,8 @@ fn the_palette_runs_the_controls_and_opens_an_epic_in_its_pane() {
 
     chair.mode = Mode::Palette(at("Stop the build"));
     press(&mut chair, &[Key::Enter], now);
-    assert!(matches!(chair.mode, Mode::Ask(_)), "{:?}", chair.mode);
-    press(&mut chair, &[Key::Esc], now);
+    assert_eq!(chair.box_asks.len(), 1, "{:?}", chair.box_asks);
+    box_press(&mut chair, Key::Esc, now);
 
     chair.mode = Mode::Palette(at("Open the selected epic"));
     press(&mut chair, &[Key::Enter], now);
@@ -627,7 +672,7 @@ fn the_palette_runs_the_controls_and_opens_an_epic_in_its_pane() {
 #[test]
 fn enter_on_ready_work_no_scheduler_ticks_starts_the_build() {
     let mut chair = idle(SMALL);
-    let mut state = chair.tabs[0].state.clone().expect("read");
+    let mut state = chair.project.state.clone().expect("read");
     state.inbox.push(InboxItem {
         kind: NextKind::Unticked,
         title: "1 ready task in ways: no scheduler ticks".to_owned(),
@@ -639,21 +684,24 @@ fn enter_on_ready_work_no_scheduler_ticks_starts_the_build() {
         question: None,
         begins: None,
     });
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     chair.cursor.inbox = 3;
 
     press(&mut chair, &[Key::Enter], start());
 
     assert!(
         matches!(
-            &chair.mode,
-            Mode::Ask(Ask::Confirm {
-                control: Control::StartBuild { .. },
-                ..
-            })
+            chair.box_asks.as_slice(),
+            [(
+                _,
+                Ask::Confirm {
+                    control: Control::StartBuild { .. },
+                    ..
+                }
+            )]
         ),
         "{:?}",
-        chair.mode
+        chair.box_asks
     );
 }
 
@@ -664,7 +712,7 @@ fn a_control_is_said_and_its_project_read_again() {
     let tick = Control::Tick { root: root() };
 
     let commands = chair.controlled(&tick, &Ok("asked the running scheduler".to_owned()), now);
-    assert_eq!(commands, [Command::ReadNow(0)]);
+    assert_eq!(commands, [Command::ReadNow]);
     assert_eq!(
         note(&chair),
         Some((Tone::Done, "asked the running scheduler".to_owned()))
@@ -678,7 +726,7 @@ fn a_control_is_said_and_its_project_read_again() {
 }
 
 #[test]
-fn a_new_question_on_any_tab_rings_and_notifies() {
+fn a_new_question_rings_and_notifies() {
     let mut chair = chair(SMALL);
     let mut state = ways();
     let mut asked = state.inbox[1].clone();
@@ -686,7 +734,7 @@ fn a_new_question_on_any_tab_rings_and_notifies() {
     asked.title = "Question #293: Expand ~ in install.sh?".to_owned();
     state.inbox.push(asked);
 
-    let commands = chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    let commands = chair.gathered(GatherEvent::Gathered(Box::new(state)));
 
     assert_eq!(
         commands,
@@ -696,7 +744,7 @@ fn a_new_question_on_any_tab_rings_and_notifies() {
                 title: "zaf · ways".to_owned(),
                 body: "Question #293: Expand ~ in install.sh?".to_owned(),
             }),
-            Command::Look(0, Look::Ticket(TicketId::from(243))),
+            Command::Look(Look::Ticket(TicketId::from(243))),
         ],
         "and Live reads its ticket again"
     );
@@ -707,26 +755,145 @@ fn unsigned_226() -> Chair {
     let mut chair = chair(SMALL);
     let mut state = ways();
     state.epics[1].stage = EpicStage::Unsigned;
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     chair.set_focus(PaneId::Epics);
     chair.cursor.epic = 1;
     chair
 }
 
+/// The chair with a design session asking to sign its papers.
+fn asking_to_sign() -> Chair {
+    use crate::cli::chair::panes::phase::{Ask as PhaseAsk, Session};
+    let mut chair = unsigned_226();
+    let mut session = Session::new(chair.project.root.clone(), ReleaseVersion::from("0.5.2"));
+    session.phase = Some("design".to_owned());
+    session.ask = Some(PhaseAsk::Sign("design.md".to_owned()));
+    chair.phase.session = Some(session);
+    chair
+}
+
 #[test]
-fn s_queues_the_signature_and_the_last_of_a_version_says_b_builds_it() {
+fn task_question_stays_in_waiting_on_you() {
+    // A fresh read with questions waiting on the Engineer brings nothing up by itself.
+    let chair = unsigned_226();
+    assert!(!chair.questions.is_up());
+    // Only the papers' signing comes up by itself.
+    let mut chair = asking_to_sign();
+    chair.raise_sign(start());
+    let came = chair.questions.shown().map(|(question, ..)| question.came);
+    assert_eq!(came, Some(modal::Came::ByItself));
+}
+
+#[test]
+fn dismissed_question_does_not_come_up_again() {
+    use crate::cli::chair::panes::phase::Ask as PhaseAsk;
+    let mut chair = asking_to_sign();
+    let now = start();
+    chair.raise_sign(now);
+    assert!(chair.questions.is_up());
+    chair.key(Key::Esc, now + Duration::from_secs(5));
+    assert!(!chair.questions.is_up());
+    // The session asks again: the box stays shut until the chair is opened again.
+    if let Some(session) = chair.phase.session.as_mut() {
+        session.ask = Some(PhaseAsk::Sign("design.md".to_owned()));
+    }
+    chair.raise_sign(now + Duration::from_secs(6));
+    assert!(!chair.questions.is_up());
+}
+
+#[test]
+fn signing_an_epic_asks_in_the_box() {
+    let mut chair = unsigned_226();
+    let now = start();
+
+    press(&mut chair, &[Key::Char('s')], now);
+    assert!(chair.questions.is_up(), "s asks in the box");
+    assert_eq!(chair.pending.len(), 0, "nothing is signed before a yes");
+
+    press(&mut chair, &[Key::Char('n')], now);
+    assert!(!chair.questions.is_up());
+    assert_eq!(chair.pending.len(), 0, "a no signs nothing");
+
+    let commands = press(&mut chair, &[Key::Char('s'), Key::Char('y')], now);
+    assert_eq!(chair.pending.len(), 0, "a signature waits for nothing");
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::Write(ChairAction::Sign(_))]
+    ));
+}
+
+#[test]
+fn signature_asks_for_a_tick_at_once() {
     let mut chair = unsigned_226();
     let now = start();
     let epic = TicketId::from(226);
 
-    press(&mut chair, &[Key::Char('s')], now);
-    assert_eq!(chair.pending.len(), 1);
+    let commands = press(&mut chair, &[Key::Char('s'), Key::Char('y')], now);
+    let [Command::Write(action)] = commands.as_slice() else {
+        panic!("the signature is written at once, with no undo window");
+    };
+    assert_eq!(
+        action,
+        &ChairAction::Sign(Signing {
+            root: root(),
+            epic,
+            version: Some(ReleaseVersion::from("0.5.2")),
+            last: true,
+        })
+    );
+    assert!(chair.pending.is_empty(), "no 5-second undo is queued");
     assert!(chair.looks.signs(&root(), epic));
+
+    // Once written, the chair asks for a read at once, as before.
+    let after = chair.written(
+        action,
+        &Outcome::Signed {
+            epic,
+            already: false,
+            builds: Some(ReleaseVersion::from("0.5.2")),
+        },
+        now,
+    );
+    assert_eq!(after, [Command::ReadNow]);
+}
+
+#[test]
+fn question_no_longer_true_leaves_by_itself() {
+    let mut chair = unsigned_226();
+    let now = start();
     press(&mut chair, &[Key::Char('s')], now);
-    assert_eq!(chair.pending.len(), 1, "one signature an epic");
+    assert!(chair.questions.is_up());
+
+    // The epic was signed elsewhere: the next read takes its question out.
+    let mut state = ways();
+    state.epics[1].stage = EpicStage::Signed;
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
+    assert!(!chair.questions.is_up(), "a signed epic is not asked about");
+    assert!(chair.box_signs.is_empty());
+
+    // Papers the session no longer asks to sign leave too.
+    let mut chair = asking_to_sign();
+    chair.raise_sign(now);
+    assert!(chair.questions.is_up());
+    chair.phase.session.as_mut().expect("session").ask = None;
+    chair.gathered(GatherEvent::Gathered(Box::new(ways())));
+    assert!(!chair.questions.is_up(), "papers signed elsewhere leave");
+}
+
+#[test]
+fn s_signs_at_once_and_the_last_of_a_version_says_b_builds_it() {
+    let mut chair = unsigned_226();
+    let now = start();
+    let epic = TicketId::from(226);
+
+    let written: [Command; 1] = press(&mut chair, &[Key::Char('s'), Key::Char('y')], now)
+        .try_into()
+        .expect("one write");
+    assert!(chair.looks.signs(&root(), epic));
+    let again = press(&mut chair, &[Key::Char('s')], now);
+    assert!(again.is_empty(), "one signature an epic");
     assert!(note(&chair).is_some_and(|(_, words)| words.contains("already being signed")));
 
-    let written: [Command; 1] = chair.tick(now + UNDO_WINDOW).try_into().expect("one write");
     let [Command::Write(action)] = written else {
         panic!("a write");
     };
@@ -748,7 +915,7 @@ fn s_queues_the_signature_and_the_last_of_a_version_says_b_builds_it() {
         },
         now,
     );
-    assert_eq!(commands, [Command::ReadNow(0)]);
+    assert_eq!(commands, [Command::ReadNow]);
     assert!(note(&chair).is_some_and(|(tone, words)| tone == Tone::Done
         && words.contains("every epic of 0.5.2 is signed: b starts the build")));
     assert!(
@@ -756,27 +923,44 @@ fn s_queues_the_signature_and_the_last_of_a_version_says_b_builds_it() {
         "signing until a read shows it signed"
     );
 
-    chair.gathered(0, GatherEvent::Gathered(Box::new(ways())));
+    chair.gathered(GatherEvent::Gathered(Box::new(ways())));
     assert!(!chair.looks.signs(&root(), epic));
 }
 
 #[test]
-fn u_takes_a_signature_back_and_an_epic_not_unsigned_is_not_signed() {
+fn epic_added_later_is_signed_alone() {
     let mut chair = unsigned_226();
     let now = start();
+    let epic = TicketId::from(226);
+    let signed_before: Vec<TicketId> = chair
+        .project
+        .state
+        .as_ref()
+        .expect("read")
+        .epics
+        .iter()
+        .filter(|view| view.stage != EpicStage::Unsigned)
+        .map(|view| view.number)
+        .collect();
 
-    press(&mut chair, &[Key::Char('s'), Key::Char('u')], now);
-
-    assert!(chair.pending.is_empty());
-    assert!(chair.looks.signing.is_empty());
-    assert_eq!(
-        note(&chair),
-        Some((Tone::Undone, "epic #226 not signed".to_owned()))
-    );
+    let written: [Command; 1] = press(&mut chair, &[Key::Char('s'), Key::Char('y')], now)
+        .try_into()
+        .expect("one write");
+    let [Command::Write(ChairAction::Sign(signing))] = written else {
+        panic!("one epic signed");
+    };
+    assert_eq!(signing.epic, epic, "only the new epic");
     assert!(
-        chair.tick(now + UNDO_WINDOW * 2).is_empty(),
-        "never written"
+        !signed_before.contains(&signing.epic),
+        "the signed epics are left as they are"
     );
+    assert_eq!(chair.pending.len(), 0);
+}
+
+#[test]
+fn an_epic_not_unsigned_is_not_signed() {
+    let mut chair = unsigned_226();
+    let now = start();
 
     chair.cursor.epic = 0;
     press(&mut chair, &[Key::Char('s')], now);
@@ -791,8 +975,9 @@ fn u_takes_a_signature_back_and_an_epic_not_unsigned_is_not_signed() {
 fn a_refused_signature_stops_showing_as_signing() {
     let mut chair = unsigned_226();
     let now = start();
-    press(&mut chair, &[Key::Char('s')], now);
-    let written: [Command; 1] = chair.tick(now + UNDO_WINDOW).try_into().expect("one write");
+    let written: [Command; 1] = press(&mut chair, &[Key::Char('s'), Key::Char('y')], now)
+        .try_into()
+        .expect("one write");
     let [Command::Write(action)] = written else {
         panic!("a write");
     };
@@ -829,12 +1014,15 @@ fn a_sign_item_in_the_inbox_signs_its_epic() {
             begins: None,
         },
     );
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     let now = start();
 
-    press(&mut chair, &[Key::Enter], now);
+    let commands = press(&mut chair, &[Key::Enter, Key::Char('y')], now);
 
-    assert_eq!(chair.pending.len(), 1);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::Write(ChairAction::Sign(_))]
+    ));
     assert!(chair.looks.signs(&root(), TicketId::from(226)));
 }
 
@@ -847,7 +1035,7 @@ fn enter_on_an_epic_reads_it_on_the_gatherer_and_keeps_what_comes_back() {
     let commands = press(&mut chair, &[Key::Enter], now);
 
     let epic = TicketId::from(224);
-    assert_eq!(commands, [Command::Look(0, Look::Epic(epic))]);
+    assert_eq!(commands, [Command::Look(Look::Epic(epic))]);
     assert_eq!(chair.looks.epic(epic), None, "reading");
     assert!(
         press(&mut chair, &[Key::Char('j')], now).is_empty(),
@@ -857,12 +1045,11 @@ fn enter_on_an_epic_reads_it_on_the_gatherer_and_keeps_what_comes_back() {
         epic: TicketId::from(epic),
         body: Ok("The body.".to_owned()),
         release: None,
+        report: Ok(String::new()),
     };
-    chair.looked(0, Looked::Epic(read(226)));
+    chair.looked(Looked::Epic(read(226)));
     assert_eq!(chair.looks.epic(epic), None, "not the epic asked for");
-    chair.looked(1, Looked::Epic(read(224)));
-    assert_eq!(chair.looks.epic(epic), None, "not this tab's");
-    chair.looked(0, Looked::Epic(read(224)));
+    chair.looked(Looked::Epic(read(224)));
     assert_eq!(chair.looks.epic(epic), Some(&read(224)));
 
     press(&mut chair, &[Key::Esc], now);
@@ -883,11 +1070,11 @@ fn live_follows_the_running_ticket_and_reads_it_again_with_each_read() {
         reports: Vec::new(),
         run: None,
     };
-    chair.looked(0, Looked::Ticket(read.clone()));
+    chair.looked(Looked::Ticket(read.clone()));
     assert_eq!(chair.looks.ticket(ticket), Some(&read));
 
-    let commands = chair.gathered(0, GatherEvent::Gathered(Box::new(ways())));
-    assert_eq!(commands, [Command::Look(0, Look::Ticket(ticket))]);
+    let commands = chair.gathered(GatherEvent::Gathered(Box::new(ways())));
+    assert_eq!(commands, [Command::Look(Look::Ticket(ticket))]);
     assert_eq!(
         chair.looks.ticket(ticket),
         Some(&read),
@@ -897,13 +1084,7 @@ fn live_follows_the_running_ticket_and_reads_it_again_with_each_read() {
     chair.set_focus(PaneId::Epics);
     let commands = press(&mut chair, &[Key::Char('j'), Key::Char('l')], start());
     assert_eq!(chair.cursor.live, Some(TicketId::from(255)));
-    assert_eq!(
-        commands,
-        [Command::Look(0, Look::Ticket(TicketId::from(255)))]
-    );
-
-    press(&mut chair, &[Key::Char('2')], start());
-    assert_eq!((&chair.looks.epic, &chair.looks.ticket), (&None, &None));
+    assert_eq!(commands, [Command::Look(Look::Ticket(TicketId::from(255)))]);
 }
 
 #[test]
@@ -912,9 +1093,9 @@ fn with_no_release_due_the_begin_offer_runs_nothing() {
     let mut state = ways();
     state.inbox[2].begins = Some(ReleaseVersion::from("0.5.3"));
     state.inbox[2].command = Some("zaf begin --version 0.5.3".to_owned());
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     let now = start();
-    assert_eq!(chair.badge(0), 2, "an offer waits on no one");
+    assert_eq!(chair.badge(), 2, "an offer waits on no one");
 
     chair.cursor.inbox = 2;
     press(&mut chair, &[Key::Enter], now);
@@ -971,7 +1152,7 @@ fn a_paste_anywhere_else_does_nothing_and_says_so() {
     let mut chair = chair(SMALL);
     let mut state = ways();
     state.epics[0].stage = EpicStage::Unsigned;
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     let now = start();
 
     let commands = chair.paste("s\rq\r", now);
@@ -989,12 +1170,12 @@ fn a_paste_anywhere_else_does_nothing_and_says_so() {
 }
 
 #[test]
-fn a_fix_runs_in_the_tabs_own_project_whatever_its_read_says() {
+fn a_fix_runs_in_the_projects_own_folder_whatever_its_read_says() {
     let mut chair = chair(SMALL);
     let mut state = ways();
     state.root = std::path::PathBuf::from("/tmp/elsewhere");
     state.problems[0].fix = Some("cd /etc && zaf do ship".to_owned());
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     chair.set_focus(PaneId::Problems);
 
     let commands = press(&mut chair, &[Key::Enter], start());
@@ -1012,7 +1193,7 @@ fn a_problem_with_no_verb_is_left_for_the_engineer() {
     let mut state = ways();
     state.problems[0].verb = None;
     state.problems[0].fix = Some("export FORGEJO_TOKEN=<token>".to_owned());
-    chair.gathered(0, GatherEvent::Gathered(Box::new(state)));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
     chair.set_focus(PaneId::Problems);
 
     assert!(press(&mut chair, &[Key::Enter], start()).is_empty());
@@ -1028,7 +1209,7 @@ fn a_problem_with_no_verb_is_left_for_the_engineer() {
 #[test]
 fn a_second_fix_is_refused_while_one_runs_and_taken_once_it_ends() {
     let mut chair = chair(SMALL);
-    chair.gathered(0, GatherEvent::Gathered(Box::new(ways())));
+    chair.gathered(GatherEvent::Gathered(Box::new(ways())));
     chair.set_focus(PaneId::Problems);
     let now = start();
     let commands = press(&mut chair, &[Key::Enter], now);
@@ -1058,5 +1239,249 @@ fn a_second_fix_is_refused_while_one_runs_and_taken_once_it_ends() {
             [Command::Write(ChairAction::Fix(_))]
         ),
         "once it has ended, Enter runs it again"
+    );
+}
+
+/// A question with one answer key, put to `chair`'s box at `now`.
+fn put_question(chair: &mut Chair, now: std::time::Instant) {
+    chair.questions.ask(
+        modal::Question {
+            title: "Stop the build".to_owned(),
+            lines: Vec::new(),
+            keys: vec![modal::AnswerKey {
+                key: Key::Char('y'),
+                words: "y  stop".to_owned().into(),
+            }],
+            came: modal::Came::FromAKey,
+        },
+        now,
+    );
+}
+
+#[test]
+fn no_pane_reacts_while_a_question_is_up() {
+    let mut chair = chair(SMALL);
+    let now = start();
+    put_question(&mut chair, now);
+    assert!(chair.questions.is_up());
+    let before = (chair.cursor.clone(), chair.focus);
+
+    press(&mut chair, &[Key::Char('j'), Key::Tab, Key::Char('k')], now);
+    chair.paste("text", now);
+    chair.wheel(5, 5, true, now);
+
+    assert_eq!((chair.cursor.clone(), chair.focus), before);
+    assert!(chair.questions.is_up(), "an unbound key leaves it up");
+}
+
+#[test]
+fn clicks_outside_the_question_do_nothing() {
+    let mut chair = chair(SMALL);
+    let now = start();
+    let before = (chair.cursor.clone(), chair.focus);
+    put_question(&mut chair, now);
+
+    for (x, y) in [(0, 0), (5, 5), (60, 12), (70, 3)] {
+        assert!(chair.click(x, y, now).is_empty());
+    }
+
+    assert_eq!((chair.cursor.clone(), chair.focus), before);
+    assert!(chair.questions.is_up());
+}
+
+#[test]
+fn escape_and_ctrl_c_dismiss_the_question() {
+    for key in [Key::Esc, Key::CtrlC] {
+        let mut chair = chair(SMALL);
+        let now = start();
+        put_question(&mut chair, now);
+
+        let commands = chair.key(key, now);
+
+        assert!(!commands.contains(&Command::Quit), "{key:?} quit the chair");
+        assert!(!chair.questions.is_up(), "{key:?} left the question up");
+    }
+}
+
+/// The chair over unsigned 226 whose tab's `Load` is `load`.
+fn loaded(load: crate::app::chair::load::Load) -> Chair {
+    let mut chair = unsigned_226();
+    chair.project.load = load;
+    chair
+}
+
+#[test]
+fn signing_waits_for_the_first_fresh_read() {
+    use crate::app::chair::load::Load;
+    let at = std::time::SystemTime::UNIX_EPOCH;
+    let now = start();
+    for load in [Load::Loading, Load::LastKnown { at }] {
+        let mut chair = loaded(load);
+        assert_eq!(press(&mut chair, &[Key::Char('s')], now), []);
+        assert_eq!(chair.pending.len(), 0, "nothing is queued");
+        assert!(note(&chair).is_some_and(|(_, words)| words.contains("first fresh read")));
+        // Moving still works.
+        press(&mut chair, &[Key::Char('j')], now);
+    }
+    let mut chair = loaded(Load::Fresh { at });
+    let commands = press(&mut chair, &[Key::Char('s'), Key::Char('y')], now);
+    assert_eq!(commands.len(), 1, "the signature is written at once");
+}
+
+#[test]
+fn controls_wait_for_the_first_fresh_read() {
+    use crate::app::chair::load::Load;
+    let now = start();
+    let mut chair = chair(SMALL);
+    chair.project.load = Load::Loading;
+    for key in ['b', 't', 'x'] {
+        assert_eq!(press(&mut chair, &[Key::Char(key)], now), []);
+        assert!(chair.box_asks.is_empty(), "{key} asks nothing");
+        assert!(
+            note(&chair).is_some_and(|(_, words)| words.contains("first fresh read")),
+            "{key}"
+        );
+    }
+    // Reading still works.
+    assert_eq!(
+        press(&mut chair, &[Key::Char('r')], now),
+        [Command::ReadNow]
+    );
+}
+
+#[test]
+fn failed_read_after_a_fresh_one_does_not_stop_the_keys() {
+    use crate::app::chair::load::{Had, Load};
+    let at = std::time::SystemTime::UNIX_EPOCH;
+    let now = start();
+    let mut chair = loaded(Load::Failed {
+        why: "the board is down".to_owned(),
+        had: Had::Fresh { at },
+    });
+    let commands = press(&mut chair, &[Key::Char('s'), Key::Char('y')], now);
+    assert_eq!(commands.len(), 1, "the signature is written at once");
+    let mut chair = loaded(Load::Failed {
+        why: "the board is down".to_owned(),
+        had: Had::LastKnown { at },
+    });
+    assert_eq!(press(&mut chair, &[Key::Char('s')], now), []);
+}
+
+/// The text of every line of `question`, one string.
+fn said(question: &modal::Question) -> String {
+    question
+        .lines
+        .iter()
+        .flat_map(|line| line.iter().map(|(_, text)| text.to_string()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn archive_question_says_it_is_final() {
+    let mut chair = idle(SMALL);
+    let now = start();
+
+    assert_eq!(press(&mut chair, &[Key::Char('A')], now), []);
+
+    let [(question, Ask::Archive { preview, .. })] = chair.box_asks.as_slice() else {
+        panic!("the archive question in the box: {:?}", chair.box_asks);
+    };
+    assert_eq!(preview.version, ReleaseVersion::from("0.5.2"));
+    assert_eq!(question.title, "Archive a version");
+    assert!(said(question).contains("This is final"), "{question:?}");
+    assert!(said(question).contains("0.5.2"), "{question:?}");
+}
+
+#[test]
+fn enter_does_not_archive() {
+    let mut chair = idle(SMALL);
+    let now = start();
+    press(&mut chair, &[Key::Char('A')], now);
+
+    let commands = box_press(&mut chair, Key::Enter, now);
+
+    assert_eq!(commands, []);
+    assert!(chair.box_asks.is_empty());
+    assert_eq!(
+        note(&chair),
+        Some((Tone::Plain, "0.5.2 was not archived".to_owned()))
+    );
+
+    press(&mut chair, &[Key::Char('A')], now);
+    let commands = box_press(&mut chair, Key::Char('y'), now);
+    assert!(
+        matches!(commands.as_slice(), [Command::Control(Control::Archive { version, .. })]
+            if *version == ReleaseVersion::from("0.5.2")),
+        "only y archives: {commands:?}"
+    );
+}
+
+#[test]
+fn archiving_waits_for_the_first_fresh_read() {
+    let mut chair = idle(SMALL);
+    chair.project.state = None;
+    let now = start();
+
+    assert_eq!(press(&mut chair, &[Key::Char('A')], now), []);
+
+    assert!(chair.box_asks.is_empty(), "nothing is asked before a read");
+    assert_eq!(
+        note(&chair),
+        Some((
+            Tone::Plain,
+            "the first read is not in yet: A archives after it".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn archive_on_an_epic_without_a_version_asks_nothing() {
+    let mut chair = idle(SMALL);
+    let mut state = chair.project.state.clone().expect("read");
+    state.epics[0].release = None;
+    let number = state.epics[0].number;
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
+    let now = start();
+
+    assert_eq!(press(&mut chair, &[Key::Char('A')], now), []);
+
+    assert!(chair.box_asks.is_empty());
+    assert_eq!(chair.mode, Mode::Normal);
+    assert_eq!(
+        note(&chair),
+        Some((
+            Tone::Plain,
+            format!("epic {number} has no version: there is nothing to archive")
+        ))
+    );
+}
+
+#[test]
+fn archive_question_lists_what_stops_and_what_stays() {
+    use crate::app::versions::archive::ArchivePreview;
+
+    let ask = Ask::Archive {
+        root: root(),
+        preview: ArchivePreview {
+            version: ReleaseVersion::from("0.5.2"),
+            epics: 4,
+            done: 3,
+            running: vec![TicketId::from(2768), TicketId::from(2769)],
+            pull_requests: 1,
+            questions: 2,
+        },
+    };
+
+    let question = crate::cli::chair::build::question(&ask).expect("in the box");
+    let words = said(&question);
+
+    assert!(words.contains("4 epics, 3 done"), "{words}");
+    assert!(words.contains("2 tasks running"), "{words}");
+    assert!(words.contains("2768") && words.contains("2769"), "{words}");
+    assert!(words.contains("1 pull request stay open"), "{words}");
+    assert!(
+        words.contains("2 questions leave Waiting on You"),
+        "{words}"
     );
 }

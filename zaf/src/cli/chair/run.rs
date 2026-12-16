@@ -17,7 +17,7 @@ use crossterm::event::{self, Event, KeyEventKind, MouseButton, MouseEventKind};
 use super::build::{self, Control, Controls};
 use super::draw::draw;
 use super::keys::{Key, key_of};
-use super::model::{Chair, Command};
+use super::model::{Chair, Command, Project};
 use super::panes::Tone;
 use super::panes::phase::{Routed, route};
 use super::pings::Desktop;
@@ -26,8 +26,8 @@ use super::source::{self, Update, Writes};
 use super::terminal::{self, Session};
 use super::theme::Theme;
 use crate::app::chair::gatherer::{Cadence, Gatherer};
-use crate::app::chair::{ChairAction, ChairActions, Outcome, commit_guarded};
-use crate::app::projects::ProjectEntry;
+use crate::app::chair::{ChairAction, ChairActions, Outcome, VersionSigning, commit_guarded};
+use crate::app::hub::controls::Failure;
 use crate::cli::screen::Screen;
 use crate::domain::printable;
 use crate::domain::screen::Meaning;
@@ -35,15 +35,10 @@ use crate::domain::screen::Meaning;
 /// How long the loop waits for a key before it lets time pass.
 const POLL: Duration = Duration::from_millis(100);
 
-/// Opens the chair over `entries`, `active` on screen, writing as the zaf home `home`; stderr goes
-/// to `log` while it runs. The exit code: 0 once closed, 2 when the terminal could not be taken,
-/// 128 and the signal when SIGTERM, SIGINT or SIGHUP closed it (the terminal handed back first).
-pub fn run(
-    entries: Vec<ProjectEntry>,
-    active: usize,
-    home: Option<PathBuf>,
-    log: &std::path::Path,
-) -> u8 {
+/// Opens the chair over `project`, writing as the zaf home `home`; stderr goes to `log` while it
+/// runs. The exit code: 0 once closed, 2 when the terminal could not be taken, 128 and the signal
+/// when SIGTERM, SIGINT or SIGHUP closed it (the terminal handed back first).
+pub fn run(mut project: Project, home: Option<PathBuf>, log: &std::path::Path) -> u8 {
     let theme = Theme::from_environment();
     let mut session = match Session::enter(log) {
         Ok(session) => session,
@@ -56,26 +51,19 @@ pub fn run(
         .screen
         .size()
         .map_or((80, 24), |size| (size.width, size.height));
-    let mut chair = Chair::new(source::tabs(&entries), active, theme, size);
+    // The last-known screen first, so the epics are drawn before the first read ends; the
+    // gatherer below starts that read at once.
+    source::show_last_known(&mut project);
     let (updates, heard) = mpsc::channel::<Update>();
-    let gatherers: Vec<Option<Gatherer>> = entries
-        .into_iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let cadence = if index == chair.active {
-                Cadence::SHOWN
-            } else {
-                Cadence::BEHIND
-            };
-            source::gatherer(index, entry, cadence, updates.clone()).ok()
-        })
-        .collect();
+    let gatherer: Option<Gatherer> =
+        source::gatherer(&project, Cadence::SHOWN, updates.clone()).ok();
+    let root = project.root.clone();
+    let mut chair = Chair::new(project, theme, size);
     let controls: Arc<dyn Controls> = Arc::new(build::machine::Machine::new(home.clone()));
     let desktop = Desktop::from_environment();
     let controlled = updates.clone();
     let mut phases = Phases::new(home.clone(), PhasePorts::real());
     let writes: Arc<dyn ChairActions> = Arc::new(Writes::new(home));
-    let roots: Vec<PathBuf> = chair.tabs.iter().map(|tab| tab.root.clone()).collect();
     let looks = updates.clone();
     let fixed = updates.clone();
     let (to_write, writer) = start_writer(Arc::clone(&writes), updates);
@@ -129,24 +117,14 @@ pub fn run(
                 Command::Write(action) => {
                     commands.extend(hand_on(&mut chair, &to_write, action));
                 }
-                Command::ReadNow(index) => {
-                    if let Some(Some(gatherer)) = gatherers.get(index) {
+                Command::ReadNow => {
+                    if let Some(gatherer) = &gatherer {
                         gatherer.now();
                     }
                 }
-                Command::Look(index, look) => {
-                    if let (Some(Some(gatherer)), Some(root)) =
-                        (gatherers.get(index), roots.get(index))
-                    {
-                        source::look(gatherer, index, root.clone(), look, looks.clone());
-                    }
-                }
-                Command::Shown { from, to } => {
-                    if let Some(Some(gatherer)) = gatherers.get(from) {
-                        gatherer.set_cadence(Cadence::BEHIND);
-                    }
-                    if let Some(Some(gatherer)) = gatherers.get(to) {
-                        gatherer.set_cadence(Cadence::SHOWN);
+                Command::Look(look) => {
+                    if let Some(gatherer) = &gatherer {
+                        source::look(gatherer, root.clone(), look, looks.clone());
                     }
                 }
                 Command::Bell => {
@@ -157,6 +135,9 @@ pub fn run(
                     start_control(Arc::clone(&controls), control, controlled.clone());
                 }
                 Command::Phase(command) => phases.carry(command),
+                Command::SignVersion(signing) => {
+                    start_sign_version(Arc::clone(&writes), signing, controlled.clone());
+                }
             }
         }
     }
@@ -175,7 +156,7 @@ pub fn run(
             .draw(|frame| draw(&chair, frame, Instant::now(), SystemTime::now()));
     }
     let said = close(to_write, writer, &heard, &left, writes.as_ref());
-    drop(gatherers);
+    drop(gatherer);
     drop(session);
     let screen = Screen::detect();
     // Written, never printed: after a hang-up there is no terminal, and a print would panic.
@@ -255,6 +236,25 @@ fn start_control(controls: Arc<dyn Controls>, control: Control, updates: Sender<
         });
 }
 
+/// Signs a version's epics on a thread of its own, so a slow board never stops the screen; the
+/// result comes back as an update.
+fn start_sign_version(
+    writes: Arc<dyn ChairActions>,
+    signing: VersionSigning,
+    updates: Sender<Update>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("chair-sign-version".to_owned())
+        .spawn(move || {
+            let result = writes
+                .sign_version(&signing)
+                .map_err(|failure| match failure {
+                    Failure::Refused(why) | Failure::Failed(why) => printable(&why),
+                });
+            let _ = updates.send(Update::VersionSigned(signing.version, result));
+        });
+}
+
 /// Lets the writes under way end, then writes what still waited: what each did, in a line.
 fn close(
     to_write: Sender<ChairAction>,
@@ -271,7 +271,10 @@ fn close(
         .try_iter()
         .filter_map(|update| match update {
             Update::Written(_, outcome) => Some(outcome.line()),
-            Update::Gathered(..) | Update::Controlled(..) | Update::Looked(..) => None,
+            Update::Gathered(..)
+            | Update::Controlled(..)
+            | Update::Looked(..)
+            | Update::VersionSigned(..) => None,
         })
         .collect();
     said.extend(left.iter().map(|action| {
@@ -315,14 +318,18 @@ fn on_event(chair: &mut Chair, event: &Event) -> Vec<Command> {
 /// What a thread's update does to `chair`.
 fn on_update(chair: &mut Chair, update: Update) -> Vec<Command> {
     match update {
-        Update::Gathered(index, event) => chair.gathered(index, event),
-        Update::Looked(index, looked) => {
-            chair.looked(index, looked);
+        Update::Gathered(event) => chair.gathered(event),
+        Update::Looked(looked) => {
+            chair.looked(looked);
             Vec::new()
         }
         Update::Written(action, outcome) => chair.written(&action, &outcome, Instant::now()),
         Update::Controlled(control, outcome) => {
             chair.controlled(&control, &outcome, Instant::now())
+        }
+        Update::VersionSigned(version, result) => {
+            chair.version_signed(&version, &result, Instant::now());
+            Vec::new()
         }
     }
 }

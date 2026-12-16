@@ -89,11 +89,12 @@ fn plan_before_reads_fixture_12() {
         .collect();
     assert_eq!(
         graph.orders.iter().cloned().collect::<Vec<_>>(),
-        [Order {
-            from: "C".into(),
-            to: "D".into(),
-            needs: Name::from("mcp.catalog"),
-        }],
+        [Order::new(
+            "C".into(),
+            "D".into(),
+            Name::from("mcp.catalog"),
+            zaf::domain::plan::WaitKind::Name
+        )],
         "the one wait: `cli` is the code's"
     );
     let layers = Dag::new(

@@ -8,16 +8,17 @@ use std::time::Instant;
 
 use tui_term::vt100;
 
-use super::{Chair, Command, Mode};
+use super::{BoxSign, Chair, Command, Mode};
 use crate::app::chair::ReleaseVersion;
 use crate::app::hub::next::NextKind;
+use crate::cli::chair::build;
 use crate::cli::chair::keys::Key;
 use crate::cli::chair::layout::PaneId;
+use crate::cli::chair::panes::Tone;
 use crate::cli::chair::panes::phase::{
-    Ask, CLEAR_INPUT, Ending, PhaseCommand, PhaseEvent, QUIET_FOR, Question, Session, Stage,
-    bytes_of, paste_bytes,
+    Ask, CLEAR_INPUT, Ending, PhaseCommand, PhaseEvent, QUIET_FOR, Session, Stage, bytes_of,
+    paste_bytes,
 };
-use crate::cli::chair::panes::{Hint, Tone, hint};
 use crate::domain::DeliverableId;
 
 /// The rows and columns a phase pane starts with when the layout cannot say.
@@ -120,22 +121,49 @@ impl Chair {
         {
             self.phase.quiet_until = Some(now + QUIET_FOR);
         }
+        self.raise_sign(now);
     }
 
-    /// The question about the session on the status line, while one is asked.
-    pub fn phase_question(&self) -> Option<Question> {
-        let session = self.phase.session.as_ref()?;
-        self.open_ask()
-            .map(|ask| ask.question(session.phase_word()))
+    /// Puts the sign question into the box once it is asked and the box does not hold it yet.
+    pub(super) fn raise_sign(&mut self, now: Instant) {
+        let Some(session) = self.phase.session.as_ref() else {
+            return;
+        };
+        let Some(Ask::Sign(path)) = self.open_ask() else {
+            return;
+        };
+        let (path, phase) = (path.clone(), session.phase_word().to_owned());
+        if self.dismissed.contains(&format!("Sign the {phase}?")) {
+            return;
+        }
+        if self
+            .box_signs
+            .iter()
+            .any(|(_, signs)| *signs == BoxSign::Papers)
+        {
+            return;
+        }
+        let question = crate::cli::chair::build::sign_question(
+            format!("Sign the {phase}?"),
+            "Sign it?".to_owned(),
+            &path,
+            crate::cli::chair::modal::Came::ByItself,
+        );
+        self.questions.ask(question.clone(), now);
+        self.box_signs.push((question, BoxSign::Papers));
     }
 
-    /// The keys the key bar shows while a question about the session is asked.
-    pub(super) fn phase_hints(&self) -> Option<Vec<Hint>> {
-        Some(match self.open_ask()? {
-            Ask::Sign(_) => vec![hint("Enter/y", "sign"), hint("n", "leave it unsigned")],
-            Ask::Leave => vec![hint("y", "end the session"), hint("Enter/n", "go on")],
-            Ask::Quit => vec![hint("y", "quit"), hint("Enter/n", "stay")],
-        })
+    /// The answer the box gave to the sign question: the line the session's action reads.
+    pub(super) fn answer_sign(&mut self, yes: bool) -> Vec<Command> {
+        let Some(session) = self.phase.session.as_mut() else {
+            return Vec::new();
+        };
+        if !matches!(session.ask, Some(Ask::Sign(_))) {
+            return Vec::new();
+        }
+        session.ask = None;
+        let line = if yes { "y\n" } else { "n\n" };
+        vec![Command::Phase(PhaseCommand::Answer(line.to_owned()))]
     }
 
     /// Runs `version`'s release phase due in the project on screen: the phase pane takes the place
@@ -160,7 +188,7 @@ impl Chair {
             self.say(Tone::Plain, words, now);
             return Vec::new();
         }
-        let root = self.tab().root.clone();
+        let root = self.project.root.clone();
         let (rows, columns) = self.open_session(root.clone(), version.clone());
         vec![Command::Phase(PhaseCommand::Start {
             root,
@@ -201,15 +229,14 @@ impl Chair {
     /// typed into the session; `q` (and `Ctrl-C` anywhere) asks first while the session runs.
     pub(super) fn phase_key(&mut self, key: Key, now: Instant) -> Option<Vec<Command>> {
         let session = self.phase.session.as_ref()?;
-        if let Some(ask) = self.open_ask().cloned() {
-            return Some(self.answer_ask(&ask, key, now));
-        }
+        // Every question about the session is the box's, which takes the key before this is
+        // reached.
         if self.typing_to_claude() {
             return (key != Key::CtrlW).then(|| self.to_claude(bytes_of(key)));
         }
         let quit = key == Key::CtrlC || (key == Key::Char('q') && self.mode == Mode::Normal);
         if session.live() && quit {
-            self.ask_about_session(Ask::Quit);
+            self.ask_about_session(Ask::Quit, now);
             return Some(Vec::new());
         }
         None
@@ -238,39 +265,75 @@ impl Chair {
         None
     }
 
-    fn ask_about_session(&mut self, ask: Ask) {
-        if let Some(session) = self.phase.session.as_mut() {
-            session.ask = Some(ask);
-        }
+    /// Asks about the session in the box: leaving it, or quitting with it.
+    fn ask_about_session(&mut self, ask: Ask, now: Instant) {
+        let Some(session) = self.phase.session.as_mut() else {
+            return;
+        };
+        let (signs, question) = match &ask {
+            Ask::Leave => (
+                BoxSign::Leave,
+                build::session_question(
+                    "End the session?",
+                    &format!(
+                        "Claude has not marked the {} ready. End the session?",
+                        session.phase_word()
+                    ),
+                    "A yes ends the session; anything else lets it go on.",
+                    "end the session",
+                    "go on",
+                ),
+            ),
+            Ask::Quit => (
+                BoxSign::Quit,
+                build::session_question(
+                    "Quit?",
+                    "Quit? The Claude session ends with zaf.",
+                    "A yes closes the chair and the session with it.",
+                    "quit",
+                    "stay",
+                ),
+            ),
+            Ask::Sign(_) => return,
+        };
+        session.ask = Some(ask);
+        self.questions.ask(question.clone(), now);
+        self.box_signs.push((question, signs));
     }
 
-    /// The answer `key` gives to `ask`: `y` yes, `n` and Escape no, Enter the default (yes for
-    /// the signature, no for the others); any other key leaves the question open. `Ctrl-C` on
-    /// the signature quits, which leaves the document unsigned.
-    fn answer_ask(&mut self, ask: &Ask, key: Key, now: Instant) -> Vec<Command> {
-        let signing = matches!(ask, Ask::Sign(_));
-        let yes = match key {
-            Key::Char('y' | 'Y') => true,
-            Key::Enter => signing,
-            Key::Char('n' | 'N') | Key::Esc => false,
-            Key::CtrlC if signing => return vec![Command::Quit],
-            _ => return Vec::new(),
-        };
+    /// Takes the leave and quit questions out of the box: the session they were about is done.
+    fn forget_session_questions(&mut self) {
+        let held = |signs: &BoxSign| matches!(signs, BoxSign::Leave | BoxSign::Quit);
+        let gone: Vec<_> = self
+            .box_signs
+            .iter()
+            .filter(|(_, signs)| held(signs))
+            .map(|(question, _)| question.clone())
+            .collect();
+        self.box_signs.retain(|(_, signs)| !held(signs));
+        self.questions
+            .drop_stale(|question| !gone.contains(question), Instant::now());
+    }
+
+    /// The box's answer to the leave or quit question: a yes ends the session or quits, anything
+    /// else leaves things as they are.
+    pub(super) fn answer_session(
+        &mut self,
+        signs: &BoxSign,
+        yes: bool,
+        now: Instant,
+    ) -> Vec<Command> {
         if let Some(session) = self.phase.session.as_mut() {
             session.ask = None;
         }
-        match (ask, yes) {
-            (Ask::Sign(_), _) => {
-                let line = if yes { "y\n" } else { "n\n" };
-                vec![Command::Phase(PhaseCommand::Answer(line.to_owned()))]
-            }
-            (Ask::Leave, true) => self.end_session(now, true),
-            (Ask::Leave, false) => {
+        match (signs, yes) {
+            (BoxSign::Leave, true) => self.end_session(now, true),
+            (BoxSign::Leave, false) => {
                 self.say(Tone::Plain, "the session goes on", now);
                 Vec::new()
             }
-            (Ask::Quit, true) => vec![Command::Quit],
-            (Ask::Quit, false) => {
+            (BoxSign::Quit, true) => vec![Command::Quit],
+            _ => {
                 self.say(Tone::Plain, "zaf stays open", now);
                 Vec::new()
             }
@@ -291,7 +354,7 @@ impl Chair {
             }
             Stage::Starting | Stage::Running if session.ready => self.end_session(now, true),
             Stage::Starting | Stage::Running => {
-                self.ask_about_session(Ask::Leave);
+                self.ask_about_session(Ask::Leave, now);
                 Vec::new()
             }
         }
@@ -352,6 +415,7 @@ impl Chair {
                 // The answer to a leave question no longer matters: the session is done.
                 if session.ask == Some(Ask::Leave) {
                     session.ask = None;
+                    self.forget_session_questions();
                 }
                 self.say(Tone::Done, "Ready for Exit.", now);
                 if ending {
@@ -373,11 +437,13 @@ impl Chair {
             }
             PhaseEvent::Idle => {
                 self.phase.session = None;
+                self.forget_session_questions();
                 self.close_phase_pane();
                 Vec::new()
             }
             PhaseEvent::Refused(words) => {
                 self.phase.session = None;
+                self.forget_session_questions();
                 self.close_on_its_own(now);
                 self.say(Tone::Failed, words, now);
                 Vec::new()
@@ -385,10 +451,12 @@ impl Chair {
             PhaseEvent::Exited { ready, .. } => {
                 session.ready |= ready;
                 session.stage = Stage::Closed;
+                let left = session.left;
                 if matches!(session.ask, Some(Ask::Leave | Ask::Quit)) {
                     session.ask = None;
+                    self.forget_session_questions();
                 }
-                if session.left {
+                if left {
                     self.close_phase_pane();
                 } else {
                     self.close_on_its_own(now);
@@ -398,11 +466,22 @@ impl Chair {
             PhaseEvent::Asked(prompt) => {
                 let path = signed_path(&prompt, &session.root);
                 session.ask = Some(Ask::Sign(path));
+                self.raise_sign(now);
                 Vec::new()
             }
             PhaseEvent::Done { tone, words, next } => {
                 let root = session.root.clone();
+                // The design signed (D47): its version's epics are asked about once the next
+                // fresh read of the project is in.
+                if tone == Tone::Done
+                    && words.starts_with("signed")
+                    && session.phase.as_deref() == Some("design")
+                {
+                    self.phase.sign_epics =
+                        (self.project.root == root).then(|| session.version.clone());
+                }
                 self.phase.session = None;
+                self.forget_session_questions();
                 self.close_phase_pane();
                 let words = match &next {
                     Some(next) => format!("{words} · the {next} is due next: o runs it"),
@@ -410,10 +489,8 @@ impl Chair {
                 };
                 self.phase.follow = next.is_some();
                 self.say(tone, words, now);
-                self.tabs
-                    .iter()
-                    .position(|tab| tab.root == root)
-                    .map(Command::ReadNow)
+                (self.project.root == root)
+                    .then_some(Command::ReadNow)
                     .into_iter()
                     .collect()
             }
@@ -439,10 +516,10 @@ impl Chair {
         }
     }
 
-    /// After tab `index` was read: once a signed document leads on to the phase due next, that
+    /// After the project was read: once a signed document leads on to the phase due next, that
     /// phase's inbox item is selected, the first read that shows it.
-    pub(super) fn follow_phase(&mut self, index: usize) {
-        if !self.phase.follow || index != self.active {
+    pub(super) fn follow_phase(&mut self) {
+        if !self.phase.follow {
             return;
         }
         let Some(at) = self.shown().and_then(|state| {

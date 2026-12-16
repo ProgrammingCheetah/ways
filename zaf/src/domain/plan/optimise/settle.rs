@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::Working;
 use crate::domain::plan::graph::Dag;
 use crate::domain::plan::{
-    Area, Filed, Name, Node, NodeId, NodeKind, Order, Refusal, RefusalCode, Weight,
+    Area, Filed, Name, Node, NodeId, NodeKind, Order, Refusal, RefusalCode, WaitKind, Weight,
 };
 
 /// Every node with the nodes that come after it, through any chain of waits.
@@ -183,11 +183,12 @@ fn fits(a: &Node, b: &Node, limit: Weight) -> bool {
 
 /// The wait that puts `second` after `first` on `area`.
 fn turn(first: &Node, second: &Node, area: &Area) -> Order {
-    Order {
-        from: first.id.clone(),
-        to: second.id.clone(),
-        needs: Name::from(format!("turn:{area}")),
-    }
+    Order::new(
+        first.id.clone(),
+        second.id.clone(),
+        Name::from(format!("turn:{area}")),
+        WaitKind::Turn,
+    )
 }
 
 /// The id of two nodes merged: `A+B`.
@@ -224,7 +225,7 @@ fn merge(working: &mut Working, first: usize, second: usize) {
         .map(|order| Order {
             from: moved(order.from),
             to: moved(order.to),
-            needs: order.needs,
+            ..order
         })
         .filter(|order| order.from != order.to)
         .collect();

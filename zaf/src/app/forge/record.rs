@@ -19,7 +19,7 @@ use crate::app::local_ci::{GateKey, forge_key, passed, record_pass};
 use crate::ports::{
     AccessCheck, BranchChecks, BranchName, ChangedFiles, Check, CheckLink, CheckLog, CheckRun,
     CheckState, CommitId, Forge, MergeOutcome, MergeStrategy, NewPullRequest, Opened, PortError,
-    PrNumber, PullRequest, ReviewComment, ScanningAlert, Vcs,
+    PrNumber, PrRef, PullRequest, ReviewComment, ScanningAlert, Vcs,
 };
 
 /// A forge that records a pass for each tree whose checks it reads all green.
@@ -152,6 +152,14 @@ impl Forge for RecordingForge {
         head: Option<&CommitId>,
     ) -> Result<MergeOutcome, PortError> {
         self.inner.merge_pull_request(pr, strategy, head)
+    }
+
+    fn merged_from(
+        &self,
+        head: &BranchName,
+        base: &BranchName,
+    ) -> Result<Option<PrRef>, PortError> {
+        self.inner.merged_from(head, base)
     }
 
     fn check_runs(&self, pr: PrNumber) -> Result<Vec<CheckRun>, PortError> {

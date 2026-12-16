@@ -2081,6 +2081,75 @@ fn status_and_chair_show_a_version_hold() {
 }
 
 #[test]
+fn status_says_how_the_scheduler_ended() {
+    use crate::app::schedule::lock::{SchedulerEnd, SchedulerLock};
+    let me = Holder {
+        pid: 4242,
+        start: "123456".to_owned(),
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let none = status(&FakeBoard::default(), dir.path(), 2, &none_alive).expect("status");
+    assert!(none.scheduler_end.is_none(), "none has run");
+    assert!(!none.render_text().contains("scheduler"));
+
+    let (lock, _) =
+        SchedulerLock::take(dir.path(), &me, "0.6.5", "0.6.5", UNIX_EPOCH).expect("taken");
+    lock.end(
+        SchedulerEnd::StoppedByHand,
+        UNIX_EPOCH + Duration::from_secs(60),
+    );
+    let screen = status(&FakeBoard::default(), dir.path(), 2, &none_alive).expect("status");
+    assert!(
+        screen.render_text().contains("scheduler stopped by hand\n"),
+        "{}",
+        screen.render_text()
+    );
+    let json: serde_json::Value = serde_json::from_str(&screen.to_json()).expect("json");
+    assert_eq!(json["scheduler_end"], "scheduler stopped by hand");
+
+    // A line with no end and a dead process died; its log's last line is said.
+    let dead = tempfile::tempdir().expect("tempdir");
+    let (lock, _) =
+        SchedulerLock::take(dead.path(), &me, "0.6.5", "0.6.5", SystemTime::now()).expect("taken");
+    drop(lock);
+    let died = status(&FakeBoard::default(), dead.path(), 2, &none_alive).expect("status");
+    assert!(
+        died.render_text().contains("scheduler died"),
+        "{}",
+        died.render_text()
+    );
+}
+
+#[test]
+fn status_says_nothing_can_move_and_why() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stuck = super::status(
+        &FakeBoard::default(),
+        dir.path(),
+        2,
+        &none_alive,
+        &[epic_of("0.6.5")],
+        &[],
+    )
+    .expect("status");
+    assert!(stuck.stuck);
+    let text = stuck.render_text();
+    assert!(text.contains("stuck: nothing can move\n"), "{text}");
+    assert!(text.contains("because no scheduler runs\n"), "{text}");
+    assert!(
+        text.contains("way out: start it with `zaf spawn`\n"),
+        "{text}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stuck.to_json()).expect("json");
+    assert_eq!(json["why_stuck"][0]["what"], "no scheduler runs");
+
+    // Nothing to build gives no cause, and says nothing more than the idle line.
+    let idle = status(&FakeBoard::default(), dir.path(), 2, &none_alive).expect("status");
+    assert!(idle.why_stuck.is_empty());
+    assert!(!idle.render_text().contains("because"));
+}
+
+#[test]
 fn status_says_stuck_when_nothing_can_move() {
     use super::stuck;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2098,4 +2167,88 @@ fn status_says_stuck_when_nothing_can_move() {
     assert!(!stuck::nothing_can_move(0, 0, 1, false));
     assert!(!stuck::nothing_can_move(0, 0, 0, true));
     assert!(stuck::nothing_can_move(0, 0, 0, false));
+}
+
+/// A held epic whose planner left a message shows it beside the hold, in the text and the JSON.
+#[test]
+fn status_shows_why_an_epic_is_held() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let screen = status(&FakeBoard::default(), dir.path(), 2, &none_alive)
+        .expect("status")
+        .with_held(vec![(
+            TicketId::from(3),
+            EpicHold::PlannedNothing {
+                runs: 1,
+                said: Some("There is nothing to plan.".to_owned()),
+            },
+        )]);
+
+    let text = screen.render_text();
+    assert!(
+        text.contains(
+            "held      #3 planning ran once since the signature and filed no task\n\
+             \x20 planner said: There is nothing to plan.\n\
+             \x20 way out: rule its question, or zaf plan again 3\n"
+        ),
+        "{text}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&screen.to_json()).expect("json");
+    assert_eq!(json["held"][0]["said"], "There is nothing to plan.");
+}
+
+/// The start's record, written with the real writer, shows its step, its refusal, or that it died.
+#[test]
+fn status_shows_the_start_step() {
+    use crate::app::spawn::start_record::{StartEnd, StartRecord, StartStep, write};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let none = status(&FakeBoard::default(), dir.path(), 2, &none_alive).expect("status");
+    assert!(none.start.is_none() && !none.render_text().contains("start of"));
+
+    let me = Holder {
+        pid: 4242,
+        start: "1000".to_owned(),
+    };
+    let mut record = StartRecord {
+        version: ReleaseVersion::from("0.6.5"),
+        process: me.clone(),
+        step: StartStep::CheckingBase,
+        since: UNIX_EPOCH,
+        end: None,
+    };
+    write(dir.path(), &record).expect("written");
+
+    let alive = |holder: &Holder| *holder == me;
+    let screen = status(&FakeBoard::default(), dir.path(), 2, &alive).expect("status");
+    assert!(
+        screen
+            .render_text()
+            .contains("start of 0.6.5: checking the base\n"),
+        "{}",
+        screen.render_text()
+    );
+    let json: serde_json::Value = serde_json::from_str(&screen.to_json()).expect("json");
+    assert_eq!(json["start"], "start of 0.6.5: checking the base");
+
+    let died = status(&FakeBoard::default(), dir.path(), 2, &none_alive).expect("status");
+    assert!(
+        died.render_text()
+            .contains("start of 0.6.5 refused: the start died while checking the base\n"),
+        "{}",
+        died.render_text()
+    );
+
+    record.end = Some(StartEnd::Refused {
+        why: "the base fails".to_owned(),
+        failing: Vec::new(),
+        output: None,
+    });
+    write(dir.path(), &record).expect("written");
+    let refused = status(&FakeBoard::default(), dir.path(), 2, &alive).expect("status");
+    assert!(
+        refused
+            .render_text()
+            .contains("start of 0.6.5 refused: the base fails\n"),
+        "{}",
+        refused.render_text()
+    );
 }

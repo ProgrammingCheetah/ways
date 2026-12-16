@@ -324,6 +324,32 @@ fn vcs_contract_empty_commit_same_tree(arrange: &dyn Arrange) {
     assert_ne!(vcs.tree_of(root, &changed), Ok(tree));
 }
 
+fn file_at_reads_a_file_at_a_revision(arrange: &dyn Arrange) {
+    let vcs = arrange.vcs();
+    let root = arrange.root();
+    let first = arrange.commit("added.txt", "a\r\nb");
+    let second = arrange.commit("added.txt", "c\n");
+    let read = |revision: &str, path: &str| vcs.file_at(root, revision, path);
+    let holds = |content: &str| Ok(Some(content.as_bytes().to_vec()));
+    assert_eq!(read(first.as_str(), "added.txt"), holds("a\r\nb"));
+    assert_eq!(read(second.as_str(), "added.txt"), holds("c\n"));
+    assert_eq!(read("main", "notes.txt"), holds(NOTES));
+}
+
+fn file_at_a_missing_file_or_revision_is_none(arrange: &dyn Arrange) {
+    let vcs = arrange.vcs();
+    let root = arrange.root();
+    let committed = arrange.commit("sub/added.txt", "a\n");
+    let read = |revision: &str, path: &str| vcs.file_at(root, revision, path);
+    assert_eq!(read("main", "sub/added.txt"), Ok(None));
+    assert_eq!(read(committed.as_str(), "never.txt"), Ok(None));
+    assert_eq!(read(committed.as_str(), "sub"), Ok(None), "a folder");
+    assert_eq!(read(committed.as_str(), "sub/"), Ok(None), "a folder");
+    assert_eq!(read(unseen().as_str(), "notes.txt"), Ok(None));
+    assert_eq!(read("feature/never", "notes.txt"), Ok(None));
+    assert_eq!(read("--help", "notes.txt"), Ok(None));
+}
+
 fn a_plain_directory_is_not_found(arrange: &dyn Arrange) {
     let vcs = arrange.vcs();
     let plain = arrange.plain();
@@ -342,6 +368,7 @@ fn a_plain_directory_is_not_found(arrange: &dyn Arrange) {
     is_not_found(vcs.has_tag(plain, "app-v1.0.0").map(drop), "has_tag");
     is_not_found(vcs.has_remote(plain).map(drop), "has_remote");
     is_not_found(vcs.tags(plain).map(drop), "tags");
+    is_not_found(vcs.file_at(plain, "main", "notes.txt").map(drop), "file_at");
     is_not_found(vcs.holds(plain, &unseen()).map(drop), "holds");
     is_not_found(vcs.tree_of(plain, &unseen()).map(drop), "tree_of");
 }
@@ -369,6 +396,8 @@ impl FakeArrange {
         vcs.add_remote();
         vcs.open(&slice, &base());
         vcs.place(&slice, &workspace).expect("placed");
+        vcs.set_file("main", "notes.txt", NOTES.as_bytes());
+        vcs.set_file("main", "kept.txt", KEPT.as_bytes());
         let files = BTreeMap::from([
             ("notes.txt".to_owned(), NOTES.to_owned()),
             ("kept.txt".to_owned(), KEPT.to_owned()),
@@ -450,9 +479,14 @@ impl Arrange for FakeArrange {
 
     fn commit(&self, path: &str, content: &str) -> CommitId {
         self.edit(path, content);
-        self.vcs
+        let id = self
+            .vcs
             .commit(&self.slice, &format!("Write {path}"))
-            .expect("committed")
+            .expect("committed");
+        for (path, content) in self.files.borrow().iter() {
+            self.vcs.set_file(id.as_str(), path, content.as_bytes());
+        }
+        id
     }
 
     fn write(&self, path: &str, content: &str) {
@@ -937,4 +971,6 @@ contract![
     vcs_contract_tree_of_matches_rev_parse,
     vcs_contract_empty_commit_same_tree,
     a_plain_directory_is_not_found,
+    file_at_reads_a_file_at_a_revision,
+    file_at_a_missing_file_or_revision_is_none,
 ];

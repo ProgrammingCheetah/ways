@@ -1681,6 +1681,27 @@ fn an_old_enough_pull_request_reads_its_no_check_ruling() {
     assert!(scene.board.question_reads() > reads);
 }
 
+/// The board's list holds every question ever raised: reading it once per ticket made one gather
+/// of a long-lived board take minutes.
+#[test]
+fn one_gather_reads_the_raised_questions_once_for_every_ticket() {
+    let scene = Scene::new();
+    for task in [7, 8, 9] {
+        scene.task(task, EPIC, TicketState::Claimed, "—");
+        scene.open_unchecked_pr(task);
+        scene.no_check_question(50 + task, task, "h1", Some("Go on without it."));
+    }
+    let reads = scene.board.question_reads();
+    let gathered = scene.gather();
+    let ruled: Vec<_> = gathered
+        .tickets
+        .iter()
+        .map(|facts| facts.no_check_ruled.clone())
+        .collect();
+    assert_eq!(ruled, vec![Some(CommitId::from("h1")); 3]);
+    assert_eq!(scene.board.question_reads(), reads + 1);
+}
+
 #[test]
 fn gather_one_reads_a_ruled_no_check_question() {
     let scene = Scene::new();
@@ -2385,6 +2406,59 @@ fn a_graph_tickets_wait_on_a_ticket_carries_its_name() {
             ..Dependency::blocked_by(id(9), Standing::ClosedNotPlanned)
         }]
     );
+}
+
+/// Epic #2702 part 2: a task with a behaviour wait holds until the ticket that implements the
+/// name is done, whether or not the interface ticket (a stand-in) already is.
+#[test]
+fn task_with_a_behaviour_wait_does_not_start_before_the_implementer_is_done() {
+    use crate::domain::plan::NodeKind;
+
+    let build = |implementer: TicketState| {
+        let scene = Scene::new();
+        let mut waiter = planned_ticket("D", &[], &["mcp.catalog"], Vec::new());
+        waiter.sections[0].behaviour_needs = [Name::from("mcp.catalog")].into();
+        let mut implementing = planned_ticket("C", &[], &[], Vec::new());
+        implementing.sections[0].implements = [Name::from("mcp.catalog")].into();
+        let mut interface = planned_ticket("I:mcp.catalog", &[], &[], Vec::new());
+        interface.kind = NodeKind::Interface;
+        for (number, body, state) in [
+            (101, implementing.to_string(), implementer),
+            (102, waiter.to_string(), TicketState::Ready),
+            (104, interface.to_string(), TicketState::Done),
+        ] {
+            scene.board.add_ticket(Ticket {
+                id: id(number),
+                epic: Some(id(EPIC)),
+                title: format!("Issue {number}").into(),
+                body: body.as_str().into(),
+                state: Some(state),
+                url: "".into(),
+                kind: None,
+            });
+        }
+        scene
+    };
+    let at = time(100_000);
+
+    // The stand-in is done, the implementer is not: the waiter waits on the implementer.
+    let facts = build(TicketState::Ready).facts_of(102);
+    assert!(
+        facts
+            .dependencies
+            .iter()
+            .any(|d| d.ticket == id(101) && d.standing == Standing::Open),
+        "{:?}",
+        facts.dependencies
+    );
+    let Place::Waiting(waits) = place(&facts, at) else {
+        panic!("#102 waits on its implementer");
+    };
+    assert!(waits.contains(&WaitingOn::Ticket(id(101))), "{waits:?}");
+
+    // The implementer is done: the waiter is ready.
+    let facts = build(TicketState::Done).facts_of(102);
+    assert!(matches!(place(&facts, at), Place::InLane { .. }));
 }
 
 #[test]

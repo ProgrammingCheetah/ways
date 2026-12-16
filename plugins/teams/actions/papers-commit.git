@@ -1,9 +1,10 @@
 #!/bin/sh
-# zaf description: commit the release folder (ZAF_RELEASE_DIR), as the working copy holds it, in one commit on the version's integration branch (ZAF_BASE) and push the branch, printing `committed <id>`; a branch that already holds the folder as it stands is quiet; the working copy never moves and files outside the folder are never committed
+# zaf description: commit the release folder (ZAF_RELEASE_DIR), and the versions file beside it (versions.toml, when there is one), as the working copy holds them, in one commit on the version's integration branch (ZAF_BASE) and push the branch, printing `committed <id>`; a branch that already holds both as they stand is quiet; the working copy never moves and no other file is committed
 # zaf 1: refused: ZAF_VERSION, ZAF_BASE or ZAF_RELEASE_DIR is unset or unusable, or the integration branch is not on the remote
 # zaf 2: a backend failed (git is missing or refused, the fetch failed, or the push failed)
 # zaf mode: 750
 # zaf group: release
+# changed: takes the versions file (versions.toml) beside the release folders along in its commit, when the working copy has one
 # changed: runs the git `[vcs] program` names (ZAF_VCS_PROGRAM), else git on PATH
 # changed: the git version of `papers-commit`: a git project takes this file for that name; it builds the commit with `commit-tree` on a temporary index and pushes it forward, so the checkout, its branch and its index never move
 
@@ -71,8 +72,8 @@ if ! head=$(git_run rev-parse --verify --quiet "refs/remotes/$remote/$branch^{co
 fi
 
 # The tree is built in a temporary index, never the real one: the branch's tree, the release
-# folder taken out, then the folder as the working copy holds it put in. Nothing else of the
-# working copy is read, so a file outside the folder never enters the commit.
+# folder taken out, then the folder as the working copy holds it put in, and the versions file.
+# Nothing else of the working copy is read, so no other file enters the commit.
 scratch=$(mktemp -d) || exit 2
 trap 'rm -rf "$scratch"' EXIT
 GIT_INDEX_FILE=$scratch/index
@@ -87,6 +88,18 @@ if ! made=$(git_run rm -r --cached --quiet --ignore-unmatch -- "$dir" 2>&1); the
 fi
 if [ -e "$ZAF_ROOT/$dir" ] || [ -L "$ZAF_ROOT/$dir" ]; then
     if ! made=$(git_run add -A -- "$dir" 2>&1); then
+        printf '%s\n' "$made" >&2
+        exit 2
+    fi
+fi
+# The versions file sits beside the release folders. Only one that is there is added, so the
+# branch never loses the one it holds.
+case $dir in
+    */*) versions=${dir%/*}/versions.toml ;;
+    *) versions=versions.toml ;;
+esac
+if [ -f "$ZAF_ROOT/$versions" ]; then
+    if ! made=$(git_run add -- "$versions" 2>&1); then
         printf '%s\n' "$made" >&2
         exit 2
     fi

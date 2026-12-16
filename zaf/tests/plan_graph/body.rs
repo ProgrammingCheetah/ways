@@ -70,7 +70,12 @@ fn wait_of(kept: &KeptWait) -> Wait {
             let epic = rest.split('.').next().expect("an epic number");
             WaitOn::Epic(TicketId::from(epic.parse::<u64>().expect("a number")))
         }
-        None => WaitOn::Task(from.parse::<TicketId>().expect("a task number")),
+        // A fixture names another epic's task by its node (`A`); a ticket says it by a number, and
+        // only the waited name comes back, so any number stands for it.
+        None => WaitOn::Task(
+            from.parse::<TicketId>()
+                .unwrap_or_else(|_| TicketId::from(1)),
+        ),
     };
     Wait {
         on,

@@ -22,6 +22,9 @@ use crate::ports::GateVerdict;
 /// A profile's own settings file.
 const SETTINGS_FILE: &str = "settings.json";
 
+/// What the row says of a project `.mcp.json` that cannot be read.
+const UNREADABLE_MCPJSON: &str = "project .mcp.json unreadable";
+
 /// How one generated profile stands on zaf's MCP server and its settings.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProfileMcpCheck {
@@ -47,8 +50,18 @@ impl ProfileMcpCheck {
             return line;
         }
         line.push(piece(Meaning::Failed, self.problems.join("; ")));
+        // `zaf profile init` refuses while `.mcp.json` cannot be read, so the file comes first.
+        let unreadable = self
+            .problems
+            .iter()
+            .any(|problem| problem.starts_with(UNREADABLE_MCPJSON));
+        let lead = if unreadable {
+            " (fix: repair the project's .mcp.json, then "
+        } else {
+            " (fix: "
+        };
         line.extend([
-            piece(Meaning::Dim, " (fix: "),
+            piece(Meaning::Dim, lead),
             piece(Meaning::Verb, "zaf profile init"),
             piece(Meaning::Dim, ")"),
         ]);
@@ -144,7 +157,7 @@ fn settings_problems(
                 problems.push(format!("disabledMcpjsonServers lacks {name}"));
             }
         }
-        Err(error) => problems.push(format!("project .mcp.json unreadable: {error}")),
+        Err(error) => problems.push(format!("{UNREADABLE_MCPJSON}: {error}")),
     }
     problems
 }

@@ -143,6 +143,25 @@ pub trait Vcs {
     /// fetches nothing.
     fn path_at(&self, root: &Path, revision: &str, path: &str) -> Result<bool, PortError>;
 
+    /// The content of the file `path` (relative to the repository root) in the tree at `revision`
+    /// in the repository at `root`, byte for byte, with `revision` read as [`Vcs::path_at`] reads
+    /// it. None when the tree holds no such file (a folder and a symbolic link are no file) and
+    /// when the repository does not hold the revision. A directory that is no repository is
+    /// [`PortError::NotFound`], and a tool that fails is an error, never `None`. A read fetches
+    /// nothing.
+    ///
+    /// The default cannot read a file: it is [`PortError::Unavailable`], never `None`.
+    fn file_at(
+        &self,
+        _root: &Path,
+        _revision: &str,
+        _path: &str,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        Err(PortError::Unavailable(
+            "this version control does not read a file at a revision".to_owned(),
+        ))
+    }
+
     /// The hunks of one changed file of a workspace against its base, on request; a file
     /// with no change is [`PortError::NotFound`].
     fn diff_hunks(

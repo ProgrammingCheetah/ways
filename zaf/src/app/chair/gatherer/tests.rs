@@ -26,7 +26,7 @@ fn counting(
         "test-gatherer",
         cadence,
         Duration::ZERO,
-        move |_| reads.fetch_add(1, Ordering::SeqCst),
+        move |_| Ok(reads.fetch_add(1, Ordering::SeqCst)),
         changed,
         move |event| sender.send(event).is_ok(),
     )
@@ -40,8 +40,32 @@ fn next_state(receiver: &mpsc::Receiver<GatherEvent<usize>>) -> usize {
         match receiver.recv_timeout(LONG).expect("a read ends") {
             GatherEvent::Started(_) => {}
             GatherEvent::Gathered(state) => return *state,
+            GatherEvent::Failed(why) => panic!("a read failed: {why}"),
         }
     }
+}
+
+#[test]
+fn a_read_that_failed_is_told_with_its_reason() {
+    let (sender, receiver) = mpsc::channel();
+    let _gatherer = Gatherer::spawn(
+        "test-gatherer",
+        SLOW,
+        Duration::ZERO,
+        |_| Err::<usize, _>("the board is down".to_owned()),
+        || false,
+        move |event| sender.send(event).is_ok(),
+    )
+    .expect("starts");
+
+    assert!(matches!(
+        receiver.recv_timeout(LONG),
+        Ok(GatherEvent::Started(_))
+    ));
+    assert_eq!(
+        receiver.recv_timeout(LONG).expect("a read ends"),
+        GatherEvent::Failed("the board is down".to_owned())
+    );
 }
 
 #[test]
@@ -143,7 +167,7 @@ fn the_thread_ends_when_nobody_listens() {
             ..SLOW
         },
         Duration::ZERO,
-        move |_| counted.fetch_add(1, Ordering::SeqCst),
+        move |_| Ok(counted.fetch_add(1, Ordering::SeqCst)),
         || false,
         |_: GatherEvent<usize>| false,
     )
@@ -193,11 +217,11 @@ fn floored(
         "test-gatherer",
         cadence,
         floor,
-        |_| (),
+        |_| Ok(()),
         changed,
         move |event| match event {
             GatherEvent::Started(_) => sender.send(Instant::now()).is_ok(),
-            GatherEvent::Gathered(_) => true,
+            GatherEvent::Gathered(_) | GatherEvent::Failed(_) => true,
         },
     )
     .expect("starts");

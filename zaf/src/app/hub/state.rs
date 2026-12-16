@@ -17,7 +17,7 @@ use std::time::SystemTime;
 use super::gather::{LineState, Places, dollars_by_epic, shown_state, tally};
 use super::reports::last_report;
 use crate::adapters::process;
-use crate::app::actions::{SliceRecords, derive_phase, gather_phase_facts};
+use crate::app::actions::{SliceRecords, derive_phase, gather_phase_facts_held};
 use crate::app::bookkeeper::runs::counts_as_failed;
 use crate::app::chair::ReleaseVersion;
 use crate::app::profile;
@@ -80,6 +80,9 @@ pub struct ProjectState {
     /// Whether the scheduler (`zaf spawn --watch`) runs, from its lock; absent for a project that
     /// cannot be read.
     pub watch: Option<WatchState>,
+    /// The build's last start, from `start.json`; not in the JSON.
+    #[serde(skip)]
+    pub start: Option<crate::app::spawn::start_record::StartRecord>,
     /// The last tick; absent until the tick record lands.
     pub last_tick: Option<TickState>,
     /// What only `zaf status` showed before: the slots, the guard, the tasks the spawner skips or
@@ -141,7 +144,7 @@ pub struct UnparsedTask {
 }
 
 /// What a ticket's runs cost in the ledger, as of its last ingest.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TicketCost {
     /// The tokens of every run that named it: fresh input, cache writes, cache reads and output.
     pub tokens: u64,
@@ -247,7 +250,7 @@ pub struct LineTask {
 }
 
 /// One thing a ticket waits on, as the core names it ([`WaitingOn`]).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WaitState {
     /// What kind of thing it waits on.
     pub on: WaitKind,
@@ -258,7 +261,7 @@ pub struct WaitState {
 }
 
 /// What kind of thing a ticket waits on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitKind {
     /// Its epic, not signed or not challenged yet.
@@ -408,7 +411,7 @@ pub struct Problem {
 
 /// A zaf verb that fixes a problem, with its words fixed here: the chair runs it in the project's
 /// root and builds its arguments from this, so no text a board or a file gave is ever run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FixVerb {
     /// `zaf doctor`: says what is wrong with the project.
     Doctor,
@@ -427,7 +430,7 @@ impl FixVerb {
 }
 
 /// The kinds of fault that keep a project from running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProblemKind {
     /// The manifest cannot be read.
@@ -554,12 +557,34 @@ pub struct WatchState {
     pub version: Option<String>,
     /// When the last tick began, RFC 3339, whoever ran it; none before the first.
     pub last_tick: Option<String>,
+    /// How the scheduler that no longer runs ended; none while one runs, and when none has run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<WatchEnd>,
+}
+
+/// How a scheduler that no longer runs ended (0.6.5 design D16, E4).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WatchEnd {
+    /// It wrote why it ended.
+    Ended(crate::app::schedule::lock::SchedulerEnd),
+    /// Its process is gone and it wrote no end; the last line of its log, when there is one.
+    Died(Option<String>),
 }
 
 impl WatchState {
     /// The scheduler of the state folder `state_dir`, as its lock and the trace say now.
     pub fn read(state_dir: &Path, alive: &dyn Fn(&Holder) -> bool) -> Self {
         let holding = crate::app::schedule::lock::running(state_dir, alive);
+        let end = if holding.is_some() {
+            None
+        } else {
+            use crate::app::schedule::lock::{SchedulerLife, scheduler_life};
+            match scheduler_life(state_dir, alive) {
+                SchedulerLife::Ended { end, .. } => Some(WatchEnd::Ended(end)),
+                SchedulerLife::Died { last_line, .. } => Some(WatchEnd::Died(last_line)),
+                SchedulerLife::Running | SchedulerLife::Never => None,
+            }
+        };
         let last_tick = crate::app::schedule::ticks::last_at(state_dir)
             .map(|at| humantime::format_rfc3339_seconds(at).to_string());
         Self {
@@ -569,6 +594,7 @@ impl WatchState {
             zaf: holding.as_ref().map(|holding| holding.zaf.clone()),
             version: holding.map(|holding| holding.version),
             last_tick,
+            end,
         }
     }
 
@@ -783,7 +809,14 @@ fn read_project(
     // The releases due, as `zaf status` works them out from the epics the board read.
     let due = |epics: &[Epic]| {
         release::due_releases(root, manifest, epics, &|version| {
-            release::is_released(root, manifest, vcs.as_deref(), version)
+            release::is_released_by(
+                &state_dir,
+                root,
+                manifest,
+                vcs.as_deref(),
+                forge.as_deref(),
+                version,
+            )
         })
     };
     let bookkeeper_board = board
@@ -883,6 +916,7 @@ fn unreadable(root: &Path, now: SystemTime, reason: String) -> ProjectState {
         orphaned: Vec::new(),
         releases_due: Vec::new(),
         watch: None,
+        start: None,
         last_tick: None,
         status: StatusState::default(),
     }
@@ -896,6 +930,7 @@ pub fn gather_state(inputs: &StateInputs) -> ProjectState {
     state.project = inputs.project.to_owned();
     state.reason = None;
     state.watch = Some(WatchState::read(inputs.state_dir, inputs.alive));
+    state.start = crate::app::spawn::start_record::read(inputs.state_dir);
     let ticks = last_ticks(&crate::app::schedule::ticks::records(
         inputs.state_dir,
         TICKS_READ,
@@ -1246,7 +1281,12 @@ fn queue_task(
         group: task.group.as_ref().map(ToString::to_string),
         instance: holders.get(&task.number).cloned().filter(|_| claimed),
         phase: if claimed {
-            phase_of(inputs, board, task.number)
+            phase_of(
+                inputs,
+                board,
+                task.number,
+                holders.contains_key(&task.number),
+            )
         } else {
             None
         },
@@ -1258,9 +1298,18 @@ fn queue_task(
     }
 }
 
-/// A task's Team Phase; none when the forge or the version control is absent or a read fails.
-fn phase_of(inputs: &StateInputs, board: &dyn Board, task: TicketId) -> Option<String> {
-    let facts = gather_phase_facts(board, inputs.forge?, inputs.vcs?, inputs.records, task).ok()?;
+/// A task's Team Phase, `held` when one of the claims read is on it; none when the forge or the
+/// version control is absent or a read fails.
+fn phase_of(inputs: &StateInputs, board: &dyn Board, task: TicketId, held: bool) -> Option<String> {
+    let facts = gather_phase_facts_held(
+        board,
+        inputs.forge?,
+        inputs.vcs?,
+        inputs.records,
+        task,
+        held,
+    )
+    .ok()?;
     Some(derive_phase(&facts).to_string())
 }
 
@@ -1312,7 +1361,10 @@ fn instances_of(
                 let board = inputs.board.as_ref().ok()?;
                 phases
                     .entry(ticket)
-                    .or_insert_with(|| phase_of(inputs, *board, ticket))
+                    .or_insert_with(|| {
+                        let held = claims.iter().any(|claim| claim.task == ticket);
+                        phase_of(inputs, *board, ticket, held)
+                    })
                     .clone()
             }),
             run_seconds,

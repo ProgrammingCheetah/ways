@@ -13,7 +13,7 @@ use super::Liveness;
 use super::phases::plans_of;
 use super::reports::{WORKING, last_report};
 use super::{EpicRow, GroupRow, ModelRow, Snapshot, TicketRow};
-use crate::app::actions::{PhaseUnreadable, SliceRecords, derive_phase, gather_phase_facts};
+use crate::app::actions::{PhaseUnreadable, SliceRecords, derive_phase, gather_phase_facts_held};
 use crate::app::report::PriceTable;
 use crate::app::report::epics::cost_of;
 use crate::app::report::ledger::{LedgerRow, is_this_project};
@@ -359,12 +359,13 @@ fn ticket_row(
     task: &EpicTask,
     holders: &HashMap<TicketId, String>,
 ) -> Result<TicketRow, HubError> {
-    let facts = gather_phase_facts(
+    let facts = gather_phase_facts_held(
         inputs.board,
         inputs.forge,
         inputs.vcs,
         inputs.records,
         task.number,
+        holders.contains_key(&task.number),
     )?;
     let (word, since) = match last_report(inputs.state_dir, task.number) {
         Some((word, made)) => (word, inputs.now.duration_since(made).ok()),

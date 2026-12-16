@@ -3,6 +3,7 @@
 # zaf 1: refused: no ZAF_ROOT, so it was not run by zaf in a project; or claude's own exit 1
 # zaf mode: 700
 # zaf terminal: yes
+# changed: its phase header gives the input it was given (ZAF_PHASE_INPUT), or none, instead of naming understanding.md in a folder that may hold none
 # changed: its phase header gives understanding.md as its input and sends every how to Questions for the design
 # changed: its phase header tells the Designer to say "Ready for Exit." and run `zaf begin ready` when the document is done, which ends the session
 
@@ -20,7 +21,8 @@ if [ -n "$ZAF_PHASE" ]; then
     prompt="Phase: $ZAF_PHASE
 Version: ${ZAF_VERSION:-none}
 Release folder: ${ZAF_RELEASE_DIR:-none}
-Input: understanding.md in the release folder: its Deliverables (DL<n>) are what the objectives serve.
+Input: ${ZAF_PHASE_INPUT:-none}
+When there is an input, its Deliverables (DL<n>) are what the objectives serve.
 Output that must exist: objectives.md in the release folder, or scope.md for a small release.
 Ask no how. No question, QA challenge or pre-filled answer settles a how: each how goes to Questions for the design.
 zaf takes the Engineer's signature when this session ends, so write no sign-off.

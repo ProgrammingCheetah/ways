@@ -5,7 +5,7 @@ use super::derive;
 use crate::domain::plan::names::normalise;
 use crate::domain::plan::optimise::Working;
 use crate::domain::plan::{
-    Area, Behaviour, Filed, Name, Node, NodeId, NodeKind, Options, Order, PlanInput, Turn,
+    Area, Behaviour, Filed, Name, Node, NodeId, NodeKind, Options, Order, PlanInput, Turn, WaitKind,
 };
 
 fn names(texts: &[&str]) -> BTreeSet<Name> {
@@ -33,11 +33,17 @@ fn node(id: &str, provides: &[&str], needs: &[&str]) -> Node {
 }
 
 fn order(from: &str, to: &str, needs: &str) -> Order {
-    Order {
-        from: NodeId::from(from),
-        to: NodeId::from(to),
-        needs: Name::from(needs),
-    }
+    let kind = if needs.starts_with("turn:") {
+        WaitKind::Turn
+    } else {
+        WaitKind::Name
+    };
+    Order::new(
+        NodeId::from(from),
+        NodeId::from(to),
+        Name::from(needs),
+        kind,
+    )
 }
 
 fn derived(plan: PlanInput) -> Vec<Order> {

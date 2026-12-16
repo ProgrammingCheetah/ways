@@ -559,3 +559,123 @@ mod docs_release_stages {
         );
     }
 }
+
+/// The interface page lists the chair's keys as 0.6.5 has them (0.6.5 E14 part 2; I11, D23, D30,
+/// D35, D45).
+mod interface_chair_keys {
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn interface_page_lists_the_chairs_new_keys() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/interface.md");
+        let page = fs::read_to_string(&path).expect("the interface page reads");
+        let (_, keys) = page
+            .split_once("The chair's keys")
+            .expect("the interface page has no section on the chair's keys");
+        for needle in [
+            "- `A` archives",
+            "says it is final",
+            "- `h` shows or hides the archived",
+            "- `c` shows only the current version",
+            "- `1` to `9` are gone",
+            "palette has no next tab",
+            "one box in the middle of the screen",
+            "Esc and Ctrl-C dismiss it",
+        ] {
+            assert!(
+                keys.contains(needle),
+                "the chair's keys on the interface page do not say {needle:?}"
+            );
+        }
+    }
+}
+
+/// The actions page describes what 0.6.5 changed in how zaf runs: the build start, the kinds of
+/// wait, the planning session's box, the versions file and the strict CI (0.6.5 E14 part 1).
+mod docs_release_0_6_5 {
+    use std::fs;
+    use std::path::Path;
+
+    const HEADING: &str = "### 5.8 How zaf runs, as 0.6.5 changed it";
+
+    fn section() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/zaf-actions.md");
+        let page = fs::read_to_string(&path).expect("the actions page is readable");
+        let (_, body) = page
+            .split_once(&format!("\n{HEADING}\n"))
+            .unwrap_or_else(|| panic!("the actions page has no heading {HEADING}"));
+        let end = ["\n### ", "\n## "]
+            .iter()
+            .filter_map(|next| body.find(next))
+            .min()
+            .unwrap_or(body.len());
+        body[..end].to_owned()
+    }
+
+    fn assert_says(needles: &[&str]) {
+        let text = section();
+        for needle in needles {
+            assert!(
+                text.contains(needle),
+                "{HEADING} of docs/zaf-actions.md does not say {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn actions_page_describes_the_build_start() {
+        assert_says(&[
+            "as a process of its own",
+            "opens the version's branch, checks the base, and puts the signed papers on the branch",
+            "`<state>/start.json`",
+            "reads as \"the start died while <step>\"",
+            "A red base refuses the start",
+            "names of the failing tests",
+            "the file that holds the output",
+            "`zaf begin` and `zaf epic sign`",
+            "**The three kinds of wait",
+            "on a name, on a behaviour, or on a turn",
+            "`Needs behaviour: <name>`",
+            "never on the interface ticket",
+            "keeps its form",
+        ]);
+    }
+
+    #[test]
+    fn actions_page_describes_the_planning_lock() {
+        assert_says(&[
+            "**The planning session's box",
+            "`bubblewrap`",
+            "read-only except this version's release folder",
+            "a `/tmp` of the session's own",
+            "the push and board keys",
+            "over a socket with a key of its own",
+            "an allow-list",
+            "`epic file --replace <id>`",
+            "an unsigned epic of the session's own version",
+            "a signed epic, a closed one and one of another version are refused",
+            "says what to install",
+            "the files are not locked",
+        ]);
+    }
+
+    #[test]
+    fn actions_page_describes_the_versions_file() {
+        assert_says(&[
+            "`.teams/releases/versions.toml`",
+            "`state = \"archived\"`",
+            "`active` or `archived`",
+            "released means archived by its release",
+            "makes the version read as unknown",
+            "nothing starts for it",
+            "does not write over a file it cannot read",
+            "`papers-commit`",
+            "**A release archives its version",
+            "the merged pull request from its integration branch",
+            "refuse it by name",
+            "**The strict CI",
+            "passes only on a retry fails the CI",
+        ]);
+    }
+}

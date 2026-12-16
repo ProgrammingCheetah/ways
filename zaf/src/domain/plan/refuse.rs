@@ -174,6 +174,14 @@ fn fixed_providers(plan: &PlanInput, provider: &BTreeMap<&Name, &NodeId>, refusa
     let fixed = |node: &Node| node.filed == Some(Filed::Open);
     for node in plan.nodes.iter().filter(|node| !fixed(node)) {
         for name in needs(node) {
+            // A behaviour need is never lifted, so a filed provider can stay the one provider.
+            if node
+                .behaviours
+                .iter()
+                .any(|b| b.behaviour_needs.contains(name))
+            {
+                continue;
+            }
             let owner = provider.get(name).and_then(|id| by_id.get(*id));
             let no_signature = plan
                 .no_signature

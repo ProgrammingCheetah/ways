@@ -20,9 +20,8 @@
 //! the running scheduler for a tick; a request that cannot be written says so on stderr and
 //! changes neither the signature nor the exit. When that signature is the last one of its
 //! version, at a terminal, outside an instance and without `--json`, it asks `Every epic of <v> is
-//! signed. Start the build now? [Y/n]`: yes becomes `zaf spawn --watch --version <v>` in this
-//! process's place (exit 2 if it cannot start, the epic still signed), no or closed input exits
-//! 0 as signing does. `file --version <v> --title <t>` reads the body on
+//! signed. Start the build now? [Y/n]`: yes starts the build in a process of its own and exits as
+//! `zaf spawn start` does (the epic still signed), no or closed input exits 0 as signing does. `file --version <v> --title <t>` reads the body on
 //! stdin and prints the new epic's id (the open epic's of that version and title, when there is
 //! one); an empty title or body exits 1, as does a board that cannot file an epic.
 //!
@@ -50,7 +49,7 @@ use crate::app::epic::wait::{self, Clock, ProjectGather, Waited};
 use crate::app::epic::{self, EpicError, FileOutcome, SignGuard, SignOutcome};
 use crate::app::schedule::request;
 use crate::composition::Composition;
-use crate::domain::{Signature, without_deleted};
+use crate::domain::Signature;
 
 /// Whether a new signature may ask to start the build: the Engineer's own run (no instance),
 /// at a terminal, with text output.
@@ -63,28 +62,9 @@ pub(super) fn build_question(version: &str) -> String {
     format!("Every epic of {version} is signed. Start the build now?")
 }
 
-/// The command `zaf spawn --watch --version <version>` run by `exe`, the binary this process is,
-/// never the first `zaf` on PATH.
-fn spawn_watch_command(exe: std::path::PathBuf, version: &str) -> std::process::Command {
-    let mut command = std::process::Command::new(exe);
-    command.args(["spawn", "--watch", "--version", version]);
-    command
-}
-
-/// Becomes `zaf spawn --watch --version <version>` in this process's place, run by this very
-/// binary (as `zaf update` finds it); it comes back only with the error of an exec that failed.
-pub(super) fn exec_spawn_watch(version: &str) -> std::io::Error {
-    let exe = match std::env::current_exe().map(without_deleted) {
-        Ok(exe) => exe,
-        Err(error) => return error,
-    };
-    std::os::unix::process::CommandExt::exec(&mut spawn_watch_command(exe, version))
-}
-
-/// Asks Q5 on the terminal and, on a yes, hands it to `zaf spawn --watch --version <version>` in
-/// place: this process becomes the scheduler. A no, or closed input, ends as signing does (0); an
-/// exec that fails says so on stderr and exits 2, the epic still signed.
-fn start_build(version: &str) -> u8 {
+/// Asks Q5 on the terminal and, on a yes, starts the build in a process of its own
+/// ([`start_in_own_process`]). A no, or closed input, ends as signing does (0).
+fn start_build(composition: &Composition, version: &str) -> u8 {
     let yes = ask_yes(
         &Screen::detect(),
         &build_question(version),
@@ -95,11 +75,74 @@ fn start_build(version: &str) -> u8 {
     if !yes {
         return OK;
     }
-    let error = exec_spawn_watch(version);
-    crate::eprintln_zaf!(
-        "zaf epic sign: cannot start `zaf spawn --watch --version {version}`: {error}"
-    );
-    BACKEND
+    start_in_own_process(composition, version)
+}
+
+/// Starts the build of `version` in a process of its own (`zaf spawn start`'s start, detached,
+/// its record followed to its end) and not in this one (0.6.5 design E4, D17). The epic stays
+/// signed whatever the start does; its exit is the start's.
+fn start_in_own_process(composition: &Composition, version: &str) -> u8 {
+    super::spawn_start::start_and_follow(composition, version, false, "epic sign")
+}
+
+#[cfg(test)]
+mod start_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use super::super::spawn_start::start_and_follow_with;
+    use crate::app::schedule::lock::Holding;
+    use crate::app::spawn::scheduler::{Launch, Processes};
+    use crate::ports::Holder;
+
+    #[derive(Default)]
+    struct Fake {
+        launched: Mutex<Vec<Launch>>,
+    }
+
+    impl Processes for Fake {
+        fn program(&self) -> Result<PathBuf, String> {
+            Ok(PathBuf::from("/usr/local/bin/zaf"))
+        }
+        fn scheduler(&self, _: &Path) -> Option<Holding> {
+            None
+        }
+        fn terminate(&self, _: &Holder) {}
+        fn detach(&self, launch: &Launch) -> Result<u32, String> {
+            self.launched
+                .lock()
+                .expect("not poisoned")
+                .push(launch.clone());
+            Ok(5150)
+        }
+        fn ask_tick(&self, _: &Path) -> Result<Option<Holding>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn epic_sign_starts_the_build_in_its_own_process() {
+        let fake = Fake::default();
+        let mut followed = None;
+
+        let code = start_and_follow_with(
+            Path::new("/srv/ways"),
+            "0.5.5",
+            false,
+            "epic sign",
+            &fake,
+            |pid| {
+                followed = Some(pid);
+                0
+            },
+        );
+
+        assert_eq!(code, 0);
+        let launched = fake.launched.lock().expect("not poisoned");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0].args, ["spawn", "--watch", "--version", "0.5.5"]);
+        assert_eq!(followed, Some(5150));
+    }
 }
 
 /// `zaf epic sign`'s reading of the [`Seat`]: a signature is the Engineer's word, so it is
@@ -301,7 +344,11 @@ pub fn run(cli: &Cli, action: &EpicAction) -> u8 {
                 }
             }
         }),
-        EpicAction::File { version, title } => {
+        EpicAction::File {
+            version,
+            title,
+            replace,
+        } => {
             let body = match std::io::read_to_string(std::io::stdin()) {
                 Ok(body) => body,
                 Err(error) => {
@@ -309,20 +356,35 @@ pub fn run(cli: &Cli, action: &EpicAction) -> u8 {
                     return BACKEND;
                 }
             };
-            epic::file(board.as_ref(), version, title, &body).map(|outcome| {
-                let number = outcome.epic();
-                if cli.json {
-                    let word = match outcome {
-                        FileOutcome::Filed(_) => "filed",
-                        FileOutcome::AlreadyFiled(_) => "already_filed",
-                    };
-                    or_say(print_json(
-                        &json!({ "epic": number.get(), "version": version, "outcome": word }),
-                    ));
-                } else {
-                    println!("{number}");
-                }
-            })
+            if let Some(target) = replace {
+                epic::replace(board.as_ref(), *target, version, title, &body).map(|()| {
+                    if cli.json {
+                        let said = json!({
+                            "epic": target.get(),
+                            "version": version,
+                            "outcome": "replaced",
+                        });
+                        or_say(print_json(&said));
+                    } else {
+                        println!("{target}");
+                    }
+                })
+            } else {
+                epic::file(board.as_ref(), version, title, &body).map(|outcome| {
+                    let number = outcome.epic();
+                    if cli.json {
+                        let word = match outcome {
+                            FileOutcome::Filed(_) => "filed",
+                            FileOutcome::AlreadyFiled(_) => "already_filed",
+                        };
+                        or_say(print_json(
+                            &json!({ "epic": number.get(), "version": version, "outcome": word }),
+                        ));
+                    } else {
+                        println!("{number}");
+                    }
+                })
+            }
         }
         EpicAction::Sign { epic } => {
             let ancestors = process::ancestors();
@@ -376,7 +438,7 @@ pub fn run(cli: &Cli, action: &EpicAction) -> u8 {
     };
     match done {
         Ok(()) => match build {
-            Some(version) => start_build(&version),
+            Some(version) => start_build(&composition, &version),
             None => OK,
         },
         Err(EpicError::Board(error)) => exit::fail(&path, &error),
@@ -385,7 +447,8 @@ pub fn run(cli: &Cli, action: &EpicAction) -> u8 {
             | EpicError::InsideInstance { .. }
             | EpicError::EmptyTitle
             | EpicError::EmptyBody
-            | EpicError::BadVersion(_)),
+            | EpicError::BadVersion(_)
+            | EpicError::NotReplaceable { .. }),
         ) => {
             crate::eprintln_zaf!("zaf {path}: {error}");
             REFUSED
@@ -490,18 +553,5 @@ mod tests {
             strip_escapes(&screen(true).draw(&view.lines())),
             strip_escapes(&on)
         );
-    }
-
-    #[test]
-    fn build_start_runs_the_current_executable() {
-        let exe = without_deleted(std::env::current_exe().unwrap());
-        let command = spawn_watch_command(exe.clone(), "0.5.2");
-        assert_eq!(command.get_program(), exe.as_os_str());
-        assert_ne!(command.get_program(), "zaf");
-        let args: Vec<_> = command.get_args().collect();
-        assert_eq!(args, ["spawn", "--watch", "--version", "0.5.2"]);
-        let deleted = std::path::PathBuf::from("/opt/zaf (deleted)");
-        let command = spawn_watch_command(without_deleted(deleted), "0.5.2");
-        assert_eq!(command.get_program(), "/opt/zaf");
     }
 }

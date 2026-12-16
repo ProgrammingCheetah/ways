@@ -43,15 +43,38 @@ pub fn gather_phase_facts(
     records: &SliceRecords,
     task: TicketId,
 ) -> Result<PhaseFacts, PhaseUnreadable> {
+    read_facts(board, forge, vcs, records, task, || {
+        Ok(board.claims()?.iter().any(|claim| claim.task == task))
+    })
+}
+
+/// [`gather_phase_facts`] for a view that draws many tasks and has read the claims already:
+/// `held` says whether one of them is on `task`. The claims are a list and the comments of every
+/// claimed task, so reading them again for each task drawn is slow. A guard reads them itself.
+pub fn gather_phase_facts_held(
+    board: &dyn Board,
+    forge: &dyn Forge,
+    vcs: &dyn Vcs,
+    records: &SliceRecords,
+    task: TicketId,
+    held: bool,
+) -> Result<PhaseFacts, PhaseUnreadable> {
+    read_facts(board, forge, vcs, records, task, || Ok(held))
+}
+
+/// The facts, `held` asked only of a task labelled claimed.
+fn read_facts(
+    board: &dyn Board,
+    forge: &dyn Forge,
+    vcs: &dyn Vcs,
+    records: &SliceRecords,
+    task: TicketId,
+    held: impl FnOnce() -> Result<bool, PortError>,
+) -> Result<PhaseFacts, PhaseUnreadable> {
     let unreadable = |source| PhaseUnreadable { task, source };
     let label = board.task(task).map_err(unreadable)?.state;
     let claimed = label == Some(TicketState::Claimed);
-    let claim_comment = claimed
-        && board
-            .claims()
-            .map_err(unreadable)?
-            .iter()
-            .any(|claim| claim.task == task);
+    let claim_comment = claimed && held().map_err(unreadable)?;
     let workspace_dir = records.workspace(task);
     // A record that cannot be read is no fact: the guard would fall to an earlier phase and let
     // `slice-pr` open a second pull request.

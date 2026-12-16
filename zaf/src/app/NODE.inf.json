@@ -38,7 +38,7 @@
     },
     {
       "name": "begin/",
-      "role": "tests.rs",
+      "role": "tests.rs; window.rs: the window records of a handed phase session; tools.rs: the tools served to a planning session from outside its box (serve_session, not built yet)",
       "node": false
     },
     {

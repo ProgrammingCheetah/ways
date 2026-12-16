@@ -36,6 +36,22 @@ pub trait LineChecker: Send + Sync {
     fn check(&self, argv: &[String]) -> Result<CommandPath, String>;
 }
 
+/// The line checker of the process, installed once by the command line, for the tools a session
+/// serves (0.6.5 D39): the app layer never names the parser, and `serve_session`'s signature
+/// carries no checker.
+static LINE_CHECKER: std::sync::OnceLock<std::sync::Arc<dyn LineChecker>> =
+    std::sync::OnceLock::new();
+
+/// Installs the process's line checker; the first one stays.
+pub fn install_checker(checker: std::sync::Arc<dyn LineChecker>) {
+    let _ = LINE_CHECKER.set(checker);
+}
+
+/// The installed line checker, if the command line installed one.
+pub fn installed_checker() -> Option<std::sync::Arc<dyn LineChecker>> {
+    LINE_CHECKER.get().cloned()
+}
+
 /// What was learned of the child binary the last time it was looked at.
 #[derive(Debug)]
 struct Seen {

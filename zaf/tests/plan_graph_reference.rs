@@ -9,10 +9,21 @@ use std::process::Command;
 
 #[test]
 fn plan_graph_reference_fixtures_all_hold() {
+    run_reference("test_reference.Fixtures");
+}
+
+/// 0.6.5 D10 to D14: the reference gives the same graphs as the optimiser on the behaviour wait
+/// fixtures (31, 32), read from the crate's copy in `tests/data/plan-graph/`.
+#[test]
+fn reference_agrees_on_the_behaviour_wait_fixtures() {
+    run_reference("test_reference.BehaviourWaitFixtures");
+}
+
+fn run_reference(suite: &str) {
     let reference =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../.teams/releases/0.6.0/plan-graph/reference");
     let out = Command::new("python3")
-        .args(["-B", "-m", "unittest", "test_reference.Fixtures"])
+        .args(["-B", "-m", "unittest", suite])
         .current_dir(&reference)
         .output()
         .unwrap_or_else(|e| panic!("python3 runs the reference's tests: {e}"));

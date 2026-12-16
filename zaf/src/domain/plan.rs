@@ -520,10 +520,42 @@ pub struct Options {
     pub interfaces: Interfaces,
 }
 
+/// What a wait is on (D10).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitKind {
+    /// On a name.
+    Name,
+    /// On a behaviour: the real work, not its stand-in.
+    Behaviour,
+    /// On a turn at an area.
+    Turn,
+}
+
+impl WaitKind {
+    /// The kind a wait stored without one has, read from the name's text: the only place the
+    /// text decides, for data written before a wait carried its kind.
+    fn of_stored(needs: &Name) -> Self {
+        if needs.as_str().starts_with("turn:") {
+            Self::Turn
+        } else {
+            Self::Name
+        }
+    }
+
+    /// Whether the name's text gives this kind back, so it is not written.
+    fn is_read_from_the_name(&self) -> bool {
+        matches!(self, Self::Name | Self::Turn)
+    }
+}
+
 /// A wait inside the plan: `to` comes after `from` because of `needs`.
 ///
 /// The fields sort as the reference's `edge_key` does: natural ids first, then the name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(from = "StoredOrder")]
 pub struct Order {
     /// The node that comes first.
     pub from: NodeId,
@@ -531,6 +563,48 @@ pub struct Order {
     pub to: NodeId,
     /// The name, or `turn:<area>`, the wait is on.
     pub needs: Name,
+    /// What the wait is on.
+    #[serde(skip_serializing_if = "WaitKind::is_read_from_the_name")]
+    pub kind: WaitKind,
+}
+
+impl Order {
+    /// The wait of `to` on `from` because of `needs`, of the kind given.
+    pub fn new(from: NodeId, to: NodeId, needs: Name, kind: WaitKind) -> Self {
+        Self {
+            from,
+            to,
+            needs,
+            kind,
+        }
+    }
+
+    /// The area of a wait on a turn, the name without its `turn:`; none for any other kind.
+    pub fn turn_area(&self) -> Option<&str> {
+        let text = self.needs.as_str();
+        match self.kind {
+            WaitKind::Turn => Some(text.strip_prefix("turn:").unwrap_or(text)),
+            WaitKind::Name | WaitKind::Behaviour => None,
+        }
+    }
+}
+
+/// An [`Order`] as data holds it: the kind may be missing.
+#[derive(serde::Deserialize)]
+struct StoredOrder {
+    from: NodeId,
+    to: NodeId,
+    needs: Name,
+    kind: Option<WaitKind>,
+}
+
+impl From<StoredOrder> for Order {
+    fn from(stored: StoredOrder) -> Self {
+        let kind = stored
+            .kind
+            .unwrap_or_else(|| WaitKind::of_stored(&stored.needs));
+        Self::new(stored.from, stored.to, stored.needs, kind)
+    }
 }
 
 /// A wait on another epic's task, kept as it is and never optimised (D13).
@@ -694,4 +768,35 @@ fn natural_id_order() {
     let mut ids = vec![id("#10"), id("#9"), id("#100"), id("#1")];
     ids.sort();
     assert_eq!(ids, [id("#1"), id("#9"), id("#10"), id("#100")]);
+}
+
+#[cfg(test)]
+#[test]
+fn turn_is_a_wait_kind_not_a_prefix() {
+    let wait = |needs: &str, kind| {
+        let (from, to) = (NodeId::from("A"), NodeId::from("B"));
+        Order::new(from, to, Name::from(needs), kind)
+    };
+    // A name that starts with `turn:` is still a wait on a name when its kind says so.
+    assert_eq!(wait("turn:x", WaitKind::Name).turn_area(), None);
+    assert_eq!(wait("turn:x", WaitKind::Behaviour).turn_area(), None);
+    assert_eq!(wait("turn:x", WaitKind::Turn).turn_area(), Some("x"));
+    // A wait stored without a kind is the one place the text decides.
+    let stored: Order =
+        serde_json::from_str(r#"{"from":"A","to":"B","needs":"turn:x"}"#).expect("an order");
+    assert_eq!(stored.kind, WaitKind::Turn);
+}
+
+#[cfg(test)]
+#[test]
+fn order_with_a_behaviour_wait_says_so() {
+    let printed = |kind| {
+        let order = Order::new(NodeId::from("A"), NodeId::from("B"), Name::from("n"), kind);
+        serde_json::to_string(&order).expect("prints")
+    };
+    assert!(printed(WaitKind::Behaviour).contains(r#""kind":"behaviour""#));
+    assert!(!printed(WaitKind::Name).contains("kind"));
+    assert!(!printed(WaitKind::Turn).contains("kind"));
+    let back: Order = serde_json::from_str(&printed(WaitKind::Behaviour)).expect("reads");
+    assert_eq!(back.kind, WaitKind::Behaviour);
 }

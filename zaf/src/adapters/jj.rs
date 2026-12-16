@@ -94,6 +94,32 @@ impl JjVcs {
         Ok(TreeId::from(tree))
     }
 
+    /// The commit `revision` names in the repository `jj` reads; none when it does not hold it.
+    fn commit_at(jj: &JjCommand, revision: &str) -> Result<Option<CommitId>, PortError> {
+        // The revision goes into a revset argument: one that starts with `-` would be an option.
+        if revision.is_empty() || revision.starts_with('-') {
+            return Ok(None);
+        }
+        // A branch is read where the remote has it, as the git adapter reads it: the integration
+        // branch is opened on the remote, and a local bookmark of its name may be absent or stale.
+        // Anything the remote has no one bookmark by (a commit id, `@-`, a local bookmark) is read
+        // as given.
+        let on_remote = format!(
+            "remote_bookmarks(exact:{}, exact:\"origin\")",
+            quoted(revision)
+        );
+        match jj.commit_ids(&on_remote)?.as_slice() {
+            [commit] => Ok(Some(commit.clone())),
+            // A revision jj cannot resolve to one commit is a revision this repository does not
+            // hold.
+            _ => match jj.commit_id(revision) {
+                Ok(commit) => Ok(Some(commit)),
+                Err(PortError::Backend(_)) => Ok(None),
+                Err(other) => Err(other),
+            },
+        }
+    }
+
     /// The revset of where the slice forked from its base.
     fn fork_point(base: &BaseName) -> String {
         format!("fork_point({} | @)", bookmark(base.as_ref()))
@@ -184,34 +210,33 @@ impl Vcs for JjVcs {
 
     fn path_at(&self, root: &Path, revision: &str, path: &str) -> Result<bool, PortError> {
         let jj = self.root_command(root)?;
-        let missing = || PortError::NotFound(format!("revision {revision}"));
-        // The revision goes into a revset argument: one that starts with `-` would be an option.
-        if revision.is_empty() || revision.starts_with('-') {
-            return Err(missing());
-        }
-        // A branch is read where the remote has it, as the git adapter reads it: the integration
-        // branch is opened on the remote, and a local bookmark of its name may be absent or stale.
-        // Anything the remote has no one bookmark by (a commit id, `@-`, a local bookmark) is read
-        // as given.
-        let on_remote = format!(
-            "remote_bookmarks(exact:{}, exact:\"origin\")",
-            quoted(revision)
-        );
-        let commit = match jj.commit_ids(&on_remote)?.as_slice() {
-            [commit] => commit.clone(),
-            // A revision jj cannot resolve to one commit is a revision this repository does not
-            // hold.
-            _ => match jj.commit_id(revision) {
-                Ok(commit) => commit,
-                Err(PortError::Backend(_)) => return Err(missing()),
-                Err(other) => return Err(other),
-            },
-        };
+        let commit = Self::commit_at(&jj, revision)?
+            .ok_or_else(|| PortError::NotFound(format!("revision {revision}")))?;
         // `root:` takes the path literally from the repository root, a file or a folder.
         let fileset = format!("root:{}", quoted(path));
         let at = commit_id_revset(commit.as_str());
         let listed = jj.run(&["file", "list", "-r", &at, &fileset])?;
         Ok(!listed.trim().is_empty())
+    }
+
+    fn file_at(
+        &self,
+        root: &Path,
+        revision: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        let jj = self.root_command(root)?;
+        let Some(commit) = Self::commit_at(&jj, revision)? else {
+            return Ok(None);
+        };
+        // `root-file:` takes the path literally and names one file, never a folder's.
+        let fileset = format!("root-file:{}", quoted(path));
+        let at = commit_id_revset(commit.as_str());
+        let kind = jj.run(&["file", "list", "-r", &at, "-T", "file_type", &fileset])?;
+        if !matches!(kind.trim(), "file" | "conflict") {
+            return Ok(None);
+        }
+        Ok(Some(jj.run_bytes(&["file", "show", "-r", &at, &fileset])?))
     }
 
     fn diff_hunks(

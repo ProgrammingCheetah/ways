@@ -27,7 +27,7 @@ pub struct BatchRule {
 }
 
 /// What the batch rule says at a moment (D2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BatchDue {
     /// A batch is due: the tick launches it.
     Now,

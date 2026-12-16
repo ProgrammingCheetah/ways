@@ -16,6 +16,8 @@ struct RecordingShell {
     plugins: String,
     marketplaces: String,
     records: Option<String>,
+    /// The version `claude plugin update` brings an installed plugin to, when it reaches one.
+    updates_to: Option<String>,
     lines: Mutex<Vec<String>>,
     /// What `claude mcp get zaf` shows per config dir; a dir not in it has no `zaf` server.
     mcp: Mutex<HashMap<String, String>>,
@@ -37,6 +39,7 @@ impl RecordingShell {
             plugins: NO_PLUGINS.to_owned(),
             marketplaces: NO_MARKETPLACES.to_owned(),
             records: None,
+            updates_to: None,
             lines: Mutex::new(Vec::new()),
             mcp: Mutex::new(HashMap::new()),
             mcp_failing: None,
@@ -105,13 +108,40 @@ impl RecordingShell {
         }
     }
 
+    /// A shell whose `claude plugin update` brings the plugin to `version`.
+    fn updating_to(self, version: &str) -> Self {
+        Self {
+            updates_to: Some(version.to_owned()),
+            ..self
+        }
+    }
+
+    /// `claude plugin update '<id>'` and `claude plugin uninstall '<id>'` on the profile named.
+    fn update_or_uninstall(&self, line: &str) {
+        let mut quoted = line.split('\'');
+        let (Some(home), Some(id)) = (quoted.nth(1), quoted.nth(1)) else {
+            return;
+        };
+        let home = Path::new(home);
+        if line.contains(" claude plugin update ") {
+            if let Some(version) = &self.updates_to {
+                write_installed(home, id, Some(version));
+            }
+        } else if line.contains(" claude plugin uninstall ") {
+            let _ = fs::remove_file(home.join(INSTALLED_PLUGINS_FILE));
+        }
+    }
+
     /// Writes the record of an install line: `CLAUDE_CONFIG_DIR='<home>' claude plugin install '<id>'`.
     fn record(&self, line: &str, version: &str) {
         let mut quoted = line.split('\'');
         let (Some(home), Some(id)) = (quoted.nth(1), quoted.nth(1)) else {
             return;
         };
-        write_installed(Path::new(home), id, Some(version));
+        // As Claude Code does, an install over an installed plugin leaves the record as it is.
+        if installed_version(Path::new(home), id).is_none() {
+            write_installed(Path::new(home), id, Some(version));
+        }
     }
 
     /// A passing shell whose profile already shows `plugins` and `marketplaces`.
@@ -154,6 +184,9 @@ impl Shell for RecordingShell {
             && line.as_ref().contains(" claude plugin install ")
         {
             self.record(line.as_ref(), version);
+        }
+        if self.verdict == GateVerdict::Passed {
+            self.update_or_uninstall(line.as_ref());
         }
         let output = if line.as_ref().ends_with("claude plugin list") {
             self.plugins.clone()
@@ -1317,6 +1350,87 @@ fn tag_mode_adds_the_marketplace_then_installs_teams_at_ways() {
         newer.lines().iter().any(|line| line.contains(" install ")),
         "a new tag installs again"
     );
+}
+
+const WAYS_ADDED: &str =
+    "Configured marketplaces:\n\n  \u{276f} ways\n    Source: GitHub (ProgrammingCheetah/ways)\n";
+
+/// A state folder whose `build` profile holds the pack at `have`.
+fn tagged_at(have: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join(".zaf");
+    installed(&state, "teams@ways", Some(have));
+    (dir, state)
+}
+
+fn build_version(state: &Path) -> Option<String> {
+    installed_version(&state.join("profiles/build"), "teams@ways")
+}
+
+#[test]
+fn tagged_pack_at_an_older_version_is_updated() {
+    let shell = RecordingShell::listing(NO_PLUGINS, WAYS_ADDED)
+        .recording("2.1.5")
+        .updating_to("2.1.5");
+    let (_dir, state) = tagged_at("2.1.4");
+    init_through(&state, &manifest_with_tag("teams-v2.1.5"), &shell).expect("updates");
+    let env = format!(
+        "CLAUDE_CONFIG_DIR='{}' claude plugin",
+        state.join("profiles/build").display()
+    );
+    assert_eq!(
+        shell.lines(),
+        [
+            format!("{env} marketplace update 'ways'"),
+            format!("{env} update 'teams@ways'"),
+        ]
+    );
+    assert_eq!(build_version(&state).as_deref(), Some("2.1.5"));
+}
+
+#[test]
+fn tagged_pack_is_installed_again_when_an_update_does_not_reach_the_tag() {
+    let shell = RecordingShell::listing(NO_PLUGINS, WAYS_ADDED).recording("2.1.5");
+    let (_dir, state) = tagged_at("2.1.4");
+    init_through(&state, &manifest_with_tag("teams-v2.1.5"), &shell).expect("installs again");
+    let lines = shell.lines();
+    let position = |word: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(word))
+            .unwrap_or_else(|| panic!("no {word} in {lines:?}"))
+    };
+    assert!(position(" update 'teams@ways'") < position(" uninstall 'teams@ways'"));
+    assert!(position(" uninstall 'teams@ways'") < position(" install 'teams@ways'"));
+    assert_eq!(build_version(&state).as_deref(), Some("2.1.5"));
+}
+
+#[test]
+fn tagged_pack_already_in_runs_nothing() {
+    let (_dir, state) = tagged_at("2.1.5");
+    let shell = RecordingShell::listing(NO_PLUGINS, WAYS_ADDED).registered(&state);
+    init_through(&state, &manifest_with_tag("v2.1.5"), &shell).expect("generates");
+    assert!(shell.lines().is_empty(), "{:?}", shell.lines());
+}
+
+#[test]
+fn tag_marker_is_not_believed_over_the_installed_version() {
+    let shell = RecordingShell::listing(NO_PLUGINS, WAYS_ADDED)
+        .recording("2.1.5")
+        .updating_to("2.1.5");
+    let (_dir, state) = tagged_at("2.1.4");
+    let plugins = state.join("profiles/build/plugins");
+    fs::write(plugins.join(INSTALLED_TAG_FILE), "2.1.5\n").expect("a lying marker");
+    init_through(&state, &manifest_with_tag("teams-v2.1.5"), &shell).expect("updates");
+    assert!(
+        shell
+            .lines()
+            .iter()
+            .any(|line| line.contains(" update 'teams@ways'")),
+        "{:?}",
+        shell.lines()
+    );
+    assert_eq!(build_version(&state).as_deref(), Some("2.1.5"));
 }
 
 #[test]
@@ -2799,13 +2913,13 @@ fn stale_line_of_one_profile_matches_its_line() {
 
 /// The generation and the hash of what `init` writes for [`GUARD_FIXTURE`], fixed together: the
 /// pair that was current when `GENERATION` was last raised. Raising `GENERATION` means updating both.
-const GUARDED_GENERATION: u32 = 25;
-const GUARDED_HASH: &str = "c51296986123663696c83c1e3c25d34e9ff175a8c4c6b14c73e7150f1ad5ac5d";
+const GUARDED_GENERATION: u32 = 27;
+const GUARDED_HASH: &str = "e9f73db4c949b1624572fe40ef68bf0f097b1106387b6235251c2d373e903fca";
 
 /// The generation and the hash of what `init` does for [`PACK_GUARD_FIXTURE`], fixed together as
 /// the first case's pair is: the commands the pack step ran, in order, and every file written.
-const GUARDED_PACK_GENERATION: u32 = 25;
-const GUARDED_PACK_HASH: &str = "e4d7324322ec682cc93eb2ac28a1d43c48769400743473b45c743b21711d0773";
+const GUARDED_PACK_GENERATION: u32 = 27;
+const GUARDED_PACK_HASH: &str = "863887d3041d3e8d9c2176223ff5880690bbf4cef7f87cfde2e51399e8ac8ddc";
 
 /// A fixture manifest with a `[pack]` section, reaching the plugin commands, the pack's tag record
 /// and the settings written after the install.
@@ -3188,6 +3302,7 @@ fn profile_writes_edit_rules_and_no_write_rules() {
         for dir in STATE_DENIED_DIRS {
             expected.push(format!("{}/**", rule_path(&state.join(dir))));
         }
+        expected.push(format!("{}/**", rule_path(&state.join(BRIEFS_DIR))));
         expected.push(rule_path(&socket_in(&state)));
         expected.push(format!("{runs}/*/{LAUNCH_RECORD}"));
         for record in STATE_RECORDS {
@@ -3433,6 +3548,63 @@ fn assert_read_write_denied(profiles: &[Value], paths: &[PathBuf]) {
             }
             let line = format!("cat {}", path.display());
             assert!(!permitted(settings, &line), "`{line}` runs");
+        }
+    }
+}
+
+/// Files in the briefs folder under `state`: a pack, a standing brief and a staged release paper.
+fn brief_files(state: &Path) -> [PathBuf; 3] {
+    let own = state.join(BRIEFS_DIR).join("implement-instance-7-on-12");
+    [
+        own.join("brief-12.md"),
+        own.join("brief.md"),
+        own.join("papers/design.md"),
+    ]
+}
+
+/// 0.6.5 D19: an instance may not change the brief that says what it was told to do.
+#[test]
+fn every_profile_denies_edits_in_the_briefs_folder() {
+    let (_dir, state, profiles) = denying_profiles();
+    for settings in &profiles {
+        for path in brief_files(&state) {
+            assert!(
+                file_denied(settings, "Edit", &path),
+                "Edit reaches {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn every_profile_denies_shell_commands_that_name_the_briefs_folder() {
+    let (_dir, state, profiles) = denying_profiles();
+    let briefs = state.join(BRIEFS_DIR);
+    let [pack, ..] = brief_files(&state);
+    // Each command is allowed on its own, so only the folder's rule stops the line.
+    let lines = [
+        format!("ls {}", briefs.display()),
+        format!("cat {}", pack.display()),
+        format!("echo done > {}", pack.display()),
+    ];
+    for settings in &profiles {
+        for line in &lines {
+            assert!(!permitted(settings, line), "`{line}` runs");
+        }
+    }
+}
+
+#[test]
+fn every_profile_still_reads_the_briefs_folder() {
+    let (_dir, state, profiles) = denying_profiles();
+    for settings in &profiles {
+        for path in brief_files(&state) {
+            assert!(
+                !file_denied(settings, "Read", &path),
+                "Read is denied {}",
+                path.display()
+            );
         }
     }
 }

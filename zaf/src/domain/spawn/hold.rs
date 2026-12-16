@@ -11,7 +11,12 @@ pub enum EpicHold {
     /// A question on the epic is open.
     Questioned(TicketId),
     /// `runs` planning runs filed no task, the last of them exiting 0.
-    PlannedNothing { runs: u32 },
+    PlannedNothing {
+        /// The runs.
+        runs: u32,
+        /// The last message of the planner's run, when it left one.
+        said: Option<String>,
+    },
     /// The last `runs` planning runs failed, and none filed a task.
     PlanningFailed { runs: u32 },
     /// Planning of the version waits on `by`'s refusal on the design's vocabulary, held by
@@ -19,6 +24,13 @@ pub enum EpicHold {
     VersionHeld { by: TicketId, question: TicketId },
     /// Planning from rulings filed no task `runs` times since the signature.
     ReplanCap { runs: u32 },
+    /// A hold a screen read already worded, with its way out: what the chair keeps of one.
+    Stated {
+        /// The hold in words.
+        reason: String,
+        /// What to do to clear it.
+        way_out: String,
+    },
 }
 
 /// One planning run of an epic, as the hold reads it.
@@ -86,7 +98,7 @@ pub fn epic_hold(facts: &EpicFacts) -> Option<EpicHold> {
     let succeeded = ExitCode::from(0);
     if facts.planning.last()?.exit == Some(succeeded) {
         let runs = facts.planning.len() as u32;
-        return Some(EpicHold::PlannedNothing { runs });
+        return Some(EpicHold::PlannedNothing { runs, said: None });
     }
     let failed = facts
         .planning
@@ -110,7 +122,7 @@ impl EpicHold {
     pub fn reason(&self) -> String {
         match self {
             Self::Questioned(question) => format!("question {question} is open on the epic"),
-            Self::PlannedNothing { runs } => format!(
+            Self::PlannedNothing { runs, .. } => format!(
                 "planning ran {} since the signature and filed no task",
                 times(*runs)
             ),
@@ -121,6 +133,7 @@ impl EpicHold {
             Self::ReplanCap { runs } => {
                 format!("planning from rulings filed nothing {}", times(*runs))
             }
+            Self::Stated { reason, .. } => reason.clone(),
         }
     }
 
@@ -137,6 +150,7 @@ impl EpicHold {
             }
             Self::PlanningFailed { .. } => format!("fix the cause, then zaf plan again {epic}"),
             Self::ReplanCap { .. } => format!("zaf plan again {epic}"),
+            Self::Stated { way_out, .. } => way_out.clone(),
         }
     }
 }
@@ -184,7 +198,11 @@ mod tests {
         f.planning = vec![run(false)];
         assert_eq!(epic_hold(&f), Some(EpicHold::Questioned(TicketId::from(7))));
         f.open_questions.clear();
-        assert_eq!(epic_hold(&f), Some(EpicHold::PlannedNothing { runs: 1 }));
+        let held = EpicHold::PlannedNothing {
+            runs: 1,
+            said: None,
+        };
+        assert_eq!(epic_hold(&f), Some(held));
         f.planning = vec![run(false), run(true)];
         assert_eq!(epic_hold(&f), None);
     }
@@ -203,7 +221,10 @@ mod tests {
             )
         );
         assert_eq!(
-            said(EpicHold::PlannedNothing { runs: 2 }),
+            said(EpicHold::PlannedNothing {
+                runs: 2,
+                said: None,
+            }),
             (
                 "planning ran twice since the signature and filed no task".to_owned(),
                 "rule its question, or zaf plan again 4".to_owned()
@@ -241,7 +262,11 @@ mod tests {
         assert_eq!(times(3), "three times");
         assert_eq!(times(4), "4 times");
         assert_eq!(
-            EpicHold::PlannedNothing { runs: 1 }.reason(),
+            EpicHold::PlannedNothing {
+                runs: 1,
+                said: None,
+            }
+            .reason(),
             "planning ran once since the signature and filed no task"
         );
     }

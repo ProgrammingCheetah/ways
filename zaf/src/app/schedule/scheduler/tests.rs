@@ -49,6 +49,8 @@ struct Fake {
     release_open: Vec<Result<Opened, String>>,
     /// The batch rule's answer after each tick, by tick number; nothing due otherwise.
     batch: BTreeMap<u64, BatchDue>,
+    /// The version is archived.
+    archived: bool,
     /// The tick that ended last.
     ticked: u64,
     log: Vec<String>,
@@ -81,6 +83,7 @@ impl Fake {
             delivery_waits: false,
             release_open: Vec::new(),
             batch: BTreeMap::new(),
+            archived: false,
             ticked: 0,
             log: Vec::new(),
         }
@@ -193,6 +196,10 @@ impl Host for Fake {
         self.codes.get(&number).copied().unwrap_or(0)
     }
 
+    fn archived(&mut self) -> bool {
+        self.archived
+    }
+
     fn version_built(&mut self) -> bool {
         self.built
     }
@@ -246,6 +253,58 @@ const MINUTE: Duration = Duration::from_secs(60);
 
 fn start() -> Vec<String> {
     vec!["start".to_owned()]
+}
+
+#[test]
+fn scheduler_launches_nothing_for_an_archived_version() {
+    let mut fake = Fake::new().ask_at(3, &["phase-end implement #7"]);
+    fake.archived = true;
+
+    run(&mut fake, MINUTE, start());
+
+    // A tick is where a phase is launched: none ran, not even the first.
+    assert!(fake.ticks().is_empty(), "{:?}", fake.log);
+    assert!(!fake.log.iter().any(|line| line.contains("release-open")));
+}
+
+#[test]
+fn scheduler_merges_nothing_of_an_archived_version() {
+    let mut fake = Fake::new();
+    fake.archived = true;
+    fake.built = true;
+    fake.release_open = vec![Err("must not run".to_owned())];
+
+    run(&mut fake, MINUTE, start());
+
+    // A merge runs inside a tick, and the release opens after one: neither is reached.
+    assert!(fake.ticks().is_empty());
+    assert!(!fake.log.iter().any(|line| line == "release-open"));
+}
+
+#[test]
+fn scheduler_of_an_archived_version_ends_and_says_why() {
+    let mut fake = Fake::new();
+    fake.archived = true;
+
+    let ended = run(
+        &mut fake,
+        MINUTE,
+        vec!["start".to_owned(), "restart".to_owned()],
+    );
+
+    assert_eq!(
+        ended,
+        Ended::Archived {
+            unserved: vec!["start".to_owned(), "restart".to_owned()]
+        }
+    );
+    assert!(
+        fake.log
+            .iter()
+            .any(|line| line == "the version is archived"),
+        "{:?}",
+        fake.log
+    );
 }
 
 #[test]

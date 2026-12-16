@@ -32,12 +32,10 @@ use crate::app::schedule::{binary, request};
 use crate::app::settings::{LocalSetting, set_local};
 pub use crate::app::spawn::scheduler::{Launch, Processes, dropped};
 use crate::app::spawn::scheduler::{Start, start};
+use crate::app::spawn::stop::mark;
 use crate::composition::state_dir_of;
 use crate::domain::TicketId;
 use crate::ports::Holder;
-
-/// How long a scheduler just started is watched for ending at once.
-const SETTLE: Duration = Duration::from_millis(1500);
 
 /// How often it is looked at meanwhile.
 const LOOK: Duration = Duration::from_millis(50);
@@ -119,24 +117,32 @@ fn write_local(root: &Path, setting: LocalSetting) -> Result<(), Failure> {
 
 impl<P: Processes> Controls for Machine<P> {
     fn start(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
-        // The refusals of every start, as `spawn start` runs them (D12, D17). A project that does
-        // not read is the started scheduler's to say, as before.
-        if let Ok(composition) =
-            crate::composition::Composition::discover_with_home(root, self.home.as_deref())
-            && let Some(why) =
-                crate::cli::spawn_start::pre_start_refusal(&composition, version.as_ref())
-        {
-            return Err(Failure::Refused(why));
-        }
+        // The same start `zaf spawn start` launches (0.6.5 design D1): the process it launches
+        // opens the branch, checks the base and places the papers, and says each step in its
+        // record. The chair checks nothing and waits for nothing, so quitting it leaves the start
+        // running.
+        //
+        // A build stopped by hand was asked about before this runs (`confirm_start`), so a yes
+        // lifts its mark through the function `zaf spawn start` uses.
+        mark::clear_stopped(&state_dir_of(root)).map_err(|error| {
+            Failure::Failed(format!("could not lift the build's stop mark: {error}"))
+        })?;
         match start(root, version, &self.processes)? {
             Start::Running(holding) => Err(Failure::Refused(format!(
                 "a scheduler already runs ({})",
                 holding.whereabouts()
             ))),
-            Start::Started { pid, log } => Ok(format!(
-                "the build of {version} started (pid {pid}); its log is {}",
-                shown(root, &log)
-            )),
+            Start::Started { pid, log } => {
+                let step = crate::app::spawn::start_record::read(&state_dir_of(root))
+                    .filter(|record| record.process.pid == pid && &record.version == version)
+                    .map_or(String::new(), |record| {
+                        format!(" ({})", record.step.label())
+                    });
+                Ok(format!(
+                    "the build of {version} started (pid {pid}){step}; its log is {}",
+                    shown(root, &log)
+                ))
+            }
         }
     }
 
@@ -178,16 +184,29 @@ impl<P: Processes> Controls for Machine<P> {
         }
     }
 
+    fn keep(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+        crate::app::versions::select_current(&state_dir_of(root), version)
+            .map_err(|error| Failure::Failed(format!("the selection was not kept: {error}")))?;
+        Ok(format!("{version} is the current version"))
+    }
+
     fn select(&self, root: &Path, version: &str) -> Result<String, Failure> {
         use crate::app::release::{SelectRefusal, select_version};
         let composition = crate::composition::Composition::load(root)
             .map_err(|error| Failure::Failed(format!("the manifest does not read: {error}")))?;
         let vcs = composition.vcs().ok();
         match select_version(root, composition.manifest(), vcs.as_deref(), version) {
-            Ok(folder) => Ok(format!(
-                "{version} is the current version ({}): its objectives are due, o starts them",
-                shown(root, &folder)
-            )),
+            Ok(folder) => {
+                crate::app::versions::select_current(
+                    &state_dir_of(root),
+                    &ReleaseVersion::from(version),
+                )
+                .map_err(|error| Failure::Failed(format!("the selection was not kept: {error}")))?;
+                Ok(format!(
+                    "{version} is the current version ({}): its objectives are due, o starts them",
+                    shown(root, &folder)
+                ))
+            }
             Err(error @ SelectRefusal::Io(..)) => Err(Failure::Failed(error.to_string())),
             Err(refusal) => Err(Failure::Refused(refusal.to_string())),
         }
@@ -212,6 +231,42 @@ impl<P: Processes> Controls for Machine<P> {
             .map(|_| "the Bookkeeper resumes".to_owned())
             .map_err(|error| Failure::Failed(error.to_string()))
     }
+
+    fn archive(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+        use crate::app::versions::Versions;
+        use crate::app::versions::archive::{Archived, StopVersion, archive};
+
+        /// What stops a version's runs. No implementation of [`StopVersion`] is built yet; this
+        /// one stops nothing, and is to be replaced by it when `version.archive` lands. Until
+        /// then the verb itself refuses, so nothing is archived.
+        struct Stops;
+        impl StopVersion for Stops {
+            fn stop_version(&self, _version: &ReleaseVersion) -> Archived {
+                Archived {
+                    stopped: Vec::new(),
+                    released: Vec::new(),
+                    failures: Vec::new(),
+                }
+            }
+        }
+
+        let composition = crate::composition::Composition::load(root)
+            .map_err(|error| Failure::Failed(format!("the manifest does not read: {error}")))?;
+        let vcs = composition.vcs().ok();
+        let versions = Versions::read(root, composition.manifest(), vcs.as_deref(), None);
+        // The versions file's place is not ruled yet (#2706); `state` reads Unknown until it is,
+        // so the verb refuses before it writes here.
+        let entries = composition.state_dir().join("versions.toml");
+        archive(&versions, version, &Stops, &entries, SystemTime::now())
+            .map(|done| {
+                format!(
+                    "{version} is archived; {} stopped, {} not",
+                    done.stopped.len(),
+                    done.failures.len()
+                )
+            })
+            .map_err(|refusal| Failure::Refused(refusal.to_string()))
+    }
 }
 
 /// This machine's processes.
@@ -232,7 +287,8 @@ impl Processes for Real {
     }
 
     fn detach(&self, launch: &Launch) -> Result<u32, String> {
-        detach(launch, SETTLE)
+        // No settle time: the start's record says how the start went, not a watch of the process.
+        detach(launch, Duration::ZERO)
     }
 
     fn ask_tick(&self, state_dir: &Path) -> Result<Option<Holding>, String> {

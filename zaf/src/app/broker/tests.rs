@@ -120,10 +120,17 @@ impl Bench {
     fn serving(runner_for: Box<RunnerFor>) -> Self {
         let state = tempfile::tempdir().expect("a state folder");
         let service = Service {
-            keys: Keys::load(state.path()).expect("keys"),
+            keys: Some(Keys::load(state.path()).expect("keys")),
+            session: None,
             checker: Arc::new(Checker(Catalog::new(Cli::command()))),
             forbidden: ForbiddenSection::new(["zaf forge merge"]),
             runner_for,
+            // Epic 2000 builds 0.6.5, epic 2001 builds 0.6.4.
+            epic_release: Box::new(|epic| match epic.get() {
+                2000 => Some("0.6.5".to_owned()),
+                2001 => Some("0.6.4".to_owned()),
+                _ => None,
+            }),
         };
         let broker = listen(&socket_in(state.path()), service).expect("serves");
         Self {
@@ -145,6 +152,7 @@ impl Bench {
             task: TicketId::from(1667),
             workspace,
             phase_run: None,
+            planning: None,
         };
         let folder = self.state.path().join(RUNS).join(run);
         fs::create_dir_all(&folder).expect("a run folder");
@@ -392,6 +400,29 @@ fn broker_refuses_the_key_of_a_launch_that_has_ended() {
     assert!(!empty.join(LAUNCH_ENDED).exists());
 }
 
+/// D39: a session's key names its caller while its opener serves it, and names nothing once that
+/// ended, its handle dropped; another session's key is not touched.
+#[test]
+fn sessions_key_names_nothing_once_it_ended() {
+    let sessions = Sessions::default();
+    let caller = McpCaller::Planning(crate::domain::ReleaseVersion::from("0.6.5"));
+    let (one, two) = (
+        LaunchKey::generate().expect("a key"),
+        LaunchKey::generate().expect("a key"),
+    );
+    let first = sessions.open(one.clone(), caller.clone());
+    let second = sessions.open(two.clone(), caller.clone());
+    assert_eq!(first.key(), &one);
+    assert_eq!(sessions.caller(&one), Some(caller.clone()));
+    assert_eq!(sessions.caller(&two), Some(caller.clone()));
+
+    drop(first);
+    assert_eq!(sessions.caller(&one), None, "the ended key names nothing");
+    assert_eq!(sessions.caller(&two), Some(caller), "the other lives on");
+    drop(second);
+    assert_eq!(sessions.caller(&two), None);
+}
+
 /// A runner whose run waits up to `limit` for its cancel, and sends whether it came.
 struct Waiter {
     limit: Duration,
@@ -527,6 +558,7 @@ fn a_record_writes_mode_600_and_reads_back() {
         task: TicketId::from(1667),
         workspace: PathBuf::from("/work/space"),
         phase_run: Some(PathBuf::from("/state/phases/1667-implement")),
+        planning: None,
     };
     let path = record.write(&run).expect("writes");
     let meta = fs::metadata(&path).expect("there");
@@ -595,12 +627,14 @@ fn the_socket_is_mode_600_and_goes_with_the_broker() {
     let second = listen(
         &socket,
         Service {
-            keys: Keys::load(bench.state.path()).expect("keys"),
+            keys: Some(Keys::load(bench.state.path()).expect("keys")),
+            session: None,
             checker: Arc::new(Catalog::new(Cli::command())),
             forbidden: ForbiddenSection::default(),
             runner_for: Box::new(|_: &LaunchRecord| -> Box<dyn VerbRunner> {
                 unreachable!("nothing runs")
             }),
+            epic_release: Box::new(|_| None),
         },
     );
     assert!(second.is_err());
@@ -691,6 +725,93 @@ fn record_of(instance: &Instance, phase_run: Option<&Path>) -> LaunchRecord {
         task: TicketId::from(7),
         workspace: PathBuf::from("/"),
         phase_run: phase_run.map(Path::to_path_buf),
+        planning: None,
+    }
+}
+
+impl Bench {
+    /// Records the launch of a planning session bound to `version`, with a new key.
+    fn launch_planning(&self, run: &str, version: &str) -> LaunchRecord {
+        let instance: Instance = "planning instance 1 on #2000".parse().expect("an instance");
+        let record = LaunchRecord {
+            key: LaunchKey::generate().expect("a key"),
+            role: instance.role.clone(),
+            instance,
+            task: TicketId::from(2000),
+            workspace: self.state.path().join("workspaces").join(run),
+            phase_run: None,
+            planning: Some(ReleaseVersion::from(version)),
+        };
+        let folder = self.state.path().join(RUNS).join(run);
+        fs::create_dir_all(&folder).expect("a run folder");
+        record.write(&folder).expect("the record writes");
+        record
+    }
+}
+
+#[test]
+fn planning_session_files_an_epic_of_its_version() {
+    let bench = Bench::new();
+    let session = bench.launch_planning("session", "0.6.5");
+    let key = session.key.to_string();
+    let reply = bench.call(
+        &key,
+        "epic",
+        &["file", "--version", "0.6.5", "--title", "An epic"],
+    );
+    assert_eq!(reply["exit"], 0, "{reply}");
+    // It reads an epic of its version, and the broker ran both as the session's instance.
+    let reply = bench.call(&key, "epic", &["show", "2000"]);
+    assert_eq!(reply["exit"], 0, "{reply}");
+    assert_eq!(bench.ran().len(), 2);
+}
+
+#[test]
+fn planning_session_cannot_file_an_epic_of_another_version() {
+    let bench = Bench::new();
+    let session = bench.launch_planning("session", "0.6.5");
+    let key = session.key.to_string();
+    let filed = bench.call(
+        &key,
+        "epic",
+        &["file", "--version", "0.6.4", "--title", "An epic"],
+    );
+    assert_eq!(filed["exit"], REFUSED_EXIT, "{filed}");
+    // Reading an epic of another version, or one the board does not name, is refused too.
+    for epic in ["2001", "9999"] {
+        let shown = bench.call(&key, "epic", &["show", epic]);
+        assert_eq!(shown["exit"], REFUSED_EXIT, "{epic}: {shown}");
+    }
+    // Nor does the session sign, plan or claim.
+    for (tool, args) in [
+        ("epic", vec!["sign", "2000"]),
+        ("plan", vec!["file", "2000"]),
+        ("board", vec!["claim", "1"]),
+    ] {
+        let reply = bench.call(&key, tool, &args);
+        assert_eq!(reply["exit"], REFUSED_EXIT, "{tool}: {reply}");
+    }
+    assert!(bench.ran().is_empty(), "a refused call runs nothing");
+}
+
+#[test]
+fn planning_session_marks_itself_ready() {
+    let bench = Bench::new();
+    let session = bench.launch_planning("session", "0.6.5");
+    let reply = bench.call(&session.key.to_string(), "begin", &["ready"]);
+    assert_eq!(reply["exit"], 0, "{reply}");
+    let other = bench.call(&session.key.to_string(), "begin", &["window", "x"]);
+    assert_eq!(other["exit"], REFUSED_EXIT, "{other}");
+}
+
+#[test]
+fn planning_session_reads_the_board() {
+    let bench = Bench::new();
+    let session = bench.launch_planning("session", "0.6.5");
+    let key = session.key.to_string();
+    for (tool, args) in [("board", vec!["ready"]), ("status", vec![])] {
+        let reply = bench.call(&key, tool, &args);
+        assert_eq!(reply["exit"], 0, "{tool}: {reply}");
     }
 }
 

@@ -570,6 +570,7 @@ fn end_recorded_ends_the_launchs_key() {
         task: TicketId::from(1672),
         workspace: place.workspace.clone(),
         phase_run: None,
+        planning: None,
     };
     record.write(&run).expect("the record writes");
     let keys = Keys::load(&place.root.join(".zaf")).expect("keys");

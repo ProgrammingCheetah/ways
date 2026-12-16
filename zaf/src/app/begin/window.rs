@@ -15,7 +15,6 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +22,7 @@ use super::{READY_DIR, session_token};
 use crate::app::actions::PhaseEnv;
 use crate::app::release::Phase;
 use crate::domain::DeliverableId;
+use crate::ports::Holder;
 
 /// How a window's session ended (D16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,23 +34,20 @@ pub enum WindowEnd {
 }
 
 /// Where a record's session is (D16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowState {
     /// The chair wrote the record; no window has claimed it yet.
     Handed,
-    /// A window claimed the record and runs the session as `pid`, since `at`.
+    /// A window claimed the record and runs the session as `process`. A holder with an empty
+    /// start is an old record's: it counts as running only while its process is a zaf.
     Running {
-        /// The session's process.
-        pid: u32,
-        /// When it started.
-        at: SystemTime,
+        /// The session's process, with the time the OS says it started.
+        process: Holder,
     },
-    /// The session ended, at `at`.
+    /// The session ended.
     Ended {
         /// How it ended.
         end: WindowEnd,
-        /// When it ended.
-        at: SystemTime,
     },
 }
 
@@ -93,6 +90,7 @@ const WITHDRAWING: &str = "withdrawing";
 /// mode 600, through a temporary file and a rename.
 pub fn hand(state_dir: &Path, record: &WindowRecord) -> io::Result<PathBuf> {
     let version = path_part(&record.version)?;
+    sweep(state_dir, std::time::SystemTime::now());
     let folder = state_dir.join(READY_DIR).join(version);
     private_folder(&folder)?;
     let phase = super::phase_word(record.phase);
@@ -117,10 +115,12 @@ pub fn hand(state_dir: &Path, record: &WindowRecord) -> io::Result<PathBuf> {
     }
 }
 
-/// `claim(path)`: takes the handed record at `path` for one window, once: it is renamed aside,
-/// which only one process can do, and put back as running with this process's pid, so any later
-/// claim finds it taken. A record the chair took back is refused as withdrawn.
-pub fn claim(path: &Path) -> Result<WindowRecord, WindowRefusal> {
+/// `claim(path, this)`: takes the handed record at `path` for one window, once: it is renamed
+/// aside, which only one process can do, and put back as running as `this`, so any later claim
+/// finds it taken. `this` is the claiming process with the start time the OS reports for it, so a
+/// pid the OS hands out again is not taken for this window. A record the chair took back is
+/// refused as withdrawn.
+pub fn claim(path: &Path, this: Holder) -> Result<WindowRecord, WindowRefusal> {
     let aside = beside(path, CLAIMING);
     if let Err(error) = std::fs::rename(path, &aside) {
         return Err(if error.kind() == io::ErrorKind::NotFound {
@@ -141,10 +141,7 @@ pub fn claim(path: &Path) -> Result<WindowRecord, WindowRefusal> {
         put_back(&aside, path).map_err(io)?;
         return Err(WindowRefusal::Taken);
     }
-    record.state = WindowState::Running {
-        pid: std::process::id(),
-        at: SystemTime::now(),
-    };
+    record.state = WindowState::Running { process: this };
     write_whole(&aside, &record).map_err(io)?;
     put_back(&aside, path).map_err(io)?;
     Ok(record)
@@ -158,7 +155,13 @@ pub fn withdraw(path: &Path) -> bool {
         return false;
     }
     match read_file(&aside) {
-        Ok(record) if record.state == WindowState::Handed => std::fs::remove_file(&aside).is_ok(),
+        Ok(record) if record.state == WindowState::Handed => {
+            let gone = std::fs::remove_file(&aside).is_ok();
+            if let (true, Some(ready)) = (gone, record.env.ready.as_deref()) {
+                remove_ready(ready);
+            }
+            gone
+        }
         _ => {
             let _ = put_back(&aside, path);
             false
@@ -184,9 +187,62 @@ pub fn read(path: &Path) -> io::Result<WindowRecord> {
     }
 }
 
-/// `remove(path)`: removes the record once its sign question is answered (D21).
+/// `project_of(path)`: the project's root the record at `path` names (D20). `zaf begin window`
+/// runs in that project, whatever folder it is typed in.
+pub fn project_of(path: &Path) -> io::Result<PathBuf> {
+    read(path).map(|record| record.root)
+}
+
+/// `remove(path)`: removes the record once its sign question is answered (D21), and the ready
+/// file it names with it (D20).
 pub fn remove(path: &Path) -> io::Result<()> {
-    std::fs::remove_file(path)
+    let ready = read_file(path).ok().and_then(|record| record.env.ready);
+    std::fs::remove_file(path)?;
+    if let Some(ready) = ready {
+        remove_ready(&ready);
+    }
+    Ok(())
+}
+
+/// Removes a ready file: only a regular file, never what a link points at.
+fn remove_ready(ready: &Path) {
+    if std::fs::symlink_metadata(ready).is_ok_and(|meta| meta.file_type().is_file()) {
+        let _ = std::fs::remove_file(ready);
+    }
+}
+
+/// How long a handed record may wait for a window before it is taken as never to be claimed.
+pub const HANDED_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// `sweep(state_dir, now)`: removes each record still handed whose file was written more than
+/// [`HANDED_FOR`] before `now`, with its ready file; a claimed record is left. Returns how many
+/// records it removed.
+pub fn sweep(state_dir: &Path, now: std::time::SystemTime) -> usize {
+    let Ok(versions) = std::fs::read_dir(state_dir.join(READY_DIR)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for version in versions.filter_map(Result::ok) {
+        let Ok(entries) = std::fs::read_dir(version.path()) else {
+            continue;
+        };
+        for path in entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension() == Some(OsStr::new(EXTENSION)))
+        {
+            let old = std::fs::symlink_metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|written| now.duration_since(written).ok())
+                .is_some_and(|age| age > HANDED_FOR);
+            let handed = read_file(&path).is_ok_and(|record| record.state == WindowState::Handed);
+            if old && handed && withdraw(&path) {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// `records(state_dir, version)`: each record of `version` under `state_dir`, with its path,
@@ -206,6 +262,32 @@ pub fn records(state_dir: &Path, version: &str) -> Vec<(PathBuf, WindowRecord)> 
         .collect();
     found.sort_by(|a, b| a.0.cmp(&b.0));
     found
+}
+
+/// `session_above(state_dir, ancestors)`: the release of a running window session whose process
+/// is in `ancestors` (a process and every process above it), as `<phase> session of <version>`.
+/// None when no running session is above. A record that does not read is left out.
+pub fn session_above(state_dir: &Path, ancestors: &[crate::ports::Holder]) -> Option<String> {
+    let versions = std::fs::read_dir(state_dir.join(READY_DIR)).ok()?;
+    let mut names: Vec<String> = versions
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.iter().find_map(|version| {
+        records(state_dir, version)
+            .into_iter()
+            .find_map(|(_, record)| {
+                let WindowState::Running { process } = record.state else {
+                    return None;
+                };
+                ancestors
+                    .iter()
+                    .any(|holder| holder.pid == process.pid)
+                    .then(|| format!("{} session of {}", super::phase_word(record.phase), version))
+            })
+    })
 }
 
 /// `command_line(zaf, record)`: the window's command, `<zaf> begin window <record>` (D17); it
@@ -337,13 +419,19 @@ struct StoredEnv {
 #[serde(tag = "is", rename_all = "snake_case")]
 enum StoredState {
     Handed,
-    Running { pid: u32, at: String },
-    Ended { code: Option<i32>, at: String },
+    Running {
+        pid: u32,
+        /// The start time the OS reports; a record written before it was kept has none.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        at: String,
+    },
+    Ended {
+        code: Option<i32>,
+    },
 }
 
 impl From<&WindowRecord> for Stored {
     fn from(record: &WindowRecord) -> Self {
-        let stamp = |at: SystemTime| humantime::format_rfc3339_nanos(at).to_string();
         let env = &record.env;
         Self {
             root: record.root.clone(),
@@ -357,15 +445,17 @@ impl From<&WindowRecord> for Stored {
                 ready: env.ready.clone(),
                 deliverable: env.deliverable.clone(),
             },
-            state: match record.state {
+            state: match &record.state {
                 WindowState::Handed => StoredState::Handed,
-                WindowState::Running { pid, at } => StoredState::Running { pid, at: stamp(at) },
-                WindowState::Ended { end, at } => StoredState::Ended {
+                WindowState::Running { process } => StoredState::Running {
+                    pid: process.pid,
+                    at: process.start.clone(),
+                },
+                WindowState::Ended { end } => StoredState::Ended {
                     code: match end {
-                        WindowEnd::Code(code) => Some(code),
+                        WindowEnd::Code(code) => Some(*code),
                         WindowEnd::HungUp => None,
                     },
-                    at: stamp(at),
                 },
             },
         }
@@ -376,9 +466,6 @@ impl Stored {
     /// The record this stored shape holds; a phase or a time that does not read is invalid data.
     fn into_record(self) -> io::Result<WindowRecord> {
         let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
-        let time = |at: &str| {
-            humantime::parse_rfc3339(at).map_err(|_| invalid(format!("{at:?} is no time")))
-        };
         let phase = [Phase::Understanding, Phase::Objectives, Phase::Design]
             .into_iter()
             .find(|phase| phase.name() == self.phase)
@@ -386,12 +473,10 @@ impl Stored {
         let state = match self.state {
             StoredState::Handed => WindowState::Handed,
             StoredState::Running { pid, at } => WindowState::Running {
-                pid,
-                at: time(&at)?,
+                process: Holder { pid, start: at },
             },
-            StoredState::Ended { code, at } => WindowState::Ended {
+            StoredState::Ended { code } => WindowState::Ended {
                 end: code.map_or(WindowEnd::HungUp, WindowEnd::Code),
-                at: time(&at)?,
             },
         };
         Ok(WindowRecord {
@@ -405,6 +490,8 @@ impl Stored {
                 input: self.env.input,
                 ready: self.env.ready,
                 deliverable: self.env.deliverable,
+                lock: None,
+                header: None,
             },
             state,
         })

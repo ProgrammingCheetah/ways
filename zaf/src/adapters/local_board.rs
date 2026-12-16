@@ -34,9 +34,9 @@ use super::notes::{
     signature_marker,
 };
 use crate::domain::{
-    Caller, DEFAULT_TASK_TYPE, Epic, EpicTask, Escalated, Escalation, Instance, Login, NewEpic,
-    NewTask, OpenTicket, RuledQuestion, RulingBy, RulingRecord, Signature, Standing, StandingAt,
-    Ticket, TicketId, TicketState, TicketType, schedule::Priority,
+    Caller, ClosedEpic, DEFAULT_TASK_TYPE, Epic, EpicTask, Escalated, Escalation, Instance, Login,
+    NewEpic, NewTask, OpenTicket, ReleaseVersion, RuledQuestion, RulingBy, RulingRecord, Signature,
+    Standing, StandingAt, Ticket, TicketId, TicketState, TicketType, schedule::Priority,
 };
 use crate::ports::{Board, ClaimOutcome, ClaimRecord, IssueTypes, NewQuestion, PortError};
 
@@ -302,6 +302,19 @@ impl Board for LocalBoard {
             .collect()
     }
 
+    /// The closed tickets labelled `epic` whose body names one of `versions`, in number order;
+    /// their notes are not read.
+    fn closed_epics(&self, versions: &[ReleaseVersion]) -> Result<Vec<ClosedEpic>, PortError> {
+        Ok(self
+            .all()?
+            .iter()
+            .filter(|ticket| !ticket.is_open() && ticket.labelled(EPIC_LABEL))
+            .filter_map(|ticket| {
+                ClosedEpic::of(ticket.id(), ticket.title.as_str(), &ticket.body, versions)
+            })
+            .collect())
+    }
+
     /// A `sign` change on the epic, its body the signature as an issue board's comment holds
     /// it.
     fn sign(&self, epic: TicketId, signature: &Signature) -> Result<(), PortError> {
@@ -348,6 +361,21 @@ impl Board for LocalBoard {
             labels: vec![Label::from(EPIC_LABEL)],
         };
         self.open_ticket(open, epic.body.as_str())
+    }
+
+    /// An `edit` change on the open epic: its body and its title become `new`'s.
+    fn replace_epic(&self, epic: TicketId, new: &NewEpic) -> Result<(), PortError> {
+        let ticket = self.read(epic)?;
+        if !ticket.labelled(EPIC_LABEL) {
+            return Err(PortError::Rejected(format!("{epic} is not an epic")));
+        }
+        if !ticket.is_open() {
+            return Err(PortError::Rejected(format!("{epic} is closed")));
+        }
+        let edit = ChangeKind::Edit {
+            title: Some(new.title.clone()),
+        };
+        self.add(epic, edit, new.body.as_str())
     }
 
     fn ready(&self) -> Result<Vec<Ticket>, PortError> {

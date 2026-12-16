@@ -1,0 +1,103 @@
+{
+ "name": "32-a-behaviour-need-across-epics",
+ "why": "Two epics. Epic #1004 lifted reader.api and reader.fmt into I@1004.1, and its reader is built by A. In epic #1005, E waits on the name reader.fmt, so its kept wait comes from the interface I@1004.1; D's tests call the reader's behaviour, so its wait on reader.api is a behaviour wait on the ticket that implements the name, A, never on the stand-in (D11, D12). Both stay kept waits, as another epic's are never thinned.",
+ "options": {
+  "lift": "all",
+  "interfaces": "one"
+ },
+ "plan": {
+  "outside": {
+   "reader.api": "A",
+   "reader.fmt": "I@1004.1"
+  },
+  "nodes": [
+   {
+    "id": "D",
+    "epic": "1005",
+    "behaviours": [
+     {
+      "text": "d tests call the reader's behaviour",
+      "size": 1,
+      "writes": ["docs"],
+      "provides": [],
+      "needs": ["reader.api"],
+      "behaviour_needs": ["reader.api"]
+     }
+    ]
+   },
+   {
+    "id": "E",
+    "epic": "1005",
+    "behaviours": [
+     {
+      "text": "e lists what the reader formats",
+      "size": 1,
+      "writes": ["cli"],
+      "provides": [],
+      "needs": ["reader.fmt"]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "before": {
+   "nodes": 2,
+   "interfaces": 0,
+   "chain": 1,
+   "width": [2],
+   "narrow_layers": [0],
+   "work": 2,
+   "critical": 1,
+   "critical_path": ["D"]
+  },
+  "after": {
+   "nodes": 2,
+   "interfaces": 0,
+   "chain": 1,
+   "width": [2],
+   "narrow_layers": [0],
+   "work": 2,
+   "critical": 1,
+   "critical_path": ["D"]
+  },
+  "plan": {
+   "nodes": [
+    {
+     "id": "D",
+     "epic": "1005",
+     "kind": "body",
+     "behaviours": [
+      {
+       "text": "d tests call the reader's behaviour",
+       "size": 1,
+       "writes": ["docs"],
+       "provides": [],
+       "needs": ["reader.api"],
+       "behaviour_needs": ["reader.api"]
+      }
+     ]
+    },
+    {
+     "id": "E",
+     "epic": "1005",
+     "kind": "body",
+     "behaviours": [
+      {
+       "text": "e lists what the reader formats",
+       "size": 1,
+       "writes": ["cli"],
+       "provides": [],
+       "needs": ["reader.fmt"]
+      }
+     ]
+    }
+   ],
+   "orders": [],
+   "kept": [
+    {"from": "A", "to": "D", "needs": "reader.api"},
+    {"from": "I@1004.1", "to": "E", "needs": "reader.fmt"}
+   ]
+  }
+ }
+}

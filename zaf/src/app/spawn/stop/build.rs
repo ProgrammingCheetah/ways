@@ -260,9 +260,56 @@ pub fn stop_build(
     })
 }
 
+/// Stops the runs of `tasks` alone, which are one version's: each live phase run of those tasks
+/// is ended in the steps [`stop_build`] ends one by, marked `stopped`, and its claim released.
+///
+/// The build is not marked stopped, the scheduler and every other task's run are left as they
+/// are, and no launch under `<state>/runs/` is ended on its own: the stop of a version leaves the
+/// other versions running. What could not be done is in `failures`, and the rest was done.
+pub fn stop_tasks(
+    state_dir: &Path,
+    tasks: &BTreeSet<TicketId>,
+    board: &dyn Board,
+    processes: &dyn Processes,
+    grace: Duration,
+) -> Result<BuildStopped, BuildStopError> {
+    let mut done = Done {
+        only: Some(tasks.clone()),
+        ..Done::default()
+    };
+    let _held = spawn_lock(state_dir)?;
+    done.end_live(state_dir, processes, grace)?;
+    done.take_unheld(state_dir)?;
+    for (run, _) in &done.ended {
+        if let Err(error) = mark_run_stopped(&run.run_dir) {
+            done.failures.push(Failure::Record {
+                run_dir: run.run_dir.clone(),
+                reason: error.to_string(),
+            });
+        }
+    }
+    for run_dir in ended_launches(state_dir, &done.ended) {
+        if let Err(error) = end_launch(&run_dir) {
+            done.failures.push(Failure::LaunchKey {
+                run_dir,
+                reason: error.to_string(),
+            });
+        }
+    }
+    let released = release(board, &done.ended, &mut done.failures);
+    Ok(BuildStopped {
+        runs: done.ended.into_iter().map(|(run, _)| run).collect(),
+        scheduler: None,
+        released,
+        failures: done.failures,
+    })
+}
+
 /// What the steps have done so far.
 #[derive(Default)]
 struct Done {
+    /// The tasks whose runs alone are ended; none when every run is.
+    only: Option<BTreeSet<TicketId>>,
     /// The runs ended, each with its task; none for a run under `<state>/runs/`.
     ended: Vec<(StoppedRun, Option<TicketId>)>,
     /// The run folders already dealt with, ended or survived.
@@ -281,7 +328,12 @@ impl Done {
         let live = live_runs(&state_dir.join(PHASES_DIR), None, BUILD_HOLDERS, processes)?;
         let live: Vec<Live> = live
             .into_iter()
-            .filter(|run| self.seen.insert(run.run_dir.clone()))
+            .filter(|run| {
+                self.only
+                    .as_ref()
+                    .is_none_or(|only| only.contains(&run.task))
+                    && self.seen.insert(run.run_dir.clone())
+            })
             .collect();
         let ending: Vec<(&Path, &Holder)> = live
             .iter()
@@ -317,7 +369,16 @@ impl Done {
                 Some(task),
             ));
         }
+        if self.only.is_some() {
+            // A launch under `<state>/runs/` has no task, so it is no version's.
+            return Ok(());
+        }
         self.end_launches(state_dir, processes, grace)
+    }
+
+    /// Whether the run of `task` is one this stop ends.
+    fn wants(&self, task: TicketId) -> bool {
+        self.only.as_ref().is_none_or(|only| only.contains(&task))
     }
 
     /// Takes every phase run folder whose holder was not yet recorded when the scheduler ended: a
@@ -344,6 +405,9 @@ impl Done {
             else {
                 continue;
             };
+            if !self.wants(task) {
+                continue;
+            }
             if path.join(EXIT_FILE).exists()
                 || run_stopped(&path)
                 || BUILD_HOLDERS.iter().any(|file| path.join(file).exists())

@@ -15,6 +15,14 @@ use crate::ports::{
 struct SharedForge(Arc<FakeForge>);
 
 impl Forge for SharedForge {
+    fn merged_from(
+        &self,
+        head: &crate::ports::BranchName,
+        base: &crate::ports::BranchName,
+    ) -> Result<Option<crate::ports::PrRef>, PortError> {
+        self.0.merged_from(head, base)
+    }
+
     fn checks(&self, pr: PrNumber) -> Result<Vec<Check>, PortError> {
         self.0.checks(pr)
     }

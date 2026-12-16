@@ -29,7 +29,7 @@ use super::state::{
 use crate::app::schedule::ask::is_nowhere;
 
 /// What kind of thing waits on the Engineer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NextKind {
     /// An epic to sign.

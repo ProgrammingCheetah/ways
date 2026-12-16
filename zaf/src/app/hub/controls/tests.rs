@@ -1063,10 +1063,12 @@ fn watch_hub() -> WatchHub {
     let port = dashboard.port();
     let made = Key::generate().expect("a key");
     let key = made.reveal().to_owned();
-    let controls = Controls::new(Some(home.path().to_owned())).with_watch(Arc::new(Counting {
-        handle: watches.handle(),
-        ticks: Arc::clone(&ticks),
-    }));
+    let controls = Controls::new(Some(home.path().to_owned()))
+        .with_versions(Arc::new(|_: &Path, _: &str| VersionState::Active))
+        .with_watch(Arc::new(Counting {
+            handle: watches.handle(),
+            ticks: Arc::clone(&ticks),
+        }));
     let state: Arc<StateReader> = Arc::new(|| Err("not read in this test".to_owned()));
     let page = dashboard.start_with("frame\n", state, Guard::new(made, false), controls);
     WatchHub {

@@ -394,3 +394,229 @@ fn epic_last_record_with_mark_planned() {
     assert_eq!(epic.stage(), EpicStage::Planned);
     assert!(!epic.half_filed());
 }
+
+/// A graph ticket `node` whose one section provides, implements and needs the names given, with
+/// `behaviour` among the needs as behaviour.
+fn named_task(
+    number: u64,
+    node: &str,
+    provides: &[&str],
+    implements: &[&str],
+    behaviour: &[&str],
+) -> EpicTask {
+    use crate::domain::plan::Name;
+    use crate::domain::plan::body::PlannedTicket;
+    let task = graph_task(number, node, "a goal");
+    let mut body: PlannedTicket = task.body.as_str().parse().expect("the body parses");
+    let names = |list: &[&str]| list.iter().map(|name| Name::from(*name)).collect();
+    body.sections[0].provides = names(provides);
+    body.sections[0].implements = names(implements);
+    body.sections[0].behaviour_needs = names(behaviour);
+    body.sections[0].needs = names(behaviour);
+    EpicTask {
+        body: body.to_string().into(),
+        ..task
+    }
+}
+
+/// The wait kinds of the orders from `from` to `to` in the graph read from `epic`.
+fn kinds(epic: &Epic, from: &str, to: &str) -> Vec<crate::domain::plan::WaitKind> {
+    PlanGraph::read(epic, &[])
+        .orders
+        .iter()
+        .filter(|order| order.from.as_str() == from && order.to.as_str() == to)
+        .map(|order| order.kind)
+        .collect()
+}
+
+#[test]
+fn read_takes_a_behaviour_wait_from_the_implementing_ticket() {
+    use crate::domain::plan::body::{PlannedTicket, Signature};
+    use crate::domain::plan::{Name, NodeKind, WaitKind};
+    let interface = {
+        let task = named_task(2, "I", &["a.api"], &[], &[]);
+        let mut body: PlannedTicket = task.body.as_str().parse().expect("the body parses");
+        body.kind = NodeKind::Interface;
+        body.signatures = vec![Signature {
+            name: Name::from("a.api"),
+            shape: "fn a()".to_owned(),
+        }];
+        EpicTask {
+            body: body.to_string().into(),
+            ..task
+        }
+    };
+    let epic = Epic {
+        tasks: vec![
+            interface,
+            named_task(3, "a", &[], &["a.api"], &[]),
+            named_task(4, "b", &[], &[], &["a.api"]),
+        ],
+        records: vec![record_of(1, true)],
+        ..signed(epic())
+    };
+    assert_eq!(kinds(&epic, "a", "b"), [WaitKind::Behaviour]);
+    assert!(kinds(&epic, "I", "b").is_empty(), "not on the stand-in");
+}
+
+#[test]
+fn read_takes_a_behaviour_wait_from_the_provider_of_a_name_never_lifted() {
+    use crate::domain::plan::WaitKind;
+    let epic = Epic {
+        tasks: vec![
+            named_task(2, "a", &["a.api"], &[], &[]),
+            named_task(3, "b", &[], &[], &["a.api"]),
+        ],
+        records: vec![record_of(1, true)],
+        ..signed(epic())
+    };
+    assert_eq!(kinds(&epic, "a", "b"), [WaitKind::Behaviour]);
+}
+
+#[test]
+fn read_takes_a_behaviour_wait_across_epics_from_the_implementer() {
+    use crate::domain::plan::body::{PlannedTicket, Wait};
+    use crate::domain::plan::read::WaitTarget;
+    use crate::domain::plan::{Name, NodeId, WaitOn};
+    let other = Epic {
+        id: TicketId::from(9),
+        tasks: vec![named_task(20, "x", &[], &["a.api"], &[])],
+        ..epic()
+    };
+    let user = named_task(3, "b", &[], &[], &["a.api"]);
+    let mut body: PlannedTicket = user.body.as_str().parse().expect("the body parses");
+    body.waits = vec![Wait {
+        on: WaitOn::Epic(TicketId::from(9)),
+        name: Name::from("a.api"),
+    }];
+    let mine = Epic {
+        tasks: vec![EpicTask {
+            body: body.to_string().into(),
+            ..user
+        }],
+        records: vec![record_of(1, true)],
+        ..signed(epic())
+    };
+    let graph = PlanGraph::read(&mine, &[other]);
+    let kept: Vec<_> = graph.kept.iter().collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(
+        kept[0].on,
+        WaitTarget::Ticket {
+            ticket: TicketId::from(20),
+            node: Some(NodeId::from("x")),
+            interface: false,
+        }
+    );
+}
+
+/// The hash a 0.6.4 binary gave `epic`'s graph: its nodes and written waits as now, its waits
+/// the ones given as `(from, to, name)`, every need read from the providers.
+fn hash_of_0_6_4(epic: &Epic, waits: &[(&str, &str, &str)]) -> GraphHash {
+    use crate::domain::plan::{Name, NodeId, Order, WaitKind};
+    let now = PlanGraph::read(epic, &[]);
+    let orders = waits
+        .iter()
+        .map(|(from, to, name)| {
+            Order::new(
+                NodeId::from(*from),
+                NodeId::from(*to),
+                Name::from(*name),
+                WaitKind::Name,
+            )
+        })
+        .collect();
+    let mut old = PlanGraph::of(now.nodes.clone(), orders, now.kept.clone());
+    old.written = now.written.clone();
+    old.hash()
+}
+
+/// An epic whose one ticket provides `a.api` and whose other needs it as behaviour.
+fn behaviour_epic() -> Epic {
+    Epic {
+        tasks: vec![
+            named_task(2, "a", &["a.api"], &[], &[]),
+            named_task(3, "b", &[], &[], &["a.api"]),
+        ],
+        records: vec![record_of(1, true)],
+        ..signed(epic())
+    }
+}
+
+#[test]
+fn epic_filed_by_0_6_4_with_a_behaviour_wait_still_verifies() {
+    let epic = behaviour_epic();
+    let filed = hash_of_0_6_4(&epic, &[("a", "b", "a.api")]);
+    assert_eq!(PlanGraph::read(&epic, &[]).hash(), filed);
+}
+
+#[test]
+fn epic_filed_by_0_6_4_with_a_turn_and_a_name_between_two_tickets_still_verifies() {
+    use crate::domain::plan::body::PlannedTicket;
+    use crate::domain::plan::{Area, NodeId, Turn};
+    let user = named_task(3, "b", &[], &[], &["a.api"]);
+    let mut body: PlannedTicket = user.body.as_str().parse().expect("the body parses");
+    body.turns = vec![Turn(NodeId::from("a"), Area::from("docs"))];
+    let epic = Epic {
+        tasks: vec![
+            named_task(2, "a", &["a.api"], &[], &[]),
+            EpicTask {
+                body: body.to_string().into(),
+                ..user
+            },
+        ],
+        records: vec![record_of(1, true)],
+        ..signed(epic())
+    };
+    // Thinned to the one wait with the greatest name, as 0.6.4 did.
+    let filed = hash_of_0_6_4(&epic, &[("a", "b", "turn:docs")]);
+    assert_eq!(PlanGraph::read(&epic, &[]).hash(), filed);
+}
+
+#[test]
+fn behaviour_wait_that_makes_another_wait_unneeded_keeps_the_fingerprint() {
+    use crate::domain::plan::body::{PlannedTicket, Signature};
+    use crate::domain::plan::{Name, NodeKind};
+    let interface = {
+        let task = named_task(2, "I", &["a.api"], &[], &[]);
+        let mut body: PlannedTicket = task.body.as_str().parse().expect("the body parses");
+        body.kind = NodeKind::Interface;
+        body.signatures = vec![Signature {
+            name: Name::from("a.api"),
+            shape: "fn a()".to_owned(),
+        }];
+        EpicTask {
+            body: body.to_string().into(),
+            ..task
+        }
+    };
+    let epic = Epic {
+        tasks: vec![
+            interface,
+            named_task(3, "a", &[], &["a.api"], &[]),
+            named_task(4, "b", &[], &[], &["a.api"]),
+        ],
+        records: vec![record_of(1, true)],
+        ..signed(epic())
+    };
+    let live = PlanGraph::read(&epic, &[]);
+    assert!(
+        live.orders
+            .iter()
+            .any(|o| o.from.as_str() == "a" && o.to.as_str() == "b"),
+        "the live read waits on the implementer"
+    );
+    let filed = hash_of_0_6_4(&epic, &[("I", "a", "a.api"), ("I", "b", "a.api")]);
+    assert_eq!(live.hash(), filed);
+}
+
+#[test]
+fn challenge_of_an_epic_with_a_behaviour_wait_still_counts() {
+    let epic = behaviour_epic();
+    let held = Epic {
+        challengers: vec![Some(hash_of_0_6_4(&epic, &[("a", "b", "a.api")]))],
+        ..epic
+    };
+    assert!(held.challenged());
+    assert_eq!(held.stage(), EpicStage::Challenged);
+}

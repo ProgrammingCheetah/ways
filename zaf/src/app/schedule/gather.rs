@@ -42,7 +42,7 @@
 //! trace's count, the done tasks of the open epics whose type has a phase list. Nothing here
 //! writes, and nothing here decides.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -70,7 +70,9 @@ use crate::domain::{
     checks_expected, done_epics,
 };
 use crate::manifest::{BranchesSection, ForgeSection};
-use crate::ports::{Board, BranchName, Check, CheckState, Forge, PortError, PrNumber};
+use crate::ports::{
+    Board, BranchName, Check, CheckState, Forge, PortError, PrNumber, RaisedQuestion,
+};
 
 /// The placeholder for the release version in a branch pattern.
 const VERSION_PLACEHOLDER: &str = "{version}";
@@ -219,6 +221,41 @@ struct Shared {
     /// The workflows read at each base so far, none for a base whose read failed: each base is
     /// read once per gather ([`expects_a_check`]).
     workflows: RefCell<BTreeMap<BranchName, Option<Vec<WorkflowFilter>>>>,
+    /// The questions raised on the open tickets, ruled ones too.
+    raised: RaisedQuestions,
+}
+
+/// The questions raised on the tickets of one gather, open and ruled. The board's list holds
+/// every question ever raised, so it is read at most once per gather, for every ticket together
+/// ([`Board::questions_on_each`]), and only when a ticket first needs it. A read that failed is
+/// kept as failed: each ticket that needs it is told why, and it is not asked again.
+struct RaisedQuestions {
+    /// The tickets the one read asks for.
+    tickets: Vec<TicketId>,
+    /// What it gave, by ticket; empty before the first need.
+    read: OnceCell<Result<BTreeMap<TicketId, Vec<RaisedQuestion>>, PortError>>,
+}
+
+impl RaisedQuestions {
+    /// Nothing read yet, for `open`.
+    fn on_open(open: &[OpenTicket]) -> Self {
+        Self {
+            tickets: open.iter().map(|open| open.ticket.id).collect(),
+            read: OnceCell::new(),
+        }
+    }
+
+    /// The questions raised on `task`, oldest first; none for a ticket that is not open.
+    fn on(&self, board: &dyn Board, task: TicketId) -> Result<&[RaisedQuestion], PortError> {
+        let read = self.read.get_or_init(|| {
+            let each = board.questions_on_each(&self.tickets)?;
+            Ok(self.tickets.iter().copied().zip(each).collect())
+        });
+        match read {
+            Ok(by_ticket) => Ok(by_ticket.get(&task).map_or(&[], Vec::as_slice)),
+            Err(error) => Err(error.clone()),
+        }
+    }
 }
 
 /// Reads the facts of every open ticket whose type has a phase list (see the module above).
@@ -233,7 +270,7 @@ pub fn gather(
     questions: &[Ticket],
 ) -> Result<Gathered, PortError> {
     let open = ports.board.open_tickets()?;
-    let shared = shared(epics, questions);
+    let shared = shared(epics, questions, &open);
     let mut standings = BTreeMap::new();
     let done = shared
         .tasks
@@ -281,7 +318,7 @@ pub fn gather(
     gathered
         .unreadable
         .sort_by_key(|unreadable| unreadable.ticket);
-    let (base, warnings) = merging(ports, &mut gathered.tickets, None);
+    let (base, warnings) = merging(ports, &shared.raised, &mut gathered.tickets, None);
     gathered.base = base;
     gathered.warnings.extend(warnings);
     gathered.open = OpenTicket::tickets(open);
@@ -372,6 +409,7 @@ pub fn integration_branch(branches: &BranchesSection, version: Option<&str>) -> 
 /// ([`GroupBase::judged`]). The base given back is the branch as read.
 fn merging(
     ports: &Ports<'_>,
+    raised: &RaisedQuestions,
     tickets: &mut [TicketFacts],
     group: Option<&GroupBase>,
 ) -> (Option<Base>, Vec<String>) {
@@ -400,7 +438,7 @@ fn merging(
     let mut warnings = Vec::new();
     for ticket in tickets {
         ticket.merging.base = judged.clone();
-        match ruled_through(ports.board, ticket) {
+        match ruled_through(ports.board, raised, ticket) {
             Ok(ruled_at) => ticket.merging.ruled_at = ruled_at,
             Err(error) => warnings.push(format!(
                 "{}: its ruled questions were not read, so it still waits on the integration \
@@ -416,11 +454,15 @@ fn merging(
 /// checks would hold its merge ([`at_merge`], [`BaseFacts::awaited`]) and a ruled question on the
 /// ticket ends with the marker of that head ([`base_deadline_marker`]). The ticket's questions
 /// are read only for a ticket the branch would hold, so most gathers read none.
-fn ruled_through(board: &dyn Board, facts: &TicketFacts) -> Result<Option<CommitId>, PortError> {
+fn ruled_through(
+    board: &dyn Board,
+    raised: &RaisedQuestions,
+    facts: &TicketFacts,
+) -> Result<Option<CommitId>, PortError> {
     let Some(head) = facts.merging.base.awaited().filter(|_| at_merge(facts)) else {
         return Ok(None);
     };
-    let ruled = ruled_ending(board, facts.ticket, &base_deadline_marker(head))?;
+    let ruled = ruled_ending(raised.on(board, facts.ticket)?, &base_deadline_marker(head));
     Ok(ruled.then(|| head.clone()))
 }
 
@@ -434,6 +476,7 @@ fn ruled_through(board: &dyn Board, facts: &TicketFacts) -> Result<Option<Commit
 /// such question yet. A ruling on an older head matches nothing at this one.
 fn ruled_no_check(
     board: &dyn Board,
+    raised: &RaisedQuestions,
     task: TicketId,
     pull: Option<&PullFacts>,
     now: SystemTime,
@@ -449,19 +492,18 @@ fn ruled_no_check(
     else {
         return Ok(None);
     };
-    let ruled = ruled_ending(board, task, &no_check_marker(head))?;
+    let ruled = ruled_ending(raised.on(board, task)?, &no_check_marker(head));
     Ok(ruled.then(|| head.clone()))
 }
 
-/// Whether a ruled question on `task` ends with `marker`.
-fn ruled_ending(board: &dyn Board, task: TicketId, marker: &str) -> Result<bool, PortError> {
-    Ok(board
-        .questions_on(task)?
+/// Whether a ruled question among `raised`, those on one ticket, ends with `marker`.
+fn ruled_ending(raised: &[RaisedQuestion], marker: &str) -> bool {
+    raised
         .iter()
         .filter(|(_, ruling)| ruling.is_some())
         .any(|(question, _)| {
             CauseMarker::ends_with(crate::ports::NewQuestion::text_of(question), marker)
-        }))
+        })
 }
 
 /// Orders the merges of `tickets` ([`order_merges`]) among those that share an integration
@@ -585,7 +627,7 @@ pub fn gather_one_in(
         return Ok(None);
     };
     let (epics, questions) = read_lists(ports.board).map_err(unread)?;
-    let shared = shared(&epics, &questions);
+    let shared = shared(&epics, &questions, &open);
     let mut standings = BTreeMap::new();
     // A ruling that cannot be read leaves the ticket waiting on its checks, which is the refusal
     // the caller gives; the tick's gather is the one that words it.
@@ -606,7 +648,7 @@ pub fn gather_one_in(
         }
     }
     // A base that cannot be read is unknown, which holds nothing back, as in the tick.
-    let _ = merging(ports, &mut tickets, group);
+    let _ = merging(ports, &shared.raised, &mut tickets, group);
     let at = tickets.iter().position(|facts| facts.ticket == task);
     Ok(at.map(|at| (tickets.swap_remove(at), beside)))
 }
@@ -762,9 +804,11 @@ fn provider_dropped(ports: &Ports<'_>, epic: TicketId, name: Option<&Name>) -> R
 }
 
 /// The reads every ticket shares, from the open epics and the open questions given, the waits read
-/// from the open epics as listed ([`Waits::of_epics`]): the board is not read again.
-fn shared(epics: &[Epic], questions: &[Ticket]) -> Shared {
+/// from the open epics as listed ([`Waits::of_epics`]): the board is not read again. The questions
+/// raised on the tickets of `open` are read when one is first needed ([`RaisedQuestions`]).
+fn shared(epics: &[Epic], questions: &[Ticket], open: &[OpenTicket]) -> Shared {
     Shared {
+        raised: RaisedQuestions::on_open(open),
         waits: Waits::of_epics(epics),
         tasks: epics.iter().flat_map(|epic| epic.tasks.clone()).collect(),
         epics: epics
@@ -994,8 +1038,11 @@ fn read_ticket(
     let ruled = if counting.is_empty() {
         Vec::new()
     } else {
-        ruled_markers(ports.board, ticket.id, &counting)
-            .map_err(|error| Skip::Unread(format!("its questions: {error}")))?
+        let raised = shared
+            .raised
+            .on(ports.board, ticket.id)
+            .map_err(|error| Skip::Unread(format!("its questions: {error}")))?;
+        ruled_markers(raised, &counting)
     };
     let trees = read_trees(
         ports,
@@ -1004,7 +1051,13 @@ fn read_ticket(
         &counting,
     );
     let on_epic = shared.questions.get(&epic_id).cloned().unwrap_or_default();
-    let no_check_ruled = match ruled_no_check(ports.board, ticket.id, pull.as_ref(), ports.now) {
+    let no_check_ruled = match ruled_no_check(
+        ports.board,
+        &shared.raised,
+        ticket.id,
+        pull.as_ref(),
+        ports.now,
+    ) {
         Ok(ruled) => ruled,
         Err(error) => {
             warnings.push(format!(
@@ -1153,16 +1206,11 @@ fn check_facts(checks: Vec<Check>) -> Result<Vec<CheckFact>, String> {
         .collect()
 }
 
-/// The markers of the ruled questions on `task` that name one of `actions`: the start of the last
+/// The markers of the ruled questions among `raised`, those on one ticket, that name one of `actions`: the start of the last
 /// run each counted (`Last run: <nanoseconds>.`, as the tick writes it, [`marked_run`]).
-pub fn ruled_markers(
-    board: &dyn Board,
-    task: TicketId,
-    actions: &[ActionName],
-) -> Result<Vec<RuledMarker>, PortError> {
-    let questions = board.questions_on(task)?;
+fn ruled_markers(raised: &[RaisedQuestion], actions: &[ActionName]) -> Vec<RuledMarker> {
     let mut markers = Vec::new();
-    for (question, ruling) in &questions {
+    for (question, ruling) in raised {
         if ruling.is_none() {
             continue;
         }
@@ -1180,7 +1228,7 @@ pub fn ruled_markers(
             });
         }
     }
-    Ok(markers)
+    markers
 }
 
 #[cfg(test)]

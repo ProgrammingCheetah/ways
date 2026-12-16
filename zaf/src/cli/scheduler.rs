@@ -16,17 +16,19 @@
 //! ([`crate::app::spawn::scheduler::serve_broker`]) until it returns, on any path, and says `broker
 //! on <socket>`; a broker that cannot serve is said on stderr, the lock let go and exit `2`.
 //!
-//! A scheduler that takes the lock fresh first runs the build start ([`crate::app::build::start`]):
-//! `made <branch>` or `<branch> is open`, then `committed <id>` when a commit was made. A refusal
-//! is its sentence on stderr, the lock let go and exit `1`; a backend error the same with exit `2`.
-//! A restart and a take-over of a stale lock skip it.
+//! A scheduler that takes the lock fresh, or over from one that is gone, first runs the build
+//! start ([`crate::app::spawn::scheduler::run_start`]): the branch is opened, the base is checked
+//! and the papers are put on it. It says `made <branch>` or `<branch> is open`, then `committed
+//! <id>` when a commit was made. A refusal is its sentence on stderr, the lock let go and exit
+//! `1`; a backend error the same with exit `2`. A restart skips it.
 //!
 //! At the top of each turn, never during a tick, it looks at the binary it was started from
 //! ([`crate::app::schedule::binary`]): a new one that answers `--version` is `exec`ed with the same
 //! arguments ([`process::exec`]), so the same process goes on as the new image and takes its lock
-//! again; one that does not is named on stderr and this image goes on. SIGINT and SIGTERM end it
-//! between two ticks, or once the tick that runs has ended: it clears its lock line, lets the lock
-//! go and exits `0`. They are caught before anything is taken from the request file, and held back
+//! again; one that does not is named on stderr and this image goes on. SIGINT, SIGTERM and SIGHUP
+//! (its terminal closed) end it between two ticks, or once the tick that runs has ended: it writes
+//! its end on its lock line ([`scheduler::end_of`]), lets the lock go and exits `0`, as it does
+//! after the end screen. An end on an error clears the line. They are caught before anything is taken from the request file, and held back
 //! across a restart, which keeps them pending for the new image. A Ctrl-C in its terminal reaches
 //! it alone: every process a tick starts runs in a process group of its own, so the tick runs to
 //! its end with its reads whole. A phase it started runs on as its own process.
@@ -50,10 +52,13 @@ use crate::app::actions::MINUTE;
 use crate::app::bookkeeper::due;
 use crate::app::broker::{Broker, BrokerError};
 use crate::app::build::Released;
-use crate::app::build::{self, BuildError, Started};
+use crate::app::build::{BuildError, Started};
+use crate::app::chair::ReleaseVersion;
 use crate::app::release::next_version;
 use crate::app::schedule::binary::{self, Binary, Identity, Look, VersionError};
-use crate::app::schedule::lock::{LOCK_FILE, LockError, SchedulerLock, Taken};
+use crate::app::schedule::lock::{
+    LOCK_FILE, LOG_FILE, LockError, SchedulerEnd, SchedulerLock, Taken,
+};
 use crate::app::schedule::request::{self, Request, Requests};
 use crate::app::schedule::scheduler::{self, Asked, Ended, Found, Host, Memory, Opened};
 use crate::app::schedule::ticks;
@@ -133,10 +138,12 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
         }
     };
     host.say(&format!("broker on {}", broker.socket().display()));
-    // A scheduler fresh on the lock opens the version's build before its first tick; a restart is
-    // the same scheduler going on, and a take-over leaves the build as its predecessor had it.
-    if matches!(taken, Taken::Fresh) {
-        match build::start(&composition, version) {
+    // A new scheduler runs the version's start before its first tick; a restart is the same
+    // scheduler going on. One that takes over runs it too: its predecessor may have died before
+    // the base was checked.
+    if matches!(taken, Taken::Fresh | Taken::TookOver(_)) {
+        let release = ReleaseVersion::from(version);
+        match spawn::scheduler::run_start(&composition, &release, &me) {
             Ok(started) => {
                 for line in start_lines(&started) {
                     host.say(&line);
@@ -159,13 +166,27 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
         Taken::Restarted { .. } => "restart".to_owned(),
         Taken::Fresh | Taken::TookOver(_) => "start".to_owned(),
     }];
+    // Looked at before the view moves the output off the terminal.
+    process::on_hang_up_write_to(&state_dir.join(LOG_FILE));
     // In a terminal the view draws, and the loop's text goes to the log until it ends.
     host.start_view();
     let ended = scheduler::run(&mut host, MINUTE * minutes, first);
-    // The terminal is put back before anything is said to it again.
+    // The terminal is put back before anything is said to it again; one that closed is left.
     let open_question = host.end_view();
-    let (signal, unserved) = match ended {
-        Ended::Stopped { signal, unserved } => (signal, unserved),
+    if matches!(&ended, Ended::Stopped { signal, .. } if signal == scheduler::HANG_UP) {
+        process::leave_terminal();
+    }
+    let (end, signal, unserved) = match ended {
+        Ended::Stopped { signal, unserved } => (
+            scheduler::end_of(&signal),
+            format!("stopped on {signal}"),
+            unserved,
+        ),
+        Ended::Archived { unserved } => (
+            SchedulerEnd::Archived,
+            format!("ended: {}", scheduler::ARCHIVED),
+            unserved,
+        ),
         Ended::Failed(why) => {
             host.warn(&why);
             drop(broker);
@@ -187,12 +208,10 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
         }
     }
     drop(broker);
-    lock.release();
+    lock.end(end, SystemTime::now());
     // The end screen is the last thing the terminal shows.
     if !host.ended {
-        host.say(&format!(
-            "scheduler stopped on {signal}; {LOCK_FILE} released"
-        ));
+        host.say(&format!("scheduler {signal}; {LOCK_FILE} released"));
         // A question that was being asked when the stop came is still open: say how to answer it.
         if let Some(number) = open_question {
             host.say(&format!(
@@ -339,7 +358,7 @@ impl Host for CliHost<'_> {
     fn stop(&mut self) -> Option<String> {
         process::stop_signal()
             .map(str::to_owned)
-            .or_else(|| self.ended.then(|| "the end screen".to_owned()))
+            .or_else(|| self.ended.then(|| scheduler::END_SCREEN.to_owned()))
     }
 
     fn asking(&mut self) -> bool {
@@ -481,6 +500,21 @@ impl Host for CliHost<'_> {
         due::next_batch(&composition, self.version, ticked_at)
     }
 
+    fn archived(&mut self) -> bool {
+        let Ok(composition) = Composition::discover_here_quiet() else {
+            return false;
+        };
+        let vcs = composition.vcs().ok();
+        let state = crate::app::versions::Versions::read(
+            composition.root(),
+            composition.manifest(),
+            vcs.as_deref(),
+            None,
+        )
+        .state(&crate::domain::ReleaseVersion::from(self.version));
+        matches!(state, crate::domain::VersionState::Archived(_))
+    }
+
     fn version_built(&mut self) -> bool {
         Composition::discover_here_quiet()
             .is_ok_and(|composition| built::version_built(&composition, self.version))
@@ -527,10 +561,11 @@ impl Host for CliHost<'_> {
     fn next_tick(&mut self, interval: Duration) {
         if !self.cli.json && !self.ended {
             let now = SystemTime::now();
-            println!(
-                "{}",
-                spawn::digest::next_tick_line(now, interval, clock::utc_offset(now))
-            );
+            print_line(&spawn::digest::next_tick_line(
+                now,
+                interval,
+                clock::utc_offset(now),
+            ));
         }
     }
 
@@ -554,13 +589,19 @@ impl Host for CliHost<'_> {
         if self.cli.json {
             or_say(print_json(&serde_json::json!({ "scheduler": line })));
         } else {
-            println!("{line}");
+            print_line(line);
         }
     }
 
     fn warn(&mut self, line: &str) {
         crate::eprintln_zaf!("zaf {}: {line}", self.path);
     }
+}
+
+/// Writes `line` to stdout. A terminal that just closed refuses the write, which must not end the
+/// scheduler before it writes its end, so the failure is dropped.
+fn print_line(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
 }
 
 #[cfg(test)]

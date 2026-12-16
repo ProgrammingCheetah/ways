@@ -53,11 +53,7 @@ fn the_chair_draws_as_the_mock_at_80_by_24() {
     let chair = chair((80, 24));
     let shown = rows(&frame(&chair, Instant::now()));
 
-    assert!(
-        shown[0].starts_with(" zaf  ways ?3   dapple   "),
-        "{}",
-        shown[0]
-    );
+    assert!(shown[0].starts_with(" zaf  ways ?3   "), "{}", shown[0]);
     assert!(
         shown[0].ends_with("0.5.2 ⠋ building · 1 running "),
         "{}",
@@ -65,6 +61,7 @@ fn the_chair_draws_as_the_mock_at_80_by_24() {
     );
     assert!(shown[1].starts_with("───"), "{}", shown[1]);
     assert_eq!(shown[1].chars().nth(27), Some('┬'));
+    assert!(!shown[0].contains("dapple"), "one project: {}", shown[0]);
     assert!(shown[2].starts_with("▌ Waiting on you 3"), "{}", shown[2]);
     assert!(
         shown[3].starts_with("▸ ? #285  2 With no termin…│"),
@@ -89,7 +86,7 @@ fn the_chair_draws_as_the_mock_at_80_by_24() {
     assert!(has(&shown, "  Live #243"));
     assert!(
         shown[22].starts_with(" Closing zaf never stops the build · : actions · ^w windows  "),
-        "the projects' reminder gives way to the age: {}",
+        "the reminders give way to the age: {}",
         shown[22]
     );
     assert!(shown[22].ends_with("read 7s ago "), "{}", shown[22]);
@@ -105,7 +102,7 @@ fn every_pane_shows_at_120_by_32() {
         has(&shown, "by work held"),
         "room for the words beside a title"
     );
-    assert!(has(&shown, "· 1-2 projects"));
+    assert!(!has(&shown, "projects"), "no reminder of other projects");
     for title in [
         "Waiting on you",
         "Problems",
@@ -202,6 +199,26 @@ fn the_palette_lists_the_actions_over_the_panes() {
 }
 
 #[test]
+fn epics_title_names_the_current_version() {
+    let mut chair = chair((120, 32));
+    let mut state = ways();
+    state.versions = ["0.5.2", "0.5.9"]
+        .map(|name| crate::app::chair::VersionView {
+            version: crate::domain::ReleaseVersion::from(name),
+            state: crate::domain::VersionState::Active,
+            phase: crate::app::release::Phase::Nothing,
+            current: name == "0.5.9",
+            unsigned: Vec::new(),
+        })
+        .to_vec();
+    chair.gathered(crate::app::chair::gatherer::GatherEvent::Gathered(
+        Box::new(state),
+    ));
+    let shown = rows(&frame(&chair, Instant::now()));
+    assert!(has(&shown, "Epics of 0.5.9"), "{}", shown.join("\n"));
+}
+
+#[test]
 fn chair_palette_lists_v() {
     let mut chair = chair((120, 40));
     chair.key(Key::Char(':'), Instant::now());
@@ -223,32 +240,65 @@ fn a_control_asks_on_the_status_line_with_its_default_in_capitals() {
     let now = Instant::now();
     chair.key(Key::Char('B'), now);
 
-    let buffer = frame(&chair, now);
-    let shown = rows(&buffer);
-
-    assert!(
-        shown[22].starts_with(" ? Stop the scheduler of 0.5.2 (pid 4242) after its tick? [y/N]"),
-        "{}",
-        shown[22]
-    );
-    assert!(
-        shown[23].starts_with(" y yes  Enter/n/Esc no"),
-        "{}",
-        shown[23]
-    );
-    let (x, y) = find(&shown, "/N]").expect("the default");
-    assert_eq!(
-        buffer[(x + 1, y)].fg,
-        Color::Green,
-        "no, in the colour of done"
-    );
-
-    chair.key(Key::Esc, now);
     let shown = rows(&frame(&chair, now));
+
     assert!(
-        shown[22].starts_with(" the scheduler was not stopped"),
-        "{}",
+        !shown[22].contains("? Stop the scheduler"),
+        "the status line no longer asks: {}",
         shown[22]
+    );
+    assert_eq!(chair.box_asks.len(), 1, "the box holds the question");
+}
+
+/// The rows of the chair's frame once the project's scheduler reads as `end`, not running.
+fn rows_after_the_scheduler_ended(end: crate::app::hub::state::WatchEnd) -> Vec<String> {
+    let mut chair = chair((120, 40));
+    let mut state = ways();
+    state.now.watch = Some(crate::app::chair::WatchView {
+        end: Some(end),
+        running: false,
+        pid: None,
+        version: None,
+    });
+    chair.gathered(crate::app::chair::gatherer::GatherEvent::Gathered(
+        Box::new(state),
+    ));
+    rows(&frame(&chair, Instant::now()))
+}
+
+#[test]
+fn chair_says_the_scheduler_was_stopped_by_hand() {
+    use crate::app::hub::state::WatchEnd;
+    use crate::app::schedule::lock::SchedulerEnd;
+
+    let shown = rows_after_the_scheduler_ended(WatchEnd::Ended(SchedulerEnd::StoppedByHand));
+
+    assert!(
+        shown
+            .iter()
+            .any(|row| row.contains("the scheduler was stopped by hand")),
+        "{}",
+        shown.join("\n")
+    );
+    assert!(
+        !shown.iter().any(|row| row.contains("died")),
+        "{}",
+        shown.join("\n")
+    );
+}
+
+#[test]
+fn chair_says_the_scheduler_died_and_its_last_line() {
+    use crate::app::hub::state::WatchEnd;
+
+    let shown = rows_after_the_scheduler_ended(WatchEnd::Died(Some("boom".to_owned())));
+
+    assert!(
+        shown
+            .iter()
+            .any(|row| row.contains("the scheduler died; its last line: boom")),
+        "{}",
+        shown.join("\n")
     );
 }
 
@@ -257,24 +307,25 @@ fn several_signed_versions_are_offered_by_digit() {
     let mut chair = chair((100, 30));
     let mut state = ways();
     state.now.watch = Some(crate::app::chair::WatchView {
+        end: None,
         running: false,
         pid: None,
         version: None,
     });
     state.epics[1].release = Some(crate::app::chair::ReleaseVersion::from("0.5.3"));
-    chair.gathered(
-        0,
-        crate::app::chair::gatherer::GatherEvent::Gathered(Box::new(state)),
-    );
+    chair.gathered(crate::app::chair::gatherer::GatherEvent::Gathered(
+        Box::new(state),
+    ));
     chair.key(Key::Char('b'), Instant::now());
 
     let shown = rows(&frame(&chair, Instant::now()));
 
     assert!(
-        shown[28].starts_with(" ? Build which version?  1 0.5.2  2 0.5.3  · Esc cancels"),
-        "{}",
+        !shown[28].contains("Build which version?"),
+        "the status line no longer asks: {}",
         shown[28]
     );
+    assert_eq!(chair.box_asks.len(), 1, "the box holds the versions");
 }
 
 #[test]
@@ -291,8 +342,35 @@ fn without_colour_symbols_carry_the_meaning() {
     let (x, y) = find(&shown, "Waiting on you").expect("the title");
     assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
     assert!(has(&shown, "✗□?■□□"), "the squares keep their symbols");
-    let (x, y) = find(&shown, "ways").expect("the tab");
-    assert!(buffer[(x, y)].modifier.contains(Modifier::REVERSED));
+    let (x, y) = find(&shown, "ways").expect("the project's name");
+    assert!(
+        !buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+        "it is a title, not a selected tab"
+    );
+}
+
+#[test]
+fn chair_draws_no_tab_bar() {
+    let mut chair = chair((80, 24));
+    let now = Instant::now();
+
+    let shown = rows(&frame(&chair, now));
+
+    // One title row: the program, the project and what waits, with no second name and no
+    // separator to pick between.
+    assert!(shown[0].starts_with(" zaf  ways ?3"), "{}", shown[0]);
+    assert!(!shown[0].contains("dapple"), "{}", shown[0]);
+    for row in &shown {
+        assert!(!row.contains("1-"), "no keys 1 to 9 in the bars: {row}");
+        assert!(!row.contains("projects"), "{row}");
+    }
+    assert!(
+        crate::cli::chair::palette::entries()
+            .all(|entry| entry.name != "Next project" && entry.key != "1-9"),
+        "no palette entry for the next tab"
+    );
+    // The title row is no place to click: it switches nothing.
+    assert!(chair.click(8, 0, now).is_empty());
 }
 
 #[test]
@@ -312,8 +390,8 @@ fn a_maximised_pane_fills_the_screen_and_says_so() {
 #[test]
 fn before_the_first_read_each_pane_says_it_is_reading() {
     let mut chair = chair((80, 24));
-    chair.tabs[0].state = None;
-    chair.tabs[0].reading = Some(SystemTime::now());
+    chair.project.state = None;
+    chair.project.reading = Some(SystemTime::now());
 
     let shown = rows(&frame(&chair, Instant::now()));
 
@@ -322,7 +400,7 @@ fn before_the_first_read_each_pane_says_it_is_reading() {
 
     assert!(shown[0].ends_with("reading… "), "{}", shown[0]);
 
-    chair.tabs[0].state = Some(ways());
+    chair.project.state = Some(ways());
     let shown = rows(&frame(&chair, Instant::now()));
     assert!(
         shown[22].ends_with("⠋ read 7s ago "),
@@ -372,7 +450,70 @@ fn epic_read(epic: u64) -> crate::app::chair::look::EpicRead {
             objectives: Some(document("objectives.md", &signed)),
             design: None,
         }),
+        report: Err("No planning run of this epic is recorded.".to_owned()),
     }
+}
+
+#[test]
+fn enter_on_a_held_epic_opens_the_planners_report() {
+    use crate::app::chair::look::{Look, Looked, read};
+    use crate::app::spawn::{PlannedLaunch, runs};
+    use crate::domain::{Instance, InstanceNumber, RoleName, TicketId};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    let holder = crate::ports::Holder {
+        pid: 4242,
+        start: "1000".to_owned(),
+    };
+    // A planning run on #224, reserved `number` minutes past the hour.
+    let planned = |number: u32| {
+        let instance = Instance {
+            role: RoleName::from(crate::domain::PLANNING_ROLE),
+            epic: TicketId::from(224),
+            number: InstanceNumber::from(number),
+        };
+        let at = format!("2026-12-01T01:{number:02}:00Z");
+        runs::reserve(&state_dir, &PlannedLaunch { instance }, &holder, &at).expect("reserves")
+    };
+    let report = |run: &std::path::Path, text: &str| {
+        std::fs::write(run.join(crate::adapters::runner::REPORT_FILE), text).expect("report");
+    };
+    report(&planned(1), "An earlier run's words.\n");
+    report(&planned(2), "I filed nothing.\n");
+
+    let mut chair = chair((120, 40));
+    let now = Instant::now();
+    let epic = &mut chair.project.state.as_mut().expect("read").epics[0];
+    epic.hold = Some("planning ran once and filed no task".to_owned());
+    epic.squares.clear();
+    chair.set_focus(PaneId::Epics);
+    let shown = rows(&frame(&chair, now));
+    assert!(
+        shown
+            .iter()
+            .any(|row| row.contains("224") && row.contains("planning ran once")),
+        "the hold is on the epic's line: {}",
+        shown.join("\n")
+    );
+
+    chair.key(Key::Enter, now);
+    let look = || {
+        let look = Look::Epic(TicketId::from(224));
+        read(dir.path(), &state_dir, look, &|_| false)
+    };
+    chair.looked(look());
+    let shown = rows(&frame(&chair, now));
+    assert!(has(&shown, "The planner's report"), "{}", shown.join("\n"));
+    assert!(has(&shown, "I filed nothing."), "{}", shown.join("\n"));
+    assert!(!has(&shown, "earlier run"), "{}", shown.join("\n"));
+
+    planned(3);
+    let Looked::Epic(read) = look() else {
+        panic!("an epic was asked for");
+    };
+    let why = read.report.expect_err("the last run left no report");
+    assert!(why.contains("report.md is not there"), "{why}");
 }
 
 #[test]
@@ -386,7 +527,7 @@ fn enter_on_an_epic_reads_its_body_and_documents_at_80_by_24() {
     assert!(has(&shown, "▌ Epic #224: body"), "{}", shown.join("\n"));
     assert!(has(&shown, "reading epic #224"), "{}", shown.join("\n"));
 
-    chair.looked(0, crate::app::chair::look::Looked::Epic(epic_read(224)));
+    chair.looked(crate::app::chair::look::Looked::Epic(epic_read(224)));
     let shown = rows(&frame(&chair, now));
     assert!(has(&shown, "The epic · #224"), "{}", shown.join("\n"));
     assert!(has(&shown, "Screens first."), "{}", shown.join("\n"));
@@ -422,7 +563,6 @@ fn d_draws_the_epics_graph_by_layer_at_120_by_40() {
     let commands = chair.key(Key::Char('d'), now);
     assert!(
         commands.contains(&crate::cli::chair::model::Command::Look(
-            0,
             crate::app::chair::look::Look::Graph(crate::domain::TicketId::from(224))
         )),
         "{commands:?}"
@@ -432,15 +572,12 @@ fn d_draws_the_epics_graph_by_layer_at_120_by_40() {
     assert!(has(&shown, "Graph of #224"), "{}", shown.join("\n"));
     assert!(has(&shown, "reading the graph"), "{}", shown.join("\n"));
 
-    chair.looked(
-        0,
-        Looked::Graph(Box::new(GraphRead {
-            epic: crate::domain::TicketId::from(224),
-            view: Ok(fixture_12_after()),
-            before: Ok(crate::cli::chair::support::fixture_12_before()),
-            shape: Ok(Vec::new()),
-        })),
-    );
+    chair.looked(Looked::Graph(Box::new(GraphRead {
+        epic: crate::domain::TicketId::from(224),
+        view: Ok(fixture_12_after()),
+        before: Ok(crate::cli::chair::support::fixture_12_before()),
+        shape: Ok(Vec::new()),
+    })));
     let shown = rows(&frame(&chair, now));
     let all = shown.join("\n");
     // The header wraps in Detail's width; its words are all there.
@@ -463,7 +600,7 @@ fn drawing(read: crate::app::chair::look::GraphRead) -> Chair {
     let now = Instant::now();
     chair.set_focus(PaneId::Epics);
     chair.key(Key::Char('d'), now);
-    chair.looked(0, crate::app::chair::look::Looked::Graph(Box::new(read)));
+    chair.looked(crate::app::chair::look::Looked::Graph(Box::new(read)));
     chair
 }
 
@@ -560,25 +697,22 @@ fn live_shows_the_reports_and_says_working_before_the_log_at_80_by_24() {
     let mut chair = chair((80, 24));
     let now = Instant::now();
     let gathered = ways().gathered_at;
-    chair.looked(
-        0,
-        Looked::Ticket(TicketRead {
-            ticket: crate::domain::TicketId::from(243),
-            reports: vec![ReportLine {
-                at: gathered - Duration::from_secs(60),
-                worker: "team".to_owned(),
-                what: "tests pass".to_owned(),
-            }],
-            run: Some(RunTail {
-                action: "implement".to_owned(),
-                live: true,
-                started_at: gathered - Duration::from_secs(95),
-                exit: None,
-                log: None,
-                lines: Vec::new(),
-            }),
+    chair.looked(Looked::Ticket(TicketRead {
+        ticket: crate::domain::TicketId::from(243),
+        reports: vec![ReportLine {
+            at: gathered - Duration::from_secs(60),
+            worker: "team".to_owned(),
+            what: "tests pass".to_owned(),
+        }],
+        run: Some(RunTail {
+            action: "implement".to_owned(),
+            live: true,
+            started_at: gathered - Duration::from_secs(95),
+            exit: None,
+            log: None,
+            lines: Vec::new(),
         }),
-    );
+    }));
 
     let shown = rows(&frame(&chair, now));
 
@@ -594,10 +728,9 @@ fn now_shows_the_limits_as_far_as_the_width_holds() {
     let mut chair = chair((80, 24));
     let mut idle = ways();
     idle.now.due.clear();
-    chair.gathered(
-        0,
-        crate::app::chair::gatherer::GatherEvent::Gathered(Box::new(idle)),
-    );
+    chair.gathered(crate::app::chair::gatherer::GatherEvent::Gathered(
+        Box::new(idle),
+    ));
     let shown = rows(&frame(&chair, Instant::now()));
     assert!(
         has(&shown, "  slots 1/4 · no guard yet"),
@@ -611,10 +744,9 @@ fn now_shows_the_limits_as_far_as_the_width_holds() {
         line: "yellow 82% ($41 of $50)".to_owned(),
         tight: true,
     });
-    chair.gathered(
-        0,
-        crate::app::chair::gatherer::GatherEvent::Gathered(Box::new(state)),
-    );
+    chair.gathered(crate::app::chair::gatherer::GatherEvent::Gathered(
+        Box::new(state),
+    ));
     let shown = rows(&frame(&chair, Instant::now()));
     assert!(
         has(&shown, "slots 1/4 · guard yellow 82% ($41 of $…"),
@@ -630,10 +762,9 @@ fn proposing(size: (u16, u16), proposal: &str) -> Chair {
     if let Some(question) = state.inbox[0].question.as_mut() {
         question.proposal = Some(proposal.to_owned());
     }
-    chair.gathered(
-        0,
-        crate::app::chair::gatherer::GatherEvent::Gathered(Box::new(state)),
-    );
+    chair.gathered(crate::app::chair::gatherer::GatherEvent::Gathered(
+        Box::new(state),
+    ));
     chair
 }
 
@@ -805,10 +936,9 @@ fn rows_with_slots_from(settings: &FakeSettings) -> Vec<String> {
     });
     state.now.slots_source = Some(crate::app::chair::slots_source(settings, &state.root));
     let mut chair = chair((100, 30));
-    chair.gathered(
-        0,
-        crate::app::chair::gatherer::GatherEvent::Gathered(Box::new(state)),
-    );
+    chair.gathered(crate::app::chair::gatherer::GatherEvent::Gathered(
+        Box::new(state),
+    ));
     rows(&frame(&chair, Instant::now()))
 }
 
@@ -830,4 +960,43 @@ fn slots_show_where_their_value_comes_from() {
 
     let shown = rows_with_slots_from(&FakeSettings(std::collections::BTreeMap::new()));
     assert!(has(&shown, "slots 4 (default)"), "{}", shown.join("\n"));
+}
+
+#[test]
+fn question_box_is_centred_over_the_panes() {
+    use crate::cli::chair::modal::{AnswerKey, Came, Question};
+
+    let mut chair = chair((80, 24));
+    let now = Instant::now();
+    chair.questions.ask(
+        Question {
+            title: "Stop the build".to_owned(),
+            lines: Vec::new(),
+            keys: vec![AnswerKey {
+                key: Key::Char('y'),
+                words: "y  stop".to_owned().into(),
+            }],
+            came: Came::FromAKey,
+        },
+        now,
+    );
+    let shown = rows(&frame(&chair, now));
+
+    let (x, top) = find(&shown, "Stop the build").expect("the box is drawn");
+    let corner = find(&shown, "┌─ Stop the build").expect("its top border");
+    let (_, bottom) = find(&shown, "└").expect("its bottom border");
+    let left = usize::from(corner.0);
+    let width = shown[usize::from(top)].chars().count();
+    let right = shown[usize::from(top)]
+        .rfind('┐')
+        .map(|byte| shown[usize::from(top)][..byte].chars().count())
+        .expect("its right edge");
+    assert!(x > 0);
+    assert_eq!(left, width - 1 - right, "centred across");
+    let above = usize::from(top);
+    let below = shown.len() - 1 - usize::from(bottom);
+    assert!(
+        above.abs_diff(below) <= 1,
+        "centred down: {above} above, {below} below"
+    );
 }

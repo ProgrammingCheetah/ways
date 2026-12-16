@@ -26,14 +26,19 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::app::broker::{self, Broker, BrokerError, Keys};
+use crate::app::build::{self, BuildError, Started};
 use crate::app::chair::ReleaseVersion;
+use crate::app::check::base::run_base;
 use crate::app::hub::controls::Failure;
 use crate::app::mcp::LineChecker;
+use crate::app::release::{Design, missing_paths_refusal};
 use crate::app::schedule::lock::Holding;
+use crate::app::spawn::start_record::{self, StartEnd, StartRecord, StartStep};
 use crate::app::spawn::stop::mark;
 use crate::composition::{Composition, state_dir_of};
+use crate::domain::{TestName, failing_tests};
 use crate::manifest::scheduler_drops;
-use crate::ports::Holder;
+use crate::ports::{CheckState, Holder};
 
 /// The folder of the logs inside the state folder.
 const LOGS_DIR: &str = "logs";
@@ -134,6 +139,144 @@ pub fn start(
 ) -> Result<Start, Failure> {
     let names: Vec<OsString> = std::env::vars_os().map(|(name, _)| name).collect();
     start_with(root, version, processes, &names, SystemTime::now())
+}
+
+/// Launches the start of `version`'s build at `root` as a process of its own through `processes`
+/// (0.6.5 design D1): its pid. The launch is [`start`]'s and nothing is checked here: the process
+/// launched runs the start's steps ([`run_start`]). A scheduler the lock already holds is handed
+/// back by its pid, and nothing is launched.
+pub fn start_detached(
+    root: &Path,
+    version: &ReleaseVersion,
+    processes: &dyn Processes,
+) -> Result<u32, Failure> {
+    start(root, version, processes).map(|start| start.pid())
+}
+
+/// The start of `version`'s build, run inside the scheduler's own process, `process` (0.6.5 design
+/// D1): the integration branch is opened first, so a version's first start has a tree to check,
+/// then the base is checked ([`check_start`]), then the papers are put on the branch. Each step
+/// is written to the start's record before it runs, then how the start ended.
+pub fn run_start(
+    composition: &Composition,
+    version: &ReleaseVersion,
+    process: &Holder,
+) -> Result<Started, BuildError> {
+    let state_dir = composition.state_dir();
+    let mut record = StartRecord {
+        version: version.clone(),
+        process: process.clone(),
+        step: StartStep::OpeningBranch,
+        since: SystemTime::now(),
+        end: None,
+    };
+    write_record(&state_dir, &record);
+    let mut output = None;
+    let mut failing = Vec::new();
+    let text: &str = version.as_ref();
+    let started = build::start_stepped(composition, text, &mut |step| {
+        record.step = step;
+        record.since = SystemTime::now();
+        write_record(&state_dir, &record);
+        match step {
+            StartStep::CheckingBase => check_start(composition, version, &mut output, &mut failing),
+            StartStep::OpeningBranch | StartStep::PlacingPapers | StartStep::Up => Ok(()),
+        }
+    });
+    record.since = SystemTime::now();
+    record.end = Some(match &started {
+        Ok(_) => {
+            record.step = StartStep::Up;
+            StartEnd::Up
+        }
+        Err(error) => StartEnd::Refused {
+            why: error.sentence(text),
+            failing,
+            output,
+        },
+    });
+    write_record(&state_dir, &record);
+    started
+}
+
+/// Refuses a start whose design names `existing` paths the integration branch does not hold, and
+/// one whose base is red or cannot be checked; `output` takes the file of the gate's output.
+fn check_start(
+    composition: &Composition,
+    version: &ReleaseVersion,
+    output: &mut Option<PathBuf>,
+    failing: &mut Vec<TestName>,
+) -> Result<(), BuildError> {
+    let text: &str = version.as_ref();
+    if let Ok(vcs) = composition.vcs()
+        && let Some(why) = missing_paths_refusal(
+            composition.root(),
+            composition.manifest(),
+            vcs.as_ref(),
+            text,
+            Design::Signed,
+            None,
+        )
+    {
+        return Err(BuildError::Refused(why));
+    }
+    let run = run_base(composition, version).map_err(|error| {
+        BuildError::Refused(format!(
+            "the base of {text} could not be checked, so the build does not start: {error}"
+        ))
+    })?;
+    *output = run.output;
+    match run.state {
+        CheckState::Failed => {
+            let (why, names) = base_refusal(text, output.as_deref());
+            *failing = names;
+            Err(BuildError::Refused(why))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The sentence of a start refused on a red base of `version`.
+pub fn red_base(version: &str) -> String {
+    format!(
+        "red base: the gate fails on the base of {version}; fix it, then start again \
+         (zaf check base --version {version} has the gate's lines)"
+    )
+}
+
+/// How many of the gate output's last lines a refusal quotes when no failing test is named.
+const QUOTED_LINES: usize = 15;
+
+/// The sentence of a start refused on a red base of `version`, and the failing tests the gate's
+/// `output` file names (0.6.5 design D3). With none named, the sentence quotes the output's last
+/// lines. The file's path is the record's `output`, which the screens print. An unreadable file
+/// adds nothing.
+pub fn base_refusal(version: &str, output: Option<&Path>) -> (String, Vec<TestName>) {
+    let mut why = red_base(version);
+    let Some(path) = output else {
+        return (why, Vec::new());
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return (why, Vec::new());
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let names = failing_tests(&text);
+    if names.is_empty() {
+        let lines: Vec<&str> = text.lines().collect();
+        let from = lines.len().saturating_sub(QUOTED_LINES);
+        why.push_str(&format!(
+            "; no failing test is named, the output ends:\n{}",
+            lines[from..].join("\n")
+        ));
+    }
+    (why, names)
+}
+
+/// Writes the start's record. A record that cannot be written stops no start: it is said on stderr.
+fn write_record(state_dir: &Path, record: &StartRecord) {
+    if let Err(error) = start_record::write(state_dir, record) {
+        crate::eprintln_zaf!("zaf spawn: warning: the start's record was not written: {error}");
+    }
 }
 
 /// [`start`] with the environment's variable `names` and the time `now` given.

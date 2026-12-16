@@ -982,7 +982,7 @@ impl Arrange for LocalArrange {
     }
 
     fn edit_body(&self, id: TicketId, body: &str) {
-        self.add(id, ChangeKind::Edit, body);
+        self.add(id, ChangeKind::Edit { title: None }, body);
     }
 
     fn put_label(&self, id: TicketId, name: &str) {

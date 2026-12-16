@@ -42,7 +42,10 @@ fn every_kind_reads_back_as_it_was_written() {
             add: vec![Label::from("claimed")],
             remove: vec![Label::from("ready")],
         },
-        ChangeKind::Edit,
+        ChangeKind::Edit { title: None },
+        ChangeKind::Edit {
+            title: Some(TicketTitle::from("A new title")),
+        },
         ChangeKind::Comment,
         ChangeKind::Report {
             reporter: instance(),

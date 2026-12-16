@@ -212,26 +212,25 @@ impl Phases {
         if self.running.is_some() || chair.phase.session.is_some() {
             return Vec::new();
         }
-        for tab in &chair.tabs {
-            let Some(state) = tab.state.as_ref() else {
-                continue;
-            };
-            if !self.looked.insert(tab.root.clone()) {
-                continue;
-            }
-            let Some(version) = first_due(state) else {
-                continue;
-            };
-            let records = begin::window::records(
-                &crate::composition::state_dir_of(&tab.root),
-                version.as_str(),
-            );
-            if !records.is_empty() {
-                let root = tab.root.clone();
-                return chair.resume_phase(root, version);
-            }
+        let project = &chair.project;
+        let Some(state) = project.state.as_ref() else {
+            return Vec::new();
+        };
+        if !self.looked.insert(project.root.clone()) {
+            return Vec::new();
         }
-        Vec::new()
+        let Some(version) = first_due(state) else {
+            return Vec::new();
+        };
+        let records = begin::window::records(
+            &crate::composition::state_dir_of(&project.root),
+            version.as_str(),
+        );
+        if records.is_empty() {
+            return Vec::new();
+        }
+        let root = project.root.clone();
+        chair.resume_phase(root, version)
     }
 
     /// Sends `signal` to the session's process group, while there is a session.
@@ -586,8 +585,8 @@ impl Work<'_> {
             self.started(phase, &ready);
             let end = match adopted.record.state {
                 WindowState::Ended { end, .. } => end,
-                WindowState::Running { pid, .. } => {
-                    self.say(PhaseEvent::InWindow(Some(pid)));
+                WindowState::Running { process } => {
+                    self.say(PhaseEvent::InWindow(Some(process.pid)));
                     window::wait_end(&adopted.path)
                 }
                 WindowState::Handed => WindowEnd::HungUp,
@@ -707,9 +706,15 @@ impl Work<'_> {
         };
         match completion {
             Ok(Completion::Signed(path)) => {
-                let next = match begin::begin(board.as_ref(), &request) {
+                // What is due now, not the phase a reopen asked for by name (D22).
+                let now = BeginRequest {
+                    phase: None,
+                    deliverable: None,
+                    ..request
+                };
+                let next = match begin::begin(board.as_ref(), &now) {
                     Ok(BeginOutcome::Due { phase: next, .. }) if next != phase => {
-                        Some(phase_word(next).to_owned())
+                        Some(next.words().to_owned())
                     }
                     _ => None,
                 };

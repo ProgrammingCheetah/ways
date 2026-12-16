@@ -12,6 +12,37 @@ mod memory_chair {
     }
 
     #[test]
+    fn chair_note_records_one_project_and_the_question_box() {
+        let note = note();
+        let section = note
+            .split("## One project, the last-known screen and the question box (0.6.5)")
+            .nth(1)
+            .expect("the chair note has no 0.6.5 section")
+            .split("\n## ")
+            .next()
+            .unwrap_or_default();
+        for words in [
+            "opens one project",
+            "named reversal of 0.5.3's goal of many projects",
+            "palette's next tab",
+            "`<state>/cache/chair.json`",
+            "look, not act",
+            "loading, last known (with its age), fresh, or failed",
+            "One question box",
+            "Esc and Ctrl-C dismiss it",
+            "one at a time, the oldest first",
+            "Why nothing can move",
+            "How the scheduler ended",
+            "tell stopped from died",
+        ] {
+            assert!(
+                section.contains(words),
+                "the chair note's 0.6.5 section does not say `{words}`"
+            );
+        }
+    }
+
+    #[test]
     fn chair_note_records_the_outside_window() {
         let note = note();
         let section = note

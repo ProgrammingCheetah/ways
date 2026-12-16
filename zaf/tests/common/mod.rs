@@ -427,6 +427,22 @@ pub fn broker_up(root: &Path) -> zaf::app::broker::Broker {
 }
 
 /// The exit code, stdout and stderr of a run, for asserting on.
+/// Starts `command`'s child with SIGINT at its default disposition, whatever the parent ignores
+/// (0.6.5 D42), and its blocked-signal mask cleared.
+pub fn interrupt_at_default(command: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    use zaf::adapters::process::CleanSignals;
+    command.clean_signals();
+    // SAFETY: `signal` is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    command
+}
+
 pub fn outcome(output: &Output) -> (i32, String, String) {
     (
         output.status.code().expect("exit code"),

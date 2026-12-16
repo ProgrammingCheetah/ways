@@ -30,6 +30,8 @@ defaults:
 
 env:
   JJ_VERSION: v0.46.0
+  # The test runner's version; a newer one is taken by changing it here (D44).
+  NEXTEST_VERSION: 0.9.120
   JJ_USER: zaf-ci
   JJ_EMAIL: zaf-ci@example.invalid
 
@@ -69,11 +71,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo build --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # nextest runs each test as its own process and retries a failed one (zaf/.config/nextest.toml);
-      # it does not run doc tests, so those keep `cargo test`.
+      # nextest runs each test as its own process and retries a failed one and fails a test that passed
+      # only on a retry, naming it (zaf/.config/nextest.toml); it does not run doc tests, so those
+      # keep `cargo test`.
       - uses: taiki-e/install-action@v2
         with:
-          tool: nextest
+          tool: nextest@${{ env.NEXTEST_VERSION }}
       - run: cargo nextest run --locked
       - run: cargo test --doc --locked
 

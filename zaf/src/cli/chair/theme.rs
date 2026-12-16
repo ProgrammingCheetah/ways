@@ -45,16 +45,6 @@ impl Theme {
     pub fn bold(self) -> Style {
         Style::new().add_modifier(Modifier::BOLD)
     }
-
-    /// The current tab's name: bold and underlined.
-    pub fn current(self) -> Style {
-        let style = self.bold();
-        if self.colour {
-            style.add_modifier(Modifier::UNDERLINED)
-        } else {
-            style.add_modifier(Modifier::REVERSED)
-        }
-    }
 }
 
 /// The style SGR parameters `code` set: bold, dim, the eight colours and the 256-colour form.

@@ -31,6 +31,38 @@ def load_fixtures():
     return out
 
 
+BEHAVIOUR_WAIT_FIXTURES = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", "..", "zaf", "tests", "data", "plan-graph"
+)
+
+
+class BehaviourWaitFixtures(unittest.TestCase):
+    """0.6.5 D10 to D14: the reference gives the graphs of the behaviour wait fixtures (31, 32),
+    read as filed in the crate's copy, which the optimiser's own test reads too."""
+
+    def test_the_reference_gives_the_graphs_of_the_behaviour_wait_fixtures(self):
+        paths = sorted(
+            glob.glob(os.path.join(BEHAVIOUR_WAIT_FIXTURES, "31-*.json"))
+            + glob.glob(os.path.join(BEHAVIOUR_WAIT_FIXTURES, "32-*.json"))
+        )
+        self.assertEqual(len(paths), 2)
+        for path in paths:
+            with open(path) as handle:
+                fixture = json.load(handle)
+            with self.subTest(fixture["name"]):
+                options = fixture["options"]
+                plan, after = optimize(fixture["plan"], options["lift"], options["interfaces"])
+                expect = fixture["expect"]
+                self.assertEqual(plan["nodes"], expect["plan"]["nodes"])
+                # The waits are a set, as the optimiser's own test reads them: the fixture's
+                # listing is not the reference's sort.
+                key = lambda order: json.dumps(order, sort_keys=True)
+                self.assertEqual(sorted(plan["orders"], key=key), sorted(expect["plan"]["orders"], key=key))
+                self.assertEqual(plan["kept"], expect["plan"]["kept"])
+                self.assertEqual(after, expect["after"])
+                self.assertEqual(baseline(fixture["plan"])[1], expect["before"])
+
+
 class Fixtures(unittest.TestCase):
     def test_there_are_fixtures(self):
         self.assertGreaterEqual(len(load_fixtures()), 30)

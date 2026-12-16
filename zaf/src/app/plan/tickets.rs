@@ -31,8 +31,6 @@ use crate::domain::plan::{
 };
 use crate::domain::{SecurityTrigger, TaskField, TaskModel, TaskSize, TaskTemplate, TicketId};
 
-/// What a wait on a turn is written as: `turn:<area>` in an order.
-const TURN_PREFIX: &str = "turn:";
 /// An interface ticket's one acceptance line (D11).
 const INTERFACE_ACCEPTANCE: &str = "the gate passes with every stand-in";
 
@@ -355,7 +353,7 @@ fn lines_of(
         .iter()
         .filter(|order| order.to == *node)
         .filter_map(|order| {
-            let area = order.needs.as_str().strip_prefix(TURN_PREFIX)?;
+            let area = order.turn_area()?;
             Some(Turn(order.from.clone(), Area::from(area)))
         })
         .collect();

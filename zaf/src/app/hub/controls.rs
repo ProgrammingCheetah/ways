@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::app::spawn::stop::{StopError, Stopped};
-use crate::domain::TicketId;
+use crate::domain::{TicketId, VersionState};
 
 mod answer;
 mod drop;
@@ -47,6 +47,9 @@ pub type Ruler = dyn Fn(&Path, TicketId, &str) -> Result<Option<TicketId>, Failu
 /// What `POST /api/stop` runs for a task from a project's root: `zaf spawn stop`, as the caller
 /// composes it. A refusal of the state and a failure of a backend are told apart.
 pub type Stopper = dyn Fn(&Path, TicketId) -> Result<Stopped, Failure> + Send + Sync;
+
+/// What reads the state of a version for the project at a root, for the controls that start work.
+pub type VersionReader = dyn Fn(&Path, &str) -> VersionState + Send + Sync;
 
 /// Why a control did not do what it was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +111,7 @@ pub struct Controls {
     tick: Option<Arc<dyn Ticker>>,
     watch: Option<Arc<dyn Watcher>>,
     answer: Option<Arc<Ruler>>,
+    versions: Option<Arc<VersionReader>>,
 }
 
 impl Controls {
@@ -119,7 +123,15 @@ impl Controls {
             tick: None,
             watch: None,
             answer: None,
+            versions: None,
         }
+    }
+
+    /// Reads a version's state with `versions`, not from the project's own files.
+    #[must_use]
+    pub fn with_versions(mut self, versions: Arc<VersionReader>) -> Self {
+        self.versions = Some(versions);
+        self
     }
 
     /// Builds `POST /api/watch` on `watch`, which starts and stops a project's watch.
@@ -175,10 +187,9 @@ impl Controls {
                 .tick
                 .as_deref()
                 .map(|tick| tick::run(self.home.as_deref(), tick, body)),
-            "/api/watch" => self
-                .watch
-                .as_deref()
-                .map(|watch| watch::run(self.home.as_deref(), watch, body)),
+            "/api/watch" => self.watch.as_deref().map(|watch| {
+                watch::run(self.home.as_deref(), self.versions.as_deref(), watch, body)
+            }),
             "/api/answer" => self
                 .answer
                 .as_deref()

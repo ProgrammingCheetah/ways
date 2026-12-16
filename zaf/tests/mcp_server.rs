@@ -344,6 +344,7 @@ fn launched_server(project: &mut Project) -> Command {
         task: zaf::domain::TicketId::from(9),
         workspace: project.root.clone(),
         phase_run: None,
+        planning: None,
     };
     let run = composition.state_dir().join("runs").join("programmer-1");
     std::fs::create_dir_all(&run).expect("the launch's run folder");

@@ -136,6 +136,57 @@ fn the_hub_refuses_whom_it_cannot_tell() {
 }
 
 #[test]
+fn hub_refuses_its_key_inside_a_planning_session() {
+    use crate::app::actions::PhaseEnv;
+    use crate::app::begin::window::{self, WindowRecord, WindowState};
+    use crate::app::release::Phase;
+
+    let home = tempfile::tempdir().expect("home");
+    let project = tempfile::tempdir().expect("project");
+    std::fs::write(project.path().join(".zaf.toml"), "").expect("manifest");
+    Projects::add(home.path(), project.path()).expect("listed");
+    let state = project.path().join(STATE_DIR);
+    let record = WindowRecord {
+        root: project.path().to_owned(),
+        version: "0.6.5".to_owned(),
+        phase: Phase::Design,
+        env: PhaseEnv {
+            version: "0.6.5".to_owned(),
+            phase: "design".to_owned(),
+            release_dir: project.path().join("release"),
+            input: None,
+            ready: None,
+            deliverable: None,
+            lock: None,
+            header: None,
+        },
+        state: WindowState::Handed,
+    };
+    let path = window::hand(&state, &record).expect("handed");
+    // No session runs yet: the test process is outside.
+    let judge = judge_over(home.path().to_owned());
+    assert_eq!(judge(std::process::id()), Standing::Outside);
+    // A window claims it: this process runs the session, so it is inside.
+    let this = process::this().expect("this process");
+    window::claim(&path, this).expect("claimed");
+    let me = judge(std::process::id());
+    assert_eq!(me, Standing::Inside("design session of 0.6.5".to_owned()));
+
+    let guard = Guard::start(false).expect("a key");
+    let link = guard.link("http://127.0.0.1:7777").expect("a link");
+    let socket =
+        LinkSocket::serve(home.path(), Some(link.clone()), Arc::clone(&judge)).expect("serves");
+    let refused = fetch(home.path(), &me).expect_err("refused");
+    assert!(matches!(refused, LinkError::Inside(_)), "got {refused:?}");
+    assert!(!refused.to_string().contains(key_of(&link)));
+    // The hub refuses on its own, too, seeing who is on the line.
+    let asked = fetch(home.path(), &Standing::Outside).expect_err("refused by the hub");
+    assert!(matches!(&asked, LinkError::Refused(_)), "got {asked:?}");
+    assert!(!asked.to_string().contains(key_of(&link)));
+    socket.release();
+}
+
+#[test]
 fn a_reply_reads_back_as_written() {
     for reply in [
         Reply::Link("http://h:1/#key=ab".to_owned()),

@@ -14,6 +14,7 @@ use crate::app::begin::window::{self, WindowEnd, WindowRecord, WindowState};
 use crate::app::begin::{self, PhaseRun};
 use crate::app::release::{self, Phase, ReleaseFolder};
 use crate::domain::{DocumentSignature, SignatureState};
+use crate::ports::Holder;
 
 /// Asks `window-open` for a window in the project at `root`, for `version`, running this command
 /// line: `Ok` once a window was asked for, else the action's own sentence.
@@ -115,7 +116,7 @@ pub fn open(ask: &WindowOf, state_dir: &Path, record: &WindowRecord, wait: Durat
 fn claimed(path: &Path) -> Option<Option<u32>> {
     match window::read(path).ok()?.state {
         WindowState::Handed => None,
-        WindowState::Running { pid, .. } => Some(Some(pid)),
+        WindowState::Running { process } => Some(Some(process.pid)),
         WindowState::Ended { .. } => Some(None),
     }
 }
@@ -126,7 +127,7 @@ fn claimed(path: &Path) -> Option<Option<u32>> {
 /// A session's pid goes a moment before its window writes how it ended, so a pid found gone is
 /// read once more after [`SETTLE`] before it counts as a hang-up.
 pub fn wait_end(path: &Path) -> WindowEnd {
-    let alive = |pid| process::holder_of(pid).is_some();
+    let alive = |holder: &Holder| process::window_alive(holder);
     loop {
         match ended(path, &alive) {
             Some(WindowEnd::HungUp) => {
@@ -140,10 +141,10 @@ pub fn wait_end(path: &Path) -> WindowEnd {
 }
 
 /// How the session of the record at `path` ended, none while it goes on.
-fn ended(path: &Path, alive: &dyn Fn(u32) -> bool) -> Option<WindowEnd> {
+fn ended(path: &Path, alive: &dyn Fn(&Holder) -> bool) -> Option<WindowEnd> {
     match window::read(path).map(|record| record.state) {
         Ok(WindowState::Ended { end, .. }) => Some(end),
-        Ok(WindowState::Running { pid, .. }) if !alive(pid) => Some(WindowEnd::HungUp),
+        Ok(WindowState::Running { process }) if !alive(&process) => Some(WindowEnd::HungUp),
         Ok(_) => None,
         Err(_) => Some(WindowEnd::HungUp),
     }
@@ -166,7 +167,9 @@ pub fn adopt(state_dir: &Path, version: &str, folder: &ReleaseFolder) -> Option<
     for (path, record) in window::records(state_dir, version) {
         match record.state {
             WindowState::Handed => {}
-            WindowState::Running { pid, .. } if process::holder_of(pid).is_some() => {
+            WindowState::Running {
+                process: ref holder,
+            } if process::window_alive(holder) => {
                 running.get_or_insert(Adopted { path, record });
             }
             WindowState::Running { .. } | WindowState::Ended { .. } => {

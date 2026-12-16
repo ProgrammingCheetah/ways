@@ -222,7 +222,7 @@ fn objectives_opens_the_designer_with_the_phase_header() {
             ("ZAF_PHASE", "objectives"),
             ("ZAF_VERSION", "0.6.0"),
             ("ZAF_RELEASE_DIR", ".teams/releases/0.6.0"),
-            ("ZAF_PHASE_INPUT", "must not be named"),
+            ("ZAF_PHASE_INPUT", ".teams/releases/0.6.0/understanding.md"),
         ],
     );
     assert_eq!(code, 0, "{said}");
@@ -233,7 +233,7 @@ fn objectives_opens_the_designer_with_the_phase_header() {
         "objectives",
         "0.6.0",
         ".teams/releases/0.6.0",
-        "Input: understanding.md",
+        "Input: .teams/releases/0.6.0/understanding.md",
         "objectives.md",
         "scope.md",
         "zaf takes the Engineer's signature",
@@ -242,7 +242,6 @@ fn objectives_opens_the_designer_with_the_phase_header() {
     ] {
         assert!(prompt.contains(words), "{words}: {prompt}");
     }
-    assert!(!prompt.contains("must not be named"), "{prompt}");
     assert!(
         prompt.ends_with("\n\n/teams:objectives 0.6.0"),
         "the command follows the header: {prompt}"

@@ -19,8 +19,6 @@ pub enum Run {
     Window(Key),
     /// Focus this pane, then press this key in it.
     In(PaneId, Key),
-    /// Show the next project.
-    NextTab,
     /// List the newest signed release's Deliverables, to reopen Understanding on the one picked
     /// (D12).
     Reopen,
@@ -70,6 +68,7 @@ pub const SECTIONS: [Section; 6] = [
                 Run::In(PaneId::Epics, Key::Enter),
             ),
             entry("Sign the selected epic", "s", key('s')),
+            entry("Archive the epic's version", "A", key('A')),
             entry("Dependency graph of the epic", "d", key('d')),
             entry("Flip the graph: before/after", "v", key('v')),
         ],
@@ -107,7 +106,6 @@ pub const SECTIONS: [Section; 6] = [
             entry("Undo the last ruling", "u", key('u')),
             entry("Maximise this pane", "^w o", Run::Window(Key::Char('o'))),
             entry("Equal panes", "^w =", Run::Window(Key::Char('='))),
-            entry("Next project", "1-9", Run::NextTab),
             entry("Quit (the build goes on)", "q", key('q')),
         ],
     },

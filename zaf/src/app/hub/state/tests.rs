@@ -615,6 +615,7 @@ fn the_hub_shows_the_scheduler_from_its_lock() {
     assert_eq!(
         state.watch,
         Some(WatchState {
+            end: None,
             running: true,
             pid: Some(4242),
             since: Some("1970-01-01T00:16:40Z".to_owned()),
@@ -1471,4 +1472,65 @@ fn hub_shows_no_hold_on_an_epic_the_tick_launches_on() {
     let world = World::new();
     let state = world.gather(at(1_000));
     assert_eq!(state.epics[0].hold, None);
+}
+
+/// The keys of a JSON object, sorted.
+fn keys_of(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// D32: the page is drawn from the gathered state, and what the chair learned about versions
+/// stays out of its JSON: no key of the project, its status or an epic names a version's state.
+#[test]
+fn hub_page_state_is_unchanged_by_versions() {
+    let world = World::new();
+    world
+        .board
+        .add_ticket(task(2, "Claimed one", TicketState::Ready));
+    let json = serde_json::to_value(world.gather(at(1_000))).expect("serializes");
+
+    assert_eq!(
+        keys_of(&json),
+        [
+            "bookkeeper_failed",
+            "epics",
+            "escalations_unread",
+            "gathered_at",
+            "instances",
+            "last_tick",
+            "missing",
+            "orphaned",
+            "problems",
+            "project",
+            "questions",
+            "queue",
+            "reason",
+            "releases_due",
+            "root",
+            "status",
+            "watch",
+        ]
+    );
+    assert_eq!(
+        keys_of(&json["status"]),
+        [
+            "cycles",
+            "dead_blockers",
+            "guard",
+            "next_version",
+            "slots",
+            "unparsed"
+        ]
+    );
+    let text = serde_json::to_string(&json).expect("text");
+    for word in ["archived", "version_state", "versions"] {
+        assert!(!text.contains(word), "{word} in the page's state");
+    }
 }

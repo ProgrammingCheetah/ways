@@ -23,6 +23,16 @@
   ],
   "fs": [
     {
+      "name": "bubblewrap.rs",
+      "role": "Bubblewrap: the SessionLock port over bwrap (0.6.5 D37, D38): everything read-only, the session's own /tmp and processes, the root read-only over /tmp, then the plan's writable, read-only and hidden paths (a missing one skipped), unset variables",
+      "node": false
+    },
+    {
+      "name": "bubblewrap/",
+      "role": "tests.rs: a real bwrap, one test per row of the box",
+      "node": false
+    },
+    {
       "name": "clock.rs",
       "role": "the machine's local UTC offset (localtime_r), for printing a clock time",
       "node": false
@@ -119,7 +129,7 @@
     },
     {
       "name": "process.rs",
-      "role": "the process table: a Holder (pid plus start time), whether it still runs, and this process's ancestors, from /proc or ps; the scheduler's stop signals (SIGINT, SIGTERM) caught into an atomic",
+      "role": "the process table: a Holder (pid plus start time), whether it still runs, and this process's ancestors, from /proc or ps; the scheduler's stop signals (SIGINT, SIGTERM) caught into an atomic; CleanSignals, a Command whose program begins with no signal blocked (0.6.5 D42), a stand-in until its task",
       "node": false
     },
     {

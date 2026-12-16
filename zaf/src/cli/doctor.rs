@@ -231,6 +231,7 @@ mod tests {
             actions_dir: path("project actions dir", true),
             logins: Vec::new(),
             zaf_login: None,
+            session_lock: None,
             mcp: McpCheck::Ok,
             profile_mcp: Vec::new(),
             profile_gaps: Vec::new(),
@@ -265,6 +266,7 @@ mod tests {
             older_actions: Vec::new(),
             preflight: Vec::new(),
             old_guard_file: None,
+            release_untold: None,
             repository: None,
             git_version: None,
         }

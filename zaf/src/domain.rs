@@ -16,6 +16,7 @@ mod container;
 mod deliverables;
 mod document_signature;
 mod epic;
+mod failing_tests;
 mod finding;
 mod ids;
 mod instance;
@@ -36,6 +37,7 @@ pub mod spawn;
 mod task;
 mod text;
 mod ticket;
+mod version_state;
 
 pub use answer::{
     ANSWER_WORD_LIMIT, Answer, AnswerError, AnsweredQuestion, Citation, QuoteCheckError, Verdict,
@@ -63,14 +65,15 @@ pub use container::{
 pub use deliverables::{
     Deliverable, DeliverableId, RowKind, deliverables, shape_faults, trace_faults, unclear_lines,
 };
-pub use document_signature::{DocumentSignature, SignatureState};
+pub use document_signature::{DocumentSignature, SignatureState, signed_once};
 pub use epic::done::{EpicTasks, done_epics};
 pub use epic::{
-    BodyHash, CHALLENGER_ROLE, Epic, EpicRecord, EpicStage, EpicTask, GroupName, PLAN_AGAIN_MARK,
-    PLANNING_ROLE, PlanAgain, RELEASE_PREFIX, RecordComment, ReleaseVersion, Signature,
-    SignatureError, all_signed, of_version, release_of, report_graph, stale_challenges,
-    with_release,
+    BodyHash, CHALLENGER_ROLE, ClosedEpic, Epic, EpicRecord, EpicStage, EpicTask, GroupName,
+    PLAN_AGAIN_MARK, PLANNING_ROLE, PlanAgain, RELEASE_PREFIX, RecordComment, ReleaseVersion,
+    ReplaceRefusal, Signature, SignatureError, all_signed, of_version, release_of, replace_rule,
+    report_graph, stale_challenges, with_release,
 };
+pub use failing_tests::{TestName, failing_tests};
 pub use finding::{Finding, FindingSource, Location, Severity};
 pub use ids::{CommitId, IdError, PageId, Pid, RepoPath, TicketId, TreeId};
 pub use instance::{Instance, InstanceName, InstanceNumber, RoleName};
@@ -101,3 +104,4 @@ pub use ticket::{
     DEFAULT_TASK_TYPE, NewEpic, NewTask, OpenTicket, Standing, StandingAt, Ticket, TicketBody,
     TicketSummary, TicketTitle, TicketType, TicketUrl,
 };
+pub use version_state::{ArchivedBy, Shown, StateAnswers, VersionState};

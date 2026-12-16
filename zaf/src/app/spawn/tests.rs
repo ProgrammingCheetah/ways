@@ -2644,3 +2644,33 @@ fn tick_launches_planning_and_challenger_through_launch() {
         );
     }
 }
+
+#[test]
+fn epic_held_open_is_one_problem_naming_the_dependency() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state_dir = dir.path().join(".zaf");
+    let board = FakeBoard::default();
+    let epic = TicketId::from(1);
+    board.add_challenged_epic(epic, "Issue 1");
+    board.add_ticket(ticket(10, Some(1), "", TicketState::Done));
+    board.add_ticket(ticket(7, None, "", TicketState::Blocked));
+    board.add_dependency(epic, TicketId::from(7));
+    let said = || -> Vec<String> {
+        prepare(&board, &state_dir, &manifest(), &|_| true, &tick())
+            .expect("prepares")
+            .closed
+            .iter()
+            .map(tick::Closing::line)
+            .collect()
+    };
+
+    assert_eq!(
+        said(),
+        ["epic #1 is not closed: it depends on #7, still open"]
+    );
+    assert!(said().is_empty(), "the next tick does not say it again");
+    assert_eq!(board.calls("close_epic"), 0, "the board is not asked");
+
+    board.close(TicketId::from(7));
+    assert_eq!(said(), ["closed epic #1: every task done"]);
+}

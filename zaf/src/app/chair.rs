@@ -22,12 +22,15 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::app::epic::sign_version::{ShownEpic, VersionSigned};
 use crate::app::hub::controls::Failure;
 use crate::app::hub::next::NextKind;
 pub use crate::app::hub::state::FixVerb;
 use crate::app::hub::state::{ProblemKind, TicketCost, WaitState};
+use crate::app::release::Phase;
 use crate::domain::{
-    BatchDue, EpicStage, RulingText, TicketId, TypedRulingError, check_typed_ruling, printable,
+    BatchDue, ClosedEpic, EpicStage, RulingText, TicketId, TypedRulingError, VersionState,
+    check_typed_ruling, printable,
 };
 use crate::manifest::ProjectName;
 use crate::newtype::text_newtype;
@@ -35,11 +38,15 @@ use crate::newtype::text_newtype;
 mod build;
 pub mod facts;
 pub mod gatherer;
+pub mod load;
 pub mod look;
 pub mod pending;
+pub mod snapshot;
+#[cfg(test)]
+mod versions_tests;
 
-pub use build::{SettingSource, build, build_with, slots_source};
-pub use facts::BookkeeperFacts;
+pub use build::{SettingSource, build, build_with, slots_source, start_view};
+pub use facts::{BookkeeperFacts, archived_questions};
 
 pub use crate::domain::ReleaseVersion;
 
@@ -48,8 +55,32 @@ text_newtype! {
     FixCommand
 }
 
+/// One version as the chair shows it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VersionView {
+    /// The version.
+    pub version: ReleaseVersion,
+    /// Its state.
+    pub state: VersionState,
+    /// The phase it is due for.
+    pub phase: Phase,
+    /// Whether it is the current version.
+    pub current: bool,
+    /// Its unsigned epics.
+    pub unsigned: Vec<TicketId>,
+}
+
+/// What the Epics pane's two switches ask for (design D30); both are off when the chair opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Switches {
+    /// `h`: the archived versions' epics show.
+    pub archived: bool,
+    /// `c`: only the current version's epics show; it wins over `archived`.
+    pub only_current: bool,
+}
+
 /// One project as the chair draws it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChairState {
     /// The project's name, from its manifest; its folder's name when the manifest cannot be read.
     pub project: ProjectName,
@@ -67,6 +98,11 @@ pub struct ChairState {
     pub now: NowView,
     /// The open epics, in issue order.
     pub epics: Vec<EpicView>,
+    /// The versions the epics are of, with each one's state (design 0.6.5, D30).
+    pub versions: Vec<VersionView>,
+    /// The closed epics of the active versions, read with every refresh: number, title and
+    /// version only.
+    pub closed: Vec<ClosedEpic>,
     /// The questions that wait for a batch and are the Bookkeeper's, not the Engineer's (design
     /// 0.6.2, D19).
     pub bookkeeper: BookkeeperView,
@@ -85,6 +121,49 @@ impl ChairState {
         self.epics.iter().find(|view| view.number == epic)
     }
 
+    /// What `stuck.why` reads, from what the chair already holds. What the chair does not read
+    /// (a wait on CI, the papers, a failed login, the tasks that wait) is left as nothing in the
+    /// way; a scheduler it could not be told of counts as running.
+    pub fn stuck_facts(&self) -> crate::app::status::stuck::StuckFacts {
+        use crate::domain::spawn::hold::EpicHold;
+        let open: Vec<&EpicView> = self
+            .epics
+            .iter()
+            .filter(|epic| !epic.closed && epic.stage != EpicStage::Done)
+            .collect();
+        crate::app::status::stuck::StuckFacts {
+            running: self.now.running.len(),
+            ready: self.now.ready,
+            waiting_on_outside: 0,
+            open_epics: open.len(),
+            version_built: false,
+            open_questions: self
+                .inbox
+                .iter()
+                .filter(|item| item.question.is_some())
+                .filter_map(|item| item.number)
+                .collect(),
+            held_epics: open
+                .iter()
+                .filter_map(|epic| {
+                    let reason = epic.hold.clone()?;
+                    Some((
+                        epic.number,
+                        EpicHold::Stated {
+                            reason,
+                            way_out: epic.hold_way_out.clone().unwrap_or_default(),
+                        },
+                    ))
+                })
+                .collect(),
+            waiting_tasks: Vec::new(),
+            login_failed: false,
+            budget_stopped: self.now.guard.as_ref().is_some_and(|guard| guard.tight),
+            papers: None,
+            scheduler_runs: self.now.watch.as_ref().is_none_or(|watch| watch.running),
+        }
+    }
+
     /// The inbox items that wait on the Engineer: all but the offer to begin the next version,
     /// which waits on nobody.
     pub fn waiting(&self) -> usize {
@@ -100,11 +179,129 @@ impl ChairState {
         version: Option<&ReleaseVersion>,
         except: &BTreeSet<TicketId>,
     ) -> usize {
+        self.unsigned_epics(version, except).count()
+    }
+
+    /// The open epics of `version` that are not signed, `except` those left out: the one count
+    /// the Ready to Sign line and the version's question share.
+    pub fn unsigned_epics<'a>(
+        &'a self,
+        version: Option<&'a ReleaseVersion>,
+        except: &'a BTreeSet<TicketId>,
+    ) -> impl Iterator<Item = &'a EpicView> + 'a {
         self.epics
             .iter()
-            .filter(|epic| epic.release.as_ref() == version)
-            .filter(|epic| epic.stage == EpicStage::Unsigned && !except.contains(&epic.number))
-            .count()
+            .filter(move |epic| epic.release.as_ref() == version)
+            .filter(move |epic| epic.stage == EpicStage::Unsigned && !except.contains(&epic.number))
+    }
+
+    /// The state with Waiting on You's Sign lines rolled up per version (design 0.6.5, D49): one
+    /// `Ready to Sign: <version> (n epics)` for each version whose state may ask and that has an
+    /// unsigned epic, in the place of its epics' own lines; an epic with no version, or of a
+    /// version not listed, keeps its own; an epic of a version that may not ask has none. Only the
+    /// chair's view is rolled up: the browser page keeps its line per epic (D32).
+    #[must_use]
+    pub fn with_ready_to_sign(&self) -> Self {
+        let mut shown = self.clone();
+        let mut lines: BTreeSet<&ReleaseVersion> = BTreeSet::new();
+        shown.inbox = Vec::with_capacity(self.inbox.len());
+        for item in &self.inbox {
+            let epic = match (item.kind, item.number) {
+                (NextKind::Sign, Some(number)) => self.epic(number),
+                _ => None,
+            };
+            let Some(version) = epic.and_then(|epic| epic.release.as_ref()) else {
+                shown.inbox.push(item.clone());
+                continue;
+            };
+            let Some(view) = self.versions.iter().find(|view| &view.version == version) else {
+                shown.inbox.push(item.clone());
+                continue;
+            };
+            if view.state.answers().may_ask && lines.insert(&view.version) {
+                shown.inbox.push(self.ready_to_sign(&view.version, item));
+            }
+        }
+        shown
+    }
+
+    /// The Ready to Sign line of `version`, in the place of `first`, its first epic's line.
+    fn ready_to_sign(&self, version: &ReleaseVersion, first: &InboxItem) -> InboxItem {
+        let none = BTreeSet::new();
+        let epics: Vec<&EpicView> = self.unsigned_epics(Some(version), &none).collect();
+        let n = epics.len();
+        let word = if n == 1 { "epic" } else { "epics" };
+        InboxItem {
+            kind: NextKind::Sign,
+            title: format!("Ready to Sign: {version} ({n} {word})"),
+            blocks: epics
+                .iter()
+                .map(|epic| epic.total.saturating_sub(epic.done))
+                .sum(),
+            how: format!("Read the {n} unsigned {word} of {version}, then sign them."),
+            command: None,
+            link: first.link.clone().filter(|_| n == 1),
+            number: None,
+            question: None,
+            begins: None,
+        }
+    }
+
+    /// The current version, when one is marked.
+    pub fn current(&self) -> Option<&ReleaseVersion> {
+        self.versions
+            .iter()
+            .find(|view| view.current)
+            .map(|view| &view.version)
+    }
+
+    /// Whether `version` is one the chair shows only with its switch: an archived one. A version
+    /// that is not among [`versions`](Self::versions), or whose state cannot be read, is shown.
+    fn withheld(&self, version: &ReleaseVersion) -> bool {
+        self.versions
+            .iter()
+            .find(|view| &view.version == version)
+            .is_some_and(|view| matches!(view.state, VersionState::Archived(_)))
+    }
+
+    /// The archived versions among [`versions`](Self::versions).
+    pub fn archived_versions(&self) -> Vec<ReleaseVersion> {
+        self.versions
+            .iter()
+            .filter(|view| matches!(view.state, VersionState::Archived(_)))
+            .map(|view| view.version.clone())
+            .collect()
+    }
+
+    /// The state as the Epics pane lists it under `switches` (design D30): every open epic and
+    /// every closed one of the active versions, each epic of an archived version only with
+    /// `switches.archived` (its closed epics being `archived_closed`, read when that was first
+    /// asked), and with `switches.only_current` only the current version's, which wins over the
+    /// other. An epic of no version shows, marked, unless only the current version does.
+    #[must_use]
+    pub fn listed(&self, switches: Switches, archived_closed: &[ClosedEpic]) -> Self {
+        let mut shown = self.clone();
+        let archived = if switches.archived {
+            archived_closed
+        } else {
+            &[]
+        };
+        let mut epics: Vec<EpicView> = self.epics.clone();
+        for closed in self.closed.iter().chain(archived) {
+            if epics.iter().all(|epic| epic.number != closed.id) {
+                epics.push(EpicView::closed(closed));
+            }
+        }
+        epics.retain(|epic| {
+            if switches.only_current {
+                self.current().is_some() && epic.release.as_ref() == self.current()
+            } else {
+                switches.archived || epic.release.as_ref().is_none_or(|v| !self.withheld(v))
+            }
+        });
+        epics.sort_by_key(|epic| epic.number);
+        shown.epics = epics;
+        shown
     }
 
     /// The questions in the inbox: what the tab bar counts beside the project's name.
@@ -113,6 +310,18 @@ impl ChairState {
             .iter()
             .filter(|item| item.question.is_some())
             .count()
+    }
+
+    /// The state with the questions of archived versions, `archived`, left out of Waiting on You
+    /// and of the Bookkeeper's waiting list (design D36). They stay open on the board.
+    #[must_use]
+    pub fn without_archived(&self, archived: &BTreeSet<TicketId>) -> Self {
+        let mut shown = self.without(archived);
+        shown
+            .bookkeeper
+            .questions
+            .retain(|question| !archived.contains(&question.number));
+        shown
     }
 
     /// The state with the questions of `hidden` taken out of the inbox: the ones whose ruling is
@@ -128,7 +337,7 @@ impl ChairState {
 }
 
 /// One thing that waits on the Engineer: an item of the hub's Next for you list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InboxItem {
     /// What it is.
     pub kind: NextKind,
@@ -159,7 +368,7 @@ impl InboxItem {
 }
 
 /// A question in full.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QuestionView {
     /// The whole question, without the `Raised on` line.
     pub text: String,
@@ -177,7 +386,7 @@ pub struct QuestionView {
 }
 
 /// Who escalated a question to the Engineer and why, as the chair shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EscalationView {
     /// Who escalated it: a Bookkeeper's instance, or `zaf`.
     pub by: String,
@@ -187,7 +396,7 @@ pub struct EscalationView {
 
 /// The questions that wait on the Bookkeeper while it is on, and when its next batch is due
 /// (design 0.6.2, D19): what [`ChairState`] shows apart from what waits on the Engineer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BookkeeperView {
     /// The questions that wait on the Bookkeeper, lowest first.
     pub questions: Vec<WaitingQuestion>,
@@ -215,7 +424,7 @@ impl Default for BookkeeperView {
 }
 
 /// A question that waits on the Bookkeeper.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WaitingQuestion {
     /// Its issue number.
     pub number: TicketId,
@@ -235,7 +444,7 @@ impl QuestionView {
 }
 
 /// What kind of trouble a problem is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TroubleKind {
     /// The project cannot run: a manifest, a token, a board, stale profiles, a folder gone.
     Project(ProblemKind),
@@ -248,7 +457,7 @@ pub enum TroubleKind {
 }
 
 /// Why the spawner skips a task, or can never start it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TaskTrouble {
     /// The board lists it ready, but its body does not follow the task template.
     Unparsed,
@@ -259,7 +468,7 @@ pub enum TaskTrouble {
 }
 
 /// One thing that is wrong.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProblemItem {
     /// What kind it is.
     pub kind: TroubleKind,
@@ -280,7 +489,7 @@ pub struct ProblemItem {
 }
 
 /// What runs now and what is due.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NowView {
     /// The instances running now.
     pub running: Vec<RunningLine>,
@@ -292,6 +501,9 @@ pub struct NowView {
     pub due: Vec<ReleaseDue>,
     /// Whether the project's scheduler runs; none when it could not be told.
     pub watch: Option<WatchView>,
+    /// The build's last start, from its record; none when no start wrote one.
+    #[serde(default)]
+    pub start: Option<StartView>,
     /// The slots and how many are in use; none when they could not be told.
     pub slots: Option<SlotsView>,
     /// Where the slots value comes from, as `default` or the layer file's path relative to the
@@ -304,7 +516,7 @@ pub struct NowView {
 }
 
 /// The slots: `[spawn] slots` and how many are in use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SlotsView {
     /// The manifest's `[spawn] slots`.
     pub total: u32,
@@ -313,7 +525,7 @@ pub struct SlotsView {
 }
 
 /// The guard as `zaf guard` last wrote it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GuardView {
     /// Its line as `zaf status` prints it: `green 12% ($30 of $250)`, `no budget set`.
     pub line: String,
@@ -322,7 +534,7 @@ pub struct GuardView {
 }
 
 /// The machine's budget and the units its live instances use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BudgetView {
     /// The units in use: every live instance's memory, summed.
     pub in_use: crate::domain::Units,
@@ -331,7 +543,7 @@ pub struct BudgetView {
 }
 
 /// An instance that runs now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RunningLine {
     /// The ticket it is named by: its task, else its epic; none when neither could be told.
     pub ticket: Option<TicketId>,
@@ -348,7 +560,7 @@ pub struct RunningLine {
 }
 
 /// A release whose objectives or design are due.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseDue {
     /// The version.
     pub version: ReleaseVersion,
@@ -358,8 +570,33 @@ pub struct ReleaseDue {
     pub command: String,
 }
 
+/// Where a build's start is, or how it ended (0.6.5 design D2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StartView {
+    /// The step it is at, or was at when it ended, as the start says it.
+    pub step: String,
+    /// How it stands.
+    pub outcome: StartOutcome,
+}
+
+/// How a start stands.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StartOutcome {
+    /// It runs at its step.
+    Running,
+    /// The build is up.
+    Up,
+    /// It was refused, or died, and says why.
+    Refused {
+        /// Why, in the start's words.
+        why: String,
+        /// The failing tests it names.
+        failing: Vec<String>,
+    },
+}
+
 /// Whether the project's scheduler (`zaf spawn --watch`) runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WatchView {
     /// Whether it runs now.
     pub running: bool,
@@ -367,10 +604,13 @@ pub struct WatchView {
     pub pid: Option<u32>,
     /// The version it builds, while it runs.
     pub version: Option<ReleaseVersion>,
+    /// How the scheduler that no longer runs ended; none while one runs, and when none has run.
+    #[serde(default)]
+    pub end: Option<crate::app::hub::state::WatchEnd>,
 }
 
 /// An open epic and a square for each of its tickets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EpicView {
     /// Its issue.
     pub number: TicketId,
@@ -388,11 +628,42 @@ pub struct EpicView {
     pub total: u32,
     /// The first question open on the epic itself.
     pub question: Option<TicketId>,
+    /// Why its planning is held, in the hold's own words; none when it is not held.
+    pub hold: Option<String>,
+    /// What clears that hold; none when it is not held.
+    pub hold_way_out: Option<String>,
     /// One square per ticket that counts, in id order.
     pub squares: Vec<Square>,
+    /// Whether it is closed on the board: only its number, title and version were read.
+    pub closed: bool,
 }
 
 impl EpicView {
+    /// The row of a closed epic: finished, with no ticket read.
+    pub fn closed(epic: &ClosedEpic) -> Self {
+        Self {
+            number: epic.id,
+            title: printable(&epic.title),
+            stage: EpicStage::Done,
+            half_filed: false,
+            release: Some(ReleaseVersion::from(printable(epic.version.as_str()))),
+            done: 0,
+            total: 0,
+            question: None,
+            hold: None,
+            hold_way_out: None,
+            squares: Vec::new(),
+            closed: true,
+        }
+    }
+
+    /// The version it is of as the pane words it: the version, or `no version`.
+    pub fn version_text(&self) -> String {
+        self.release
+            .as_ref()
+            .map_or_else(|| "no version".to_owned(), ToString::to_string)
+    }
+
     /// The stage as the chair words it: `half filed` while the filing is unfinished, else the
     /// epic's stage.
     pub fn stage_text(&self) -> String {
@@ -415,7 +686,7 @@ impl EpicView {
 }
 
 /// A ticket as its square shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Square {
     /// The ticket.
     pub ticket: TicketId,
@@ -442,7 +713,7 @@ pub struct Square {
 }
 
 /// The state a square shows: each has a symbol as well as a colour where it is drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SquareState {
     /// Done.
     Done,
@@ -613,6 +884,26 @@ pub trait ChairActions: Send + Sync {
     /// Signs the epic as `zaf epic sign` does, refused inside an instance: true when it is signed
     /// now, false when its signature already held its body.
     fn sign(&self, signing: &Signing) -> Result<bool, Failure>;
+
+    /// Signs a version's epics as they read when the box asked (`version.sign`), refused inside an
+    /// instance. The default says it cannot, an answer every caller can live with.
+    fn sign_version(&self, signing: &VersionSigning) -> Result<VersionSigned, Failure> {
+        let _ = signing;
+        Err(Failure::Failed(
+            "this chair cannot sign a version".to_owned(),
+        ))
+    }
+}
+
+/// The Engineer's yes to signing a version: each epic with the hash of the text the box asked on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionSigning {
+    /// The project's root.
+    pub root: PathBuf,
+    /// The version.
+    pub version: ReleaseVersion,
+    /// Each epic as it read when the box asked.
+    pub shown: Vec<ShownEpic>,
 }
 
 /// How writing an action went.

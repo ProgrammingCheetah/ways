@@ -1,8 +1,10 @@
 //! `zaf spawn start --version <v>`: starts the project's scheduler detached and prints its pid
 //! (M13, D19, I11).
 //!
-//! The start is the app layer's ([`crate::app::spawn::scheduler::start`]), the one the chair's `b`
-//! runs; this verb only validates the version as the hub's controls do ([`valid_version`]), lifts
+//! The start is the app layer's ([`crate::app::spawn::scheduler::start`], the launch
+//! [`crate::app::spawn::scheduler::start_detached`] makes). This verb launches it at once and
+//! checks nothing itself: the scheduler launched opens the branch, checks the base and places the
+//! papers (0.6.5 design D1), and says a refusal in its log. This verb only validates the version as the hub's controls do ([`valid_version`]), lifts
 //! the build's stop mark ([`mark::clear_stopped`], design 0.6.1 D14), which the chair's `b` never
 //! does, runs it from the project's root over this machine's processes and says what happened.
 //! A run the stop ended does not count once the mark is lifted, so only its phase runs again
@@ -10,8 +12,8 @@
 //! nothing. A new start
 //! prints the pid and the log's path; a scheduler already holding the lock is handed back (its pid,
 //! said to be running already) and nothing is started. Both exit `0`. An invalid version exits `1`
-//! and starts nothing; a start that failed or ended at once, or a project that cannot be read,
-//! exits `2`. With `--json` it prints an object with `pid`, `started` and `log`, the log being
+//! and starts nothing; a start that failed or ended at once (a step's refusal that early among
+//! them), or a project that cannot be read, exits `2`. With `--json` it prints an object with `pid`, `started` and `log`, the log being
 //! `null` for a scheduler handed back.
 
 use std::path::Path;
@@ -22,8 +24,10 @@ use crate::app::chair::ReleaseVersion;
 use crate::app::check::base::check_base;
 use crate::app::hub::controls::{Failure, valid_version};
 use crate::app::release::{Design, missing_paths_refusal};
-use crate::app::spawn::scheduler::{Processes, Start, start};
+use crate::app::spawn::scheduler::{Processes, Start, red_base, start};
+use crate::app::spawn::start_record::{self, StartEnd, StartRecord};
 use crate::app::spawn::stop::mark;
+use crate::app::versions::{Versions, refuse_start};
 use crate::cli::json::json_line;
 use crate::composition::{Composition, state_dir_of};
 use crate::manifest::Manifest;
@@ -38,6 +42,8 @@ pub struct Said {
     pub err: Option<String>,
     /// The exit code.
     pub code: u8,
+    /// The pid of the start launched, whose record the verb then follows.
+    pub launched: Option<u32>,
 }
 
 /// Runs `zaf spawn start --version <version>` from the project at the current directory, over this
@@ -52,23 +58,134 @@ pub fn run(cli: &Cli, version: &str) -> u8 {
         Ok(composition) => composition,
         Err(error) => return exit::fail_composition(&path, &error),
     };
-    if let Some(why) = pre_start_refusal(&composition, version) {
+    if let Some(why) = archived_refusal(&composition, version) {
         crate::eprintln_zaf!("zaf {path}: {why}");
         return REFUSED;
     }
+    start_and_follow(&composition, version, cli.json, &path)
+}
+
+/// Starts the build of `version` in a process of its own over this machine's processes, says what
+/// happened (errors as `zaf <path>: …`) and follows a new start's record to its end; the exit
+/// code of `zaf spawn start`. `epic sign` starts the build through it as well (0.6.5 design E4).
+pub(super) fn start_and_follow(
+    composition: &Composition,
+    version: &str,
+    json: bool,
+    path: &str,
+) -> u8 {
     let machine = crate::cli::chair::build::machine::Real;
-    let said = start_said(composition.root(), version, &machine, cli.json);
+    start_and_follow_with(composition.root(), version, json, path, &machine, |pid| {
+        follow_real(&composition.state_dir(), version, pid)
+    })
+}
+
+/// [`start_and_follow`] over the given `processes`, the new start's record followed by `follow`
+/// (given the pid launched).
+pub(super) fn start_and_follow_with(
+    root: &Path,
+    version: &str,
+    json: bool,
+    path: &str,
+    processes: &dyn Processes,
+    follow: impl FnOnce(u32) -> u8,
+) -> u8 {
+    let said = start_said(root, version, processes, json);
     if let Some(out) = &said.out {
         println!("{out}");
     }
     if let Some(err) = &said.err {
         crate::eprintln_zaf!("zaf {path}: {err}");
     }
-    said.code
+    match (said.launched, said.code, json) {
+        (Some(pid), OK, false) => follow(pid),
+        _ => said.code,
+    }
 }
 
-/// The refusals every start of `version`'s build runs before it starts anything, whoever starts
-/// it: this verb, the chair's `b` and the hub's watch. First the design's `existing` paths the
+/// Follows the start's record on this machine: polled every 200 ms, and given 30 s to show its
+/// first record.
+pub(super) fn follow_real(state_dir: &Path, version: &str, pid: u32) -> u8 {
+    let mut waited = 0;
+    follow(
+        pid,
+        &ReleaseVersion::from(version),
+        &mut || start_record::read(state_dir),
+        &mut || {
+            waited += 1;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            waited <= 150
+        },
+        &mut |line| println!("{line}"),
+    )
+}
+
+/// Waits on the record of the start `pid` launched for `version`, saying each step as it comes,
+/// until it is up or refused (the end), and returns the exit code that end gives: `0` up, `1`
+/// refused, `2` when no record of the start ever showed. `read` gives the record now; `wait`
+/// pauses and says whether to go on while no record has shown; `say` prints one line. No logic of
+/// the start is here: only what its record says.
+pub fn follow(
+    pid: u32,
+    version: &ReleaseVersion,
+    read: &mut dyn FnMut() -> Option<StartRecord>,
+    wait: &mut dyn FnMut() -> bool,
+    say: &mut dyn FnMut(&str),
+) -> u8 {
+    let mut said_step = None;
+    loop {
+        let record = read().filter(|r| r.process.pid == pid && &r.version == version);
+        let Some(record) = record else {
+            if !wait() && said_step.is_none() {
+                say("the start left no record");
+                return BACKEND;
+            }
+            continue;
+        };
+        if said_step != Some(record.step) {
+            say(record.step.label());
+            said_step = Some(record.step);
+        }
+        match &record.end {
+            Some(StartEnd::Up) => return OK,
+            Some(StartEnd::Refused {
+                why,
+                failing,
+                output,
+            }) => {
+                say(&format!("refused: {why}"));
+                if !failing.is_empty() {
+                    let names: Vec<&str> = failing.iter().map(AsRef::as_ref).collect();
+                    say(&format!("failing: {}", names.join(", ")));
+                }
+                if let Some(output) = output {
+                    say(&format!("output: {}", output.display()));
+                }
+                return REFUSED;
+            }
+            None => {
+                wait();
+            }
+        }
+    }
+}
+
+/// The refusal of a start of a version whose state allows no work (0.6.5 design D36): the one
+/// check, at the entry, before anything is launched.
+pub fn archived_refusal(composition: &Composition, version: &str) -> Option<String> {
+    let vcs = composition.vcs().ok();
+    let versions = Versions::read(
+        composition.root(),
+        composition.manifest(),
+        vcs.as_deref(),
+        None,
+    );
+    refuse_start(&versions, &ReleaseVersion::from(version))
+}
+
+/// The refusals the chair's `b` and the hub's watch run before they start anything; this verb runs
+/// none, since the process it launches checks for itself
+/// ([`crate::app::spawn::scheduler::run_start`]). First the design's `existing` paths the
 /// integration branch does not hold ([`start_refusal`], D17), then a red base
 /// ([`red_base_refusal`], D12). `None` when the start may go on; a project with no version control
 /// has no paths checked.
@@ -103,10 +220,7 @@ pub fn start_refusal(
 /// the check and never runs the gate itself (D12, E4).
 pub fn red_base_refusal(state: &Result<CheckState, PortError>, version: &str) -> Option<String> {
     match state {
-        Ok(CheckState::Failed) => Some(format!(
-            "red base: the gate fails on the base of {version}; fix it, then start again \
-             (zaf check base --version {version} has the gate's lines)"
-        )),
+        Ok(CheckState::Failed) => Some(red_base(version)),
         _ => None,
     }
 }
@@ -126,6 +240,7 @@ pub fn start_said(root: &Path, version: &str, processes: &dyn Processes, json: b
             out: None,
             err: Some(not_valid(version)),
             code: REFUSED,
+            launched: None,
         };
     }
     if let Err(error) = mark::clear_stopped(&state_dir_of(root)) {
@@ -133,6 +248,7 @@ pub fn start_said(root: &Path, version: &str, processes: &dyn Processes, json: b
             out: None,
             err: Some(format!("could not lift the build's stop mark: {error}")),
             code: BACKEND,
+            launched: None,
         };
     }
     let release = ReleaseVersion::from(version);
@@ -141,16 +257,22 @@ pub fn start_said(root: &Path, version: &str, processes: &dyn Processes, json: b
             out: Some(line(root, &start, json)),
             err: None,
             code: OK,
+            launched: match start {
+                Start::Started { pid, .. } => Some(pid),
+                Start::Running(_) => None,
+            },
         },
         Err(Failure::Refused(why)) => Said {
             out: None,
             err: Some(why),
             code: REFUSED,
+            launched: None,
         },
         Err(Failure::Failed(why)) => Said {
             out: None,
             err: Some(why),
             code: BACKEND,
+            launched: None,
         },
     }
 }

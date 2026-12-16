@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use super::*;
 use crate::app::actions::PhaseEnv;
@@ -24,6 +24,8 @@ fn record(state: WindowState) -> WindowRecord {
             input: None,
             ready: None,
             deliverable: None,
+            lock: None,
+            header: None,
         },
         state,
     }
@@ -32,8 +34,28 @@ fn record(state: WindowState) -> WindowRecord {
 fn ended() -> WindowState {
     WindowState::Ended {
         end: super::super::WindowEnd::Code(0),
-        at: UNIX_EPOCH + Duration::from_secs(5),
     }
+}
+
+#[test]
+fn begin_opens_no_second_session_while_one_runs() {
+    let state = tempfile::tempdir().unwrap();
+    let holder = Holder {
+        pid: 4242,
+        start: "100".to_owned(),
+    };
+    let path = hand(state.path(), &record(WindowState::Handed)).unwrap();
+    assert!(running_session(state.path(), VERSION, &|_| true).is_none());
+
+    crate::app::begin::window::update(&path, WindowState::Running { process: holder }).unwrap();
+
+    let found = running_session(state.path(), VERSION, &|_| true).expect("a running session");
+    assert_eq!(found.0, path);
+    assert!(
+        running_session(state.path(), VERSION, &|_| false).is_none(),
+        "a record whose process is gone is no running session"
+    );
+    assert!(running_session(state.path(), "0.6.5", &|_| true).is_none());
 }
 
 #[test]
@@ -52,8 +74,10 @@ fn begin_asks_to_sign_an_ended_window_session_first() {
     let running = hand(
         state.path(),
         &record(WindowState::Running {
-            pid: 1,
-            at: UNIX_EPOCH,
+            process: crate::ports::Holder {
+                pid: 1,
+                start: "1970-01-01T00:00:00Z".to_owned(),
+            },
         }),
     )
     .unwrap();
@@ -85,6 +109,67 @@ fn begin_asks_to_sign_an_ended_window_session_first() {
         text.len() > "What we understood.\n\n## Deliverables\n- **DL1.** One.\n".len(),
         "signed: {text}"
     );
+}
+
+#[test]
+fn begin_does_not_ask_to_sign_a_session_closed_half_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let manifest: Manifest = MANIFEST.parse().unwrap();
+    let folder = ReleaseFolder::of(dir.path(), &manifest, VERSION);
+    folder.ensure().unwrap();
+    std::fs::write(
+        folder.understanding_document(),
+        "Half done.\n\n## Deliverables\n- **DL1.** One.\n",
+    )
+    .unwrap();
+    let half = hand(
+        state.path(),
+        &record(WindowState::Ended {
+            end: super::super::WindowEnd::HungUp,
+        }),
+    )
+    .unwrap();
+
+    let ask = |_: &str| -> io::Result<String> { panic!("no prompt") };
+    let resumed = resume_ended(
+        &FakeBoard::default(),
+        &folder,
+        state.path(),
+        VERSION,
+        UNIX_EPOCH,
+        &|| None,
+        &ask,
+    );
+    assert!(resumed.is_empty());
+    assert!(half.exists());
+
+    // Hung up, but it wrote its ready file: it said it was ready, so it is asked.
+    let ready = state.path().join("begin").join(VERSION).join("x.ready");
+    std::fs::write(&ready, "now").unwrap();
+    let mut said = record(WindowState::Ended {
+        end: super::super::WindowEnd::HungUp,
+    });
+    said.env.ready = Some(ready);
+    let said_path = hand(state.path(), &said).unwrap();
+    let asked = RefCell::new(0);
+    let ask = |_: &str| -> io::Result<String> {
+        *asked.borrow_mut() += 1;
+        Ok("n\n".to_owned())
+    };
+    let resumed = resume_ended(
+        &FakeBoard::default(),
+        &folder,
+        state.path(),
+        VERSION,
+        UNIX_EPOCH,
+        &|| None,
+        &ask,
+    );
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(*asked.borrow(), 1);
+    assert!(!said_path.exists());
+    assert!(half.exists());
 }
 
 #[test]

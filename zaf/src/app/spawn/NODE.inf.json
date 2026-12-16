@@ -49,6 +49,11 @@
       "node": false
     },
     {
+      "name": "held_open.rs",
+      "role": "which done epics held open by a dependency were already said (the cache <state>/epics-held-open), so the tick says each once (unsaid)",
+      "node": false
+    },
+    {
       "name": "inline.rs",
       "role": "tick step 3: run each lane entry's zaf-kind action with zaf do, one after another, at no budget cost; a failure never stops the rest",
       "node": false

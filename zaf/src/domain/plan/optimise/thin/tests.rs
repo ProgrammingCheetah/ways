@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use super::thin;
 use crate::domain::plan::optimise::Working;
-use crate::domain::plan::{Behaviour, Name, Node, NodeId, NodeKind, Options, Order, PlanInput};
+use crate::domain::plan::{
+    Behaviour, Name, Node, NodeId, NodeKind, Options, Order, PlanInput, WaitKind,
+};
 
 fn node(id: &str) -> Node {
     Node {
@@ -25,11 +27,17 @@ fn node(id: &str) -> Node {
 }
 
 fn order(from: &str, to: &str, needs: &str) -> Order {
-    Order {
-        from: NodeId::from(from),
-        to: NodeId::from(to),
-        needs: Name::from(needs),
-    }
+    let kind = if needs.starts_with("turn:") {
+        WaitKind::Turn
+    } else {
+        WaitKind::Name
+    };
+    Order::new(
+        NodeId::from(from),
+        NodeId::from(to),
+        Name::from(needs),
+        kind,
+    )
 }
 
 fn thinned(ids: &[&str], orders: Vec<Order>) -> Vec<Order> {

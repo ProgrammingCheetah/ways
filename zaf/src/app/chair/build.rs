@@ -16,16 +16,17 @@ use std::path::Path;
 use super::{
     BookkeeperFacts, BookkeeperView, ChairState, EpicView, EscalationView, GuardView, InboxItem,
     NowView, ProblemItem, QuestionView, ReleaseDue, ReleaseVersion, RunningLine, SlotsView, Square,
-    SquareState, TaskTrouble, TroubleKind, WaitingQuestion, WatchView,
+    SquareState, StartOutcome, StartView, TaskTrouble, TroubleKind, WaitingQuestion, WatchView,
 };
 use crate::app::guard::Level;
 use crate::app::hub::LineState;
 use crate::app::hub::next::{NextItem, NextKind};
 use crate::app::hub::state::{
     EpicState, LineTask, OrphanedClaim, ProjectState, QuestionState, StatusState, WaitKind,
-    WaitState,
+    WaitState, WatchEnd,
 };
 use crate::app::schedule::ask::is_nowhere;
+use crate::app::spawn::start_record::{StartEnd, StartRecord};
 use crate::domain::{EpicStage, TicketId, TicketState, WaitsOn, printable};
 use crate::manifest::{Manifest, ProjectName, Provenance};
 
@@ -136,6 +137,8 @@ pub fn build_with(
             .iter()
             .map(|epic| epic_view(epic, &orphaned, &pulls))
             .collect(),
+        versions: Vec::new(),
+        closed: Vec::new(),
         bookkeeper,
     }
 }
@@ -372,6 +375,24 @@ fn failed_phase(question: &QuestionState, tasks: &[&LineTask]) -> ProblemItem {
     }
 }
 
+/// The start record as the Now pane draws it.
+pub fn start_view(record: &StartRecord) -> StartView {
+    StartView {
+        step: record.step.label().to_owned(),
+        outcome: match &record.end {
+            None => StartOutcome::Running,
+            Some(StartEnd::Up) => StartOutcome::Up,
+            Some(StartEnd::Refused { why, failing, .. }) => StartOutcome::Refused {
+                why: printable(why),
+                failing: failing
+                    .iter()
+                    .map(|name| printable(AsRef::<str>::as_ref(name)))
+                    .collect(),
+            },
+        },
+    }
+}
+
 fn now_view(project: &ProjectState) -> NowView {
     let count = |states: &[TicketState]| {
         project
@@ -410,7 +431,12 @@ fn now_view(project: &ProjectState) -> NowView {
             version: watch
                 .building()
                 .map(|version| ReleaseVersion::from(printable(version))),
+            end: watch.end.as_ref().map(|end| match end {
+                WatchEnd::Ended(end) => WatchEnd::Ended(*end),
+                WatchEnd::Died(line) => WatchEnd::Died(line.as_deref().map(printable)),
+            }),
         }),
+        start: project.start.as_ref().map(start_view),
         slots: project.status.slots.map(|slots| SlotsView {
             total: slots.total,
             in_use: slots.in_use,
@@ -445,11 +471,14 @@ fn epic_view(
             .line_question
             .as_ref()
             .map(|question| TicketId::from(question.number)),
+        hold: epic.hold.as_ref().map(|hold| printable(&hold.reason)),
+        hold_way_out: epic.hold.as_ref().map(|hold| printable(&hold.way_out)),
         squares: epic
             .tasks
             .iter()
             .map(|task| square(task, orphaned, pulls))
             .collect(),
+        closed: false,
     }
 }
 

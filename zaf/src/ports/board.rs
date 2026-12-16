@@ -8,8 +8,9 @@ use std::time::SystemTime;
 
 use super::PortError;
 use crate::domain::{
-    Epic, Escalated, Escalation, Instance, NewEpic, NewTask, OpenTicket, RuledQuestion,
-    RulingRecord, Signature, Standing, StandingAt, Ticket, TicketId, TicketState, TicketType,
+    ClosedEpic, Epic, Escalated, Escalation, Instance, NewEpic, NewTask, OpenTicket,
+    ReleaseVersion, RuledQuestion, RulingRecord, Signature, Standing, StandingAt, Ticket, TicketId,
+    TicketState, TicketType,
 };
 
 /// A user's login on the board's forge (see [`Board::trusted_logins`]). It lives in the domain,
@@ -140,6 +141,9 @@ impl NewQuestion {
     }
 }
 
+/// A question ticket and its ruling text when one was recorded, as [`Board::questions_on`] lists it.
+pub type RaisedQuestion = (Ticket, Option<String>);
+
 /// The board the spawner and every instance read and write.
 pub trait Board {
     /// Where one issue stands as a blocker (see [`Standing`]).
@@ -229,6 +233,18 @@ pub trait Board {
         )))
     }
 
+    /// The closed epics of `versions`, by number, title and version.
+    ///
+    /// Interface: `Board::closed_epics(versions) -> Result<Vec<ClosedEpic>, PortError>`.
+    ///
+    /// A board that cannot list them answers [`PortError::Rejected`] unless it overrides this:
+    /// never none, which would read as no epic closed.
+    fn closed_epics(&self, _versions: &[ReleaseVersion]) -> Result<Vec<ClosedEpic>, PortError> {
+        Err(PortError::Rejected(
+            "this board cannot list its closed epics".to_owned(),
+        ))
+    }
+
     /// Records the Engineer's signature on an epic. A later signature replaces an earlier one
     /// as the one [`Board::epics`] reads.
     ///
@@ -271,6 +287,18 @@ pub trait Board {
         Err(PortError::Rejected(
             "this board cannot file an epic".to_owned(),
         ))
+    }
+
+    /// Replaces the title and body of the unsigned epic `epic` with `new`'s (0.6.5 I12).
+    ///
+    /// Interface: `Board::replace_epic(epic, new) -> Result<(), PortError>`.
+    ///
+    /// A board that cannot replace one answers [`PortError::Rejected`] unless it overrides this.
+    fn replace_epic(&self, epic: TicketId, new: &NewEpic) -> Result<(), PortError> {
+        let _ = new;
+        Err(PortError::Rejected(format!(
+            "this board cannot replace the text of {epic}"
+        )))
     }
 
     /// Whether the backend answers and the board's credential can read and write its
@@ -371,6 +399,18 @@ pub trait Board {
         ))
     }
 
+    /// The issues `epic` depends on that are still open, in number order: while there is one, a
+    /// forge refuses to close the epic (0.6.5 design D7).
+    ///
+    /// Interface: `Board::open_dependencies(epic: TicketId) -> Result<Vec<TicketId>, PortError>`.
+    ///
+    /// A board whose close no dependency holds back answers none, as does a board that does not
+    /// override this.
+    fn open_dependencies(&self, epic: TicketId) -> Result<Vec<TicketId>, PortError> {
+        let _ = epic;
+        Ok(Vec::new())
+    }
+
     /// Closes an open epic as completed (0.6.3 design D25), so [`Board::epics`] no longer lists
     /// it. An epic already closed, however it was closed, is left as it is and the call
     /// succeeds. A ticket that is no epic is [`PortError::Rejected`] and is left as it is; one
@@ -428,10 +468,17 @@ pub trait Board {
     /// A ruled question stays listed: that is how a later reader learns it was settled.
     ///
     /// A board that cannot list them answers [`PortError::Rejected`] unless it overrides this.
-    fn questions_on(&self, task: TicketId) -> Result<Vec<(Ticket, Option<String>)>, PortError> {
+    fn questions_on(&self, task: TicketId) -> Result<Vec<RaisedQuestion>, PortError> {
         Err(PortError::Rejected(format!(
             "this board cannot list the questions raised on {task}"
         )))
+    }
+
+    /// What [`Self::questions_on`] answers for each of `tasks`, in the order asked. A board whose
+    /// list of questions is one read for any number of tickets overrides this to read it once;
+    /// the default asks for each ticket apart.
+    fn questions_on_each(&self, tasks: &[TicketId]) -> Result<Vec<Vec<RaisedQuestion>>, PortError> {
+        tasks.iter().map(|task| self.questions_on(*task)).collect()
     }
 
     /// Opens a question ticket for the Engineer and returns its number.

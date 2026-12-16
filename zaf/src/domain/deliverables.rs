@@ -45,12 +45,13 @@ pub fn deliverables(understanding: &str) -> Vec<Deliverable> {
         .collect()
 }
 
-/// `unclear_lines(document)`: each `Unclear: DL<n>: <why>` line, as its id and its why.
+/// `unclear_lines(document)`: each `Unclear: DL<n>: <why>` line, bulleted or not, as its id
+/// and its why.
 pub fn unclear_lines(document: &str) -> Vec<(DeliverableId, String)> {
     document
         .lines()
         .filter_map(|line| {
-            let rest = line.trim_start().strip_prefix("Unclear:")?;
+            let rest = without_bullet(line).strip_prefix("Unclear:")?;
             let (id, why) = rest.split_once(':')?;
             Some((deliverable_id(id)?, why.trim().to_owned()))
         })
@@ -86,6 +87,16 @@ pub fn shape_faults(understanding: &str) -> Vec<String> {
     if held.is_empty() {
         faults.push("understanding.md holds no Deliverable under `## Deliverables`".to_owned());
     }
+    // One Deliverable has one id: `DL01` would be a second spelling of `DL1`.
+    for deliverable in &held {
+        let id = deliverable.id.as_str();
+        let digits = &id["DL".len()..];
+        if digits.len() > 1 && digits.starts_with('0') {
+            let plain = digits.trim_start_matches('0');
+            let plain = if plain.is_empty() { "0" } else { plain };
+            faults.push(format!("{id} has a leading zero: write DL{plain}"));
+        }
+    }
     let mut seen: Vec<&DeliverableId> = Vec::new();
     let mut twice: Vec<&DeliverableId> = Vec::new();
     for deliverable in &held {
@@ -100,7 +111,11 @@ pub fn shape_faults(understanding: &str) -> Vec<String> {
     for id in twice {
         faults.push(format!("the Deliverable {} appears twice", id.as_str()));
     }
-    if section_lines(understanding).any(|line| line.matches('`').count() >= 2) {
+    // Counted over the whole section: a span may open on one line and close on a later one.
+    let backticks: usize = section_lines(understanding)
+        .map(|line| line.matches('`').count())
+        .sum();
+    if backticks >= 2 {
         faults.push(
             "the Deliverables section holds a backticked span: a file name or a command is a how"
                 .to_owned(),
@@ -176,6 +191,14 @@ fn ids_in(line: &str) -> Vec<DeliverableId> {
     line.split(|c: char| !c.is_ascii_alphanumeric())
         .filter_map(deliverable_id)
         .collect()
+}
+
+/// `line` without its indent and, when it is a list item, without its bullet.
+fn without_bullet(line: &str) -> &str {
+    let line = line.trim_start();
+    line.strip_prefix(['-', '*', '+'])
+        .and_then(|rest| rest.strip_prefix([' ', '\t']))
+        .map_or(line, str::trim_start)
 }
 
 /// The lines under the `## Deliverables` heading, up to the next heading of level one or two.

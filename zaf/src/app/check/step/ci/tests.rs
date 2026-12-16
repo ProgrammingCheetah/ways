@@ -36,6 +36,14 @@ struct ScriptedForge {
 }
 
 impl Forge for ScriptedForge {
+    fn merged_from(
+        &self,
+        _head: &crate::ports::BranchName,
+        _base: &crate::ports::BranchName,
+    ) -> Result<Option<crate::ports::PrRef>, PortError> {
+        Err(crate::ports::cannot_tell_a_merge())
+    }
+
     fn checks(&self, _pr: PrNumber) -> Result<Vec<Check>, PortError> {
         *self.polls.lock().expect("polls") += 1;
         let mut script = self.script.lock().expect("script");

@@ -24,7 +24,8 @@ pub use metadata::{
 };
 pub use phase::{
     LivePhase, PHASES_DIR, Phase, PhaseFacts, PhaseUnreadable, PrFacts, WorkspaceFacts,
-    derive_phase, ended_instances, gather_phase_facts, live_phases, running_tasks,
+    derive_phase, ended_instances, gather_phase_facts, gather_phase_facts_held, live_phases,
+    running_tasks,
 };
 pub(crate) use records::write_whole;
 pub use records::{Ending, RecordUnreadable, SliceRecords, hand_back};
@@ -38,9 +39,9 @@ pub use run::{
     HOOK_HAS_NO_TERMINAL, LOG_VAR, ListedAction, MAX_DEPTH, MINUTE, NO_SUCH_ACTION, NO_TERMINAL,
     NOT_RUN_EXIT, Nesting, PHASE_INPUT_VAR, PHASE_VAR, PhaseEnv, PtySide, READY_VAR,
     RELEASE_DIR_VAR, ROOT_VAR, Refused, RunOutcome, RunRequest, RunResult, RunStep, RunsAs,
-    STATE_VAR, StdioPlan, TIMEOUT_EXIT, Terminal, WORKSPACES_VAR, forbidden_action, last_lines,
-    list_actions, read_action, refuse_forbidden, run_action, run_hook, run_hook_with_input,
-    stdio_plan,
+    STATE_VAR, SessionBox, StdioPlan, TIMEOUT_EXIT, Terminal, WORKSPACES_VAR, forbidden_action,
+    last_lines, list_actions, read_action, refuse_forbidden, run_action, run_hook,
+    run_hook_with_input, stdio_plan,
 };
 pub use slice_env::{BASE_VAR, PR_VAR, SLICE_VAR, SliceContext, TASK_TITLE_VAR, VERSION_VAR};
 

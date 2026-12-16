@@ -16,6 +16,7 @@ mod gate;
 mod processes;
 mod releases;
 mod runner;
+mod session_lock;
 mod shell;
 mod tool_host;
 mod vcs;
@@ -24,7 +25,7 @@ mod verb_runner;
 pub use crate::domain::ChangedFiles;
 pub use board::{
     AccessCheck, Board, ClaimOutcome, ClaimRecord, IssueTypes, Login, NewQuestion,
-    QUESTION_TITLE_LIMIT,
+    QUESTION_TITLE_LIMIT, RaisedQuestion,
 };
 pub use ci_filter::CiFilter;
 pub use container::ContainerRuntime;
@@ -36,6 +37,7 @@ pub use forge::{
     Author, BranchChecks, BranchName, Check, CheckBucket, CheckLink, CheckLog, CheckName, CheckRun,
     CheckState, Forge, JobId, MergeOutcome, MergeStrategy, NewPullRequest, Opened, PrBody, PrLink,
     PrNumber, PrRef, PrTitle, PullRequest, ReviewComment, RuleId, ScanningAlert,
+    cannot_tell_a_merge,
 };
 pub use gate::{Gate, GateLevel, GateRun, GateVerdict};
 pub use processes::{Found, Processes};
@@ -44,6 +46,7 @@ pub use runner::{
     Holder, INSTANCE_VAR, MachineInstance, RUN_VAR, RunOutput, RunRequest, Runner, SIZE_VAR,
     e_is_live, live_use,
 };
+pub use session_lock::{LockPlan, NoLock, SessionLock};
 pub use shell::Shell;
 pub use tool_host::ToolHost;
 pub use vcs::{

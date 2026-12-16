@@ -252,12 +252,16 @@ pub(super) fn run_named_phase(name: &str, terminal: Terminal, phase: PhaseEnv) -
 
 /// [`run_named_phase`] in the project at `root`, from its root rather than the current directory:
 /// the chair runs a release phase of the tab on screen, on the pseudo-terminal it holds.
+///
+/// The session runs in the box the port makes (0.6.5 D38): the pane asks for it, it builds no box
+/// of its own.
 pub(in crate::cli) fn run_named_phase_in(
     root: &Path,
     name: &str,
     terminal: Terminal,
     phase: PhaseEnv,
 ) -> RunOutcome {
+    let phase = super::session_box::boxed(root, phase);
     let version = phase.version.clone();
     run_named_at(
         Some(root),
@@ -293,6 +297,7 @@ pub(in crate::cli) fn run_named_args_in(
 
 /// [`run_named_phase`] for `zaf begin window`: the phase's action on the window's terminal, told
 /// the session's process once it has started.
+/// The session runs in the box the port makes (0.6.5 D38).
 pub(super) fn run_named_window(
     root: &Path,
     name: &str,
@@ -300,6 +305,7 @@ pub(super) fn run_named_window(
     phase: PhaseEnv,
     started: &dyn Fn(u32),
 ) -> RunOutcome {
+    let phase = super::session_box::boxed(root, phase);
     let version = phase.version.clone();
     let step = RunStep {
         dir: None,

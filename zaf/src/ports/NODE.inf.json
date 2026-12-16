@@ -91,6 +91,11 @@
       "node": false
     },
     {
+      "name": "session_lock.rs",
+      "role": "SessionLock: put a command in the box a LockPlan describes (writable, read-only and hidden paths, unset variables), or say why there is none",
+      "node": false
+    },
+    {
       "name": "shell.rs",
       "role": "one command line run to completion",
       "node": false

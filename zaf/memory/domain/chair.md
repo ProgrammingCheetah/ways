@@ -9,7 +9,7 @@ permalink: zaf/domain/chair
 
 # The captain's chair
 
-Bare `zaf` on a terminal opens the chair (release 0.5.3): one full-screen view of the machine's projects, a tab each, from which the Engineer answers questions without leaving zaf. The design is `.teams/releases/0.5.3/design.md` (D1 to D15); this note says how the built core is laid out.
+Bare `zaf` on a terminal opens the chair (release 0.5.3): one full-screen view of the machine's projects, a tab each (one project only from 0.6.5, below), from which the Engineer answers questions without leaving zaf. The design is `.teams/releases/0.5.3/design.md` (D1 to D15); this note says how the built core is laid out.
 
 ## Observations
 
@@ -64,6 +64,20 @@ From 0.6.4 the chair runs the Understanding, objectives and design sessions in t
 - [decision] The pane is the fallback: where no window can open (`window-open` missing, exits 3, fails, or its window does not claim the record within ten seconds) the chair runs the session in its pane as before and says why on the status line (objectives Q9, S7; D20) #window
 - [decision] Quitting the chair leaves a window session running; the chair, and `zaf begin`, ask for the signature of an ended one when next opened (design Q4; D21) #window
 - [rule] `zaf begin` in a terminal is unchanged: Claude gets that terminal (objectives Q9; D15) #window
+
+## One project, the last-known screen and the question box (0.6.5)
+
+From 0.6.5 the chair opens one project, the folder `zaf` is typed in. This is a named reversal of 0.5.3's goal of many projects, a tab each: the tabs, their `1` to `9` keys, the slower reads of hidden projects and the palette's next tab are gone, and outside a project `zaf` says there is none here and how to make one (0.6.5 D23). The design is `.teams/releases/0.6.5/design.md` (E6, E12, E4).
+
+- [decision] One project: the list of the machine's projects stays for the browser page only (D23) #one-project
+- [rule] The last-known screen: after each good read the chair writes what it shows to `<state>/cache/chair.json`, whole, mode 600, marked with its format and the project; at start it draws that at once with its age. A file that does not read, or is of another format or project, is ignored and written again (D24) #last-known
+- [rule] On the last-known screen the Engineer can look, not act: signing, ruling, starting and archiving wait for the first fresh read and say so; after one, a failed read does not stop them (D25) #last-known
+- [rule] A read is in one of four states, `Load`: loading, last known (with its age), fresh, or failed (with why, and what it last knew). Every pane draws its sections from that, so "no epic is open" is said only after a fresh read found none, and a failed read keeps the last good state (D26) #load
+- [rule] One question box: every question zaf asks shows in one box in the middle, over every pane; it takes every key and click, and Esc and Ctrl-C dismiss it (Ctrl-C no longer closes the chair there). The status line keeps only results (D45) #question-box
+- [rule] More than one waiting: one at a time, the oldest first, "1 of 3"; one no longer true leaves by itself (D46). Only two come up by themselves, the papers after a session ends and the version's epics after the design is signed; a dismissed one does not return until the chair is opened again, and a task's question stays in Waiting on You (D47) #question-box
+- [rule] A key typed before the box was drawn answers nothing, and a box that came up by itself ignores keys for a moment (D48); signing no longer waits 5 s for an undo (D51), which replaces the pending queue's wait for a signature #question-box
+- [rule] Why nothing can move: one pure function (`why_stuck`) gives each cause with its way out (an open question, a held epic, tasks waiting on either, a failed login, the budget, papers not on the branch, no scheduler); the chair shows it at the top and `zaf status` prints the same; a board with nothing to build is not stuck (D15) #stuck
+- [rule] How the scheduler ended: it writes why in its lock line (stopped by hand, asked to end, terminal closed, version built, version archived); a line with no end and a dead process reads as died, with the last tick and the last log line, so the chair and `zaf status` tell stopped from died (D16) #scheduler-end
 
 ## Relations
 

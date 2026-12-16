@@ -43,6 +43,8 @@ pub mod report;
 pub mod scheduler;
 pub mod screen;
 pub mod seat;
+pub mod session;
+pub mod session_box;
 pub mod setup;
 pub mod slice;
 pub mod spawn;
@@ -276,8 +278,9 @@ pub enum Verb {
         /// The version to begin.
         #[arg(long, required = true)]
         version: Option<String>,
-        /// `--phase <objectives|design>`: open that phase's shell even when it is not due, to
-        /// change a signed document; design is refused while the objectives are not signed.
+        /// `--phase <understanding|objectives|design>`: open that phase's shell even when it is
+        /// not due, to change a signed document; design is refused while the objectives are not
+        /// signed.
         #[arg(long, value_enum)]
         phase: Option<begin::BeginPhase>,
         /// `--deliverable DL<n>`: with `--phase understanding`, reopen the Understanding on that
@@ -468,6 +471,10 @@ pub enum EpicAction {
         /// The epic's title.
         #[arg(long, allow_hyphen_values = true)]
         title: String,
+        /// Give this unsigned open epic the new text instead of filing one; a signed or closed
+        /// epic is refused (exit 1).
+        #[arg(long, value_name = "EPIC")]
+        replace: Option<TicketId>,
     },
     /// Run the behaviours check and the `Done when:` check on a signed epic and print only their
     /// failures, one line each, and nothing on a pass; with `--json`, the failures as a list. Exit
@@ -530,6 +537,9 @@ pub enum PlanAction {
     /// Post `<!-- zaf:plan-again -->` and the note on the epic, which asks for planning once
     /// more; the scheduler's tick acts on it, this verb only writes it. Refused to every
     /// instance; the Engineer's session, a terminal and the chair run it.
+    ///
+    /// A ruling of yours asks for no re-plan by itself; only a Bookkeeper's ruling with a
+    /// `Re-plan scope:` line does. The note ends the re-plan brief.
     Again {
         /// The epic to plan again.
         epic: TicketId,
@@ -844,6 +854,15 @@ impl Verb {
         let mut path = CommandPath::new(words);
         path.watch = matches!(self, Self::Spawn { watch: true, .. });
         path.serves = matches!(self, Self::Hub { port: Some(_), .. });
+        match self {
+            Self::Epic {
+                action: EpicAction::Show { epic },
+            } => path.epic = Some(*epic),
+            Self::Epic {
+                action: EpicAction::File { version, .. },
+            } => path.version = Some(version.clone()),
+            _ => {}
+        }
         path
     }
 }
@@ -862,13 +881,25 @@ where
     {
         return code;
     }
-    <Cli as clap::Parser>::try_parse_from(args).map_or_else(
+    <Cli as clap::Parser>::try_parse_from(args.clone()).map_or_else(
         |error| {
             // Printing help or an error is best effort: a closed stream changes nothing.
             let _ = error.print();
             u8::try_from(error.exit_code()).unwrap_or(2)
         },
         |cli| {
+            // In a planning session's shell the tools answer from outside (0.6.5 D39): the
+            // line goes to the process that opened the session and nothing runs here. `zaf mcp`
+            // forwards by itself.
+            if !matches!(cli.verb, Verb::Mcp)
+                && let Some(client) = session::from_environment()
+            {
+                return session::forward(&client, &args);
+            }
+            // What a session's tools parse a call's line with, for the openers that serve them.
+            crate::app::mcp::install_checker(std::sync::Arc::new(mcp::Catalog::new(
+                <Cli as clap::CommandFactory>::command(),
+            )));
             // The unit tests call `run` in-process from the crate's own folder: they must
             // never make the real zaf home or this repository's `.zaf/`.
             // The hook runs after every tool call and prints nothing: it makes nothing either.
@@ -907,14 +938,11 @@ fn run_bare() -> Option<u8> {
     let here = std::env::current_dir().ok()?;
     let home = crate::composition::zaf_home();
     let project = project_root(&here, home.as_deref());
-    let projects = home.as_deref().map_or(0, |home| Projects::read(home).len());
-    match chair::bare(terminal, project, projects) {
+    match chair::bare(terminal, project) {
         chair::Bare::Usage => None,
         chair::Bare::Open(project) => {
-            if project.is_some() {
-                first_run();
-            }
-            Some(chair::open(project.as_deref(), home.as_deref()))
+            first_run();
+            Some(chair::open(&project, home.as_deref()))
         }
         chair::Bare::Nowhere => {
             print!("{}", chair::nowhere(&screen::Screen::detect()));

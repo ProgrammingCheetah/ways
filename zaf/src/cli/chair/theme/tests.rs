@@ -42,10 +42,6 @@ fn without_colour_only_bold_and_reverse_are_left() {
     assert_eq!(theme.style(Meaning::Program), theme.bold());
     assert_eq!(theme.style(Meaning::Waiting), theme.bold());
     assert_eq!(
-        theme.current(),
-        Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-    );
-    assert_eq!(
         theme.reverse(),
         Style::new().add_modifier(Modifier::REVERSED)
     );
