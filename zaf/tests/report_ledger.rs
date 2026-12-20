@@ -29,6 +29,7 @@ const TURN: &str = r#"{"type":"assistant","timestamp":"2026-11-04T10:00:05.000Z"
 /// A project whose default config dir is an empty folder of its own, never the machine's.
 fn project(manifest: &str) -> (Project, PathBuf) {
     let mut project = Project::new(manifest);
+    project.release("0.2.0");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));

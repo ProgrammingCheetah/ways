@@ -104,6 +104,25 @@ fn spawn_start_starts_detached() {
 }
 
 #[test]
+fn detached_log_is_named_by_the_number_the_lock_holds() {
+    const ID: &str = "019b3f2a-7c10-7abc-8def-0123456789ab";
+    let (root, _) = project();
+    let folder = root.path().join(".teams/releases").join(ID);
+    fs::create_dir_all(&folder).expect("the release folder");
+    fs::write(folder.join("release.toml"), "number = \"0.6.7\"\n").expect("release.toml");
+    let fake = Fake::default();
+
+    // The chair's `b` names the release by its key.
+    start(root.path(), &ReleaseVersion::from(ID), &fake).expect("started");
+
+    let launched = fake.launched.lock().expect("not poisoned");
+    assert_eq!(launched[0].args, ["spawn", "--watch", "--version", "0.6.7"]);
+    let name = launched[0].log.file_name().and_then(OsStr::to_str);
+    let name = name.expect("a name");
+    assert!(name.ends_with("_spawn-watch-0.6.7.log"), "{name}");
+}
+
+#[test]
 fn spawn_start_hands_back_running() {
     let fake = Fake {
         running: Some(holding(4242)),
@@ -340,7 +359,7 @@ fn refused_start_names_the_failing_test() {
         "running 2 tests\ntest a::passes ... ok\ntest a::breaks ... FAILED\n\nfailures:\n    a::breaks\n\ntest result: FAILED. 1 passed; 1 failed\n",
     )
     .unwrap();
-    let (why, failing) = super::base_refusal("0.6.5", Some(&file));
+    let (why, failing) = super::base_refusal("0.6.5", "0.6.5", Some(&file));
     let names: Vec<&str> = failing.iter().map(AsRef::as_ref).collect();
     assert_eq!(names, ["a::breaks"]);
     assert!(why.starts_with("red base:"), "{why}");
@@ -353,7 +372,7 @@ fn refused_start_with_no_test_named_quotes_the_output() {
     let file = dir.path().join("gate.log");
     let lines: Vec<String> = (1..=40).map(|n| format!("line {n}")).collect();
     fs::write(&file, lines.join("\n")).unwrap();
-    let (why, failing) = super::base_refusal("0.6.5", Some(&file));
+    let (why, failing) = super::base_refusal("0.6.5", "0.6.5", Some(&file));
     assert!(failing.is_empty());
     assert!(why.contains("line 40"), "{why}");
     assert!(why.contains("line 26"), "{why}");

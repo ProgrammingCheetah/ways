@@ -60,24 +60,26 @@ pub(super) fn run(
                     &format!("{root} is gone from this machine, or has no manifest: no watch"),
                 );
             }
-            let version = match project::version_for(home, &entry, given) {
-                Ok(version) => version,
+            let release = match project::version_for(home, &entry, given) {
+                Ok(release) => release,
                 Err(Refusal { status, why }) => return Answer::refused(status, &why),
             };
             // The one check every start makes (D36): the version's state answers; the hub
-            // builds none of its own.
+            // builds none of its own. The state is read by the key, the run takes the number.
+            let key = release.key.as_str();
+            let version = release.number.as_str();
             let state = versions.map_or_else(
-                || read_state(home, &entry.folder, &version),
-                |read| read(&entry.folder, &version),
+                || read_state(home, &entry.folder, key),
+                |read| read(&entry.folder, key),
             );
             // Until version states are built, an open version reads as unknown, so only an
             // archived one is refused here.
             if matches!(state, VersionState::Archived(_))
-                && let Some(why) = state.start_refusal(&version)
+                && let Some(why) = state.start_refusal(version)
             {
                 return Answer::refused("409 Conflict", &why);
             }
-            match watcher.start(&entry.folder, &version) {
+            match watcher.start(&entry.folder, version) {
                 Ok(started) => Answer::done(
                     "200 OK",
                     &serde_json::json!({

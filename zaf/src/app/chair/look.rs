@@ -29,14 +29,16 @@ use crate::app::login::run_failed_on_login;
 use crate::app::plan::show::{PlanView, ShowError, show, show_before};
 use crate::app::plan::verify::verify;
 use crate::app::release::ReleaseFolder;
+use crate::app::releases::{Releases, releases_of};
 use crate::app::schedule::record::{OUTPUT_FILE, PHASES_DIR, read_run, read_text};
 use crate::app::spawn::{RUNS_DIR, runs};
 use crate::composition::Composition;
 use crate::domain::plan::shape::ShapeFailure;
 use crate::domain::schedule::RunRecord;
 use crate::domain::{
-    BodyHash, ClosedEpic, DeliverableId, DocumentSignature, PLANNING_ROLE, TicketId, deliverables,
-    printable, unclear_lines,
+    BodyHash, ClosedEpic, DeliverableId, DocumentSignature, Epic, PLANNING_ROLE, ReleaseNumber,
+    TicketId, VersionState, all_signed, deliverables, next_number, printable, unclear_lines,
+    unnumbered_refusal,
 };
 use crate::manifest::Manifest;
 use crate::ports::Holder;
@@ -63,6 +65,8 @@ pub enum Look {
     Deliverables(ReleaseVersion),
     /// The text of a version's unsigned epics, hashed as the box asks to sign them (D50).
     Version(ReleaseVersion, Vec<TicketId>),
+    /// Whether a release just signed asks for its number, and which to offer (D20).
+    Number(ReleaseVersion),
     /// The closed epics of these archived versions, read when `h` is first pressed (D30).
     ArchivedClosed(Vec<ReleaseVersion>),
 }
@@ -80,8 +84,29 @@ pub enum Looked {
     Deliverables(DeliverablesRead),
     /// A version's epics as the box asks about them.
     Version(VersionRead),
+    /// The number a release asks for.
+    Number(NumberRead),
     /// The closed epics of the archived versions, or why they could not be read.
     ArchivedClosed(Result<Vec<ClosedEpic>, String>),
+}
+
+/// Whether a release asks for its number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberRead {
+    /// The release's key.
+    pub version: ReleaseVersion,
+    /// What the number box shows; none when the release asks for no number; or why that could not
+    /// be read.
+    pub offer: Result<Option<NumberOffer>, String>,
+}
+
+/// What the number box shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberOffer {
+    /// The release as shown, printable.
+    pub shown: String,
+    /// The number the field is filled with.
+    pub next: ReleaseNumber,
 }
 
 /// What one epic of a version's question read: its title and the hash of its text, or why it could
@@ -224,6 +249,7 @@ pub fn read(root: &Path, state_dir: &Path, look: Look, alive: &dyn Fn(&Holder) -
         Look::Graph(epic) => Looked::Graph(Box::new(read_graph(root, epic))),
         Look::Deliverables(version) => Looked::Deliverables(read_deliverables(root, version)),
         Look::Version(version, epics) => Looked::Version(read_version(root, version, &epics)),
+        Look::Number(version) => Looked::Number(read_number(root, state_dir, version)),
         Look::ArchivedClosed(versions) => {
             Looked::ArchivedClosed(read_closed_epics(root, &versions))
         }
@@ -251,8 +277,70 @@ pub fn read_version(root: &Path, version: ReleaseVersion, epics: &[TicketId]) ->
     VersionRead { version, epics }
 }
 
+/// Whether the release `version` of the project at `root` asks for its number, read from its
+/// board and its releases now.
+pub fn read_number(root: &Path, state_dir: &Path, version: ReleaseVersion) -> NumberRead {
+    let offer = Composition::load(root)
+        .map_err(|error| printable(&format!("the manifest cannot be read: {error}")))
+        .and_then(|composition| {
+            let epics = composition
+                .board()
+                .map_err(|error| error.to_string())
+                .and_then(|board| board.epics().map_err(|error| error.to_string()))
+                .map_err(|error| printable(&error))?;
+            let vcs = composition.vcs().ok();
+            let releases = Releases::read(
+                root,
+                composition.manifest(),
+                state_dir,
+                vcs.as_deref(),
+                None,
+            );
+            Ok(number_offer(&releases, &epics, &version))
+        });
+    NumberRead { version, offer }
+}
+
+/// The active releases of `releases` with no number, each by its key and its shown name: the
+/// ones Waiting on You asks a number for once their epics are signed (D21). Only a release with an
+/// ID lacks one, as the start's check has it (D22); a folder that is neither an ID nor a number is
+/// not asked about.
+pub fn unnumbered(releases: &Releases) -> Vec<(ReleaseVersion, String)> {
+    releases
+        .all()
+        .iter()
+        .filter(|release| {
+            unnumbered_refusal(release).is_some() && release.state == VersionState::Active
+        })
+        .map(|release| {
+            (
+                ReleaseVersion::from(printable(release.key.as_str())),
+                printable(&release.shown()),
+            )
+        })
+        .collect()
+}
+
+/// What the number box shows for `version`: an active release with no number whose open epics
+/// are all signed, with the next number (D17, D18).
+pub fn number_offer(
+    releases: &Releases,
+    epics: &[Epic],
+    version: &ReleaseVersion,
+) -> Option<NumberOffer> {
+    let release = releases.resolve(version.as_str()).ok()?;
+    let asks = release.number.is_none()
+        && release.state == VersionState::Active
+        && all_signed(epics, release.key.as_str());
+    asks.then(|| NumberOffer {
+        shown: printable(&release.shown()),
+        next: next_number(&releases.numbers_given()),
+    })
+}
+
 /// The closed epics of `versions` on the board of the project at `root`, printable, or why they
-/// could not be read. No comment and no dependency is read.
+/// could not be read. No comment and no dependency is read. Each is asked for by its release's
+/// key, which its epics name: a released labelled release's number finds them too (D8a).
 pub fn read_closed_epics(
     root: &Path,
     versions: &[ReleaseVersion],
@@ -262,8 +350,13 @@ pub fn read_closed_epics(
     let board = composition
         .board()
         .map_err(|error| printable(&error.to_string()))?;
+    let releases = releases_of(&composition);
+    let keys: Vec<ReleaseVersion> = versions
+        .iter()
+        .map(|version| releases.key_of(version.as_str()))
+        .collect();
     let closed = board
-        .closed_epics(versions)
+        .closed_epics(&keys)
         .map_err(|error| printable(&error.to_string()))?;
     Ok(closed
         .into_iter()

@@ -219,8 +219,14 @@ pub struct PhaseLine {
 /// A release whose objectives or design are due, and the command that runs the phase.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ReleaseLine {
-    /// The version.
+    /// The release's key.
     pub version: String,
+    /// Its label; none until [`Status::with_versions`] gives the releases.
+    pub label: Option<String>,
+    /// What the Engineer reads (0.6.6 D9), for the screen's lines; the JSON has the key and the
+    /// label.
+    #[serde(skip)]
+    pub shown: String,
     /// The phase due: `objectives` or `design`.
     pub phase: String,
     /// The command that runs it.
@@ -236,6 +242,8 @@ impl From<&DueRelease> for ReleaseLine {
     fn from(due: &DueRelease) -> Self {
         Self {
             version: due.version.clone(),
+            label: None,
+            shown: due.shown.clone(),
             phase: due.phase.name().to_owned(),
             command: due.command(),
             way_on: due.way_on().to_owned(),
@@ -251,8 +259,7 @@ pub struct Status {
     pub epics: Vec<EpicLine>,
     /// The releases whose objectives or design are due; empty until [`Status::with_releases`].
     pub releases: Vec<ReleaseLine>,
-    /// Each version with its state; empty until [`Status::with_versions`]. Only the JSON
-    /// carries it (I2).
+    /// Every release in the one order; empty until [`Status::with_versions`].
     pub versions: Vec<VersionLine>,
     /// Tasks open for a claim whose body follows the template; with the placement read
     /// ([`Status::with_placement`]), the tickets in the lane and those the core does not place
@@ -273,9 +280,13 @@ pub struct Status {
     /// one runs, or when none has run.
     pub scheduler_end: Option<String>,
     /// Where the build's start is, or why it was refused or died; none when no start has run or
-    /// it is up ([`start_line`]).
+    /// it is up ([`start_line`]). The release by the name its record holds, its key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    /// [`start`](Self::start) in its parts, for the screen to name the release as shown (0.6.6
+    /// D9) once the versions are read.
+    #[serde(skip)]
+    start_parts: Option<StartLine>,
     /// The held epics as the tick read them, for [`stuck::why_stuck`].
     #[serde(skip)]
     holds: Vec<(TicketId, EpicHold)>,
@@ -587,6 +598,7 @@ pub fn status(
             instance: instance.to_string(),
         })
         .collect();
+    let start = start_line(start_record::read_with(state_dir, alive));
     let screen = Status {
         epics,
         releases: Vec::new(),
@@ -597,7 +609,8 @@ pub fn status(
         stuck: false,
         why_stuck: Vec::new(),
         scheduler_end: None,
-        start: start_line(start_record::read_with(state_dir, alive)),
+        start: start.as_ref().map(|line| line.text(&line.release)),
+        start_parts: start,
         holds: Vec::new(),
         life: scheduler_life(state_dir, alive),
         waiting: None,
@@ -633,21 +646,36 @@ pub fn status(
     Ok(screen.with_held(holds.into_iter().collect()))
 }
 
+/// The line that says where a build's start is, in its parts: the release it starts, and its
+/// step while it runs, its refusal, or that it died while at a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartLine {
+    /// The release, by the name the start's record holds.
+    release: String,
+    /// What follows its name: `: <step>` or ` refused: <why>`.
+    rest: String,
+}
+
+impl StartLine {
+    /// The line, the release named `name`.
+    fn text(&self, name: &str) -> String {
+        format!("start of {name}{}", self.rest)
+    }
+}
+
 /// The line that says where a build's start is: its step while it runs, its refusal, or that it
 /// died while at a step; none when no start ran or it is up.
-fn start_line(record: Option<start_record::StartRecord>) -> Option<String> {
+fn start_line(record: Option<start_record::StartRecord>) -> Option<StartLine> {
     let record = record?;
-    match record.end {
-        Some(start_record::StartEnd::Up) => None,
-        Some(start_record::StartEnd::Refused { why, .. }) => {
-            Some(format!("start of {} refused: {why}", record.version))
-        }
-        None => Some(format!(
-            "start of {}: {}",
-            record.version,
-            record.step.label()
-        )),
-    }
+    let rest = match record.end {
+        Some(start_record::StartEnd::Up) => return None,
+        Some(start_record::StartEnd::Refused { why, .. }) => format!(" refused: {why}"),
+        None => format!(": {}", record.step.label()),
+    };
+    Some(StartLine {
+        release: record.version.to_string(),
+        rest,
+    })
 }
 
 /// The line that says how a scheduler ended; none while one runs or when none has.
@@ -975,8 +1003,9 @@ impl Status {
         if let Some(end) = &self.scheduler_end {
             out.push(vec![piece(Meaning::Failed, clean(end))]);
         }
-        if let Some(start) = &self.start {
-            out.push(vec![piece(Meaning::Waiting, clean(start))]);
+        if let Some(start) = &self.start_parts {
+            let line = start.text(&self.release_shown(&start.release));
+            out.push(vec![piece(Meaning::Waiting, clean(&line))]);
         }
     }
 
@@ -999,6 +1028,7 @@ impl Status {
     pub fn with_releases(mut self, due: &[DueRelease]) -> Self {
         self.releases = due.iter().map(ReleaseLine::from).collect();
         self.inbox.releases_due = due.iter().map(ReleaseDueState::from).collect();
+        self.label_releases();
         self
     }
 
@@ -1006,7 +1036,62 @@ impl Status {
     #[must_use]
     pub fn with_versions(mut self, versions: Vec<VersionLine>) -> Self {
         self.versions = versions;
+        self.label_releases();
         self
+    }
+
+    /// The release `name` names (its key, its number or its ID) as the Engineer reads it
+    /// (0.6.6 D9), from the versions read; `name` itself when none is.
+    fn release_shown(&self, name: &str) -> String {
+        self.versions
+            .iter()
+            .find(|version| {
+                version.version == name
+                    || version.number.as_deref() == Some(name)
+                    || version.id.as_deref() == Some(name)
+            })
+            .map_or_else(|| name.to_owned(), |version| version.shown.clone())
+    }
+
+    /// Gives each release due the label its version carries.
+    fn label_releases(&mut self) {
+        for release in &mut self.releases {
+            release.label = self
+                .versions
+                .iter()
+                .find(|version| version.version == release.version)
+                .and_then(|version| version.label.clone());
+        }
+    }
+
+    /// `releases: a, b · not out: c`: every release in the one order, each as it is shown; none
+    /// with no release.
+    fn releases_line(&self) -> Option<Line> {
+        let (out, not_out): (Vec<&VersionLine>, Vec<&VersionLine>) = self
+            .versions
+            .iter()
+            .partition(|version| version.archived_by.as_deref() == Some("release"));
+        if out.is_empty() && not_out.is_empty() {
+            return None;
+        }
+        let listed = |versions: &[&VersionLine]| {
+            let shown: Vec<String> = versions.iter().map(|one| clean(&one.shown)).collect();
+            shown.join(", ")
+        };
+        let mut line = vec![label("releases: ")];
+        if !out.is_empty() {
+            line.push(piece(Meaning::Noun, listed(&out)));
+        }
+        if !not_out.is_empty() {
+            let lead = if out.is_empty() {
+                "not out: "
+            } else {
+                " · not out: "
+            };
+            line.push(piece(Meaning::Dim, lead));
+            line.push(piece(Meaning::Noun, listed(&not_out)));
+        }
+        Some(line)
     }
 
     /// The screen with the project's name and root, which the items' titles and commands name.
@@ -1087,7 +1172,7 @@ impl Status {
     ///
     /// The blocks come in D23's order: what needs the Engineer (the lines of
     /// [`Self::needs_you`]'s items, in its order), the problems, what is running, the ready,
-    /// waiting and claimed tasks, then the epics, slots, machine, budget and guard.
+    /// waiting and claimed tasks, then the epics, releases, slots, machine, budget and guard.
     pub fn lines(&self, more: bool) -> Vec<Line> {
         let mut out: Vec<Line> = Vec::new();
         let placed = self.needs_you_lines(more, &mut out);
@@ -1111,6 +1196,7 @@ impl Status {
         {
             out.push(Self::epic_line(epic));
         }
+        out.extend(self.releases_line());
         self.board_lines(&mut out);
         out
     }
@@ -1153,19 +1239,22 @@ impl Status {
                         self.question_lines(question, more, out);
                     }
                 }
+                // By the key the item carries: its title names the release as shown (0.6.6 D9).
                 NextKind::Phase => {
                     let release = self.releases.iter().enumerate().find(|(index, release)| {
                         !releases.contains(index)
-                            && item
-                                .title
-                                .starts_with(&format!("Release {}:", release.version))
+                            && item.release.as_deref() == Some(release.version.as_str())
                     });
                     if let Some((index, release)) = release {
                         releases.insert(index);
                         out.extend(Self::release_lines(release));
                     }
                 }
-                NextKind::Unticked | NextKind::Broken | NextKind::Held => {}
+                NextKind::Unticked
+                | NextKind::Broken
+                | NextKind::Held
+                | NextKind::Number
+                | NextKind::NewRelease => {}
             }
         }
         for question in &self.questions {
@@ -1208,10 +1297,14 @@ impl Status {
         line
     }
 
-    /// A due release's lines: `release <v>: <phase> due`, then the way on.
+    /// A due release's lines: `release <shown>: <phase> due`, then the way on.
     fn release_lines(release: &ReleaseLine) -> Vec<Line> {
-        let mut lines = release::due_lines(&release.version, &release.phase);
-        lines.extend(release::unclear_lines(&release.version, &release.unclear));
+        let mut lines = release::due_lines(&release.shown, &release.phase);
+        lines.extend(release::unclear_lines(
+            &release.shown,
+            &release.version,
+            &release.unclear,
+        ));
         lines
     }
 

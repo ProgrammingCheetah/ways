@@ -29,6 +29,7 @@ pub mod plan;
 pub mod pretty;
 mod profile;
 mod quote;
+mod release;
 mod ruling;
 pub mod schedule;
 pub mod screen;
@@ -87,6 +88,11 @@ pub use mcp::{
 pub use memory::{MEBIBYTES_PER_UNIT, Mebibytes, Units};
 pub use profile::Profile;
 pub use quote::Quote;
+pub use release::{
+    Label, LabelRefusal, NumberFacts, NumberRefusal, PLACEHOLDER_LABEL, Release, ReleaseId,
+    ReleaseNumber, ReleaseOrder, check_number, mint_id, next_number, ordered, unique,
+    unnumbered_refusal, waits_to_ship,
+};
 pub use ruling::{
     Escalated, Escalation, EscalationReason, Escalator, QuestionText, Replan, RuledQuestion,
     RulingBy, RulingGap, RulingRecord, RulingSource, RulingText, ScopeLine, TypedRulingError,

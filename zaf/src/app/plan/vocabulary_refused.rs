@@ -75,7 +75,9 @@ pub fn read_vocabulary_refused(run_dir: &Path) -> Option<VocabularyRefused> {
 /// as it is.
 pub fn record_refusal(run_dir: &Path, epic: &Epic, error: &VocabularyLoadError) {
     match error {
-        VocabularyLoadError::NoRelease { .. } | VocabularyLoadError::Vcs(_) => return,
+        VocabularyLoadError::NoRelease { .. }
+        | VocabularyLoadError::NoBase(_)
+        | VocabularyLoadError::Vcs(_) => return,
         VocabularyLoadError::Unsigned { .. }
         | VocabularyLoadError::ManyBlocks { .. }
         | VocabularyLoadError::Block { .. }

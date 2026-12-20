@@ -16,10 +16,6 @@ use crate::composition::Composition;
 use crate::domain::schedule::TickFailure;
 use crate::domain::{CHALLENGER_ROLE, PLANNING_ROLE, Profile, RoleName};
 
-/// The version `[env]` is resolved with: a tick always has one, and no value of it can make the
-/// table unresolvable, so doctor, which has none, stands this in.
-const ANY_VERSION: &str = "0";
-
 /// What a preflight looked at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightCheck {
@@ -54,8 +50,9 @@ impl fmt::Display for PreflightFailure {
 }
 
 /// Every check that fails for `composition`, in the order the tick meets them: the runner of each
-/// role the tick may launch, each profile that is stale or was never generated, then the
-/// manifest's `[env]`. It reads only; the tick rebuilds the profiles no run uses before it asks.
+/// role the tick may launch, then each profile that is stale or was never generated. A manifest
+/// `[env]` that loaded always resolves. It reads only; the tick rebuilds the profiles no run uses
+/// before it asks.
 pub fn preflight(composition: &Composition) -> Vec<PreflightFailure> {
     let manifest = composition.manifest();
     let mut failures: Vec<PreflightFailure> = launchable(composition)
@@ -73,12 +70,6 @@ pub fn preflight(composition: &Composition) -> Vec<PreflightFailure> {
         check: PreflightCheck::Profile(stale.profile),
         detail: TickFailure::from(stale.line()),
     }));
-    if let Err(error) = composition.project_env(Some(ANY_VERSION)) {
-        failures.push(PreflightFailure {
-            check: PreflightCheck::Environment,
-            detail: TickFailure::from(error.to_string()),
-        });
-    }
     failures
 }
 

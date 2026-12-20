@@ -76,6 +76,7 @@ fn screen(composition: &Composition, board: &dyn Board) -> Result<Status, Status
     let screen = screen.with_versions(status::versions::read(
         composition.root(),
         composition.manifest(),
+        &composition.state_dir(),
         composition.vcs().ok().as_deref(),
         composition.forge().ok().as_deref(),
     ));
@@ -92,8 +93,27 @@ fn screen(composition: &Composition, board: &dyn Board) -> Result<Status, Status
     )
 }
 
+/// The key of the release `name` names; a name no release has stands as it is, since the screen
+/// is never refused.
+fn line_release(composition: &Composition, name: &str) -> ReleaseVersion {
+    crate::app::releases::release_key(composition, name)
+}
+
+/// The release of the `bookkeeper` line: the one the scheduler runs for, else the one `named`,
+/// the text of `ZAF_VERSION`, names; none when neither says.
+fn line_version(
+    composition: &Composition,
+    scheduler: Option<&str>,
+    named: Option<&str>,
+) -> Option<ReleaseVersion> {
+    scheduler
+        .or_else(|| named.map(str::trim).filter(|name| !name.is_empty()))
+        .map(|name| line_release(composition, name))
+}
+
 /// The screen with its `bookkeeper` line: the version is the one the project's scheduler runs
-/// for, else `ZAF_VERSION`. A read that fails is the line's `could not read`, never the screen's.
+/// for, else the one `ZAF_VERSION` names, read by its release's key. A read that fails is the
+/// line's `could not read`, never the screen's.
 fn with_bookkeeper_line(
     composition: &Composition,
     board: &dyn Board,
@@ -106,11 +126,8 @@ fn with_bookkeeper_line(
         quiet: section.quiet,
         longest_wait: section.longest_wait,
     };
-    let version = screen
-        .scheduler_version()
-        .map(str::to_owned)
-        .or_else(|| std::env::var("ZAF_VERSION").ok().filter(|v| !v.is_empty()))
-        .map(|version| ReleaseVersion::from(version.as_str()));
+    let named = std::env::var("ZAF_VERSION").ok();
+    let version = line_version(composition, screen.scheduler_version(), named.as_deref());
     let now = std::time::SystemTime::now();
     let line = BookkeeperLine::read(
         board,

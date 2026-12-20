@@ -97,7 +97,7 @@ fn sign_line(number: u64) -> InboxItem {
         link: None,
         number: Some(TicketId::from(number)),
         question: None,
-        begins: None,
+        release: None,
     }
 }
 
@@ -156,6 +156,82 @@ fn dismissed_version_stays_ready_to_sign() {
     assert_eq!(titles(&state.with_ready_to_sign()), titles(&shown));
 }
 
+/// A row of Releases for `key`, read as `name`.
+fn row(key: &str, name: &str) -> ReleaseRow {
+    ReleaseRow {
+        key: ReleaseVersion::from(key),
+        name: name.to_owned(),
+        label: None,
+        out: false,
+        active: true,
+        standing: "epics".to_owned(),
+        folder: Some(format!(".teams/releases/{key}")),
+        current: false,
+        unnumbered: false,
+        number: None,
+    }
+}
+
+/// 0.6.6 D9, D35: a labelled release's Ready to Sign and number lines name it as shown, never its
+/// UUID key, which each carries in a field of its own; one numbered before labels reads as
+/// before.
+#[test]
+fn a_labelled_release_is_ready_to_sign_and_numbered_by_its_label() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let mut state = with_unsigned(
+        vec![
+            unsigned(10, Some(ID)),
+            unsigned(11, Some(ID)),
+            unsigned(12, Some("0.6.5")),
+        ],
+        vec![
+            version(ID, VersionState::Active, true),
+            version("0.6.5", VersionState::Active, false),
+        ],
+    );
+    state.releases = vec![row(ID, "Steadier build"), row("0.6.5", "0.6.5")];
+
+    let shown = state.with_ready_to_sign();
+    assert_eq!(
+        titles(&shown),
+        [
+            "Ready to Sign: Steadier build (2 epics)",
+            "Ready to Sign: 0.6.5 (1 epic)"
+        ]
+    );
+    assert_eq!(
+        shown.inbox[0].how,
+        "Read the 2 unsigned epics of Steadier build, then sign them."
+    );
+    let keys: Vec<Option<ReleaseVersion>> = shown
+        .inbox
+        .iter()
+        .map(|item| item.release.clone())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            Some(ReleaseVersion::from(ID)),
+            Some(ReleaseVersion::from("0.6.5"))
+        ]
+    );
+
+    let mut signed = state.clone();
+    signed.inbox.clear();
+    for epic in &mut signed.epics {
+        epic.stage = EpicStage::Planned;
+    }
+    let numbered =
+        signed.with_number_lines(&[(ReleaseVersion::from(ID), "Steadier build".to_owned())]);
+    let line = &numbered.inbox[0];
+    assert_eq!(
+        line.title,
+        "Number for Steadier build: its epics are signed"
+    );
+    assert_eq!(line.release, Some(ReleaseVersion::from(ID)));
+    assert_eq!(line.command, Some(format!("{NUMBER_COMMAND}{ID}")));
+}
+
 #[test]
 fn version_with_every_epic_signed_is_not_ready_to_sign() {
     let mut state = with_unsigned(
@@ -201,7 +277,8 @@ fn epics_of_an_archived_version_show_only_with_the_switch() {
         },
         &archived,
     );
-    assert_eq!(numbers(&on), vec![90, 100, 200, 300, 400]);
+    // 0.6.4's before 0.6.5's, as the versions stand; the epic of no version last.
+    assert_eq!(numbers(&on), vec![90, 200, 100, 300, 400]);
 }
 
 #[test]

@@ -110,7 +110,7 @@ use crate::domain::{
     CHALLENGER_ROLE, Epic, EpicStage, Instance, Profile, ReleaseVersion, RoleName, RuledQuestion,
     TaskSize, TicketId,
 };
-use crate::manifest::{Manifest, ManifestError};
+use crate::manifest::Manifest;
 use crate::ports::{
     Board, ClaimRecord, ContainerRuntime, Holder, NewQuestion, PortError, RUN_VAR, RunRequest,
     Runner, SIZE_VAR,
@@ -250,6 +250,7 @@ fn read_snapshot(board: &dyn Board, runs: &[Run]) -> Result<(Snapshot, Questions
         rulings: Vec::new(),
         version_holds,
         papers_waiting: BTreeMap::new(),
+        unnumbered: BTreeMap::new(),
     };
     Ok((snapshot, by_issue))
 }
@@ -388,6 +389,9 @@ pub struct Prepared {
     /// The releases whose planning waits for their signed papers on the integration branch, each
     /// with why (0.6.5 design D5), as read for this tick.
     pub papers_waiting: BTreeMap<ReleaseVersion, String>,
+    /// The releases with no number, each with the start check's sentence (0.6.6 design D22), as
+    /// read for this tick.
+    pub unnumbered: BTreeMap<ReleaseVersion, String>,
     /// The tick's plan; its launches are reserved in their run folders.
     pub plan: Plan,
     /// Launches that ended with nobody there to record it, each recorded as `lost`.
@@ -615,6 +619,7 @@ pub fn prepare_ruled(
         &read_rulings,
         &|| false,
         &|_| BTreeMap::new(),
+        &|_| None,
     )
 }
 
@@ -624,6 +629,7 @@ pub fn prepare_ruled(
 /// it holds, no launch is planned or reserved ([`tick::Plan::hold_for_login`]), and
 /// [`Prepared::login_held`] says so. `papers_waiting` names, among the releases it is given, those
 /// whose planning waits for their signed papers on the integration branch (0.6.5 design D5).
+/// `refusal` is the start check: nothing launches for a release it refuses (0.6.6 design D22).
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_reading(
     board: &dyn Board,
@@ -634,6 +640,7 @@ pub fn prepare_reading(
     read_rulings: &dyn Fn() -> Vec<RuledQuestion>,
     login_held: &dyn Fn() -> bool,
     papers_waiting: &dyn Fn(&[ReleaseVersion]) -> BTreeMap<ReleaseVersion, String>,
+    refusal: &dyn Fn(&ReleaseVersion) -> Option<String>,
 ) -> Result<Prepared, SpawnError> {
     let _held = lock(state_dir)?;
     let login_held = login_held();
@@ -720,6 +727,10 @@ pub fn prepare_reading(
         .collect();
     let versions: Vec<ReleaseVersion> = versions.into_iter().collect();
     snapshot.papers_waiting = papers_waiting(&versions);
+    snapshot.unnumbered = versions
+        .iter()
+        .filter_map(|version| Some((version.clone(), refusal(version)?)))
+        .collect();
     let level = read_guard(state_dir)?;
     let owed = owed(state_dir);
     let mut plan = tick::plan_owing(
@@ -779,6 +790,7 @@ pub fn prepare_reading(
         replan_caps,
         login_held,
         papers_waiting: snapshot.papers_waiting,
+        unnumbered: snapshot.unnumbered,
     })
 }
 
@@ -913,15 +925,18 @@ pub struct LaunchContext {
     pub plan_again: Option<PlanAgain>,
 }
 
-/// The manifest's `[env]` table for a launch: `{root}` is the absolute project root and
-/// `{version}` the release the instances build. The runner sets these on top of the
-/// inherited environment, and a name set here wins over an inherited one.
+/// The manifest's `[env]` table for a launch: `{root}` is the absolute project root, and
+/// `{version}` and `{release}` the number and the key of the release the instances build, which
+/// `version` (its `ZAF_VERSION`) and `release` (its `ZAF_RELEASE`, when the caller has one) name
+/// (0.6.6 design D8, D31a). The runner sets these on top of the inherited environment, and a name
+/// set here wins over an inherited one.
 pub fn manifest_env(
     manifest: &Manifest,
     root: &Path,
     version: &str,
-) -> Result<BTreeMap<String, String>, ManifestError> {
-    manifest.env.resolve(root, Some(version))
+    release: Option<&str>,
+) -> BTreeMap<String, String> {
+    crate::app::actions::run_env(root, manifest, Some(version), release)
 }
 
 /// How a launched instance ended.
@@ -1305,6 +1320,7 @@ pub fn plan_only(
         escalated: escalations::ReplanEscalations::default(),
         login_held: false,
         papers_waiting: BTreeMap::new(),
+        unnumbered: BTreeMap::new(),
         failed_challenges: escalations::ChallengeEscalations::default(),
         failed_planning: escalations::PlanningEscalations::default(),
         replan_caps: escalations::ReplanCapEscalations::default(),
@@ -1487,6 +1503,7 @@ fn epic_reason(skip: EpicSkip) -> &'static str {
         EpicSkip::Questioned => "a question is open on it",
         EpicSkip::PlanningRuns => "a planning instance runs on it",
         EpicSkip::VersionHeld => "a vocabulary refusal holds its release's planning",
+        EpicSkip::NoNumber => "its release has no number yet",
         EpicSkip::PapersNotPlaced => {
             "its release's signed papers are not on the integration branch"
         }

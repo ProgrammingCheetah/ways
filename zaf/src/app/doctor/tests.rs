@@ -1115,6 +1115,56 @@ fn doctor_names_guard_settings_left_in_the_old_file() {
 }
 
 #[test]
+fn doctor_names_a_release_file_that_does_not_read() {
+    const ID: &str = "019b3f2a-7c10-7abc-8def-0123456789ab";
+    let dir = tempfile::tempdir().expect("temp dir");
+    put(dir.path(), ".zaf.toml", HEAD);
+    put(
+        dir.path(),
+        ".teams/releases/0.6.6/release.toml",
+        "label = \"Labels\"\n",
+    );
+    put(
+        dir.path(),
+        &format!(".teams/releases/{ID}/release.toml"),
+        "number = \"0.6\"\n",
+    );
+    let report = doctor(dir.path(), &manifest(""), &FakeCommands::new());
+    assert!(!report.passed());
+    let file = dir
+        .path()
+        .join(".teams/releases")
+        .join(ID)
+        .join("release.toml");
+    let lines: Vec<String> = report
+        .lines()
+        .into_iter()
+        .filter(|line| line.starts_with("release file:"))
+        .collect();
+    let [line] = lines.as_slice() else {
+        panic!("one line: {lines:?}");
+    };
+    assert!(line.contains(&file.display().to_string()), "{line}");
+    assert!(line.contains("\"0.6\" is not x.y.z"), "{line}");
+    assert!(
+        line.contains(&format!("release {ID} reads as unknown")),
+        "{line}"
+    );
+    // Once it reads, nothing is said.
+    put(
+        dir.path(),
+        &format!(".teams/releases/{ID}/release.toml"),
+        "number = \"0.6.7\"\n",
+    );
+    let report = doctor(dir.path(), &manifest(""), &FakeCommands::new());
+    assert!(
+        report.release_files.is_empty(),
+        "{:?}",
+        report.release_files
+    );
+}
+
+#[test]
 fn doctor_warns_about_an_unread_toml() {
     let dir = tempfile::tempdir().expect("temp dir");
     put(dir.path(), ".zaf.toml", HEAD);

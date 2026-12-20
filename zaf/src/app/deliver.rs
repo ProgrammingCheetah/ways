@@ -14,6 +14,9 @@
 //!
 //! zaf only reads the store here: every move of a branch, the store's or the checkout's, is an
 //! action's (`store-sync`, `deliver`).
+//!
+//! A release has two names (0.6.6 D25): the build takes its number (the integration branch, the
+//! delivered branch, `ZAF_VERSION`), the papers its key (the release folder, the epics).
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -25,9 +28,9 @@ use super::build::{Runs, judge};
 use super::isolate::copied_instructions;
 use super::local_ci::gate_tree_for;
 use super::release::ReleaseFolder;
-use super::schedule::gather::integration_branch;
+use super::schedule::gather::integration_branch_of;
 use crate::composition::Composition;
-use crate::domain::{RepoPath, TicketId, of_version};
+use crate::domain::{ReleaseNumber, ReleaseVersion, RepoPath, TicketId, of_version};
 use crate::manifest::{IsolatedSection, PROJECT_DIR, ROOT_FILE};
 use crate::ports::{Board, BranchName, CheckState, CommitId, NewQuestion, PortError, TreeId};
 
@@ -89,6 +92,43 @@ pub fn deliver(composition: &Composition, version: &str) -> Result<Delivered, De
     deliver_with_home(composition, version, &home)
 }
 
+/// The two names a delivery takes. A release numbered before labels has one text for both.
+#[derive(Debug, Clone, Copy)]
+struct Names<'a> {
+    /// What the papers are named by: the release folder and the epics.
+    key: &'a str,
+    /// What the build is named by: the branches and `ZAF_VERSION`.
+    number: &'a ReleaseNumber,
+}
+
+/// [`deliver_with_home`] for a release by its two names (0.6.6 D25): the branch takes its number,
+/// the release folder and the epics its key. A release numbered before labels has its number for
+/// its key.
+pub fn deliver_release(
+    composition: &Composition,
+    key: &ReleaseVersion,
+    number: &ReleaseNumber,
+    home: &Path,
+) -> Result<Delivered, DeliverRefusal> {
+    let board = composition.board().ok();
+    release_asking(composition, key, number, home, board.as_deref())
+}
+
+/// [`deliver_release`] raising its question on `board`; none raised with no board.
+fn release_asking(
+    composition: &Composition,
+    key: &ReleaseVersion,
+    number: &ReleaseNumber,
+    home: &Path,
+    board: Option<&dyn Board>,
+) -> Result<Delivered, DeliverRefusal> {
+    let names = Names {
+        key: key.as_str(),
+        number,
+    };
+    delivering(composition, names, home, board)
+}
+
 /// [`deliver`] with the zaf home given instead of read from the environment.
 pub fn deliver_with_home(
     composition: &Composition,
@@ -99,21 +139,43 @@ pub fn deliver_with_home(
     deliver_asking(composition, version, home, board.as_deref())
 }
 
-/// [`deliver_with_home`] raising its question on `board`; none raised with no board.
+/// [`deliver_with_home`] raising its question on `board`; none raised with no board. `version` is
+/// the one text of a release numbered before labels, so it must read as a number: one that does
+/// not is refused with [`PortError::Rejected`], as a release with no number is.
 fn deliver_asking(
     composition: &Composition,
     version: &str,
     home: &Path,
     board: Option<&dyn Board>,
 ) -> Result<Delivered, DeliverRefusal> {
-    let delivered = checked(composition, version, home);
+    let Some(number) = ReleaseNumber::parse(version) else {
+        return Err(PortError::Rejected(format!(
+            "{version} is not a release number: only a numbered release is delivered"
+        ))
+        .into());
+    };
+    let names = Names {
+        key: version,
+        number: &number,
+    };
+    delivering(composition, names, home, board)
+}
+
+/// The delivery of `names`, raising a failed check's question on `board`.
+fn delivering(
+    composition: &Composition,
+    names: Names<'_>,
+    home: &Path,
+    board: Option<&dyn Board>,
+) -> Result<Delivered, DeliverRefusal> {
+    let delivered = checked(composition, names, home);
     if let Err(refusal) = &delivered
-        && let Some(text) = question_text(composition, version, refusal)
+        && let Some(text) = question_text(composition, names, refusal)
         && let Some(board) = board
     {
         // The refusal is the answer whether or not the question could be raised: a board that
         // cannot answer now is asked again at the caller's next try.
-        let _ = raise(board, version, &text);
+        let _ = raise(board, names.key, &text);
     }
     delivered
 }
@@ -121,19 +183,19 @@ fn deliver_asking(
 /// The checks of D7, in order, then the `deliver` action.
 fn checked(
     composition: &Composition,
-    version: &str,
+    names: Names<'_>,
     home: &Path,
 ) -> Result<Delivered, DeliverRefusal> {
     let isolated = isolated_of(composition)?;
-    let integration = integration_of(composition, version)?;
-    let folder = ReleaseFolder::of(composition.root(), composition.manifest(), version);
+    let integration = integration_of(composition, names.number)?;
+    let folder = ReleaseFolder::of(composition.root(), composition.manifest(), names.key);
     let vcs = composition
         .vcs()
         .map_err(|error| PortError::Unavailable(error.to_string()))?;
     let run = Runs {
         composition,
         home,
-        version,
+        version: names.number.as_str(),
         folder: folder.path(),
         vcs: vcs.as_ref(),
     };
@@ -156,7 +218,7 @@ fn checked(
     let tree = merged_tree(&store, &base, &integration)?;
 
     // 3. The change names no zaf file outside `carry`: one diff, so before the gate's full run.
-    let rules = ZafFiles::of(composition, isolated, version);
+    let rules = ZafFiles::of(composition, isolated, names.key);
     let named: Vec<RepoPath> = changed(&store, &base, &integration)?
         .into_iter()
         .filter(|path| rules.forbids(path))
@@ -166,12 +228,12 @@ fn checked(
     }
 
     // 4. The gate passes on the merged tree.
-    if gate_tree_for(composition, version, &tree)? != CheckState::Passed {
+    if gate_tree_for(composition, names.number.as_str(), &tree)? != CheckState::Passed {
         return Err(DeliverRefusal::Gate);
     }
 
     // Then the action, which moves the checkout's branch only forward.
-    let branch = delivered_branch(isolated, version);
+    let branch = delivered_branch(isolated, names.number);
     let outcome = run
         .outcome(DELIVER_ACTION, &[OsString::from(branch.as_str())])
         .map_err(|error| PortError::Backend(error.to_string()))?;
@@ -198,19 +260,24 @@ fn isolated_of(composition: &Composition) -> Result<&IsolatedSection, PortError>
     })
 }
 
-/// The integration branch of `version`; refused when `[branches] integration` makes none.
-fn integration_of(composition: &Composition, version: &str) -> Result<BranchName, PortError> {
-    integration_branch(&composition.manifest().branches, Some(version)).ok_or_else(|| {
+/// The integration branch of the release numbered `number`; refused when `[branches] integration`
+/// makes none.
+fn integration_of(
+    composition: &Composition,
+    number: &ReleaseNumber,
+) -> Result<BranchName, PortError> {
+    integration_branch_of(&composition.manifest().branches, number).ok_or_else(|| {
         PortError::Rejected(format!(
-            "[branches] integration makes no usable branch for {version}"
+            "[branches] integration makes no usable branch for {}",
+            number.as_str()
         ))
     })
 }
 
-/// The branch delivered into the checkout: `[isolated] branch` with the version in it.
-fn delivered_branch(isolated: &IsolatedSection, version: &str) -> BranchName {
+/// The branch delivered into the checkout: `[isolated] branch` with the number in it.
+fn delivered_branch(isolated: &IsolatedSection, number: &ReleaseNumber) -> BranchName {
     let pattern: &str = isolated.branch.as_ref();
-    BranchName::from(pattern.replace(VERSION_PLACEHOLDER, version))
+    BranchName::from(pattern.replace(VERSION_PLACEHOLDER, number.as_str()))
 }
 
 /// The tree `git merge-tree --write-tree` makes of `base` and `integration` in the store; the
@@ -286,14 +353,14 @@ struct ZafFiles {
 
 impl ZafFiles {
     /// The rules of `composition`'s project.
-    fn of(composition: &Composition, isolated: &IsolatedSection, version: &str) -> Self {
+    fn of(composition: &Composition, isolated: &IsolatedSection, key: &str) -> Self {
         let pattern = composition
             .manifest()
             .release
             .folder
             .to_string_lossy()
             .into_owned();
-        let own = pattern.replace(VERSION_PLACEHOLDER, version);
+        let own = pattern.replace(VERSION_PLACEHOLDER, key);
         // `.teams/releases/{version}` has the root `.teams/releases`; `{version}` has none above
         // the version's own folder, which is then the one kept out.
         let release_root = match pattern.split_once(VERSION_PLACEHOLDER) {
@@ -346,11 +413,14 @@ fn under(path: &str, folder: &str) -> bool {
 /// The one question a failed check raises, naming what failed; none for a port that failed.
 fn question_text(
     composition: &Composition,
-    version: &str,
+    names: Names<'_>,
     refusal: &DeliverRefusal,
 ) -> Option<String> {
-    let integration = integration_branch(&composition.manifest().branches, Some(version))
-        .map_or_else(|| version.to_owned(), |branch| branch.as_str().to_owned());
+    let number = names.number;
+    let integration = integration_branch_of(&composition.manifest().branches, number).map_or_else(
+        || number.as_str().to_owned(),
+        |branch| branch.as_str().to_owned(),
+    );
     let failed = match refusal {
         DeliverRefusal::Sync(words) => {
             format!("store-sync could not fetch the checkout's base: {words}")
@@ -372,13 +442,13 @@ fn question_text(
                 .isolated
                 .as_ref()
                 .map_or_else(String::new, |isolated| {
-                    delivered_branch(isolated, version).as_str().to_owned()
+                    delivered_branch(isolated, number).as_str().to_owned()
                 });
             format!("the checkout's {branch} holds commits {integration} lacks")
         }
         DeliverRefusal::Port(_) => return None,
     };
-    Some(format!("{}: {failed}.", stopped(version)))
+    Some(format!("{}: {failed}.", stopped(names.key)))
 }
 
 /// What every question a refused delivery raises begins with: the marker [`waits`] finds it by.

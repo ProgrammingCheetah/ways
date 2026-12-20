@@ -533,13 +533,13 @@ fn complete_typing(lines: &[&str]) -> (Completion, Vec<String>, Vec<&'static str
 #[test]
 fn sign_question_is_yes_by_default_in_json() {
     let (done, prompts, _, signed) = complete_typing(&["\n"]);
-    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+    assert!(matches!(done, Completion::Signed(..)), "{done:?}");
     assert!(signed);
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].ends_with("? [Y/n] "), "{prompts:?}");
     for yes in ["y\n", "yes\n", "YES\n"] {
         let (done, _, _, signed) = complete_typing(&[yes]);
-        assert!(matches!(done, Completion::Signed(_)), "{yes:?}");
+        assert!(matches!(done, Completion::Signed(..)), "{yes:?}");
         assert!(signed, "{yes:?}");
     }
     for no in ["n\n", "nope\n", "No\n", ""] {
@@ -552,7 +552,7 @@ fn sign_question_is_yes_by_default_in_json() {
 #[test]
 fn sign_question_other_answers_ask_again() {
     let (done, prompts, events, signed) = complete_typing(&["q\n", "maybe\n", "y\n"]);
-    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+    assert!(matches!(done, Completion::Signed(..)), "{done:?}");
     assert!(signed);
     assert_eq!(prompts.len(), 3);
     assert_eq!(events, ["ask", "ask", "ask"]);
@@ -614,7 +614,7 @@ fn begin_signs_the_objectives_on_yes_and_opens_design() {
 
     assert_eq!(
         done,
-        Completion::Signed(folder.path().join("objectives.md"))
+        Completion::Signed(folder.path().join("objectives.md"), None)
     );
     let text = std::fs::read_to_string(folder.path().join("objectives.md")).expect("read");
     assert!(text.starts_with("---\nsigned: "), "{text}");
@@ -646,7 +646,7 @@ fn complete_phase_signs_an_unchanged_document() {
 
     assert_eq!(
         done,
-        Completion::Signed(folder.path().join("objectives.md"))
+        Completion::Signed(folder.path().join("objectives.md"), None)
     );
     assert!(is_signed(&folder, "objectives.md"));
 }
@@ -691,7 +691,7 @@ fn complete_phase_signs_on_enter_and_on_yes() {
 
         assert_eq!(
             done,
-            Completion::Signed(folder.path().join("objectives.md")),
+            Completion::Signed(folder.path().join("objectives.md"), None),
             "{answer:?}"
         );
         assert!(is_signed(&folder, "objectives.md"), "{answer:?}");
@@ -774,7 +774,10 @@ fn begin_signs_the_design_and_lists_the_epics() {
 
     let done = complete(&board, &folder, Phase::Design, "y\n");
 
-    assert_eq!(done, Completion::Signed(folder.path().join("design.md")));
+    assert_eq!(
+        done,
+        Completion::Signed(folder.path().join("design.md"), None)
+    );
     assert!(is_signed(&folder, "design.md"));
     let outcome = begin_as(
         &board,
@@ -804,7 +807,10 @@ fn begin_asks_nothing_of_a_document_already_signed() {
         &ask,
     )
     .expect("completes");
-    assert_eq!(done, Completion::Signed(folder.path().join("design.md")));
+    assert_eq!(
+        done,
+        Completion::Signed(folder.path().join("design.md"), None)
+    );
 }
 
 #[test]
@@ -869,7 +875,7 @@ fn begin_phase_objectives_reopens_a_signed_document() {
         .replace("Objectives.", "Changed objectives.");
     std::fs::write(&path, edited).expect("write");
     let done = complete(&board, &folder, Phase::Objectives, "y\n");
-    assert_eq!(done, Completion::Signed(path.clone()));
+    assert_eq!(done, Completion::Signed(path.clone(), None));
     let text = std::fs::read_to_string(&path).expect("read");
     assert_eq!(text.matches("signed: ").count(), 1, "{text}");
     assert_eq!(DocumentSignature::body(&text), "Changed objectives.\n");
@@ -1153,7 +1159,7 @@ fn understanding_with_a_backticked_span_in_deliverables_is_not_signed() {
 #[test]
 fn well_formed_understanding_is_asked_to_sign() {
     let done = complete_understanding(UNDERSTANDING_OK);
-    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+    assert!(matches!(done, Completion::Signed(..)), "{done:?}");
 }
 
 #[test]
@@ -1251,7 +1257,7 @@ fn signed_understanding_leads_on_to_objectives() {
         &|_| Ok("y\n".to_owned()),
     )
     .expect("completes");
-    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+    assert!(matches!(done, Completion::Signed(..)), "{done:?}");
     assert!(is_signed(&folder, "understanding.md"));
     assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Objectives);
 }
@@ -1282,7 +1288,7 @@ fn stale_document_is_asked_to_sign_though_unchanged() {
         },
     )
     .expect("completes");
-    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+    assert!(matches!(done, Completion::Signed(..)), "{done:?}");
     assert_eq!(asked.get(), 1);
     assert_eq!(phase_due(&folder, &[], VERSION).phase, Phase::Design);
 }
@@ -1325,7 +1331,7 @@ fn objective_row_naming_an_unknown_deliverable_is_not_signed() {
 fn deliverable_named_out_of_scope_is_traced() {
     let text = "| O1 | DL1 |\n\n## Out of scope\n- DL2: later.\n";
     let done = complete_traced("objectives.md", text, Some("- **DL3.** Gone. (dropped)\n"));
-    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+    assert!(matches!(done, Completion::Signed(..)), "{done:?}");
 }
 
 #[test]
@@ -1337,7 +1343,7 @@ fn scope_rows_are_traced_in_a_small_release() {
 #[test]
 fn older_folder_objectives_skip_the_trace() {
     let done = complete_traced("objectives.md", "Objectives.\n", None);
-    assert!(matches!(done, Completion::Signed(_)), "{done:?}");
+    assert!(matches!(done, Completion::Signed(..)), "{done:?}");
 }
 
 /// A box that marks each command it wraps with `ZAF_TEST_BOX=yes` and notes its plan; none when

@@ -402,7 +402,7 @@ struct Row {
 /// refused to it gets its one way on (0.6.2 D15); then the rows refused to every caller, so a
 /// command both of them name gets the way on that holds for the Engineer too. `do release` and
 /// `do ship` have no row (Q5); they stay under the action modes and `[forbidden]`.
-const ROWS: [Row; 21] = [
+const ROWS: [Row; 22] = [
     Row {
         names: &[Names::AllBut(BOOKKEEPER_MAY_RUN)],
         refused: Refused::Roles(&[BOOKKEEPER_ROLE]),
@@ -474,6 +474,11 @@ const ROWS: [Row; 21] = [
         names: &[Names::Path(&["login"])],
         refused: Refused::Instance,
         way_on: "zaf's login is the Engineer's: raise a question on the task.",
+    },
+    Row {
+        names: &[Names::Path(&["release"])],
+        refused: Refused::Instance,
+        way_on: "Releases are the Engineer's: raise a question on the task.",
     },
     Row {
         names: &[
@@ -551,10 +556,23 @@ impl Policy {
         forbidden: &ForbiddenSection,
         bookkeeper: BookkeeperState,
     ) -> Verdict {
+        Self::judge_named(caller, path, forbidden, bookkeeper, &|_| None)
+    }
+
+    /// [`Policy::judge`] with `resolve`, which gives the key of the release a name names, or none
+    /// when no release has it (0.6.6 D8, D31): a planning session's command may name its own
+    /// release by any of its names. `judge` knows the key alone.
+    pub fn judge_named(
+        caller: &McpCaller,
+        path: &CommandPath,
+        forbidden: &ForbiddenSection,
+        bookkeeper: BookkeeperState,
+        resolve: &dyn Fn(&str) -> Option<ReleaseVersion>,
+    ) -> Verdict {
         // A planning session is judged by its own allow-list, never by the rows: a command it
         // does not name is refused, so a verb no row names does not run.
         if let McpCaller::Planning(version) = caller {
-            return Self::judge_planning(version, path);
+            return Self::judge_planning(version, path, resolve);
         }
         for row in &ROWS {
             if row.refused.applies(caller, bookkeeper)
@@ -572,8 +590,13 @@ impl Policy {
     /// A planning session's call (0.6.5 D39): closed unless named, so a verb added later is
     /// refused. `epic file` and `epic show` run for the session's own version only (the version
     /// the command names, or the broker read off the epic), and `--replace` only on an epic of
-    /// that version.
-    fn judge_planning(version: &ReleaseVersion, path: &CommandPath) -> Verdict {
+    /// that version. A name the command gives is resolved to its release's key before it is
+    /// compared (0.6.6 D31); the session's own key is a key already, which D8 looks for first.
+    fn judge_planning(
+        version: &ReleaseVersion,
+        path: &CommandPath,
+        resolve: &dyn Fn(&str) -> Option<ReleaseVersion>,
+    ) -> Verdict {
         let starts = |prefix: &[&str]| {
             path.words.len() >= prefix.len() && path.words.iter().zip(prefix).all(|(w, p)| w == p)
         };
@@ -581,7 +604,9 @@ impl Policy {
             what: Self::what(path),
             way_on,
         };
-        let own = path.version.as_deref() == Some(version.as_str());
+        let own = path.version.as_deref().is_some_and(|name| {
+            name == version.as_str() || resolve(name).as_ref() == Some(version)
+        });
         if starts(&["epic", "file"]) {
             // A file that names no version is the session's own; one that names another is not.
             if path.version.is_some() && !own {
@@ -744,6 +769,40 @@ mod tests {
                 matches!(judge(&caller, &path), Verdict::Refuse { .. }),
                 "{role}"
             );
+        }
+    }
+
+    #[test]
+    fn release_tool_is_the_engineers_in_the_policy() {
+        const WAY_ON: &str = "Releases are the Engineer's: raise a question on the task.";
+        for words in [
+            &["release"][..],
+            &["release", "new"],
+            &["release", "label"],
+            &["release", "number"],
+            &["release", "to-label"],
+        ] {
+            let path = CommandPath::new(words.iter().copied());
+            let what = format!("zaf {}", words.join(" "));
+            for role in ["programmer", "planning", "release", "team"] {
+                let caller = McpCaller::Instance(RoleName::from(role));
+                assert_eq!(
+                    judge(&caller, &path),
+                    refuse(&what, WAY_ON),
+                    "{role}: {what}"
+                );
+            }
+            // The Bookkeeper's and a planning session's own allow-lists refuse it first.
+            for caller in [
+                McpCaller::Instance(RoleName::from("bookkeeper")),
+                McpCaller::Planning(ReleaseVersion::from("0.6.6")),
+            ] {
+                assert!(
+                    matches!(judge(&caller, &path), Verdict::Refuse { .. }),
+                    "{what}"
+                );
+            }
+            assert_eq!(judge(&McpCaller::Outside, &path), Verdict::Run, "{what}");
         }
     }
 
@@ -1260,6 +1319,50 @@ mod tests {
         for words in [&["status"][..], &["begin", "ready"]] {
             let path = CommandPath::new(words.iter().copied());
             assert_eq!(judge(&planning(), &path), Verdict::Run, "{words:?}");
+        }
+    }
+
+    /// A project whose release 0.6.5 is labelled "Own", and 0.6.4 "Other".
+    fn resolve(name: &str) -> Option<ReleaseVersion> {
+        match name {
+            "0.6.5" | "Own" => Some(ReleaseVersion::from("0.6.5")),
+            "0.6.4" | "Other" => Some(ReleaseVersion::from("0.6.4")),
+            _ => None,
+        }
+    }
+
+    /// The planning session's verdict on `words` naming the release `name`.
+    fn judge_naming(words: &[&str], name: &str) -> Verdict {
+        let path = CommandPath {
+            version: Some(name.to_owned()),
+            ..CommandPath::new(words.iter().copied())
+        };
+        let none = ForbiddenSection::default();
+        Policy::judge_named(&planning(), &path, &none, BookkeeperState::Off, &resolve)
+    }
+
+    #[test]
+    fn planning_policy_resolves_the_name_before_comparing() {
+        for words in [["epic", "file"], ["epic", "show"]] {
+            for name in ["Own", "0.6.5"] {
+                assert_eq!(judge_naming(&words, name), Verdict::Run, "{words:?} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn planning_policy_refuses_another_release_named_by_label() {
+        for (words, what) in [
+            (["epic", "file"], "zaf epic file"),
+            (["epic", "show"], "zaf epic show"),
+        ] {
+            for name in ["Other", "0.6.4", "No release has this"] {
+                assert_eq!(
+                    judge_naming(&words, name),
+                    refuse(what, PLANNING_OWN_VERSION),
+                    "{name}"
+                );
+            }
         }
     }
 

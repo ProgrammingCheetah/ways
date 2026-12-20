@@ -4,7 +4,6 @@
 //! beyond what `--more` or `--json` asks for. `FAIL` and `NOT_RUN` go to stderr, the way every
 //! verb reports what went wrong, and what was asked for goes to stdout.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -14,12 +13,12 @@ use super::exit::{BACKEND, OK};
 use super::json::{or_say, print_json};
 use super::slice::VERSION_VAR;
 use crate::app::actions::{
-    Caller, MINUTE, Nesting, PhaseEnv, Refused, RunOutcome, RunRequest, RunResult, RunStep,
-    SliceContext, Terminal, Tier, last_lines, list_actions, read_action, refuse_forbidden,
-    run_action,
+    Caller, MINUTE, Nesting, PhaseEnv, RELEASE_VAR, Refused, RunOutcome, RunRelease, RunRequest,
+    RunResult, RunStep, SliceContext, Terminal, Tier, last_lines, list_actions, read_action,
+    refuse_forbidden, run_action,
 };
 use crate::composition::{Composition, CompositionError, zaf_home};
-use crate::manifest::{ActionsSection, HOME_FILE, VcsKind};
+use crate::manifest::{ActionsSection, EnvRelease, HOME_FILE, VcsKind};
 
 /// How many lines of the log a `FAIL` shows.
 pub(super) const TAIL_LINES: usize = 10;
@@ -238,7 +237,7 @@ pub(super) fn run_named_in(
 /// [`run_named`] for a release phase's action: `zaf begin` runs it on its terminal with `phase`'s
 /// environment, the version being the one begun.
 pub(super) fn run_named_phase(name: &str, terminal: Terminal, phase: PhaseEnv) -> RunOutcome {
-    let version = phase.version.clone();
+    let version = phase.release.key().to_owned();
     run_named_with(
         name,
         &[],
@@ -262,7 +261,7 @@ pub(in crate::cli) fn run_named_phase_in(
     phase: PhaseEnv,
 ) -> RunOutcome {
     let phase = super::session_box::boxed(root, phase);
-    let version = phase.version.clone();
+    let version = phase.release.key().to_owned();
     run_named_at(
         Some(root),
         name,
@@ -306,7 +305,7 @@ pub(super) fn run_named_window(
     started: &dyn Fn(u32),
 ) -> RunOutcome {
     let phase = super::session_box::boxed(root, phase);
-    let version = phase.version.clone();
+    let version = phase.release.key().to_owned();
     let step = RunStep {
         dir: None,
         head: None,
@@ -397,6 +396,23 @@ fn run_named_at(
         .as_ref()
         .map(|project| project.vcs().map_err(|error| error.to_string()));
     let version = version.version();
+    // The release is read once, here: a phase brings its own.
+    let release = match &phase {
+        Some(phase) => Some(phase.release.clone()),
+        None => place
+            .project
+            .as_ref()
+            .zip(place.root.as_deref())
+            .and_then(|(project, root)| {
+                let inherited = std::env::var(RELEASE_VAR).ok();
+                RunRelease::of_run(
+                    root,
+                    project.manifest(),
+                    version.as_deref(),
+                    inherited.as_deref(),
+                )
+            }),
+    };
     let slice = place
         .project
         .as_ref()
@@ -408,17 +424,24 @@ fn run_named_at(
             forge: forge.as_ref().map(|forge| &**forge).map_err(Clone::clone),
             vcs: vcs.as_ref().map(|vcs| &**vcs).map_err(Clone::clone),
             branches: &project.manifest().branches,
-            version: version.as_deref(),
+            release: release.clone(),
         });
     // The table of the project the run is in; the machine's actions have none. A value that
-    // needs a version the caller has not set starts nothing, rather than run without it.
-    let env = match place.project.as_ref().zip(place.root.as_deref()) {
-        Some((project, root)) => match project.manifest().env.resolve(root, version.as_deref()) {
-            Ok(env) => env,
-            Err(error) => return not_run(error.to_string()),
-        },
-        None => BTreeMap::new(),
-    };
+    // needs a version the caller has not set is left unset, and the run goes on.
+    let env = place
+        .project
+        .as_ref()
+        .zip(place.root.as_deref())
+        .map(|(project, root)| {
+            // The run's own release, so `{version}` is its number and unset without one, and
+            // `{release}` its key; a run for none knows only its version.
+            let env_release = match &release {
+                Some(release) => EnvRelease::new(release.number(), release.key()),
+                None => EnvRelease::of_version(version.as_deref()),
+            };
+            project.manifest().env.resolve(root, env_release)
+        })
+        .unwrap_or_default();
     let request = RunRequest {
         name,
         args,

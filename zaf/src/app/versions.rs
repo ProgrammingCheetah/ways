@@ -1,17 +1,21 @@
-//! The versions of a project: the state of each, and the one the Engineer selected last
-//! (0.6.5 design D29, D31).
+//! The versions of a project: the state of each, and the current release
+//! (0.6.5 design D29; 0.6.6 design D16).
 
 pub mod archive;
+mod current;
 
-use std::io;
+pub use current::{current_release, is_kept_as_current, make_current};
+
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::app::chair::VersionView;
 use crate::app::release::{
-    is_released, read_versions_file, release_versions, tag_versions, versions_file,
+    is_released, read_versions_file, release_branch, release_versions, tag_versions, versions_file,
 };
-use crate::app::schedule::gather::integration_branch;
-use crate::domain::{ArchivedBy, ReleaseVersion, StateAnswers, VersionState};
+use crate::app::releases::{Releases, ResolveError};
+use crate::composition::Composition;
+use crate::domain::{ArchivedBy, ReleaseVersion, StateAnswers, VersionState, unnumbered_refusal};
 use crate::manifest::Manifest;
 use crate::ports::{Forge, Vcs};
 
@@ -71,8 +75,8 @@ impl Versions {
                 Vec::new()
             }
         };
-        names.sort();
-        names.dedup();
+        let mut seen = HashSet::new();
+        names.retain(|name| seen.insert(name.clone()));
         let releases = names
             .into_iter()
             .map(|name| {
@@ -150,8 +154,7 @@ fn release_of(
     if manifest.release.tag.is_some() {
         return Release::Open;
     }
-    let (Some(forge), Some(head)) = (forge, integration_branch(&manifest.branches, Some(version)))
-    else {
+    let (Some(forge), Some(head)) = (forge, release_branch(root, manifest, version)) else {
         return Release::Open;
     };
     let merged = forge
@@ -181,52 +184,32 @@ pub fn refuse_start(versions: &Versions, version: &ReleaseVersion) -> Option<Str
     start_refusal(versions.state(version).answers(), version)
 }
 
-/// The file in the state folder that keeps the version selected last.
-const SELECTED_FILE: &str = "current-version";
-
-/// The current version among `versions`, from the selection kept in `state_dir`.
-///
-/// The version selected last while it is still active; otherwise (none selected, or the selected
-/// one archived or gone) the lowest active one; none when no version is active.
-pub fn current_version(state_dir: &Path, versions: &[VersionView]) -> Option<ReleaseVersion> {
-    let active = active_versions(versions);
-    let selected = std::fs::read_to_string(state_dir.join(SELECTED_FILE)).unwrap_or_default();
-    let selected = selected.trim();
-    active
-        .iter()
-        .find(|version| version.as_str() == selected)
-        .or_else(|| active.first())
-        .cloned()
+/// The refusal of a start of build work for the release `name` names: one with no number builds
+/// nothing (0.6.6 design D22), and neither does one that reads as unknown, whose `release.toml`
+/// does not read (D4, the reason naming the file) or whose number another release holds too.
+/// A name no release has is not refused here. Its phases are not build work and do not ask this.
+pub fn refuse_build(composition: &Composition, name: &str) -> Option<String> {
+    let releases = Releases::read(
+        composition.root(),
+        composition.manifest(),
+        &composition.state_dir(),
+        None,
+        None,
+    );
+    match releases.resolve(name) {
+        Ok(release) => unnumbered_refusal(release),
+        Err(ResolveError::Unreadable(why)) => Some(format!(
+            "{name} reads as unknown, so nothing of it builds: {why}"
+        )),
+        Err(ResolveError::NoSuchRelease(_)) => None,
+    }
 }
 
-/// The active versions among `versions`, lowest first: what the select lists.
+/// The active versions among `versions`, in their order: what the select lists.
 pub fn active_versions(versions: &[VersionView]) -> Vec<ReleaseVersion> {
-    let mut active: Vec<ReleaseVersion> = versions
+    versions
         .iter()
         .filter(|view| view.state == VersionState::Active)
         .map(|view| view.version.clone())
-        .collect();
-    active.sort_by_key(|version| version_order(version.as_str()));
-    active
-}
-
-/// A version's order: its dotted parts, numbers by value and words after them.
-pub fn version_order(version: &str) -> Vec<(u64, String)> {
-    version
-        .split(['.', '-', '+'])
-        .map(|part| {
-            part.parse::<u64>()
-                .map_or_else(|_| (u64::MAX, part.to_owned()), |n| (n, String::new()))
-        })
         .collect()
-}
-
-/// Keeps `version` in `state_dir` as the one selected last.
-///
-/// # Errors
-///
-/// The file could not be written.
-pub fn select_current(state_dir: &Path, version: &ReleaseVersion) -> io::Result<()> {
-    std::fs::create_dir_all(state_dir)?;
-    std::fs::write(state_dir.join(SELECTED_FILE), format!("{version}\n"))
 }

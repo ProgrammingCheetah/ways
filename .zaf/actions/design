@@ -3,6 +3,7 @@
 # zaf 1: refused: no ZAF_ROOT, so it was not run by zaf in a project; or claude's own exit 1
 # zaf mode: 700
 # zaf terminal: yes
+# changed: its phase header names the release as shown, its key and its version or none, and files epics with `--version <key>`
 # changed: its phase header names understanding.md and the flag line `Unclear: DL<n>: <why>`, which holds the design's signature until it is gone
 # changed: its phase header tells the Designer the design holds one `toml vocabulary` block of the release's names, and that a name a plan uses must be in it or in the plan's `New names:`
 # changed: its phase header tells the Designer that each "Done when" line names, in backticks, the test that proves it
@@ -18,11 +19,15 @@ cd "$ZAF_ROOT" || exit 1
 # In a phase (ZAF_PHASE set) the opening prompt starts with the phase header; the arguments, when
 # there are any, follow it.
 if [ -n "$ZAF_PHASE" ]; then
+    # The release as shown: its number and its label, whichever it has, else its key.
+    shown=$ZAF_VERSION${ZAF_RELEASE_LABEL:+${ZAF_VERSION:+ }$ZAF_RELEASE_LABEL}
     prompt="Phase: $ZAF_PHASE
+Release: ${shown:-${ZAF_RELEASE:-none}}
+Release key: ${ZAF_RELEASE:-none}
 Version: ${ZAF_VERSION:-none}
 Release folder: ${ZAF_RELEASE_DIR:-none}
 Input: ${ZAF_PHASE_INPUT:-none}
-Output that must exist: design.md in the release folder, and at least one epic filed with 'zaf epic file'.
+Output that must exist: design.md in the release folder, and at least one epic filed with 'zaf epic file --version ${ZAF_RELEASE:-none} --title <title>', its body on stdin.
 zaf takes the Engineer's signature when this session ends, so write no sign-off.
 When you judge the document done, say \"Ready for Exit.\" and run 'zaf begin ready': zaf then ends this session.
 

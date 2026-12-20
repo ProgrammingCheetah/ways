@@ -114,6 +114,21 @@ impl Questions {
         }
     }
 
+    /// Puts `lines` on the question shown, when it is the one titled `title` and takes keys at
+    /// `now`: a field typed into keeps the box's place. Whether it did.
+    pub fn rewrite(&mut self, title: &str, lines: Vec<Line>, now: Instant) -> bool {
+        if self.hushed_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        match self.waiting.front_mut() {
+            Some((shown, asked)) if shown.title == title && now >= *asked => {
+                shown.lines = lines;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Whether a question is up.
     pub fn is_up(&self) -> bool {
         !self.waiting.is_empty()

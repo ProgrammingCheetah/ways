@@ -18,10 +18,14 @@
 //! on stdin (`Sign in zaf's chair.`, before anything else is read), or for a ticket that is no
 //! open epic. A new signature asks
 //! the running scheduler for a tick; a request that cannot be written says so on stderr and
-//! changes neither the signature nor the exit. When that signature is the last one of its
+//! changes neither the signature nor the exit. `file` names the release by its number, ID or
+//! label and writes its key; a name no release has exits 1. When that signature is the last one of its
 //! version, at a terminal, outside an instance and without `--json`, it asks `Every epic of <v> is
 //! signed. Start the build now? [Y/n]`: yes starts the build in a process of its own and exits as
-//! `zaf spawn start` does (the epic still signed), no or closed input exits 0 as signing does. `file --version <v> --title <t>` reads the body on
+//! `zaf spawn start` does (the epic still signed), no or closed input exits 0 as signing does.
+//! When the release of that last signature has no number, `sign` asks nothing and, without
+//! `--json`, ends with `all its epics are signed: give it its number in the chair, or
+//! `zaf release number <key>``. `file --version <v> --title <t>` reads the body on
 //! stdin and prints the new epic's id (the open epic's of that version and title, when there is
 //! one); an empty title or body exits 1, as does a board that cannot file an epic.
 //!
@@ -40,6 +44,7 @@ use super::json::{or_say, print_json};
 use super::screen::{DefaultAnswer, Screen, ask_yes};
 use super::seat::Seat;
 use super::setup::as_instance;
+use super::version_name;
 use super::{Cli, EpicAction};
 use crate::adapters::process;
 use crate::app::actions::Terminal;
@@ -47,9 +52,12 @@ use crate::app::chair::gatherer::floor_of;
 use crate::app::epic::check::{self, EpicCheckError as CheckError};
 use crate::app::epic::wait::{self, Clock, ProjectGather, Waited};
 use crate::app::epic::{self, EpicError, FileOutcome, SignGuard, SignOutcome};
+use crate::app::releases::{Releases, ResolveError};
 use crate::app::schedule::request;
+use crate::app::versions::refuse_build;
 use crate::composition::Composition;
-use crate::domain::Signature;
+use crate::domain::{Release, ReleaseVersion, Signature, TicketId};
+use crate::ports::Board;
 
 /// Whether a new signature may ask to start the build: the Engineer's own run (no instance),
 /// at a terminal, with text output.
@@ -143,6 +151,27 @@ mod start_tests {
         assert_eq!(launched[0].args, ["spawn", "--watch", "--version", "0.5.5"]);
         assert_eq!(followed, Some(5150));
     }
+}
+
+/// What `zaf epic sign` ends with when every epic of the release `key`, which has no number, is
+/// signed (D21).
+fn number_way_on(key: &str) -> String {
+    format!(
+        "all its epics are signed: give it its number in the chair, or `zaf release number {key}`"
+    )
+}
+
+/// The project's releases, as `zaf epic sign` reads them.
+fn read_releases(composition: &Composition) -> Releases {
+    let vcs = composition.vcs().ok();
+    let forge = composition.forge().ok();
+    Releases::read(
+        composition.root(),
+        composition.manifest(),
+        &composition.state_dir(),
+        vcs.as_deref(),
+        forge.as_deref(),
+    )
 }
 
 /// `zaf epic sign`'s reading of the [`Seat`]: a signature is the Engineer's word, so it is
@@ -256,13 +285,7 @@ fn check_verb(
     epic: crate::domain::TicketId,
 ) -> u8 {
     let path = cli.verb.path();
-    let env = match composition.project_env(None) {
-        Ok(env) => env,
-        Err(error) => {
-            crate::eprintln_zaf!("zaf {path}: {error}");
-            return BACKEND;
-        }
-    };
+    let env = composition.project_env(None);
     let shell = RootShell(composition.tests_shell_in_with_env(composition.root(), &env));
     let tests = composition
         .manifest()
@@ -290,6 +313,34 @@ fn check_verb(
             REFUSED
         }
     }
+}
+
+/// Why `zaf epic file` filed nothing.
+#[derive(Debug)]
+enum FileError {
+    /// The name given finds no release.
+    Name(ResolveError),
+    /// The filing was refused or failed.
+    Epic(EpicError),
+}
+
+/// Files an epic of the release `name` names, or with `replace` gives that epic the text, the
+/// release's key on its first line. Gives the outcome (`None` for a replacement) and the key.
+fn file_named(
+    board: &dyn Board,
+    find: impl FnOnce(&str) -> Result<Release, ResolveError>,
+    name: &str,
+    replace: Option<TicketId>,
+    title: &str,
+    body: &str,
+) -> Result<(Option<FileOutcome>, ReleaseVersion), FileError> {
+    let key = version_name::key_of(name, find).map_err(FileError::Name)?;
+    let outcome = match replace {
+        Some(target) => epic::replace(board, target, key.as_ref(), title, body).map(|()| None),
+        None => epic::file(board, key.as_ref(), title, body).map(Some),
+    }
+    .map_err(FileError::Epic)?;
+    Ok((outcome, key))
 }
 
 /// Runs the verb.
@@ -356,34 +407,39 @@ pub fn run(cli: &Cli, action: &EpicAction) -> u8 {
                     return BACKEND;
                 }
             };
-            if let Some(target) = replace {
-                epic::replace(board.as_ref(), *target, version, title, &body).map(|()| {
-                    if cli.json {
-                        let said = json!({
-                            "epic": target.get(),
-                            "version": version,
-                            "outcome": "replaced",
-                        });
-                        or_say(print_json(&said));
-                    } else {
-                        println!("{target}");
+            let filed = file_named(
+                board.as_ref(),
+                version_name::finder(&composition),
+                version,
+                *replace,
+                title,
+                &body,
+            );
+            match filed {
+                Err(FileError::Name(error)) => return version_name::fail(&path, &error),
+                Err(FileError::Epic(error)) => Err(error),
+                Ok((outcome, key)) => {
+                    // A replacement files nothing: the epic it names is the one printed.
+                    let said = match (outcome, replace) {
+                        (Some(outcome @ FileOutcome::Filed(_)), _) => {
+                            Some((outcome.epic(), "filed"))
+                        }
+                        (Some(outcome), _) => Some((outcome.epic(), "already_filed")),
+                        (None, target) => target.map(|target| (target, "replaced")),
+                    };
+                    if let Some((number, word)) = said {
+                        if cli.json {
+                            or_say(print_json(&json!({
+                                "epic": number.get(),
+                                "version": key.to_string(),
+                                "outcome": word,
+                            })));
+                        } else {
+                            println!("{number}");
+                        }
                     }
-                })
-            } else {
-                epic::file(board.as_ref(), version, title, &body).map(|outcome| {
-                    let number = outcome.epic();
-                    if cli.json {
-                        let word = match outcome {
-                            FileOutcome::Filed(_) => "filed",
-                            FileOutcome::AlreadyFiled(_) => "already_filed",
-                        };
-                        or_say(print_json(
-                            &json!({ "epic": number.get(), "version": version, "outcome": word }),
-                        ));
-                    } else {
-                        println!("{number}");
-                    }
-                })
+                    Ok(())
+                }
             }
         }
         EpicAction::Sign { epic } => {
@@ -420,17 +476,29 @@ pub fn run(cli: &Cli, action: &EpicAction) -> u8 {
                     {
                         crate::eprintln_zaf!("zaf {path}: {}", not_asked.left_to_the_timer(&who));
                     }
-                    // The last epic of its version signed: the build is what the Engineer
-                    // wants next, asked only where someone can answer. A board that cannot say
-                    // changes nothing: the epic stays signed.
-                    if offers_build(cli.json, as_instance(), this_terminal()) {
+                    // The last epic of its version signed: a release with no number is told how
+                    // to get one; for any other the build is what the Engineer wants next, asked
+                    // only where someone can answer. A board that cannot say changes nothing:
+                    // the epic stays signed.
+                    if !cli.json {
                         let signature = Signature {
                             hash: hash.clone(),
                             at: SystemTime::now(),
                         };
-                        build = epic::build_ready(board.as_ref(), *epic, signature)
+                        let selected = epic::build_ready(board.as_ref(), *epic, signature)
                             .ok()
                             .flatten();
+                        if let Some(version) = selected {
+                            let releases = read_releases(&composition);
+                            if let Some(key) = epic::awaiting_number(&releases, &version) {
+                                println!("{}", number_way_on(key.as_str()));
+                            } else if let Some(why) = refuse_build(&composition, &version) {
+                                // A release the start check refuses is not offered a build.
+                                println!("{why}");
+                            } else if offers_build(cli.json, as_instance(), this_terminal()) {
+                                build = Some(version);
+                            }
+                        }
                     }
                 }
             })
@@ -536,6 +604,39 @@ mod tests {
         assert!(rows[1].contains(&painted(Meaning::Done, "done")));
         assert!(rows[2].contains(&painted(Meaning::Failed, "(edited since signed)")));
         assert!(rows[0].starts_with(&painted(Meaning::Noun, "#1")));
+    }
+
+    #[test]
+    fn epic_file_by_label_writes_the_key_line() {
+        let board = crate::fakes::FakeBoard::default();
+        let key = "019b2f00-0000-7000-8000-000000000001";
+        let find = |name: &str| match name {
+            "Steadier build" => Ok(Release {
+                key: ReleaseVersion::from(key),
+                id: None,
+                label: None,
+                number: None,
+                made: None,
+                released_at: None,
+                state: crate::domain::VersionState::Active,
+            }),
+            other => Err(ResolveError::NoSuchRelease(other.to_owned())),
+        };
+        let filing = |name| file_named(&board, find, name, None, "a title", "Goal: six.");
+
+        let (outcome, written) = filing("Steadier build").expect("filed");
+
+        let number = outcome.expect("a filing").epic();
+        assert_eq!(written.to_string(), key);
+        let body = epic::show(&board, number).expect("the epic").body;
+        assert_eq!(
+            body.as_str().trim_end(),
+            format!("Release: {key}\n\nGoal: six.")
+        );
+        assert!(matches!(
+            filing("Nightly"),
+            Err(FileError::Name(ResolveError::NoSuchRelease(name))) if name == "Nightly"
+        ));
     }
 
     #[test]

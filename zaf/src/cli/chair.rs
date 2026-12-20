@@ -25,9 +25,14 @@ mod keys;
 mod layout;
 mod modal;
 mod model;
+mod new_release;
 mod palette;
 mod panes;
 mod pings;
+#[cfg(test)]
+mod release_names_tests;
+mod releases;
+mod rename;
 mod run;
 mod session;
 mod source;

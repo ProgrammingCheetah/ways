@@ -25,8 +25,10 @@ use std::time::{Duration, SystemTime};
 use crate::app::bookkeeper::waits::Waits;
 use crate::app::chair::{ChairState, build};
 use crate::app::hub::next::next_for_project;
-use crate::app::hub::state::gather_project;
-use crate::domain::{EpicStage, TicketId, WaitsOn};
+use crate::app::hub::state::{WatchState, gather_project};
+use crate::app::releases::release_key;
+use crate::composition::Composition;
+use crate::domain::{EpicStage, ReleaseVersion, TicketId, WaitsOn};
 
 /// What reads the project's state each time the wait looks.
 pub trait Gather {
@@ -45,6 +47,10 @@ pub struct Seen {
     /// ([`ProjectState::escalated`](crate::app::hub::state::ProjectState::escalated)), so each
     /// waits on the Engineer.
     pub escalated: Vec<TicketId>,
+    /// The key of the release the running scheduler builds, as its epics name it on their first
+    /// line: the scheduler's lock holds the release's number, which the read resolves (0.6.6
+    /// design D8, D25). None when no scheduler runs.
+    pub building: Option<ReleaseVersion>,
 }
 
 /// What tells the time and lets it pass.
@@ -74,9 +80,19 @@ impl Gather for ProjectGather {
             .filter(|question| project.escalated(question))
             .map(|question| TicketId::from(question.number))
             .collect();
+        // The lock holds the number; the epics name the key.
+        let building = project
+            .watch
+            .as_ref()
+            .and_then(WatchState::building)
+            .map(|number| match Composition::load(&self.root) {
+                Ok(composition) => release_key(&composition, number),
+                Err(_) => ReleaseVersion::from(number),
+            });
         Ok(Seen {
             state: build(&project, &next_for_project(&project)),
             escalated,
+            building,
         })
     }
 }
@@ -205,24 +221,18 @@ fn problem_shows(state: &ChairState, epic: TicketId, baseline: &BTreeSet<String>
 /// Whom each question on the epic waits on, at one read (design 0.6.2, D21). The questions on
 /// the epic and its tasks are its version's when its body names one (D2), and they are the
 /// Bookkeeper's only while a scheduler runs for that version, as the tick reads them (the
-/// state's scheduler version is [`WatchState::building`](crate::app::hub::state::WatchState::building)).
-/// So while the Bookkeeper is on only an escalated one waits on the Engineer; on an epic that
-/// names no version, or one no running scheduler builds, every question does.
+/// release the read found the scheduler building, [`Seen::building`], by its key, as the epic
+/// names it). So while the Bookkeeper is on only an escalated one waits on the Engineer; on an
+/// epic that names no version, or one no running scheduler builds, every question does.
 fn waits(seen: &Seen, epic: TicketId, bookkeeper_on: bool) -> Waits {
     if !bookkeeper_on {
         return Waits::off();
     }
-    let building = seen
-        .state
-        .now
-        .watch
-        .as_ref()
-        .and_then(|watch| watch.version.as_ref());
     let names_version = seen
         .state
         .epic(epic)
         .and_then(|view| view.release.as_ref())
-        .is_some_and(|release| Some(release) == building);
+        .is_some_and(|release| Some(release) == seen.building.as_ref());
     let version_questions = if names_version {
         open_questions(&seen.state, epic)
             .iter()

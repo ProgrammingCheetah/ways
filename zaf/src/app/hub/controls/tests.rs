@@ -23,6 +23,10 @@ use crate::domain::{Instance, InstanceNumber, RoleName, Ticket, TicketState};
 use crate::fakes::FakeBoard;
 use crate::ports::{Board, Holder, NewQuestion};
 
+/// A manifest that loads, as reading a project's releases needs.
+const MANIFEST: &str =
+    "[project]\nname = \"demo\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n";
+
 const TASK: u64 = 17;
 const PID: u32 = 700;
 const INSTANCE: &str = "implement instance 3 on #1";
@@ -278,6 +282,13 @@ impl Ticker for Fake {
     }
 }
 
+/// The folder of the release with key `key` in the project at `root`.
+fn release_folder(root: &Path, key: &str) -> PathBuf {
+    let folder = root.join(".teams/releases").join(key);
+    std::fs::create_dir_all(&folder).expect("release folder");
+    folder
+}
+
 /// A zaf home whose list holds one project, with a manifest, and a hub serving the controls over
 /// it. Everything is dropped with the value.
 struct Hub {
@@ -292,11 +303,10 @@ struct Hub {
 fn hub(answer: Ticked) -> Hub {
     let home = tempfile::tempdir().expect("home");
     let project = tempfile::tempdir().expect("project");
-    std::fs::write(
-        project.path().join(".zaf.toml"),
-        "[project]\nname = \"demo\"\n",
-    )
-    .expect("manifest");
+    std::fs::write(project.path().join(".zaf.toml"), MANIFEST).expect("manifest");
+    for version in ["0.4.0", "0.5.0"] {
+        release_folder(project.path(), version);
+    }
     Projects::add(home.path(), project.path()).expect("listed");
     let ticker = Fake::answering(answer);
     let guard = Guard::start(false).expect("a key");
@@ -502,6 +512,50 @@ fn tick_starts_ready_work() {
         .collect();
     assert!(said.contains(&"started implement #7: 1 units"), "{said:?}");
     assert_eq!(hub.ticker.asked(), [(hub.root(), "0.4.0".to_owned())]);
+}
+
+#[test]
+fn hub_tick_takes_a_number_and_refuses_an_unnumbered_release() {
+    const UNNUMBERED: &str = "019b2f3a-0000-7000-8000-000000000001";
+    const NUMBERED: &str = "019b2f3a-0000-7000-8000-000000000002";
+    let hub = hub(Ticked::Ran(Vec::new()));
+    let root = hub.root();
+    for (key, file) in [
+        (UNNUMBERED, "label = \"Steadier\"\n"),
+        (NUMBERED, "label = \"Night\"\nnumber = \"0.6.7\"\n"),
+    ] {
+        std::fs::write(release_folder(&root, key).join("release.toml"), file).expect("file");
+    }
+
+    let taken = hub.tick(Some("0.6.7"));
+    assert!(taken.starts_with("HTTP/1.1 200 OK"), "{taken}");
+    assert_eq!(body_of(&taken)["version"], "0.6.7");
+
+    // Another name of a numbered release is handed on as its number.
+    let by_id = hub.tick(Some(NUMBERED));
+    assert!(by_id.starts_with("HTTP/1.1 200 OK"), "{by_id}");
+    assert_eq!(body_of(&by_id)["version"], "0.6.7");
+
+    for (name, why) in [
+        (UNNUMBERED, "Steadier has no number yet"),
+        ("Steadier", "Steadier has no number yet"),
+        ("9.9.9", "no release is called 9.9.9"),
+    ] {
+        let answer = hub.tick(Some(name));
+        assert!(answer.starts_with("HTTP/1.1 409 Conflict"), "{answer}");
+        let refused = body_of(&answer)["refused"].to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
+
+    assert_eq!(
+        hub.ticker.asked(),
+        [
+            (root.clone(), "0.6.7".to_owned()),
+            (root, "0.6.7".to_owned())
+        ],
+        "a refused name ticks nothing"
+    );
+    assert_eq!(hub.remembered().as_deref(), Some("0.6.7"));
 }
 
 #[test]
@@ -1054,7 +1108,8 @@ struct WatchHub {
 fn watch_hub() -> WatchHub {
     let home = tempfile::tempdir().expect("home");
     let project = tempfile::tempdir().expect("project");
-    std::fs::write(project.path().join(".zaf.toml"), "").expect("manifest");
+    std::fs::write(project.path().join(".zaf.toml"), MANIFEST).expect("manifest");
+    release_folder(project.path(), "0.4.0");
     Projects::add(home.path(), project.path()).expect("listed");
     let root = std::fs::canonicalize(project.path()).expect("root");
     let watches = Watches::new();

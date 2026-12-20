@@ -19,6 +19,7 @@ const MANIFEST: &str = "[project]\nname = \"example\"\n\n\
 /// A project with current profiles, an empty board and a `pre-tick` hook that marks each tick.
 fn project() -> Project {
     let mut project = Project::new(MANIFEST);
+    project.release("0.3.0");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));

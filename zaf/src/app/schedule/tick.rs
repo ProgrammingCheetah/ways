@@ -73,6 +73,9 @@ use crate::ports::{Board, PortError, PrNumber};
 /// Why the tick starts no model after a run failed on the model login (0.6.3 D59).
 pub const LOGIN_FAILED: &str = "a run failed on the model login: run zaf login save";
 
+/// Why the tick starts nothing of a ticket whose release has no number (0.6.6 design D22).
+pub const NO_NUMBER: &str = "its release has no number yet";
+
 /// Whether the tick starts no model because of the model login (0.6.3 D59), and what could not be
 /// read, in words. `failure` is the latest run that failed on it and when
 /// ([`crate::app::login::latest_login_failure`]); `login` reads the login zaf holds
@@ -823,8 +826,24 @@ pub fn tick(
             .failed
             .push(format!("cannot read the open questions: {error}")),
     }
+    // A release with no number builds nothing: no action, wait or model phase of its tickets
+    // starts (0.6.6 design D22).
+    let mut unstarted: BTreeSet<TicketId> = BTreeSet::new();
+    for lane in [&mut sorted.zaf, &mut sorted.waits, &mut sorted.models] {
+        lane.retain(|entry| {
+            let held = gathered.unnumbered.contains(&entry.ticket);
+            if held {
+                unstarted.insert(entry.ticket);
+            }
+            !held
+        });
+    }
     let follows = follow_fresh(gathered, &mut sorted.zaf, now);
     tick.held = held(gathered, now);
+    tick.held.extend(unstarted.into_iter().map(|ticket| Held {
+        ticket,
+        reason: NO_NUMBER.to_owned(),
+    }));
     if gathered.login_held {
         tick.held.extend(sorted.models.drain(..).map(|entry| Held {
             ticket: entry.ticket,

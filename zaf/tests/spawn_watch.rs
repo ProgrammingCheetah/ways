@@ -905,6 +905,7 @@ fn once_ticks_itself_when_the_line_is_alive_but_the_lock_is_free() {
 #[test]
 fn once_with_another_version_is_refused_and_names_the_schedulers() {
     let project = project(MANIFEST, 0);
+    project.release("0.5.0");
     let running = scheduler(&project);
     first_tick(&running);
 

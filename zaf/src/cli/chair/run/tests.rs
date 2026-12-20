@@ -2,11 +2,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc;
 
-use super::{close, hand_on, on_update, start_control, start_fix, start_writer};
+use super::{close, hand_on, on_update, start_control, start_fix, start_new_release, start_writer};
 use crate::app::chair::{
     ChairAction, ChairActions, Fix, FixVerb, Outcome, ReleaseVersion, Ruling, Signing,
 };
 use crate::app::hub::controls::Failure;
+use crate::app::releases::NewRelease;
 use crate::cli::chair::build::{Control, Controls};
 use crate::cli::chair::model::Command;
 use crate::cli::chair::source::Update;
@@ -50,7 +51,14 @@ fn closing_writes_what_waits_and_says_so() {
     let (to_write, writer) = start_writer(writes.clone(), updates);
     to_write.send(ruling(278)).expect("the writer listens");
 
-    let said = close(to_write, writer, &heard, &[ruling(285)], writes.as_ref());
+    let said = close(
+        to_write,
+        writer,
+        &heard,
+        &[ruling(285)],
+        writes.as_ref(),
+        None,
+    );
 
     assert_eq!(
         *writes.ruled.lock().expect("not poisoned"),
@@ -87,8 +95,13 @@ fn a_write_that_ends_is_handed_to_the_chair() {
 struct Starter;
 
 impl Controls for Starter {
-    fn start(&self, _root: &std::path::Path, version: &ReleaseVersion) -> Result<String, Failure> {
-        Ok(format!("the build of {version} started (pid 5150)"))
+    fn start(
+        &self,
+        _root: &std::path::Path,
+        _version: &ReleaseVersion,
+        name: &str,
+    ) -> Result<String, Failure> {
+        Ok(format!("the build of {name} started (pid 5150)"))
     }
 
     fn stop(&self, _root: &std::path::Path, _pid: u32) -> Result<String, Failure> {
@@ -106,13 +119,10 @@ impl Controls for Starter {
     fn keep(
         &self,
         _root: &std::path::Path,
-        version: &crate::app::chair::ReleaseVersion,
+        _version: &crate::app::chair::ReleaseVersion,
+        name: &str,
     ) -> Result<String, Failure> {
-        Ok(format!("{version} is the current version"))
-    }
-
-    fn select(&self, _root: &std::path::Path, version: &str) -> Result<String, Failure> {
-        Ok(format!("{version} is the current version"))
+        Ok(format!("{name} is the current release"))
     }
 
     fn switch_bookkeeper(&self, _root: &std::path::Path, _on: bool) -> Result<String, Failure> {
@@ -135,6 +145,7 @@ impl Controls for Starter {
         &self,
         _root: &std::path::Path,
         _version: &ReleaseVersion,
+        _name: &str,
     ) -> Result<String, Failure> {
         Ok("archived".to_owned())
     }
@@ -146,6 +157,7 @@ fn a_control_runs_on_its_own_thread_and_its_outcome_reaches_the_chair() {
     let control = Control::StartBuild {
         root: PathBuf::from("/srv/ways"),
         version: ReleaseVersion::from("0.5.2"),
+        name: "0.5.2".to_owned(),
     };
 
     start_control(std::sync::Arc::new(Starter), control.clone(), updates);
@@ -305,11 +317,87 @@ fn a_hung_fix_holds_neither_the_writer_nor_the_close() {
     );
 
     let started = std::time::Instant::now();
-    let said = close(to_write, writer, &heard, &[], writes.as_ref());
+    let said = close(to_write, writer, &heard, &[], writes.as_ref(), None);
     assert!(said.is_empty(), "{said:?}");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
         "closing does not wait for the fix"
     );
     let _ = release.send(());
+}
+
+/// Writes whose New Release panics.
+struct NewReleasePanics;
+
+impl ChairActions for NewReleasePanics {
+    fn rule(&self, _ruling: &Ruling) -> Result<Option<TicketId>, Failure> {
+        Ok(None)
+    }
+
+    fn fix(&self, _fix: &Fix) -> Result<String, Failure> {
+        Err(Failure::Refused("no fixes in a test".to_owned()))
+    }
+
+    fn sign(&self, _signing: &Signing) -> Result<bool, Failure> {
+        Ok(true)
+    }
+
+    fn new_release(&self, _root: &std::path::Path) -> Result<NewRelease, Failure> {
+        panic!("a bug in New Release")
+    }
+}
+
+/// A New Release that panics still answers, as failed: `N` makes no other until an answer comes,
+/// so none may be lost.
+#[test]
+fn a_new_release_that_panics_answers_as_failed() {
+    let (updates, heard) = mpsc::channel();
+    start_new_release(
+        std::sync::Arc::new(NewReleasePanics),
+        PathBuf::from("/srv/ways"),
+        updates,
+    );
+
+    let said = heard
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("an answer");
+    let Update::ReleaseMade(Err(why)) = said else {
+        panic!("{said:?}");
+    };
+    assert!(why.starts_with("zaf failed while making it"), "{why}");
+}
+
+/// What the chair says as it closes names a release as shown (0.6.6 D9), and what follows its
+/// last signature.
+#[test]
+fn closing_names_the_release_as_shown() {
+    use crate::cli::chair::support::{STEADIER, steadier};
+
+    let writes = std::sync::Arc::new(Recorder::default());
+    let (updates, heard) = mpsc::channel();
+    let (to_write, writer) = start_writer(writes.clone(), updates);
+    let sign = ChairAction::Sign(Signing {
+        root: PathBuf::from("/srv/ways"),
+        epic: TicketId::from(224),
+        version: Some(ReleaseVersion::from(STEADIER)),
+        last: true,
+    });
+    let state = steadier();
+
+    let said = close(
+        to_write,
+        writer,
+        &heard,
+        &[sign],
+        writes.as_ref(),
+        Some(&state),
+    );
+
+    assert_eq!(
+        said,
+        [
+            "epic #224 signed; every epic of Steadier build is signed: its number is due \
+          (written as zaf closed)"
+        ]
+    );
 }

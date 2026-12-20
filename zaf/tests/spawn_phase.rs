@@ -67,6 +67,7 @@ fn project_running(body: impl Fn(&Project) -> String) -> Project {
 /// The same project with `manifest` as its manifest.
 fn project_of(manifest: &str, body: impl Fn(&Project) -> String) -> Project {
     let mut project = Project::new(manifest);
+    project.release("0.3.0");
     let ticket = serde_json::json!({
         "number": 4,
         "title": "A task",

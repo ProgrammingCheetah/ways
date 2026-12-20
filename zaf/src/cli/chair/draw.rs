@@ -14,9 +14,10 @@ use super::layout::PaneId;
 use super::model::{Chair, MIN_COLUMNS, MIN_ROWS, Mode, Status};
 use super::palette;
 use super::panes::{Tone, first_shown, pane};
+use super::releases;
 use super::text::{fit, width};
-use crate::app::chair::ChairState;
 use crate::app::chair::load::Load;
+use crate::app::chair::{ChairState, ReleaseVersion};
 use crate::cli::steps::FRAMES;
 use crate::domain::screen::Meaning;
 
@@ -32,6 +33,8 @@ fn age_words(seconds: u64) -> String {
 
 /// The palette's width.
 const PALETTE_WIDTH: u16 = 40;
+/// The Releases box's width: room for a label of 48 and its date, or an ID's folder.
+const RELEASES_WIDTH: u16 = 76;
 
 /// Draws `chair` into `frame` at `now` (`wall` on the clock, for the state's age).
 pub fn draw(chair: &Chair, frame: &mut Frame<'_>, now: Instant, wall: SystemTime) {
@@ -73,6 +76,11 @@ pub fn draw_into(chair: &Chair, buffer: &mut Buffer, area: Rect, now: Instant, w
     }
     if let Mode::Reopen(selected) = chair.mode {
         reopen_list(chair, buffer, area, selected);
+    }
+    if let Mode::Releases(on) = &chair.mode
+        && let Some(state) = &state
+    {
+        releases_list(chair, buffer, area, state, on.as_ref());
     }
     question_box(chair, buffer, area);
 }
@@ -125,23 +133,21 @@ fn header(chair: &Chair, buffer: &mut Buffer, area: Rect, state: Option<&ChairSt
         ));
     }
     let spinner = FRAMES[chair.frame % FRAMES.len()];
-    let right = match state.and_then(|state| state.now.watch.as_ref()) {
-        Some(watch) if watch.running => vec![
+    let right = match state.and_then(|read| Some((read, read.now.watch.as_ref()?))) {
+        // The release it builds as the Engineer reads it (0.6.6 D9).
+        Some((read, watch)) if watch.running => vec![
             Span::styled(
                 watch
                     .version
                     .as_ref()
-                    .map_or_else(|| "?".to_owned(), ToString::to_string),
+                    .map_or_else(|| "?".to_owned(), |key| read.release_name(key)),
                 theme.style(Meaning::Noun),
             ),
             Span::raw(" "),
             Span::styled(spinner, theme.style(Meaning::Verb)),
             Span::raw(" building "),
             Span::styled("·", theme.style(Meaning::Dim)),
-            Span::raw(format!(
-                " {} running ",
-                state.map_or(0, |state| state.now.running.len())
-            )),
+            Span::raw(format!(" {} running ", read.now.running.len())),
         ],
         _ if state.is_none() => vec![Span::styled("reading… ", theme.style(Meaning::Dim))],
         _ => vec![Span::styled("nothing building ", theme.style(Meaning::Dim))],
@@ -358,11 +364,22 @@ fn rule(
     aside: Option<Span<'static>>,
     style: Style,
 ) -> Vec<Span<'static>> {
+    rule_of(PALETTE_WIDTH, corners, label, aside, style)
+}
+
+/// [`rule`] for a box `total` cells wide.
+fn rule_of(
+    total: u16,
+    corners: (char, char),
+    label: Option<Span<'static>>,
+    aside: Option<Span<'static>>,
+    style: Style,
+) -> Vec<Span<'static>> {
     let words = label
         .iter()
         .chain(aside.iter())
         .map(|span| width(&span.content));
-    let fill = usize::from(PALETTE_WIDTH).saturating_sub(4 + words.sum::<usize>());
+    let fill = usize::from(total).saturating_sub(4 + words.sum::<usize>());
     let mut spans = vec![Span::styled(format!("{}─", corners.0), style)];
     spans.extend(label);
     spans.push(Span::styled("─".repeat(fill), style));
@@ -401,7 +418,7 @@ fn palette(chair: &Chair, buffer: &mut Buffer, area: Rect, selected: usize) {
         .take(shown)
         .enumerate()
     {
-        let text = format!(" {:<28} {:>7} ", fit(entry.name, 28), entry.key);
+        let text = format!(" {:<30} {:>5} ", fit(entry.name, 30), entry.key);
         let style = if index == selected {
             theme.reverse()
         } else {
@@ -491,6 +508,72 @@ fn reopen_list(chair: &Chair, buffer: &mut Buffer, area: Rect, selected: usize) 
         rule(('└', '┘'), None, None, verb),
         PALETTE_WIDTH,
     );
+}
+
+/// The Releases box (0.6.6 design D15): a row per release, the current one marked `●` and the
+/// released ones dim, and at its foot the folder of the one under the cursor.
+fn releases_list(
+    chair: &Chair,
+    buffer: &mut Buffer,
+    area: Rect,
+    state: &ChairState,
+    on: Option<&ReleaseVersion>,
+) {
+    let theme = chair.theme;
+    let verb = theme.style(Meaning::Verb);
+    let dim = theme.style(Meaning::Dim);
+    let total = RELEASES_WIDTH.min(area.width);
+    let inner = usize::from(total).saturating_sub(4);
+    let x = area.x + area.width.saturating_sub(total) / 2;
+    let y = area.y + 2;
+    let at = releases::selected(state, on);
+    // Below the rows: the folder and the bottom border, above the status line and the key bar.
+    let room = usize::from(area.bottom().saturating_sub(4).saturating_sub(y + 2)).max(1);
+    let shown = state.releases.len().min(room);
+    let first = releases::first_row(state, chair.releases_top.as_ref(), at, shown);
+    let more = |arrow: &str, many: usize| {
+        (many > 0).then(|| Span::styled(format!(" {arrow} {many} more "), dim))
+    };
+    let line = |text: String, style: Style| {
+        let gap = inner.saturating_sub(width(&text));
+        vec![
+            Span::styled("│", verb),
+            Span::styled(format!(" {text}{} ", " ".repeat(gap)), style),
+            Span::styled("│", verb),
+        ]
+    };
+    let heading = Some(Span::styled(" Releases ", theme.bold()));
+    let top = rule_of(total, ('┌', '┐'), heading, more("↑", first), verb);
+    let mut rows = vec![top];
+    let listed = state.releases.iter().enumerate().skip(first).take(shown);
+    rows.extend(listed.map(|(index, row)| {
+        let mark = if row.current { '●' } else { ' ' };
+        let room = inner.saturating_sub(width(&row.standing) + 4);
+        let name = fit(&row.name, room);
+        let pad = " ".repeat(room.saturating_sub(width(&name)));
+        let mut style = if row.out { dim } else { Style::new() };
+        if index == at {
+            style = style.patch(theme.reverse());
+        }
+        line(format!("{mark} {name}{pad}  {}", row.standing), style)
+    }));
+    if state.releases.is_empty() {
+        rows.push(line("no release yet".to_owned(), Style::new()));
+    }
+    let folder = state.releases.get(at).map_or_else(String::new, |row| {
+        row.folder.as_ref().map_or_else(
+            || "no release folder".to_owned(),
+            |folder| format!("folder: {folder}"),
+        )
+    });
+    rows.push(line(fit(&folder, inner), dim));
+    let below = state.releases.len().saturating_sub(first + shown);
+    rows.push(rule_of(total, ('└', '┘'), None, more("↓", below), verb));
+    let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+    clear(buffer, Rect::new(x, y, total, height).intersection(area));
+    for (row, spans) in (y..area.bottom()).zip(rows) {
+        put(buffer, x, row, spans, total);
+    }
 }
 
 /// The question box (D45): the question shown, centred over every pane, its title on the top

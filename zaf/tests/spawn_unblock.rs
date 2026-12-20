@@ -40,6 +40,7 @@ const SET_READY: &str = "issue edit 26 --add-label ready --remove-label blocked"
 /// `gh issue view 25` answers, a failure when it is `None`.
 fn project_with(blocker_25: Option<&str>) -> Project {
     let mut project = Project::new(MANIFEST);
+    project.release("0.3.0");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));

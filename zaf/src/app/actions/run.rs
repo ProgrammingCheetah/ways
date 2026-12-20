@@ -34,7 +34,8 @@ use super::resolve::{
     GIT_SUFFIX, HOOKS_DIR, ResolveError, Resolved, Tier, can_shadow, check_name, hook_file,
     hook_file_in, list_for, resolve_for, resolve_in_for, same_file,
 };
-use super::slice_env::{SliceContext, SliceEnv, VERSION_VAR};
+use super::run_release::RunRelease;
+use super::slice_env::{SliceContext, SliceEnv};
 use crate::adapters::process;
 use crate::app::environment::{Consumer, Env, environment_for};
 use crate::composition::{ZAF_HOME_VAR, default_state_dir};
@@ -451,6 +452,12 @@ pub const PHASE_VAR: &str = "ZAF_PHASE";
 /// The release's folder, absolute.
 pub const RELEASE_DIR_VAR: &str = "ZAF_RELEASE_DIR";
 
+/// The release's key, on every run for a release (0.6.6 D26).
+pub const RELEASE_VAR: &str = "ZAF_RELEASE";
+
+/// The release's label, set only when it has one (0.6.6 D26).
+pub const RELEASE_LABEL_VAR: &str = "ZAF_RELEASE_LABEL";
+
 /// The file a phase reads its input from; set only when the phase has one (objectives and design).
 pub const PHASE_INPUT_VAR: &str = "ZAF_PHASE_INPUT";
 
@@ -465,16 +472,14 @@ pub const HEADER_VAR: &str = "ZAF_PHASE_HEADER";
 pub const DELIVERABLE_VAR: &str = "ZAF_DELIVERABLE";
 
 /// What an action run for a release phase is told (docs/zaf-actions.md §3, epic #92 §5):
-/// `PhaseEnv { version, phase, release_dir, input: Option<PathBuf>, ready: Option<PathBuf>,
+/// `PhaseEnv { release, phase, input: Option<PathBuf>, ready: Option<PathBuf>,
 /// deliverable: Option<DeliverableId> }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseEnv {
-    /// The release the branches build toward: `ZAF_VERSION`.
-    pub version: String,
+    /// The release: `ZAF_VERSION`, `ZAF_RELEASE`, `ZAF_RELEASE_LABEL` and `ZAF_RELEASE_DIR`.
+    pub release: RunRelease,
     /// The phase's name: `ZAF_PHASE`.
     pub phase: String,
-    /// The release's folder: `ZAF_RELEASE_DIR`, made absolute when it is not.
-    pub release_dir: PathBuf,
     /// The input file: `ZAF_PHASE_INPUT`, set only when the phase has one (objectives: the
     /// folder's `understanding.md`; design: the signed objectives).
     pub input: Option<PathBuf>,
@@ -543,12 +548,8 @@ impl PhaseEnv {
 
     /// Puts the variables on `command`.
     fn apply(&self, command: &mut Command) {
-        let release_dir =
-            std::path::absolute(&self.release_dir).unwrap_or_else(|_| self.release_dir.clone());
-        command
-            .env(VERSION_VAR, &self.version)
-            .env(PHASE_VAR, &self.phase)
-            .env(RELEASE_DIR_VAR, release_dir);
+        self.release.apply(command);
+        command.env(PHASE_VAR, &self.phase);
         match &self.input {
             Some(input) => command.env(PHASE_INPUT_VAR, input),
             None => command.env_remove(PHASE_INPUT_VAR),
@@ -1324,8 +1325,8 @@ fn spawn_body(request: &RunRequest<'_>, body: Body<'_>, slice_env: &SliceEnv) ->
             .as_ref()
             .filter(|_| BOXED_PHASES.contains(&phase.phase.as_str()))
         {
-            let release = std::path::absolute(&phase.release_dir)
-                .unwrap_or_else(|_| phase.release_dir.clone());
+            let release = std::path::absolute(phase.release.dir())
+                .unwrap_or_else(|_| phase.release.dir().to_owned());
             let plan = LockPlan {
                 root: request.project_root.unwrap_or(request.cwd).to_owned(),
                 writable: vec![release],

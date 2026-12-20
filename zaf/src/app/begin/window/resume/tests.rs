@@ -18,9 +18,8 @@ fn record(state: WindowState) -> WindowRecord {
         version: VERSION.to_owned(),
         phase: Phase::Understanding,
         env: PhaseEnv {
-            version: VERSION.to_owned(),
+            release: crate::app::actions::RunRelease::bare(VERSION, "/work"),
             phase: "understanding".to_owned(),
-            release_dir: PathBuf::from("/work"),
             input: None,
             ready: None,
             deliverable: None,
@@ -93,7 +92,7 @@ fn begin_asks_to_sign_an_ended_window_session_first() {
         state.path(),
         VERSION,
         UNIX_EPOCH,
-        &|| None,
+        &EndSteps::none(),
         &ask,
     );
 
@@ -138,7 +137,7 @@ fn begin_does_not_ask_to_sign_a_session_closed_half_way() {
         state.path(),
         VERSION,
         UNIX_EPOCH,
-        &|| None,
+        &EndSteps::none(),
         &ask,
     );
     assert!(resumed.is_empty());
@@ -163,7 +162,7 @@ fn begin_does_not_ask_to_sign_a_session_closed_half_way() {
         state.path(),
         VERSION,
         UNIX_EPOCH,
-        &|| None,
+        &EndSteps::none(),
         &ask,
     );
     assert_eq!(resumed.len(), 1);
@@ -187,7 +186,7 @@ fn begin_keeps_an_ended_record_whose_document_is_missing() {
         state.path(),
         VERSION,
         UNIX_EPOCH,
-        &|| None,
+        &EndSteps::none(),
         &ask,
     );
     assert!(!resumed[0].removed);

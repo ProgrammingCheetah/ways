@@ -267,6 +267,7 @@ fn epic_sign_on_terminal_still_signs() {
 #[test]
 fn epic_sign_yes_starts_spawn_watch_in_its_own_process() {
     let (project, spawned) = project(&[epic(1, "0.3.0", false), epic(2, "0.3.0", true)]);
+    project.release("0.3.0");
 
     // The pty is a terminal for stderr too, so colour is off here: the line is read as written.
     let (code, shown) = sign_on_pty(&project, &[], &[("NO_COLOR", "1")], "y\n");
@@ -278,4 +279,23 @@ fn epic_sign_yes_starts_spawn_watch_in_its_own_process() {
     assert!(shown.contains(QUESTION), "{shown}");
     assert!(shown.contains("refused: "), "{shown}");
     assert!(!spawned.exists(), "the stub on PATH ran: {shown}");
+}
+
+#[test]
+fn epic_sign_of_the_last_epic_says_how_to_give_the_number() {
+    let key = "01a3185c-5000-7bab-abab-abababababab";
+    let (project, spawned) = project(&[epic(1, key, false), epic(2, key, true)]);
+    let folder = project.root.join(".teams/releases").join(key);
+    fs::create_dir_all(&folder).expect("release folder");
+    fs::write(folder.join("release.toml"), "label = \"Steadier build\"\n").expect("file");
+
+    let (code, shown) = sign_on_pty(&project, &[], &[("NO_COLOR", "1")], "y\n");
+
+    let said = format!(
+        "all its epics are signed: give it its number in the chair, or `zaf release number {key}`"
+    );
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.trim_end().ends_with(&said), "{shown}");
+    assert!(!shown.contains("Start the build"), "{shown}");
+    assert!(!spawned.exists());
 }

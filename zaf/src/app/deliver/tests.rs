@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::*;
-use crate::domain::{TicketId, with_release};
+use crate::domain::{ReleaseNumber, ReleaseVersion, TicketId, with_release};
 use crate::fakes::FakeBoard;
 
 const VERSION: &str = "0.6.1";
@@ -401,7 +401,9 @@ fn every_release_caller_delivers_in_isolated_mode() {
     });
 
     // The scheduler's loop and the hub's watch.
-    let opened = built::open_release(&composition, VERSION, Some(&project.home))
+    let number = crate::domain::ReleaseNumber::parse(VERSION).expect("a number");
+    let key = ReleaseVersion::from(VERSION);
+    let opened = built::open_release(&composition, &key, &number, Some(&project.home))
         .expect("the scheduler and the hub deliver");
     assert_eq!(opened.released, delivered);
     assert_eq!(
@@ -413,8 +415,8 @@ fn every_release_caller_delivers_in_isolated_mode() {
     );
 
     // `zaf begin` at the built stage, again with nothing new: the same branch.
-    let begun =
-        open_release_with_home(&composition, VERSION, &project.home).expect("zaf begin delivers");
+    let begun = open_release_with_home(&composition, &key, &number, &project.home)
+        .expect("zaf begin delivers");
     assert_eq!(begun, delivered);
 
     assert!(!ran.exists(), "release-open never runs in isolated mode");
@@ -423,6 +425,91 @@ fn every_release_caller_delivers_in_isolated_mode() {
         &["rev-parse", &format!("refs/heads/{BRANCH}")],
     );
     assert_eq!(checkout_head.trim(), project.store_head(), "delivered");
+}
+
+#[test]
+fn isolated_delivery_takes_the_number_for_its_branch_and_the_key_for_its_folder() {
+    const KEY: &str = "019b0000-0000-7000-8000-000000000001";
+    let project = Isolated::new(&[]);
+    // A release folder that is the version's own, so what is kept out names which text filled it.
+    let manifest = project.made.repo.join(".zaf.toml");
+    let text = std::fs::read_to_string(&manifest).expect("the manifest");
+    write(
+        &manifest,
+        &format!("{text}\n[release]\nfolder = \"{{version}}\"\n"),
+    );
+    let key = ReleaseVersion::from(KEY);
+    let number = ReleaseNumber::parse(VERSION).expect("a number");
+    let board = FakeBoard::default();
+    board.add_epic(TicketId::from(5), "Named by the number");
+    board.set_body(TicketId::from(5), &with_release(VERSION, "Other."));
+    board.add_epic(TicketId::from(10), "Named by the key");
+    board.set_body(TicketId::from(10), &with_release(KEY, "Keyed."));
+    let composition =
+        Composition::load_with_home(&project.made.repo, Some(&project.home)).expect("the manifest");
+    let deliver = || release_asking(&composition, &key, &number, &project.home, Some(&board));
+
+    project.land(&[("src/work.txt", "the work\n")]);
+    let delivered = deliver().expect("delivered");
+    assert_eq!(delivered.branch, BranchName::from(BRANCH), "the number");
+    assert_eq!(delivered.head.as_str(), project.store_head());
+
+    let kept = format!("{KEY}/design.md");
+    project.land(&[
+        (&kept, "a paper\n"),
+        (&format!("{VERSION}/notes"), "ours\n"),
+    ]);
+    assert_eq!(
+        deliver().expect_err("the key's folder is zaf's"),
+        DeliverRefusal::ZafFiles(vec![RepoPath::from(kept.as_str())])
+    );
+    assert!(waits(&board, KEY), "asked on the epic that names the key");
+    let questions = board.questions().expect("questions");
+    assert_eq!(
+        NewQuestion::raised_on(questions[0].body.as_str()),
+        Some(TicketId::from(10))
+    );
+}
+
+/// The build's release step in isolated mode (`zaf begin`, the scheduler and the hub all reach
+/// it): a labelled release is delivered by [`deliver_release`], the branch by its number and the
+/// release folder by its key.
+#[test]
+fn isolated_labelled_release_is_delivered_by_its_key() {
+    use crate::app::build::{BuildError, Released, open_release_with_home};
+
+    const KEY: &str = "019b0000-0000-7000-8000-000000000001";
+    let project = Isolated::new(&[]);
+    // A release folder that is the version's own, so what is kept out names which text filled it.
+    let manifest = project.made.repo.join(".zaf.toml");
+    let text = std::fs::read_to_string(&manifest).expect("the manifest");
+    write(
+        &manifest,
+        &format!("{text}\n[release]\nfolder = \"{{version}}\"\n"),
+    );
+    let composition =
+        Composition::load_with_home(&project.made.repo, Some(&project.home)).expect("the manifest");
+    let key = ReleaseVersion::from(KEY);
+    let number = ReleaseNumber::parse(VERSION).expect("a number");
+    let open = || open_release_with_home(&composition, &key, &number, &project.home);
+
+    project.land(&[("src/work.txt", "the work\n")]);
+    let delivered = open().expect("delivered");
+    assert!(
+        matches!(&delivered, Released::Delivered(delivered) if delivered.branch == BranchName::from(BRANCH)),
+        "the number's branch: {delivered:?}"
+    );
+
+    let kept = format!("{KEY}/design.md");
+    project.land(&[
+        (&kept, "a paper\n"),
+        (&format!("{VERSION}/notes"), "ours\n"),
+    ]);
+    let refusal = DeliverRefusal::ZafFiles(vec![RepoPath::from(kept.as_str())]);
+    assert_eq!(
+        open().expect_err("the key's folder is zaf's"),
+        BuildError::Refused(format!("nothing was delivered: {refusal}"))
+    );
 }
 
 #[test]

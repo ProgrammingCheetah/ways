@@ -42,6 +42,7 @@ fn every_verb_is_listed() {
             "epic",
             "plan",
             "begin",
+            "release",
             "forge",
             "bookkeeper",
             "login",

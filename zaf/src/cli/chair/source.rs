@@ -22,9 +22,9 @@ use crate::app::chair::gatherer::{Cadence, GatherEvent, Gatherer, floor_of};
 use crate::app::chair::look::{self, Look, Looked};
 use crate::app::chair::snapshot;
 use crate::app::chair::{
-    BookkeeperFacts, BudgetView, ChairAction, ChairActions, ChairState, Fix, Outcome,
-    ReleaseVersion, Ruling, Signing, VersionSigning, VersionView, archived_questions, build_with,
-    slots_source,
+    BookkeeperFacts, BudgetView, ChairAction, ChairActions, ChairState, Fix, NumberGiving, Outcome,
+    ReleaseRow, ReleaseVersion, Renaming, Ruling, Signing, VersionSigning, VersionView,
+    archived_questions, build_with, release_rows, slots_source,
 };
 use crate::app::epic::sign_version::{VersionSigned, sign_version};
 use crate::app::epic::{self, EpicError, SignGuard, SignOutcome};
@@ -35,11 +35,15 @@ use crate::app::hub::state::machine::{READ_BOUND, Reader, budget_of};
 use crate::app::hub::state::{ProjectState, WatchState, gather_one, gather_project};
 use crate::app::projects::ProjectEntry;
 use crate::app::release::{ReleaseFolder, phase_due, release_versions};
+use crate::app::releases::{
+    self, GiveError, NewRelease, Releases, RenameError, give_number, new_release, release_key,
+};
 use crate::app::schedule::request;
-use crate::app::versions::{Versions, current_version};
+use crate::app::spawn::runs;
+use crate::app::versions::{Versions, current_release};
 use crate::cli::{BoardAction, Verb, board, hub};
 use crate::composition::{Composition, ZAF_HOME_VAR, state_dir_of, zaf_home};
-use crate::domain::{ClosedEpic, EpicStage, TicketId, VersionState, printable};
+use crate::domain::{ClosedEpic, EpicStage, Release, TicketId, VersionState, printable};
 use crate::manifest::{Manifest, ProjectName};
 use crate::ports::live_use;
 
@@ -59,6 +63,12 @@ pub enum Update {
         crate::domain::ReleaseVersion,
         Result<crate::app::epic::sign_version::VersionSigned, String>,
     ),
+    /// A release was given its number, as shown now, or why it was not.
+    NumberGiven(crate::domain::ReleaseVersion, Result<String, String>),
+    /// New Release made a release, or handed back the one not archived, or why it did not.
+    ReleaseMade(Result<NewRelease, String>),
+    /// A release was renamed, as shown now, or why it was not.
+    Renamed(Result<String, String>),
 }
 
 /// The project the chair opens on, from the folder it was typed in: named by the folder, not
@@ -124,8 +134,8 @@ pub fn gatherer(
             let mut state = build_with(&project, &next_for_project(&project), &facts);
             state = state.without_archived(&archived_of(&entry, &project));
             state.now.budget = Some(budget());
-            gather_versions(&entry, &mut state);
-            state = state.with_ready_to_sign();
+            let unnumbered = gather_versions(&entry, &mut state);
+            state = state.with_ready_to_sign().with_number_lines(&unnumbered);
             // Read again each time: a slots change in the local layer shows on the next read.
             state.now.slots_source = Manifest::load_layers(&entry.folder, zaf_home().as_deref())
                 .ok()
@@ -155,25 +165,55 @@ fn save_after_read(state_dir: &Path, state: &ChairState) {
     }
 }
 
+/// What [`gather_versions`] reads: the versions, the closed epics, the releases and those with
+/// no number.
+type VersionsRead = (
+    Vec<VersionView>,
+    Vec<ClosedEpic>,
+    Vec<ReleaseRow>,
+    Vec<(ReleaseVersion, String)>,
+);
+
 /// The versions of `entry`'s project, each with its state, and the closed epics of the active
 /// ones, read with every refresh (D30): the archived versions' are read when `h` is first
 /// pressed. A version is one with a release folder or an open epic. What cannot be read leaves
 /// the lists as they were and says so in the state's reason; the open epics still show.
-fn gather_versions(entry: &ProjectEntry, state: &mut ChairState) {
-    let read = || -> Result<(Vec<VersionView>, Vec<ClosedEpic>), String> {
+/// Hands back the releases with no number.
+fn gather_versions(entry: &ProjectEntry, state: &mut ChairState) -> Vec<(ReleaseVersion, String)> {
+    let read = || -> Result<VersionsRead, String> {
         let composition = Composition::discover_with_home(&entry.folder, zaf_home().as_deref())
             .map_err(|error| error.to_string())?;
         let manifest = composition.manifest();
         let vcs = composition.vcs().ok();
         let versions = Versions::read(&entry.folder, manifest, vcs.as_deref(), None);
-        let mut names: BTreeSet<String> = release_versions(&entry.folder, manifest)
+        let releases = Releases::read(
+            &entry.folder,
+            manifest,
+            &composition.state_dir(),
+            vcs.as_deref(),
+            None,
+        );
+        let folders: BTreeSet<String> = release_versions(&entry.folder, manifest)
             .into_iter()
             .collect();
-        names.extend(state.epics.iter().filter_map(|epic| {
-            epic.release
-                .as_ref()
-                .map(|version| version.as_str().to_owned())
-        }));
+        let named: Vec<&str> = state
+            .epics
+            .iter()
+            .filter_map(|epic| epic.release.as_ref().map(|version| version.as_str()))
+            .collect();
+        // In the one order; a release only its epics name follows.
+        let mut names: Vec<String> = releases
+            .all()
+            .iter()
+            .map(|release| release.key.as_str())
+            .filter(|key| folders.contains(*key) || named.contains(key))
+            .map(str::to_owned)
+            .collect();
+        for name in named {
+            if !names.iter().any(|one| one == name) {
+                names.push(name.to_owned());
+            }
+        }
         let mut views: Vec<VersionView> = names
             .into_iter()
             .map(|name| {
@@ -197,7 +237,22 @@ fn gather_versions(entry: &ProjectEntry, state: &mut ChairState) {
                 }
             })
             .collect();
-        let current = current_version(&composition.state_dir(), &views);
+        // A release only its epics name may be current too.
+        let unlisted = views.iter().filter(|view| {
+            let mut all = releases.all().iter();
+            !all.any(|release| release.key == view.version)
+        });
+        let mut listed = releases.all().to_vec();
+        listed.extend(unlisted.map(|view| Release {
+            key: view.version.clone(),
+            id: None,
+            label: None,
+            number: None,
+            made: None,
+            released_at: None,
+            state: view.state.clone(),
+        }));
+        let current = current_release(&composition.state_dir(), &listed);
         for view in &mut views {
             view.current = current.as_ref() == Some(&view.version);
         }
@@ -211,17 +266,27 @@ fn gather_versions(entry: &ProjectEntry, state: &mut ChairState) {
         } else {
             look::read_closed_epics(&entry.folder, &active)?
         };
-        Ok((views, closed))
+        let rows = release_rows(
+            &entry.folder,
+            manifest,
+            &listed,
+            current.as_ref(),
+            &state.epics,
+        );
+        Ok((views, closed, rows, look::unnumbered(&releases)))
     };
     match read() {
-        Ok((views, closed)) => {
+        Ok((views, closed, rows, unnumbered)) => {
+            state.releases = rows;
             state.versions = views;
             state.closed = closed;
+            unnumbered
         }
         Err(why) => {
             state
                 .reason
                 .get_or_insert_with(|| printable(&format!("the versions cannot be read: {why}")));
+            Vec::new()
         }
     }
 }
@@ -246,8 +311,8 @@ fn archived_of(entry: &ProjectEntry, project: &ProjectState) -> BTreeSet<TicketI
             .filter_map(|epic| epic.release.as_deref())
             .map(ReleaseVersion::from)
             .collect();
-        releases.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        releases.dedup();
+        let mut seen = BTreeSet::new();
+        releases.retain(|release| seen.insert(release.clone()));
         archived_questions(board.as_ref(), &releases, &|version| {
             versions.state(version)
         })
@@ -273,7 +338,7 @@ fn bookkeeper_facts(
             .watch
             .as_ref()
             .and_then(WatchState::building)
-            .map(ReleaseVersion::from);
+            .map(|number| release_key(&composition, number));
         BookkeeperFacts::read(
             board.as_ref(),
             &composition.manifest().bookkeeper,
@@ -541,6 +606,81 @@ impl ChairActions for Writes {
             let _ = request::ask(&state_dir, &who, SystemTime::now(), &process::alive);
         }
         Ok(result)
+    }
+
+    fn give_number(&self, giving: &NumberGiving) -> Result<String, Failure> {
+        let composition = Composition::discover_with_home(&giving.root, self.home.as_deref())
+            .map_err(|error| Failure::Failed(error.to_string()))?;
+        let state_dir = composition.state_dir();
+        // Only the Engineer gives a number: refused when an instance runs above the chair.
+        let ancestors = process::ancestors();
+        let guard = SignGuard {
+            state_dir: &state_dir,
+            ancestors: &ancestors,
+            alive: &process::alive,
+        };
+        // No tick is asked of the scheduler: giving a number starts nothing (D20).
+        let typed = Some(giving.number.as_str());
+        match give_number(&composition, giving.version.as_str(), typed, &guard) {
+            Ok(release) => Ok(release.shown()),
+            Err(GiveError::Refused(why)) => Err(Failure::Refused(why.to_string())),
+            Err(GiveError::NoSuchRelease(name)) => {
+                Err(Failure::Refused(format!("no release is called {name}")))
+            }
+            Err(GiveError::InsideInstance(instance)) => Err(Failure::Refused(format!(
+                "giving a number is yours, and this runs inside {instance}"
+            ))),
+            Err(GiveError::Io(why)) => Err(Failure::Failed(why)),
+        }
+    }
+
+    fn new_release(&self, root: &Path) -> Result<NewRelease, Failure> {
+        let composition = Composition::discover_with_home(root, self.home.as_deref())
+            .map_err(|error| Failure::Failed(error.to_string()))?;
+        engineers_only(&composition, "making a release")?;
+        let mut random = [0; 10];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut source| io::Read::read_exact(&mut source, &mut random))
+            .map_err(|error| Failure::Failed(format!("no random bytes for the ID: {error}")))?;
+        new_release(
+            composition.root(),
+            composition.manifest(),
+            &crate::cli::release::releases(&composition),
+            SystemTime::now(),
+            random,
+        )
+        .map_err(|error| Failure::Failed(error.to_string()))
+    }
+
+    fn rename(&self, renaming: &Renaming) -> Result<String, Failure> {
+        let composition = Composition::discover_with_home(&renaming.root, self.home.as_deref())
+            .map_err(|error| Failure::Failed(error.to_string()))?;
+        engineers_only(&composition, "renaming a release")?;
+        releases::rename(
+            composition.root(),
+            composition.manifest(),
+            &crate::cli::release::releases(&composition),
+            renaming.version.as_str(),
+            &renaming.label,
+        )
+        .map(|release| release.shown())
+        .map_err(|error| match error {
+            RenameError::Io(why) => Failure::Failed(why),
+            refused => Failure::Refused(refused.to_string()),
+        })
+    }
+}
+
+/// Refuses `doing` when an instance runs above the chair's process: the release verbs are the
+/// Engineer's (0.6.6 D36), with the check signing uses.
+fn engineers_only(composition: &Composition, doing: &str) -> Result<(), Failure> {
+    let runs = runs::read_all(&composition.state_dir())
+        .map_err(|error| Failure::Failed(error.to_string()))?;
+    match epic::instance_above(&process::ancestors(), &runs, &process::alive) {
+        Some(instance) => Err(Failure::Refused(format!(
+            "{doing} is yours, and this runs inside {instance}"
+        ))),
+        None => Ok(()),
     }
 }
 

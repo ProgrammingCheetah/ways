@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{READY_DIR, session_token};
-use crate::app::actions::PhaseEnv;
+use crate::app::actions::{PhaseEnv, RunRelease};
 use crate::app::release::Phase;
 use crate::domain::DeliverableId;
 use crate::ports::Holder;
@@ -438,9 +438,9 @@ impl From<&WindowRecord> for Stored {
             version: record.version.clone(),
             phase: record.phase.name().to_owned(),
             env: StoredEnv {
-                version: env.version.clone(),
+                version: env.release.key().to_owned(),
                 phase: env.phase.clone(),
-                release_dir: env.release_dir.clone(),
+                release_dir: env.release.dir().to_owned(),
                 input: env.input.clone(),
                 ready: env.ready.clone(),
                 deliverable: env.deliverable.clone(),
@@ -484,9 +484,8 @@ impl Stored {
             version: self.version,
             phase,
             env: PhaseEnv {
-                version: self.env.version,
+                release: RunRelease::read(&self.env.release_dir, &self.env.version),
                 phase: self.env.phase,
-                release_dir: self.env.release_dir,
                 input: self.env.input,
                 ready: self.env.ready,
                 deliverable: self.env.deliverable,

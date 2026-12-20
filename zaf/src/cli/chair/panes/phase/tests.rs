@@ -132,14 +132,16 @@ fn the_phase_item_names_its_version() {
     assert_eq!(version_of(&item), Some(ReleaseVersion::from("0.5.3")));
     assert_eq!(first_due(&state), Some(ReleaseVersion::from("0.5.3")));
 
-    let mut by_command = item.clone();
-    by_command.title = "a phase is due".to_owned();
-    by_command.command = Some("cd '/srv/a b' && zaf begin --version 1.0.0".to_owned());
-    assert_eq!(version_of(&by_command), Some(ReleaseVersion::from("1.0.0")));
+    // The key is the item's own field, never read from the title, which names the release as
+    // shown (0.6.6 D9), nor from the command.
+    let mut labelled = item.clone();
+    labelled.title = "Release Steadier build: its design is due".to_owned();
+    labelled.command = Some("cd '/srv/a b' && zaf begin --version 1.0.0".to_owned());
+    assert_eq!(version_of(&labelled), Some(ReleaseVersion::from("0.5.3")));
 
-    let mut nameless = by_command;
-    nameless.command = None;
-    assert_eq!(version_of(&nameless), None);
+    let mut keyless = labelled;
+    keyless.release = None;
+    assert_eq!(version_of(&keyless), None);
 }
 
 /// The chair drawn into a buffer of its size, as text rows.

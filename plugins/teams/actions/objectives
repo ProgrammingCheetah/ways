@@ -1,15 +1,16 @@
 #!/bin/sh
-# zaf description: the Engineer's objectives session: the Designer (teams:designer) on this terminal, in the Engineer's own Claude profile, at the project root, opened on /teams:objectives for ZAF_VERSION; in a phase (ZAF_PHASE set) a header names the phase and its output
+# zaf description: the Engineer's objectives session: the Designer (teams:designer) on this terminal, in the Engineer's own Claude profile, at the project root, opened on /teams:objectives for the release's number (ZAF_VERSION, once it has one); in a phase (ZAF_PHASE set) a header names the phase and its output
 # zaf 1: refused: no ZAF_ROOT, so it was not run by zaf in a project; or claude's own exit 1
 # zaf mode: 700
 # zaf terminal: yes
+# changed: its phase header names the release as shown, its key and its version or none
 # changed: its phase header gives the input it was given (ZAF_PHASE_INPUT), or none, instead of naming understanding.md in a folder that may hold none
 # changed: its phase header gives understanding.md as its input and sends every how to Questions for the design
 # changed: its phase header tells the Designer to say "Ready for Exit." and run `zaf begin ready` when the document is done, which ends the session
 
 # Any other code is claude's own: the session ended that way.
 if [ -z "$ZAF_ROOT" ]; then
-    echo "usage: objectives, run by zaf in a project with ZAF_ROOT set (and ZAF_VERSION, the release)" >&2
+    echo "usage: objectives, run by zaf in a project with ZAF_ROOT set (and ZAF_RELEASE, the release, and ZAF_VERSION, its number once given)" >&2
     exit 1
 fi
 cd "$ZAF_ROOT" || exit 1
@@ -18,7 +19,11 @@ version=${ZAF_VERSION:-$*}
 command_line="/teams:objectives${version:+ $version}"
 
 if [ -n "$ZAF_PHASE" ]; then
+    # The release as shown: its number and its label, whichever it has, else its key.
+    shown=$ZAF_VERSION${ZAF_RELEASE_LABEL:+${ZAF_VERSION:+ }$ZAF_RELEASE_LABEL}
     prompt="Phase: $ZAF_PHASE
+Release: ${shown:-${ZAF_RELEASE:-none}}
+Release key: ${ZAF_RELEASE:-none}
 Version: ${ZAF_VERSION:-none}
 Release folder: ${ZAF_RELEASE_DIR:-none}
 Input: ${ZAF_PHASE_INPUT:-none}

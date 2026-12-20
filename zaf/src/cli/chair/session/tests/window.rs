@@ -150,9 +150,8 @@ fn leave_record(root: &Path, state: WindowState) -> PathBuf {
         version: VERSION.to_owned(),
         phase: Phase::Objectives,
         env: PhaseEnv {
-            version: VERSION.to_owned(),
+            release: crate::app::actions::RunRelease::bare(VERSION, folder.clone()),
             phase: "objectives".to_owned(),
-            release_dir: folder.clone(),
             input: Some(folder.join("understanding.md")),
             ready: Some(ready),
             deliverable: None,
@@ -603,9 +602,8 @@ fn chair_asks_to_sign_an_ended_understanding_at_start() {
         version: VERSION.to_owned(),
         phase: Phase::Understanding,
         env: PhaseEnv {
-            version: VERSION.to_owned(),
+            release: crate::app::actions::RunRelease::bare(VERSION, folder),
             phase: "understanding".to_owned(),
-            release_dir: folder,
             input: None,
             ready: None,
             deliverable: None,

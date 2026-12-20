@@ -1,18 +1,19 @@
-//! The versions of a project as `zaf status --json` lists them (0.6.5 design I2): each with its
-//! state, what archived it and the phase it is due for. The terse screen does not draw them.
+//! The versions of a project as `zaf status` gives them (0.6.5 design I2, 0.6.6 design D15, I7):
+//! every release in the one order, each with its names, dates, state and the phase it is due for.
 
 use std::path::Path;
+use std::time::SystemTime;
 
-use crate::app::release::{ReleaseFolder, phase_due, release_versions, tag_versions};
-use crate::app::versions::Versions;
-use crate::domain::{ArchivedBy, ReleaseVersion, VersionState, printable};
+use crate::app::release::{ReleaseFolder, phase_due};
+use crate::app::releases::Releases;
+use crate::domain::{ArchivedBy, Release, VersionState, printable};
 use crate::manifest::Manifest;
 use crate::ports::{Forge, Vcs};
 
 /// One version in the status JSON.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct VersionLine {
-    /// The version.
+    /// The release's key.
     pub version: String,
     /// Its state: `active`, `archived` or `unknown`.
     pub state: String,
@@ -20,41 +21,75 @@ pub struct VersionLine {
     pub archived_by: Option<String>,
     /// The phase it is due for, as the phase's name.
     pub phase: String,
+    /// Its ID, when its key is one.
+    pub id: Option<String>,
+    /// Its label.
+    pub label: Option<String>,
+    /// Its number, once given.
+    pub number: Option<String>,
+    /// Its release folder, from the project root; none when it has no folder.
+    pub folder: Option<String>,
+    /// When it was released, RFC 3339, when known.
+    pub released_at: Option<String>,
+    /// When it was made, RFC 3339, when known.
+    pub made_at: Option<String>,
+    /// What the Engineer reads (D9), for the screen's line.
+    #[serde(skip)]
+    pub shown: String,
 }
 
-/// The versions of the project at `root`, lowest name first, each read through
-/// [`Versions::read`] and the state table.
+/// The releases of the project at `root` in the one order ([`Releases::all`]).
 pub fn read(
     root: &Path,
     manifest: &Manifest,
+    state_dir: &Path,
     vcs: Option<&dyn Vcs>,
     forge: Option<&dyn Forge>,
 ) -> Vec<VersionLine> {
-    let versions = Versions::read(root, manifest, vcs, forge);
-    let mut names = release_versions(root, manifest);
-    names.extend(tag_versions(root, manifest, vcs));
-    names.sort();
-    names.dedup();
-    names
-        .into_iter()
-        .map(|name| {
-            let folder = ReleaseFolder::of(root, manifest, &name);
-            let phase = phase_due(&folder, &[], &name).phase;
-            let state = versions.state(&ReleaseVersion::from(name.as_str()));
-            let (word, archived_by) = match &state {
-                VersionState::Active => ("active", None),
-                VersionState::Unknown(_) => ("unknown", None),
-                VersionState::Archived(ArchivedBy::Release) => ("archived", Some("release")),
-                VersionState::Archived(ArchivedBy::Engineer { .. }) => {
-                    ("archived", Some("engineer"))
-                }
-            };
-            VersionLine {
-                version: printable(&name),
-                state: word.to_owned(),
-                archived_by: archived_by.map(str::to_owned),
-                phase: phase.name().to_owned(),
-            }
-        })
+    Releases::read(root, manifest, state_dir, vcs, forge)
+        .all()
+        .iter()
+        .map(|release| line(root, manifest, release))
         .collect()
+}
+
+fn line(root: &Path, manifest: &Manifest, release: &Release) -> VersionLine {
+    let key = release.key.as_str();
+    let folder = ReleaseFolder::of(root, manifest, key);
+    let phase = phase_due(&folder, &[], key).phase;
+    let (word, archived_by) = match &release.state {
+        VersionState::Active => ("active", None),
+        VersionState::Unknown(_) => ("unknown", None),
+        VersionState::Archived(ArchivedBy::Release) => ("archived", Some("release")),
+        VersionState::Archived(ArchivedBy::Engineer { .. }) => ("archived", Some("engineer")),
+    };
+    let path = folder.path();
+    VersionLine {
+        version: printable(key),
+        state: word.to_owned(),
+        archived_by: archived_by.map(str::to_owned),
+        phase: phase.name().to_owned(),
+        id: release.id.as_ref().map(|id| id.as_str().to_owned()),
+        label: release
+            .label
+            .as_ref()
+            .map(|label| label.as_str().to_owned()),
+        number: release
+            .number
+            .as_ref()
+            .map(|number| number.as_str().to_owned()),
+        folder: path.is_dir().then(|| {
+            let within = path.strip_prefix(root).unwrap_or(path);
+            printable(&within.display().to_string())
+        }),
+        released_at: release.released_at.and_then(stamp),
+        made_at: release.made.and_then(stamp),
+        shown: printable(&release.shown()),
+    }
+}
+
+/// `at` as RFC 3339; none before 1970, which the format cannot write.
+fn stamp(at: SystemTime) -> Option<String> {
+    at.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(humantime::format_rfc3339_seconds(at).to_string())
 }

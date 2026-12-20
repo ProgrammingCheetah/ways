@@ -31,6 +31,7 @@ const QUESTION: &str = "9";
 /// A project ready to build, whose board answers a question on task #2 as #9.
 fn project() -> Project {
     let mut project = Project::new(MANIFEST);
+    project.release("0.3.0");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));

@@ -49,14 +49,13 @@ pub fn run(cli: &Cli, run_folder: &Path) -> u8 {
         crate::eprintln_zaf!("zaf {path}: {VERSION_VAR} names the release the instance builds");
         return REFUSED;
     };
-    let project_env =
-        match spawn::manifest_env(composition.manifest(), composition.root(), &version) {
-            Ok(env) => env,
-            Err(error) => {
-                crate::eprintln_zaf!("zaf {path}: {error}");
-                return BACKEND;
-            }
-        };
+    let release = std::env::var(crate::app::actions::RELEASE_VAR).ok();
+    let project_env = spawn::manifest_env(
+        composition.manifest(),
+        composition.root(),
+        &version,
+        release.as_deref(),
+    );
     // The brief holds the re-plans and the plan-again note the tick read: written before this
     // process started.
     let context = super::spawn::launch_context(

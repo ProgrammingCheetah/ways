@@ -24,12 +24,14 @@ use crate::app::chair::ReleaseVersion;
 use crate::app::check::base::check_base;
 use crate::app::hub::controls::{Failure, valid_version};
 use crate::app::release::{Design, missing_paths_refusal};
-use crate::app::spawn::scheduler::{Processes, Start, red_base, start};
+use crate::app::spawn::scheduler::{Processes, Start, no_number, red_base, start};
 use crate::app::spawn::start_record::{self, StartEnd, StartRecord};
 use crate::app::spawn::stop::mark;
-use crate::app::versions::{Versions, refuse_start};
+use crate::app::versions::{Versions, refuse_build, refuse_start};
+use crate::cli::build_release::{self, BuildRelease};
 use crate::cli::json::json_line;
 use crate::composition::{Composition, state_dir_of};
+use crate::domain::ReleaseNumber;
 use crate::manifest::Manifest;
 use crate::ports::{CheckState, PortError, Vcs};
 
@@ -50,33 +52,44 @@ pub struct Said {
 /// machine's processes.
 pub fn run(cli: &Cli, version: &str) -> u8 {
     let path = cli.verb.path();
-    if !valid_version(version) {
-        crate::eprintln_zaf!("zaf {path}: {}", not_valid(version));
-        return REFUSED;
-    }
     let composition = match Composition::discover_here() {
         Ok(composition) => composition,
         Err(error) => return exit::fail_composition(&path, &error),
     };
-    if let Some(why) = archived_refusal(&composition, version) {
+    let release = match build_release::build(&composition, version) {
+        Ok(release) => release,
+        Err(error) => return build_release::fail(&path, &error),
+    };
+    if let Some(why) = archived_refusal(&composition, release.key.as_ref()) {
         crate::eprintln_zaf!("zaf {path}: {why}");
         return REFUSED;
     }
-    start_and_follow(&composition, version, cli.json, &path)
+    follow_build(&composition, &release, cli.json, &path)
 }
 
-/// Starts the build of `version` in a process of its own over this machine's processes, says what
-/// happened (errors as `zaf <path>: …`) and follows a new start's record to its end; the exit
-/// code of `zaf spawn start`. `epic sign` starts the build through it as well (0.6.5 design E4).
+/// Starts the build of the release `name` names in a process of its own over this machine's
+/// processes, says what happened (errors as `zaf <path>: …`) and follows a new start's record to
+/// its end; the exit code of `zaf spawn start`. `epic sign` starts the build through it as well
+/// (0.6.5 design E4).
 pub(super) fn start_and_follow(
     composition: &Composition,
-    version: &str,
+    name: &str,
     json: bool,
     path: &str,
 ) -> u8 {
+    match build_release::build(composition, name) {
+        Ok(release) => follow_build(composition, &release, json, path),
+        Err(error) => build_release::fail(path, &error),
+    }
+}
+
+/// [`start_and_follow`] of a release already found: its scheduler is given the number, and the
+/// start's record, which names the release by its key, is followed by that.
+fn follow_build(composition: &Composition, release: &BuildRelease, json: bool, path: &str) -> u8 {
     let machine = crate::cli::chair::build::machine::Real;
-    start_and_follow_with(composition.root(), version, json, path, &machine, |pid| {
-        follow_real(&composition.state_dir(), version, pid)
+    let number = &release.number;
+    start_and_follow_with(composition.root(), number, json, path, &machine, |pid| {
+        follow_real(&composition.state_dir(), release.key.as_ref(), pid)
     })
 }
 
@@ -185,23 +198,36 @@ pub fn archived_refusal(composition: &Composition, version: &str) -> Option<Stri
 
 /// The refusals the chair's `b` and the hub's watch run before they start anything; this verb runs
 /// none, since the process it launches checks for itself
-/// ([`crate::app::spawn::scheduler::run_start`]). First the design's `existing` paths the
-/// integration branch does not hold ([`start_refusal`], D17), then a red base
-/// ([`red_base_refusal`], D12). `None` when the start may go on; a project with no version control
-/// has no paths checked.
+/// ([`crate::app::spawn::scheduler::run_start`]). First a release with no number
+/// ([`refuse_build`]), then the design's `existing` paths the integration branch does not hold
+/// ([`start_refusal`], D17), then a red base, or one that cannot be checked ([`red_base_refusal`],
+/// D12). `None` when the start may go on; a project with no version control has no paths checked.
+///
+/// `version` is any of the release's names (the hub's is its number), resolved once here (0.6.6
+/// design D8): the papers are read by its key, the base is its number's (D25). A name no release
+/// has stands for both, as a release numbered before labels does.
 pub fn pre_start_refusal(composition: &Composition, version: &str) -> Option<String> {
+    if let Some(why) = refuse_build(composition, version) {
+        return Some(why);
+    }
+    let (key, number) = match build_release::build(composition, version) {
+        Ok(release) => (release.key.to_string(), release.number),
+        Err(_) => (version.to_owned(), version.to_owned()),
+    };
     if let Ok(vcs) = composition.vcs()
         && let Some(why) = start_refusal(
             composition.root(),
             composition.manifest(),
             vcs.as_ref(),
-            version,
+            &key,
         )
     {
         return Some(why);
     }
-    let release = ReleaseVersion::from(version);
-    red_base_refusal(&check_base(composition, &release), version)
+    let state = ReleaseNumber::parse(&number)
+        .ok_or_else(|| no_number(&key))
+        .and_then(|number| check_base(composition, &number));
+    red_base_refusal(&state, &number, &key)
 }
 
 /// The refusal of a start whose design names `existing` paths the integration branch does not
@@ -216,11 +242,19 @@ pub fn start_refusal(
     missing_paths_refusal(root, manifest, vcs, version, Design::Signed, None)
 }
 
-/// The refusal of a start whose `check base` came back red; `None` otherwise. The start consults
-/// the check and never runs the gate itself (D12, E4).
-pub fn red_base_refusal(state: &Result<CheckState, PortError>, version: &str) -> Option<String> {
+/// The refusal of a start whose `check base` came back red; `None` otherwise. A check that could
+/// not say refuses nothing here: before a release's first start its branch is not there yet, and
+/// the start itself checks again once it has opened it
+/// ([`crate::app::spawn::scheduler::run_start`]). `base` is the build's number, `key` the release's
+/// key, which the command it names takes. The start consults the check and never runs the gate
+/// itself (D12, E4).
+pub fn red_base_refusal(
+    state: &Result<CheckState, PortError>,
+    base: &str,
+    key: &str,
+) -> Option<String> {
     match state {
-        Ok(CheckState::Failed) => Some(red_base(version)),
+        Ok(CheckState::Failed) => Some(red_base(base, key)),
         _ => None,
     }
 }

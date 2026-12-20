@@ -4,7 +4,8 @@
 //! with its first line; so does a version whose epics are all done. New is by id against the
 //! project's previous read: an issue's number where it has one, the kind for the one "ready work
 //! no scheduler ticks" item a project has (its title counts the tasks, and a count that moves is
-//! no new item), the title for the rest. The first read of a project pings nothing, and neither
+//! no new item), a release's kind, key and command for a line about a release (its title names
+//! the release as shown, which a rename changes, 0.6.6 D9), the title for the rest. The first read of a project pings nothing, and neither
 //! does a read that could not reach the board, nor the one after it, since a read without the
 //! board holds no inbox to compare with.
 //!
@@ -57,15 +58,31 @@ enum Id {
     Issue(TicketId),
     /// A kind a project lists once: ready work no scheduler ticks.
     Once(&'static str),
+    /// A line about a release (its phase due or a flag, its Ready to Sign, its number due): its
+    /// kind, its key and its command, which tells a flag from the phase due. Never its title,
+    /// which names the release as shown: a rename is no new item, and neither is a count of
+    /// epics that moves or a phase that follows one the Engineer signed.
+    Release(&'static str, ReleaseVersion, Option<String>),
     /// Anything else, by its title.
     Titled(String),
 }
 
 fn id(item: &InboxItem) -> Id {
-    match (item.number, item.kind) {
-        (Some(number), _) => Id::Issue(number),
-        (None, NextKind::Unticked) => Id::Once("unticked"),
-        (None, _) => Id::Titled(item.title.clone()),
+    match (item.number, item.kind, &item.release) {
+        (Some(number), ..) => Id::Issue(number),
+        (None, NextKind::Unticked, _) => Id::Once("unticked"),
+        (None, kind, Some(key)) => Id::Release(kind_word(kind), key.clone(), item.command.clone()),
+        (None, ..) => Id::Titled(item.title.clone()),
+    }
+}
+
+/// A word for `kind`, which [`Id`] orders by.
+fn kind_word(kind: NextKind) -> &'static str {
+    match kind {
+        NextKind::Phase => "phase",
+        NextKind::Sign => "sign",
+        NextKind::Number => "number",
+        _ => "other",
     }
 }
 
@@ -111,8 +128,8 @@ pub fn pings(previous: Option<&ChairState>, next: &ChairState) -> Vec<Ping> {
         .inbox
         .iter()
         .filter(|item| !known.contains(&id(item)))
-        // The offer to begin the next version waits on no one, so it rings nothing.
-        .filter(|item| item.begins.is_none())
+        // New Release waits on no one, so it rings nothing.
+        .filter(|item| item.kind != NextKind::NewRelease)
         .map(|item| notice(&item.title))
         .collect();
     let versions: BTreeSet<&ReleaseVersion> = previous
@@ -126,7 +143,10 @@ pub fn pings(previous: Option<&ChairState>, next: &ChairState) -> Vec<Ping> {
             .filter(|version| {
                 finished(previous, version) == Some(false) && finished(next, version) == Some(true)
             })
-            .map(|version| notice(&format!("Release {version}: every epic is done"))),
+            .map(|version| {
+                let name = next.release_name(version);
+                notice(&format!("Release {name}: every epic is done"))
+            }),
     );
     if notices.is_empty() {
         return Vec::new();

@@ -35,15 +35,16 @@ impl Ticker for Fake {
     }
 }
 
+/// A manifest that loads, as reading a project's releases needs.
+const MANIFEST: &str =
+    "[project]\nname = \"demo\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n";
+
 /// A zaf home listing one project, with its manifest.
 fn listed() -> (tempfile::TempDir, tempfile::TempDir) {
     let home = tempfile::tempdir().expect("home");
     let project = tempfile::tempdir().expect("project");
-    std::fs::write(
-        project.path().join(".zaf.toml"),
-        "[project]\nname = \"demo\"\n",
-    )
-    .expect("manifest");
+    std::fs::write(project.path().join(".zaf.toml"), MANIFEST).expect("manifest");
+    std::fs::create_dir_all(project.path().join(".teams/releases/0.4.0")).expect("release");
     Projects::add(home.path(), project.path()).expect("listed");
     (home, project)
 }

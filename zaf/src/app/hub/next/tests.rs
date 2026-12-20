@@ -710,12 +710,14 @@ fn a_release_phase_that_is_due() {
     ways.epics.push(built);
     ways.releases_due.push(ReleaseDueState {
         version: "0.5.3".to_owned(),
+        shown: "0.5.3".to_owned(),
         phase: "design".to_owned(),
         command: "zaf begin --version 0.5.3".to_owned(),
         unclear: Vec::new(),
     });
     ways.releases_due.push(ReleaseDueState {
         version: "0.6.0".to_owned(),
+        shown: "0.6.0".to_owned(),
         phase: "objectives".to_owned(),
         command: "zaf begin --version 0.6.0".to_owned(),
         unclear: Vec::new(),
@@ -758,6 +760,7 @@ fn hub_next_lists_an_unclear_deliverable() {
     let mut ways = project("ways");
     ways.releases_due.push(ReleaseDueState {
         version: "0.6.4".to_owned(),
+        shown: "0.6.4".to_owned(),
         phase: "objectives".to_owned(),
         command: "zaf begin --version 0.6.4".to_owned(),
         unclear: vec![UnclearFlag {
@@ -792,12 +795,56 @@ fn hub_next_says_its_understanding_is_due() {
     let mut ways = project("ways");
     ways.releases_due.push(ReleaseDueState {
         version: "0.6.4".to_owned(),
+        shown: "0.6.4".to_owned(),
         phase: "understanding".to_owned(),
         command: "zaf begin --version 0.6.4".to_owned(),
         unclear: Vec::new(),
     });
     let list = next_for_project(&ways);
     assert_eq!(list[0].title, "Release 0.6.4: its Understanding is due");
+}
+
+/// 0.6.6 D9: a labelled release's lines name it as shown, never its UUID key, which the command
+/// and the item's own `release` still carry.
+#[test]
+fn hub_next_names_a_labelled_release_as_shown() {
+    use crate::app::hub::state::ReleaseDueState;
+    use crate::app::release::UnclearFlag;
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let mut ways = project("ways");
+    ways.releases_due.push(ReleaseDueState {
+        version: ID.to_owned(),
+        shown: "Steadier build".to_owned(),
+        phase: "design".to_owned(),
+        command: format!("zaf begin --version {ID}"),
+        unclear: vec![UnclearFlag {
+            document: "objectives".to_owned(),
+            id: "DL3".to_owned(),
+            why: "no way to tell done".to_owned(),
+        }],
+    });
+
+    let list = next_for_project(&ways);
+
+    let titles: Vec<&str> = list.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Release Steadier build: its design is due",
+            "Release Steadier build: the objectives flags DL3 as unclear"
+        ]
+    );
+    assert!(
+        list[0]
+            .how
+            .starts_with("Nothing of Steadier build is built")
+    );
+    for item in &list {
+        assert!(!item.title.contains(ID), "{}", item.title);
+        assert_eq!(item.release.as_deref(), Some(ID));
+        let command = item.command.as_deref().unwrap_or_default();
+        assert!(command.contains(&format!("--version {ID}")), "{command}");
+    }
 }
 
 #[test]
@@ -880,6 +927,7 @@ fn the_same_board_gives_the_chair_and_status_the_same_items() {
     let due = |_: &[Epic]| {
         vec![DueRelease {
             version: "0.6.0".to_owned(),
+            shown: "0.6.0".to_owned(),
             phase: Phase::Objectives,
             unclear: Vec::new(),
         }]

@@ -887,7 +887,7 @@ fn enter_on_a_flagged_deliverable_reopens_understanding_on_it() {
             link: None,
             number: None,
             question: None,
-            begins: None,
+            release: Some(ReleaseVersion::from("0.5.3")),
         },
     );
     let mut chair = chair(SIZE);

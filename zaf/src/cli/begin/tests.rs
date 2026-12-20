@@ -12,6 +12,33 @@ fn plain() -> Screen {
 const FILE: &str = ".zaf/releases/0.1.0/objectives.md";
 
 #[test]
+fn begin_takes_a_release_by_its_label() {
+    let key = "019b2f00-0000-7000-8000-000000000001";
+    let find = |name: &str| match name {
+        "Steadier build" => Ok(Release {
+            key: crate::domain::ReleaseVersion::from(key),
+            id: crate::domain::ReleaseId::parse(key),
+            label: crate::domain::Label::parse("Steadier build").ok(),
+            number: None,
+            made: None,
+            released_at: None,
+            state: crate::domain::VersionState::Active,
+        }),
+        other => Err(ResolveError::NoSuchRelease(other.to_owned())),
+    };
+
+    let taken = begun_version("Steadier build", Terminal::Present, find);
+    let refused = begun_version("Nightly", Terminal::Present, find);
+
+    // Its key to go on with, and the release as the screens show it (0.6.6 D9).
+    assert_eq!(taken, Ok((key.to_owned(), "Steadier build".to_owned())));
+    assert_eq!(
+        refused,
+        Err(ResolveError::NoSuchRelease("Nightly".to_owned()))
+    );
+}
+
+#[test]
 fn closing_the_window_ends_everything_in_the_box() {
     use std::os::unix::process::CommandExt;
     // A session that starts a child of its own, in a group of its own, as a box's command does.
@@ -57,6 +84,30 @@ Release 0.1.0 goes through 5 stages. You are at the second:
 ";
     assert_eq!(text, expected);
     assert!(!text.contains('\x1b'));
+}
+
+/// 0.6.6 D9: the stages name a labelled release by its label, never its key.
+#[test]
+fn begin_names_a_labelled_release_in_its_stages() {
+    let text = stages_text(&plain(), "Steadier build", 1);
+    assert!(
+        text.contains("Release Steadier build goes through 5 stages."),
+        "{text}"
+    );
+    assert!(
+        text.contains("you say what Steadier build is for;"),
+        "{text}"
+    );
+    let key = "019b2f00-0000-7000-8000-000000000001";
+    let epics = epics_stage_text(&plain(), key, "Steadier build", 3, &two_epics());
+    assert!(
+        epics.starts_with("\nRelease Steadier build goes"),
+        "{epics}"
+    );
+    assert!(
+        epics.contains(&format!("zaf spawn --watch --version {key}")),
+        "the command names the key: {epics}"
+    );
 }
 
 #[test]
@@ -215,7 +266,7 @@ fn two_epics() -> Vec<EpicToSign> {
 #[test]
 fn begin_epics_stage_cleans_titles() {
     let epics = [to_sign(12, "A\x1b[2J\x1b]52;c;aGk=\x07B\u{9b}C", 6, true)];
-    let text = epics_stage_text(&plain(), "0.1.0", 2, &epics);
+    let text = epics_stage_text(&plain(), "0.1.0", "0.1.0", 2, &epics);
     assert!(text.contains("A [2J ]52;c;aGk= B C"), "{text:?}");
     assert!(
         !text.chars().any(|c| c.is_control() && c != '\n'),
@@ -225,7 +276,7 @@ fn begin_epics_stage_cleans_titles() {
 
 #[test]
 fn begin_epics_stage_lists_read_and_sign() {
-    let text = epics_stage_text(&plain(), "0.1.0", 3, &two_epics());
+    let text = epics_stage_text(&plain(), "0.1.0", "0.1.0", 3, &two_epics());
     assert!(text.contains("  ✓ 2. Objectives "), "{text}");
     assert!(text.contains("  ▸ 4. Epics "), "{text}");
     assert!(
@@ -250,7 +301,7 @@ fn begin_epics_stage_lists_read_and_sign() {
 
 #[test]
 fn begin_epics_stage_notes_unsigned_epic() {
-    let text = epics_stage_text(&plain(), "0.1.0", 2, &two_epics());
+    let text = epics_stage_text(&plain(), "0.1.0", "0.1.0", 2, &two_epics());
     assert!(text.contains("  13   Profile page"), "{text}");
     assert!(
         text.contains("zaf plans its tickets once you sign it"),
@@ -262,7 +313,7 @@ fn begin_epics_stage_notes_unsigned_epic() {
 
 #[test]
 fn begin_epics_stage_ends_with_spawn_line() {
-    let text = epics_stage_text(&plain(), "0.1.0", 2, &two_epics());
+    let text = epics_stage_text(&plain(), "0.1.0", "0.1.0", 2, &two_epics());
     assert!(
         text.ends_with(
             "\nOnce they are signed, start the build:\n\n  zaf spawn --watch --version 0.1.0   leave it running; zaf hub shows it live\n\n"
@@ -294,13 +345,12 @@ fn begin_epics_stage_json_unchanged() {
 }
 
 #[test]
-fn begin_built_stage_names_pr_and_next() {
+fn begin_end_names_new_release() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = built_stage(
         &plain(),
         "0.5.2",
-        "0.6.0",
         || {
             Ok(Released::PullRequest(ReleasePullRequest {
                 number: crate::ports::PrNumber::from(77),
@@ -327,7 +377,11 @@ fn begin_built_stage_names_pr_and_next() {
         out.contains("Release pull request #77 https://forge.example/pulls/77"),
         "{out}"
     );
-    assert!(out.contains("zaf begin --version 0.6.0"), "{out}");
+    assert!(
+        out.contains("Next release: New Release (N in the chair, or zaf release new)"),
+        "{out}"
+    );
+    assert!(!out.contains("zaf begin --version"), "{out}");
     assert!(!out.contains('\x1b'));
 }
 
@@ -338,7 +392,6 @@ fn begin_built_stage_refused_release_open() {
     let code = built_stage(
         &plain(),
         "0.5.2",
-        "0.6.0",
         || {
             Err(BuildError::Refused(
                 "feature/0.5.2 is not on the remote origin".to_owned(),
@@ -354,7 +407,7 @@ fn begin_built_stage_refused_release_open() {
         "zaf begin: feature/0.5.2 is not on the remote origin\n"
     );
     let out = String::from_utf8(out).expect("utf8");
-    assert!(!out.contains("zaf begin --version"), "{out}");
+    assert!(!out.contains("New Release"), "{out}");
 }
 
 #[test]
@@ -363,7 +416,6 @@ fn begin_built_stage_backend_failure_exits_2() {
     let code = built_stage(
         &plain(),
         "0.5.2",
-        "0.6.0",
         || Err(BuildError::Backend("FAIL release-open".to_owned())),
         &mut Vec::new(),
         &mut err,
@@ -373,6 +425,69 @@ fn begin_built_stage_backend_failure_exits_2() {
         String::from_utf8(err).expect("utf8"),
         "zaf begin: FAIL release-open\n"
     );
+}
+
+#[test]
+fn end_screen_says_which_release_it_waits_for() {
+    const MANIFEST: &str = "[project]\nname = \"example\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n[vcs]\nkind = \"jj\"\n\n[release]\ntag = \"v{version}\"\n";
+    const LOWER: &str = "01a3185c-5000-7bab-abab-abababababab";
+    const OWN: &str = "01a3185c-5001-7bab-abab-abababababab";
+    const SENTENCE: &str = "0.6.7 waits for 0.6.6 Labels first to ship or be archived";
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().join("repo");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::write(root.join(".zaf.toml"), MANIFEST).expect("manifest");
+    let composition =
+        Composition::load_with_home(&root, Some(&temp.path().join("home"))).expect("the manifest");
+    for (key, number, label) in [(LOWER, "0.6.6", "Labels first"), (OWN, "0.6.7", "Next")] {
+        let folder = ReleaseFolder::of(&root, composition.manifest(), key);
+        folder.ensure().expect("folder");
+        std::fs::write(
+            folder.path().join("release.toml"),
+            format!("label = \"{label}\"\nnumber = \"{number}\"\n"),
+        )
+        .expect("release.toml");
+    }
+
+    // `zaf begin` at the built stage, by the key.
+    let mut err = Vec::new();
+    let code = built_stage(
+        &plain(),
+        OWN,
+        || {
+            built::ship_order(&composition, OWN)?;
+            panic!("a release that waits is not opened")
+        },
+        &mut Vec::new(),
+        &mut err,
+    );
+    assert_eq!(code, REFUSED);
+    assert_eq!(
+        String::from_utf8(err).expect("utf8"),
+        format!("zaf begin: {SENTENCE}\n")
+    );
+
+    // The scheduler's release step, by the number.
+    let number = crate::domain::ReleaseNumber::parse("0.6.7").expect("a number");
+    assert_eq!(
+        built::open_release(
+            &composition,
+            &crate::domain::ReleaseVersion::from(OWN),
+            &number,
+            None
+        )
+        .expect_err("waits"),
+        SENTENCE
+    );
+
+    // The lower one archived: nothing holds it any more.
+    std::fs::write(
+        crate::app::release::versions_file(&root, composition.manifest()),
+        format!("[\"{LOWER}\"]\nstate = \"archived\"\nat = 2026-12-01T00:00:00Z\n"),
+    )
+    .expect("versions file");
+    built::ship_order(&composition, OWN).expect("out of the way");
 }
 
 #[test]
@@ -464,4 +579,55 @@ fn begin_starts_the_build_in_its_own_process() {
         panic!("one detached launch: {launched:?}");
     };
     assert_eq!(launch.args, ["spawn", "--watch", "--version", "0.6.5"]);
+}
+
+/// `zaf begin` at the built stage resolves the release it was given and opens it with its number,
+/// from its key's folder: a labelled release is not refused by `release-open` for naming its key.
+#[test]
+fn begin_built_stage_opens_a_labelled_release_by_its_number() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const MANIFEST: &str = "[project]\nname = \"example\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n[vcs]\nkind = \"jj\"\n";
+    const KEY: &str = "01a3185c-5001-7bab-abab-abababababab";
+    // As the shipped action, it refuses an argument that is not `ZAF_VERSION`.
+    const ACTION: &str = "#!/bin/sh\n# zaf description: a stub\n# zaf 1: refused\n# zaf 2: failed\n# zaf mode: 750\n[ \"$1\" = \"$ZAF_VERSION\" ] || { echo \"version $1 is not ZAF_VERSION $ZAF_VERSION\"; exit 1; }\nprintf '%s\\n' \"$1\" \"$ZAF_RELEASE\" \"$ZAF_RELEASE_DIR\" >\"$ZAF_ROOT/ran\"\necho 41\necho https://forge.example/pulls/41\n";
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().join("repo");
+    let home = temp.path().join("home");
+    let action = root.join(".zaf/actions/release-open");
+    std::fs::create_dir_all(action.parent().expect("parent")).expect("actions");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(root.join(".zaf.toml"), MANIFEST).expect("manifest");
+    std::fs::write(&action, ACTION).expect("action");
+    std::fs::set_permissions(&action, std::fs::Permissions::from_mode(0o750)).expect("mode");
+    let composition = Composition::load_with_home(&root, Some(&home)).expect("the manifest");
+    let folder = ReleaseFolder::of(&root, composition.manifest(), KEY);
+    folder.ensure().expect("folder");
+    std::fs::write(
+        folder.path().join("release.toml"),
+        "label = \"Next\"\nnumber = \"0.6.7\"\n",
+    )
+    .expect("release.toml");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = built_stage(
+        &plain(),
+        KEY,
+        || open_built(&composition, KEY),
+        &mut out,
+        &mut err,
+    );
+
+    assert_eq!(code, OK, "{}", String::from_utf8_lossy(&err));
+    let out = String::from_utf8(out).expect("utf8");
+    assert!(
+        out.contains("Release pull request #41 https://forge.example/pulls/41"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("ran")).expect("ran"),
+        format!("0.6.7\n{KEY}\n{}\n", folder.path().display())
+    );
 }

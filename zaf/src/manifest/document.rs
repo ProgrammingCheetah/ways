@@ -180,6 +180,29 @@ impl Manifest {
         self.vcs.as_ref().map(|section| section.kind)
     }
 
+    /// Keys each `[versions."<name>"]` table by the release its name finds (release 0.6.6,
+    /// D31a), `key_of` being that finder. A name it finds nothing for keeps its table as written,
+    /// so a table may be set before its release is made. Two tables of one release are refused.
+    pub(crate) fn key_versions(
+        &mut self,
+        key_of: impl Fn(&str) -> Option<ReleaseVersion>,
+    ) -> Result<(), ManifestError> {
+        let mut names = BTreeMap::new();
+        let mut keyed = BTreeMap::new();
+        for (name, section) in std::mem::take(&mut self.versions) {
+            let key = key_of(name.as_str()).unwrap_or_else(|| name.clone());
+            if let Some(first) = names.insert(key.clone(), name.clone()) {
+                return Err(ManifestError::VersionTabledTwice {
+                    first: first.to_string(),
+                    second: name.to_string(),
+                });
+            }
+            keyed.insert(key, section);
+        }
+        self.versions = keyed;
+        Ok(())
+    }
+
     /// The ordered phase actions of the task type `kind` for a task of `version` (release 0.6.3,
     /// D60): the entry of `[versions."<version>".phases]` when `version` is given and names the
     /// type, else the entry of `[phases]`; a strategy's name is read as its `[strategies]` list.

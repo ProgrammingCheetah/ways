@@ -28,6 +28,7 @@ const SPAWN: [&str; 4] = ["spawn", "--once", "--version", "0.2.1"];
 /// A project whose profiles were generated from the `PUSH` manifest, with the board empty.
 fn generated() -> Project {
     let mut project = Project::new(&format!("{HEAD}{PUSH}"));
+    project.release("0.2.1");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));
@@ -93,6 +94,7 @@ fn generated_two() -> Project {
         "{HEAD}[roles.programmer]\nmodel = \"sonnet\"\neffort = \"high\"\nprofile = \"lean\"\nturns = 5\nbatch = 2\n\n"
     );
     let mut project = Project::new(&format!("{head}{PUSH}"));
+    project.release("0.2.1");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));

@@ -14,7 +14,9 @@ Run it in the main session, never in a subagent: an interview can't be delegated
 
 A session started by the `understanding` action has `ZAF_PHASE` in its environment; with it unset, ignore this section.
 
-- **Write into the release folder:** `understanding.md` goes into `ZAF_RELEASE_DIR`, the version being `ZAF_VERSION`; never into another folder.
+- **Write into the release folder:** the release is the one `ZAF_RELEASE` names, and `understanding.md` goes into `ZAF_RELEASE_DIR`; never into another folder.
+- **Title the release as it is shown:** in the title (`# Release <version> understanding: …`), `<version>` is the release's label (`ZAF_RELEASE_LABEL`), or its number and label once `ZAF_VERSION` is set; never its key, which is an ID.
+- **Write a label:** put `Label: <label>` on a line of its own right under the title, a label for the release the Engineer would use: 1 to 48 characters, a letter first, no control or invisible character, not New Release and not one another release has. When the Engineer signs, zaf gives it to a release still called New Release; a later Understanding does not change it. With no such line, or a label zaf refuses, the release stays New Release.
 - **zaf takes the signature:** write no `signoff.md` and no signature block.
 - **The Engineer decides when the interview is done.** Say "Ready for Exit." and call the tool `begin` with `args` `["ready"]` only when the Engineer says it is done. You may ask whether it is; never decide it yourself.
 - **A document zaf signed** starts with zaf's signature block (a `---` line, `signed:`, `hash:`, a `---` line). Never write or edit the block; change only the text below it. zaf signs again when the session ends.
@@ -22,7 +24,7 @@ A session started by the `understanding` action has `ZAF_PHASE` in its environme
 
 ## 1. The version and the file
 
-- From the argument or `ZAF_VERSION`; else ask, pre-filled with the next version after the newest folder under the release docs (`<docs>/releases/`, `.teams` unless the teams file names another).
+- In a zaf phase, `ZAF_RELEASE`; else from the argument; else ask, pre-filled with the next version after the newest folder under the release docs (`<docs>/releases/`, `.teams` unless the teams file names another).
 - **No `understanding.md` yet:** create it from `${CLAUDE_SKILL_DIR}/understanding-template.md`, header filled, before the first question.
 - **`understanding.md` there, unsigned:** resume. Read it to the Engineer in three lines and carry on the interview from where it stands.
 - **Signed (a signature block on top):** a reopen. Ask what changed, or take `ZAF_DELIVERABLE`, and work on that alone.

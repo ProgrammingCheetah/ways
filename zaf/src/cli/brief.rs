@@ -10,19 +10,19 @@ use super::json::{or_say, print_json};
 use super::slice::{VERSION_VAR, fail_slice};
 
 use crate::adapters::process;
-use crate::app::actions::{ActionName, Caller, parse, resolve_for};
+use crate::app::actions::{ActionName, Caller, RELEASE_VAR, parse, resolve_for};
 use crate::app::brief::{
     ActionsView, Brief, BriefActionsError, BriefError, BriefPorts, BriefQuery, NodesChain,
     PhaseBrief, PhaseView, PrettyView, RUNS_DIR, WhyThisRun, brief_dir, brief_for_run,
     ensure_briefs_dir, unknown_page_line, why_this_run,
 };
-use crate::app::launch::{PAPERS_DIR, Paper, stage_papers};
+use crate::app::launch::{PAPERS_DIR, Paper, papers_release, stage_papers};
 use crate::app::release::{design_text, design_vocabulary};
 use crate::app::slice::{self, SliceQuery};
 use crate::app::spawn::phase::Ports;
 use crate::composition::Composition;
 use crate::domain::plan::Vocabulary;
-use crate::domain::{Instance, ReleaseVersion, RepoPath, Ticket, TicketId, TicketType};
+use crate::domain::{Instance, Release, RepoPath, Ticket, TicketId, TicketType};
 use crate::ports::{BaseName, Board, Forge, PortError, PrNumber, Vcs};
 
 /// The environment variable naming the instance a brief or an ask is for.
@@ -42,6 +42,9 @@ const PRETTY_PHASE: &str = "pretty";
 
 /// The phase whose pack carries Fast's brief (0.6.3 D64).
 const FAST_PHASE: &str = "fast";
+
+/// The phase whose pack carries a leg's brief (D46).
+const WRITE_PHASE: &str = "write";
 
 /// What a resumed phase's pack reads its diff and findings from, owned until the pack is built.
 struct Resumed {
@@ -278,7 +281,11 @@ pub fn run(cli: &Cli, task: TicketId, phase: Option<&str>) -> u8 {
     // In the instance's briefs folder, which a build's container mounts read-only; `runs/` it never
     // mounts (D72). Staged before the design source is read, so the ticket may name a paper's page.
     let own_briefs = brief_dir(&composition.state_dir(), &instance());
-    let papers = match release_papers(&composition, &own_briefs) {
+    let release = match brief_release(&composition) {
+        Ok(release) => release,
+        Err(error) => return fail(&path, &error),
+    };
+    let papers = match release_papers(&composition, release.as_ref(), &own_briefs) {
         Ok(papers) => papers,
         Err(error) => return fail(&path, &error),
     };
@@ -301,7 +308,9 @@ pub fn run(cli: &Cli, task: TicketId, phase: Option<&str>) -> u8 {
         .as_deref()
         .map(|binary| move |owned: &str| nodes_chain(binary, &root, owned));
     let style = style_file(&composition);
-    let vocabulary = release_vocabulary(&composition);
+    let vocabulary = release
+        .as_ref()
+        .and_then(|release| release_vocabulary(&composition, release));
     let query = BriefQuery {
         task,
         instance: &instance,
@@ -342,6 +351,7 @@ pub fn run(cli: &Cli, task: TicketId, phase: Option<&str>) -> u8 {
     let own = match (&pretty_view, phase) {
         (Some(view), _) => Some(PhaseBrief::Pretty(view)),
         (None, Some(FAST_PHASE)) => Some(PhaseBrief::Fast),
+        (None, Some(WRITE_PHASE)) => Some(PhaseBrief::Leg),
         (None, _) => None,
     };
     match brief_for_run(
@@ -404,15 +414,26 @@ fn style_file(composition: &Composition) -> Option<PathBuf> {
     Some(composition.root().join(&style.path))
 }
 
-/// The papers of the release `ZAF_VERSION` names, staged into `dir`, the instance's briefs folder
-/// (`papers.stage`), each signed one named by its staged copy, which the instance reads whether it
-/// runs on the host or in the build's container; none with no version, or an instance name that
-/// is not one folder of `briefs` (the pack refuses it).
-fn release_papers(composition: &Composition, dir: &Path) -> Result<Vec<Paper>, PortError> {
-    let Some(version) = std::env::var(VERSION_VAR)
-        .ok()
-        .filter(|version| !version.is_empty())
-    else {
+/// The release this run is for: the one `ZAF_VERSION` names, else, for one with no number yet,
+/// the one `ZAF_RELEASE` names (0.6.6 D8, D26); none with neither.
+fn brief_release(composition: &Composition) -> Result<Option<Release>, PortError> {
+    [VERSION_VAR, RELEASE_VAR]
+        .iter()
+        .find_map(|var| std::env::var(var).ok().filter(|name| !name.is_empty()))
+        .map(|name| papers_release(composition, &name))
+        .transpose()
+}
+
+/// The papers of `release`, staged into `dir`, the instance's briefs folder (`papers.stage`), each
+/// signed one named by its staged copy, which the instance reads whether it runs on the host or in
+/// the build's container; none with no release, or an instance name that is not one folder of
+/// `briefs` (the pack refuses it).
+fn release_papers(
+    composition: &Composition,
+    release: Option<&Release>,
+    dir: &Path,
+) -> Result<Vec<Paper>, PortError> {
+    let Some(release) = release else {
         return Ok(Vec::new());
     };
     let name = instance();
@@ -421,7 +442,7 @@ fn release_papers(composition: &Composition, dir: &Path) -> Result<Vec<Paper>, P
     }
     ensure_briefs_dir(&composition.state_dir())
         .map_err(|error| PortError::Backend(format!("cannot make the briefs folder: {error}")))?;
-    let mut papers = stage_papers(composition, &ReleaseVersion::from(version), dir)?;
+    let mut papers = stage_papers(composition, release, dir)?;
     let staged = std::path::absolute(dir.join(PAPERS_DIR)).unwrap_or_else(|_| dir.join(PAPERS_DIR));
     for paper in papers.iter_mut().filter(|paper| paper.signed) {
         if let Some(file) = Path::new(paper.name.as_str()).file_name() {
@@ -431,13 +452,11 @@ fn release_papers(composition: &Composition, dir: &Path) -> Result<Vec<Paper>, P
     Ok(papers)
 }
 
-/// The vocabulary of the release `ZAF_VERSION` names, read from its design as the file stands
-/// in the project (ruling #1465); `None` with no version or no design to read.
-fn release_vocabulary(composition: &Composition) -> Option<Vocabulary> {
-    let version = std::env::var(VERSION_VAR)
-        .ok()
-        .filter(|version| !version.is_empty())?;
-    let design = design_text(composition.root(), composition.manifest(), &version)?;
+/// The vocabulary of `release`, read from its design as the file stands in its key's folder
+/// (ruling #1465); `None` with no design to read.
+fn release_vocabulary(composition: &Composition, release: &Release) -> Option<Vocabulary> {
+    let key = release.key.as_str();
+    let design = design_text(composition.root(), composition.manifest(), key)?;
     Some(design_vocabulary(&design))
 }
 

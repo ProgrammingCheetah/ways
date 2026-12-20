@@ -1327,6 +1327,7 @@ fn status_json_due_release_way_on() {
         json["releases"],
         serde_json::json!([{
             "version": "0.6.0",
+            "label": null,
             "phase": "objectives",
             "command": "zaf begin --version 0.6.0",
             "way_on": crate::app::release::WAY_ON,
@@ -1489,6 +1490,8 @@ fn the_lines_joined_are_the_rendered_text() {
     }]);
     status.releases.push(ReleaseLine {
         version: "0.5.3".to_owned(),
+        shown: "0.5.3".to_owned(),
+        label: None,
         phase: "design".to_owned(),
         command: "zaf begin --version 0.5.3".to_owned(),
         way_on: crate::app::release::WAY_ON.to_owned(),
@@ -1558,6 +1561,48 @@ fn what_waits_on_you_comes_first() {
     );
 }
 
+/// A labelled release's lines stand where the inbox ranks its phase item, matched by its key and
+/// not its title, which names it as shown (0.6.6 D9): here above the question its epic outweighs.
+#[test]
+fn a_labelled_release_keeps_its_place_in_the_first_block() {
+    use crate::app::hub::next::NextKind;
+
+    let state = tempfile::tempdir().expect("state dir");
+    let board = FakeBoard::default();
+    board.add_epic(TicketId::from(7), "Release epic");
+    board.add_ticket(Ticket {
+        epic: Some(TicketId::from(7)),
+        ..ticket(8, "Export rows", TicketState::Ready)
+    });
+    board.add_question(ticket(20, "Quoting rule?", TicketState::Question));
+    let (dir, manifest) = release_project(false, false);
+    std::fs::write(
+        dir.path().join(".teams/releases/0.6.0/release.toml"),
+        "label = \"Steadier\"\n",
+    )
+    .expect("release.toml");
+    let due = due_releases(dir.path(), &manifest, &[], &|_| false);
+    let mut screen = status(&board, state.path(), 1, &all_alive)
+        .expect("status")
+        .with_project("example", dir.path())
+        .with_releases(&due);
+    for epic in &mut screen.inbox.epics {
+        epic.stage = crate::domain::EpicStage::Planned;
+        epic.release = Some("0.6.0".to_owned());
+    }
+
+    let items = screen.needs_you();
+    assert_eq!(items[0].kind, NextKind::Phase, "{items:?}");
+    assert_eq!(items[0].release.as_deref(), Some("0.6.0"));
+    assert_eq!(
+        items[0].title,
+        "Release 0.6.0 Steadier: its objectives are due"
+    );
+    let text = screen.render_text();
+    let release = at(&text, "release 0.6.0 Steadier: objectives due");
+    assert!(release < at(&text, "question  #20"), "{text}");
+}
+
 #[test]
 fn its_first_block_is_the_inbox() {
     use crate::app::hub::next::NextKind;
@@ -1594,7 +1639,11 @@ fn its_first_block_is_the_inbox() {
             }
             NextKind::Phase => Some("release 0.6.0: ".to_owned()),
             // Status draws no line for these: adding them is out of scope (#468).
-            NextKind::Unticked | NextKind::Broken | NextKind::Held => None,
+            NextKind::Unticked
+            | NextKind::Broken
+            | NextKind::Held
+            | NextKind::Number
+            | NextKind::NewRelease => None,
         })
         .collect();
 
@@ -1635,6 +1684,48 @@ fn problems_come_before_running() {
     assert!(orphaned < at(&text, "ready"), "{text}");
 }
 
+/// 0.6.6 D9: `zaf status` names a labelled due release as shown, its unclear flag too, while
+/// the commands and the JSON keep its key.
+#[test]
+fn status_names_a_due_release_as_shown() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut screen = status(&board(), dir.path(), 2, &none_alive).expect("status");
+    screen.releases.push(ReleaseLine {
+        version: ID.to_owned(),
+        shown: "Steadier build".to_owned(),
+        label: Some("Steadier build".to_owned()),
+        phase: "design".to_owned(),
+        command: format!("zaf begin --version {ID}"),
+        way_on: crate::app::release::WAY_ON.to_owned(),
+        unclear: vec![crate::app::release::UnclearFlag {
+            document: "objectives".to_owned(),
+            id: "DL3".to_owned(),
+            why: "no way to tell done".to_owned(),
+        }],
+    });
+
+    let text = screen.render_text();
+
+    assert!(
+        text.contains("release Steadier build: design due"),
+        "{text}"
+    );
+    assert!(
+        text.contains("release Steadier build: the objectives flags DL3 as unclear"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("zaf begin --version {ID} --phase understanding")),
+        "the way on names the key: {text}"
+    );
+    assert!(!text.contains(&format!("release {ID}")), "{text}");
+    let json = serde_json::to_value(&screen).expect("serializes");
+    assert_eq!(json["releases"][0]["version"], ID);
+    assert_eq!(json["releases"][0]["label"], "Steadier build");
+    assert!(json["releases"][0].get("shown").is_none(), "no new key");
+}
+
 #[test]
 fn reordering_keeps_every_line() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1642,6 +1733,8 @@ fn reordering_keeps_every_line() {
     let mut screen = status(&board(), dir.path(), 2, &none_alive).expect("status");
     screen.releases.push(ReleaseLine {
         version: "0.5.3".to_owned(),
+        shown: "0.5.3".to_owned(),
+        label: None,
         phase: "design".to_owned(),
         command: "zaf begin --version 0.5.3".to_owned(),
         way_on: crate::app::release::WAY_ON.to_owned(),
@@ -2251,4 +2344,62 @@ fn status_shows_the_start_step() {
         "{}",
         refused.render_text()
     );
+}
+
+/// 0.6.6 D9: the start's line names the release as shown, found by its key or its number; the
+/// JSON keeps the name the record holds.
+#[test]
+fn status_names_the_started_release_as_shown() {
+    use crate::app::spawn::start_record::{StartEnd, StartRecord, StartStep, write};
+    use crate::app::status::versions::VersionLine;
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let me = Holder {
+        pid: 4242,
+        start: "1000".to_owned(),
+    };
+    let line = |number: Option<&str>, shown: &str| VersionLine {
+        version: ID.to_owned(),
+        state: "active".to_owned(),
+        archived_by: None,
+        phase: "nothing".to_owned(),
+        id: Some(ID.to_owned()),
+        label: Some("Steadier build".to_owned()),
+        number: number.map(str::to_owned),
+        folder: None,
+        released_at: None,
+        made_at: None,
+        shown: shown.to_owned(),
+    };
+    for (record_names, number, shown) in [
+        (ID, None, "Steadier build"),
+        ("0.6.7", Some("0.6.7"), "0.6.7 Steadier build"),
+    ] {
+        let record = StartRecord {
+            version: ReleaseVersion::from(record_names),
+            process: me.clone(),
+            step: StartStep::CheckingBase,
+            since: UNIX_EPOCH,
+            end: Some(StartEnd::Refused {
+                why: "the base fails".to_owned(),
+                failing: Vec::new(),
+                output: None,
+            }),
+        };
+        write(dir.path(), &record).expect("written");
+        let screen = status(&FakeBoard::default(), dir.path(), 2, &none_alive)
+            .expect("status")
+            .with_versions(vec![line(number, shown)]);
+
+        let text = screen.render_text();
+        assert!(
+            text.contains(&format!("start of {shown} refused: the base fails\n")),
+            "{text}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&screen.to_json()).expect("json");
+        assert_eq!(
+            json["start"],
+            format!("start of {record_names} refused: the base fails")
+        );
+    }
 }

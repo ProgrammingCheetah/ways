@@ -116,7 +116,7 @@ fn write_local(root: &Path, setting: LocalSetting) -> Result<(), Failure> {
 }
 
 impl<P: Processes> Controls for Machine<P> {
-    fn start(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+    fn start(&self, root: &Path, version: &ReleaseVersion, name: &str) -> Result<String, Failure> {
         // The same start `zaf spawn start` launches (0.6.5 design D1): the process it launches
         // opens the branch, checks the base and places the papers, and says each step in its
         // record. The chair checks nothing and waits for nothing, so quitting it leaves the start
@@ -139,7 +139,7 @@ impl<P: Processes> Controls for Machine<P> {
                         format!(" ({})", record.step.label())
                     });
                 Ok(format!(
-                    "the build of {version} started (pid {pid}){step}; its log is {}",
+                    "the build of {name} started (pid {pid}){step}; its log is {}",
                     shown(root, &log)
                 ))
             }
@@ -184,32 +184,10 @@ impl<P: Processes> Controls for Machine<P> {
         }
     }
 
-    fn keep(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
-        crate::app::versions::select_current(&state_dir_of(root), version)
+    fn keep(&self, root: &Path, version: &ReleaseVersion, name: &str) -> Result<String, Failure> {
+        crate::app::versions::make_current(&state_dir_of(root), version)
             .map_err(|error| Failure::Failed(format!("the selection was not kept: {error}")))?;
-        Ok(format!("{version} is the current version"))
-    }
-
-    fn select(&self, root: &Path, version: &str) -> Result<String, Failure> {
-        use crate::app::release::{SelectRefusal, select_version};
-        let composition = crate::composition::Composition::load(root)
-            .map_err(|error| Failure::Failed(format!("the manifest does not read: {error}")))?;
-        let vcs = composition.vcs().ok();
-        match select_version(root, composition.manifest(), vcs.as_deref(), version) {
-            Ok(folder) => {
-                crate::app::versions::select_current(
-                    &state_dir_of(root),
-                    &ReleaseVersion::from(version),
-                )
-                .map_err(|error| Failure::Failed(format!("the selection was not kept: {error}")))?;
-                Ok(format!(
-                    "{version} is the current version ({}): its objectives are due, o starts them",
-                    shown(root, &folder)
-                ))
-            }
-            Err(error @ SelectRefusal::Io(..)) => Err(Failure::Failed(error.to_string())),
-            Err(refusal) => Err(Failure::Refused(refusal.to_string())),
-        }
+        Ok(format!("{name} is the current release"))
     }
 
     fn switch_bookkeeper(&self, root: &Path, on: bool) -> Result<String, Failure> {
@@ -232,7 +210,12 @@ impl<P: Processes> Controls for Machine<P> {
             .map_err(|error| Failure::Failed(error.to_string()))
     }
 
-    fn archive(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+    fn archive(
+        &self,
+        root: &Path,
+        version: &ReleaseVersion,
+        name: &str,
+    ) -> Result<String, Failure> {
         use crate::app::versions::Versions;
         use crate::app::versions::archive::{Archived, StopVersion, archive};
 
@@ -260,7 +243,7 @@ impl<P: Processes> Controls for Machine<P> {
         archive(&versions, version, &Stops, &entries, SystemTime::now())
             .map(|done| {
                 format!(
-                    "{version} is archived; {} stopped, {} not",
+                    "{name} is archived; {} stopped, {} not",
                     done.stopped.len(),
                     done.failures.len()
                 )

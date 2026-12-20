@@ -38,11 +38,13 @@ use crate::manifest::{VcsKind, project_dir};
 use crate::ports::{Board, Design, NewQuestion, Page, PortError};
 
 mod fast;
+mod leg;
 mod phase;
 mod pretty;
 mod why;
 
 pub use fast::FAST_BRIEF;
+pub use leg::LEG_BRIEF;
 pub use phase::PhaseView;
 pub use pretty::{PRETTY_BRIEF, PrettyView};
 
@@ -54,6 +56,8 @@ pub enum PhaseBrief<'a> {
     Pretty(&'a PrettyView<'a>),
     /// `fast`: `## Fast`.
     Fast,
+    /// `write`, a leg's phase: `## Leg` (D46).
+    Leg,
 }
 pub use why::{CheckLogFile, Conflict, FailedRun, Ruling, WHY_HEADING, WhyThisRun, why_this_run};
 
@@ -222,7 +226,8 @@ pub fn brief_for_phase(
 /// ([`WhyThisRun::render`]), stands straight after the ticket. With `None` it is
 /// [`brief_for_phase`]'s pack, byte for byte. With a [`PhaseBrief`] the pack gains that phase's
 /// own sections after the rulings: for `pretty`, `## Pretty`, `## Diff` (the slice's change,
-/// written to a file beside the pack) and `## Division page`; for `fast`, `## Fast`.
+/// written to a file beside the pack) and `## Division page`; for `fast`, `## Fast`; for `write`,
+/// `## Leg`.
 pub fn brief_for_run(
     query: &BriefQuery<'_>,
     ports: &BriefPorts<'_>,
@@ -282,6 +287,7 @@ fn build(
             Some(pretty::sections(view, ports.design, &dir, query.task)?)
         }
         Some(PhaseBrief::Fast) => Some(fast::section()),
+        Some(PhaseBrief::Leg) => Some(leg::section()),
     };
     let parts = Parts {
         ticket: &ticket,
@@ -477,7 +483,7 @@ struct Parts<'a> {
     /// The page ids the ticket names that no page holds.
     unknown: &'a [String],
     /// The phase's own sections ([`PhaseBrief`]): Pretty's `## Pretty`, `## Diff` and
-    /// `## Division page`, or Fast's `## Fast`.
+    /// `## Division page`, Fast's `## Fast`, or a leg's `## Leg`.
     own: Option<&'a str>,
 }
 

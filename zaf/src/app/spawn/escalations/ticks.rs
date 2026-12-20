@@ -7,8 +7,11 @@
 //! screens alone show the failures.
 
 use super::{one_line, raise};
+use crate::app::releases::Releases;
 use crate::domain::schedule::{TickRecord, last_ticks};
-use crate::domain::{Epic, Escalation, EscalationReason, Escalator, RulingText, TicketId};
+use crate::domain::{
+    Epic, Escalation, EscalationReason, Escalator, RulingText, TicketId, of_version,
+};
 use crate::ports::{Board, NewQuestion, PortError};
 
 /// How many failed ticks in a row raise the question: the same three as "got nowhere".
@@ -47,20 +50,21 @@ pub fn is_failed_ticks(text: &str) -> bool {
         .is_some_and(|(_, count)| !count.is_empty() && count.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// The epic the question goes on: the lowest-numbered open epic of `version`.
-fn epic_of<'a>(epics: &'a [Epic], version: &str) -> Option<&'a Epic> {
-    epics
-        .iter()
-        .filter(|epic| epic.release() == Some(version) && !epic.finished_done())
+/// The epic the question goes on: the lowest-numbered open epic of the release keyed `key`.
+fn epic_of<'a>(epics: &'a [Epic], key: &'a str) -> Option<&'a Epic> {
+    of_version(epics, key)
+        .filter(|epic| !epic.finished_done())
         .min_by_key(|epic| epic.id)
 }
 
 /// Raises and escalates the failed-ticks question when `records` (the trace's last ticks, oldest
 /// first) end in [`FAILED_TICKS_LIMIT`] failed ticks or more, and gives its number. None when
-/// fewer failed, when there is no `board`, when `version` has no open epic, and when a failed-ticks
-/// question is open on that epic already. A board that fails is the error.
+/// fewer failed, when there is no `board`, when the release `version` names among `releases` has no
+/// open epic, and when a failed-ticks question is open on that epic already. A board that fails is
+/// the error.
 pub fn escalate_failed_ticks(
     board: Option<&dyn Board>,
+    releases: &Releases,
     version: &str,
     records: &[TickRecord],
 ) -> Result<Option<TicketId>, PortError> {
@@ -77,7 +81,8 @@ pub fn escalate_failed_ticks(
         return Ok(None);
     };
     let epics = board.epics()?;
-    let Some(epic) = epic_of(&epics, version) else {
+    let key = releases.key_of(version);
+    let Some(epic) = epic_of(&epics, key.as_str()) else {
         return Ok(None);
     };
     let open = board
@@ -104,6 +109,8 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
+    use crate::app::release::ReleaseFolder;
+    use crate::composition::Composition;
     use crate::domain::schedule::TickFailure;
     use crate::domain::with_release;
     use crate::fakes::FakeBoard;
@@ -147,13 +154,14 @@ mod tests {
     fn third_failed_tick_raises_one_escalated_question() {
         let board = board();
         assert_eq!(
-            escalate_failed_ticks(Some(&board), VERSION, &failed(2)),
+            escalate_failed_ticks(Some(&board), &Releases::default(), VERSION, &failed(2)),
             Ok(None)
         );
         assert!(raised(&board).is_empty());
-        let question = escalate_failed_ticks(Some(&board), VERSION, &failed(3))
-            .expect("raised")
-            .expect("a question");
+        let question =
+            escalate_failed_ticks(Some(&board), &Releases::default(), VERSION, &failed(3))
+                .expect("raised")
+                .expect("a question");
         let texts = raised(&board);
         assert_eq!(texts.len(), 1);
         assert!(texts[0].contains("The scheduler's last 3 ticks failed: the runner is refused."));
@@ -171,10 +179,11 @@ mod tests {
     #[test]
     fn failed_tick_question_is_not_raised_twice() {
         let board = board();
-        let first = escalate_failed_ticks(Some(&board), VERSION, &failed(3)).expect("first");
+        let none = Releases::default();
+        let first = escalate_failed_ticks(Some(&board), &none, VERSION, &failed(3)).expect("first");
         assert!(first.is_some());
         assert_eq!(
-            escalate_failed_ticks(Some(&board), VERSION, &failed(4)),
+            escalate_failed_ticks(Some(&board), &none, VERSION, &failed(4)),
             Ok(None)
         );
         assert_eq!(raised(&board).len(), 1);
@@ -183,16 +192,17 @@ mod tests {
     #[test]
     fn a_tick_that_runs_ends_the_count() {
         let board = board();
+        let none = Releases::default();
         let mut records = failed(3);
         records.push(tick(4, None));
         assert_eq!(
-            escalate_failed_ticks(Some(&board), VERSION, &records),
+            escalate_failed_ticks(Some(&board), &none, VERSION, &records),
             Ok(None)
         );
         records.push(tick(5, Some("again")));
         records.push(tick(6, Some("again")));
         assert_eq!(
-            escalate_failed_ticks(Some(&board), VERSION, &records),
+            escalate_failed_ticks(Some(&board), &none, VERSION, &records),
             Ok(None)
         );
         assert!(raised(&board).is_empty());
@@ -200,6 +210,46 @@ mod tests {
 
     #[test]
     fn failed_ticks_without_a_board_show_on_screens_only() {
-        assert_eq!(escalate_failed_ticks(None, VERSION, &failed(5)), Ok(None));
+        assert_eq!(
+            escalate_failed_ticks(None, &Releases::default(), VERSION, &failed(5)),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn escalation_finds_the_epic_of_a_labelled_release_by_its_number() {
+        const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+        let dir = tempfile::tempdir().expect("a folder");
+        std::fs::write(
+            dir.path().join(".zaf.toml"),
+            "[project]\nname = \"bookshelf\"\n\n\
+             [board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n",
+        )
+        .expect("a manifest");
+        let composition = Composition::load_with_home(dir.path(), None).expect("the project");
+        let folder = ReleaseFolder::of(dir.path(), composition.manifest(), ID);
+        folder.ensure().expect("a release folder");
+        std::fs::write(
+            folder.path().join("release.toml"),
+            "label = \"Steadier build\"\nnumber = \"0.6.7\"\n",
+        )
+        .expect("the release file");
+        let releases = Releases::read(
+            dir.path(),
+            composition.manifest(),
+            &composition.state_dir(),
+            None,
+            None,
+        );
+        let board = FakeBoard::default();
+        board.add_epic(TicketId::from(4), "Epic");
+        board.set_body(TicketId::from(4), &with_release(ID, "Goal."));
+
+        let question =
+            escalate_failed_ticks(Some(&board), &releases, "0.6.7", &failed(3)).expect("raised");
+
+        assert!(question.is_some());
+        let on = board.questions_on(TicketId::from(4)).expect("on #4");
+        assert_eq!(on.len(), 1);
     }
 }

@@ -50,8 +50,12 @@ leave `ZAF_INSTANCE` unset, since a session with `ZAF_INSTANCE` and no launch ke
 refused every call):
 - `ZAF_INSTANCE`: who you are, as `<role> instance <n> on #<epic>`. The `board` tool's
   `claim` and `report` exit 2 without it; `brief` and `ask` use `local`.
-- `ZAF_VERSION`: the release your branches build toward, for `{version}` in the
-  branch patterns; by hand, set it yourself.
+- `ZAF_VERSION`: the release's number, which your branches build toward, for `{version}` in
+  the branch patterns; set only once the release has a number. By hand, set it yourself.
+- `ZAF_RELEASE`: the release's key, which its papers and epics are named by, for `{release}`;
+  `ZAF_RELEASE_LABEL` its label, when it has one; `ZAF_RELEASE_DIR` the key's folder.
+  `begin`, `epic file`, `spawn`, `bookkeeper` and `check base` take any of a release's names
+  in `--version`: its number, its ID or its label; `slice drop` takes the number.
 
 Each row names the tool, then its `args`.
 
@@ -175,7 +179,8 @@ A re-plan is another plan for an epic already planned, handed to the `plan` tool
 
 - One behaviour per task: the Goal is one sentence with no "and". A ticket is XS, S or M: S expects a pull request under 200 lines, M under 400. Anything larger is a planning defect: split it. L, XL and E are costs of the size table and of a release launch, not ticket sizes.
 - State scope, not files: the capability the task changes, in words, with a file or folder only as a place to start, and what it leaves alone. Tasks that touch the same area say so in `Writes`; zaf takes their turns from it.
-- A registry gets one skeleton task: when three or more tasks would each add lines to the same file (a module list, re-exports, a registry, a route table), plan one task that adds every one of those lines with an empty stand-in behind each (a module that compiles and does nothing yet) and `Provides` the stand-ins its fillers need; each filler `Needs` the one it fills in. Tasks built side by side then change only their own files, and their merges do not conflict. Any other file two areas both edit is a shared-file area in `Writes` (see The plan).
+- A registry gets one skeleton task: when three or more tasks would each add lines to the same file (a module list, re-exports, a registry, a route table), plan one task that adds every one of those lines with a stand-in behind each and `Provides` the stand-ins its fillers need; each filler `Needs` the one it fills in. Tasks built side by side then change only their own files, and their merges do not conflict. Any other file two areas both edit is a shared-file area in `Writes` (see The plan).
+- Lift only stand-ins: a task that provides an interface ahead of its real work is for a name whose users can work against a stand-in; otherwise they wait on the task that builds it. A stand-in returns real values of the agreed shape, so that its users' tests pass against it: never write an empty body (`todo!()`, `unimplemented!()`).
 - Every task names its design pages by id, and the module and interface ids it implements. A task that needs a page or an interface it does not name is a design gap: a question, not a guess.
 - Acceptance is checkable by the `check` tool with `args` `["<task>"]`: named tests, named HTTP outcomes, named UI states.
 - The security trigger is `yes` when the task touches a trigger the project lists; without a list: authentication, authorization, sessions, tokens, secrets and keys, cryptography, untrusted input, trust boundaries, network egress, personal data.

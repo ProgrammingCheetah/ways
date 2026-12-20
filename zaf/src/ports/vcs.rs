@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::time::SystemTime;
 
 use super::PortError;
 use crate::newtype::text_newtype;
@@ -134,6 +135,19 @@ pub trait Vcs {
     /// Every tag of the repository at `root`, by name, in no set order. A directory that is no
     /// repository is [`PortError::NotFound`].
     fn tags(&self, root: &Path) -> Result<Vec<String>, PortError>;
+
+    /// The committer time of the commit the tag points at in the repository at `root` (D12);
+    /// `None` when the repository holds no such tag.
+    ///
+    /// A directory that is no repository is [`PortError::NotFound`].
+    ///
+    /// The default cannot read one: it is [`PortError::Unavailable`], never `None`.
+    fn tag_time(&self, root: &Path, tag: &str) -> Result<Option<SystemTime>, PortError> {
+        let _ = (root, tag);
+        Err(PortError::Unavailable(
+            "this version control does not read the time of a tag".to_owned(),
+        ))
+    }
 
     /// Whether `path` (relative to the repository root, a file or a folder) is in the tree at
     /// `revision` in the repository at `root`. A path that is absent is `false`. A revision the

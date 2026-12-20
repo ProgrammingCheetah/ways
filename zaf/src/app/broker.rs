@@ -24,10 +24,11 @@
 //! A verb the broker runs is a child `zaf` with the record's instance in `ZAF_INSTANCE` and
 //! `ZAF_BROKERED` set, so it runs as [`crate::domain::Caller::Brokered`], and with `ZAF_RUN` set to
 //! the phase run the record names, so a question it raises is recorded there (#1791); a launch
-//! made outside a phase run gets no `ZAF_RUN`, whatever the scheduler's. `epic sign` and `board
-//! ruling` are refused through the broker always (QA C1), whatever the policy table says, the
-//! Bookkeeper's key included; `bookkeeper file` runs only for a key whose record names the role
-//! `bookkeeper` (0.6.2 D15), since the key, not the caller's environment, is the real boundary.
+//! made outside a phase run gets no `ZAF_RUN`, whatever the scheduler's. `epic sign`, `board
+//! ruling` and `release` are refused through the broker always (QA C1), whatever the policy table
+//! says, the Bookkeeper's key included; `bookkeeper file` runs only for a key whose record names
+//! the role `bookkeeper` (0.6.2 D15), since the key, not the caller's environment, is the real
+//! boundary.
 //!
 //! A brokered verb is stopped with what asked for it. Its process group, its own, is appended to
 //! the `groups` of the phase run the record names, so a stop of the build or of the task ends it
@@ -51,9 +52,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::adapters::verb_process::VerbProcess;
-use crate::app::actions::{BROKERED, BROKERED_VAR, INSTANCE_VAR, ROOT_VAR, VERSION_VAR};
+use crate::app::actions::{
+    BROKERED, BROKERED_VAR, INSTANCE_VAR, RELEASE_VAR, ROOT_VAR, VERSION_VAR,
+};
 use crate::app::mcp::{LineChecker, PROGRAM, REFUSED_EXIT, USAGE_EXIT};
+use crate::app::release::ReleaseFolder;
+use crate::app::releases::Releases;
 use crate::app::schedule::record::record_led_group;
+use crate::app::spawn::papers::number_of;
 use crate::composition::Composition;
 use crate::domain::{
     BookkeeperState, Cancel, CommandPath, ForbiddenSection, Instance, McpCaller, McpVerdict,
@@ -87,9 +93,9 @@ const RUNS: &str = "runs";
 /// The bytes of a launch key: 256 random bits.
 const KEY_BYTES: usize = 32;
 
-/// The commands refused through the broker always (QA C1): signing and rulings are the
-/// Engineer's, whatever role a key names and whatever the policy table says.
-const NEVER_BROKERED: [&[&str]; 2] = [&["epic", "sign"], &["board", "ruling"]];
+/// The commands refused through the broker always (QA C1; 0.6.6 D36): signing, rulings and
+/// releases are the Engineer's, whatever role a key names and whatever the policy table says.
+const NEVER_BROKERED: [&[&str]; 3] = [&["epic", "sign"], &["board", "ruling"], &["release"]];
 
 /// The command the broker runs only for a key whose launch record names [`BOOKKEEPER_ROLE`]
 /// (0.6.2 D15): the Bookkeeper's one write, refused to every other key whatever the policy table
@@ -507,10 +513,35 @@ struct Service {
     /// The release the body of an epic names, or none when it names none or cannot be read:
     /// what a planning session's `epic show` is judged by.
     epic_release: Box<EpicRelease>,
+    /// The key of the release a command names, or none when no release has that name: what a
+    /// planning session's command is judged by (0.6.6 D31).
+    release_key: Box<ReleaseKey>,
 }
 
 /// Reads the release of an epic off the board.
 type EpicRelease = dyn Fn(TicketId) -> Option<String> + Send + Sync;
+
+/// Resolves a release name to its key.
+type ReleaseKey = dyn Fn(&str) -> Option<ReleaseVersion> + Send + Sync;
+
+/// The key of the release `name` names in the project at `root` (D8), read as it stands now;
+/// none when no release has the name or the project cannot be read, so the call is refused.
+fn release_key(root: &Path, name: &str) -> Option<ReleaseVersion> {
+    let composition = Composition::discover(root).ok()?;
+    let vcs = composition.vcs().ok();
+    let forge = composition.forge().ok();
+    let releases = Releases::read(
+        composition.root(),
+        composition.manifest(),
+        &composition.state_dir(),
+        vcs.as_deref(),
+        forge.as_deref(),
+    );
+    releases
+        .resolve(name)
+        .ok()
+        .map(|release| release.key.clone())
+}
 
 /// What a session's service holds: the key it was given and the version it plans, in memory only
 /// (0.6.5 I6), and the runner of its verbs in the project's root.
@@ -518,7 +549,8 @@ struct SessionAccess {
     key: LaunchKey,
     version: ReleaseVersion,
     root: PathBuf,
-    runner: Box<dyn VerbRunner>,
+    /// The runner of one call, made at each call ([`session_runner`]).
+    runner_for: Box<dyn Fn() -> VerbProcess + Send + Sync>,
 }
 
 /// One request on the wire (I8).
@@ -806,15 +838,19 @@ impl Service {
             return Reply::says(
                 REFUSED_EXIT,
                 format!(
-                    "zaf {} is refused through the broker: signing and rulings are the Engineer's, in zaf's chair",
+                    "zaf {} is refused through the broker: signing, rulings and releases are the Engineer's",
                     path.words.join(" ")
                 ),
             );
         }
         let caller = McpCaller::Planning(session.version.clone());
-        if let McpVerdict::Refuse { what, way_on } =
-            Policy::judge(&caller, &path, &self.forbidden, BookkeeperState::Off)
-        {
+        if let McpVerdict::Refuse { what, way_on } = Policy::judge_named(
+            &caller,
+            &path,
+            &self.forbidden,
+            BookkeeperState::Off,
+            &self.release_key,
+        ) {
             return Reply::says(REFUSED_EXIT, format!("{what} is refused: {way_on}"));
         }
         let run = VerbRun {
@@ -822,7 +858,7 @@ impl Service {
             stdin,
             cwd: session.root.clone(),
         };
-        session.runner.run(run, &|_| {}, cancel).into()
+        (session.runner_for)().run(run, &|_| {}, cancel).into()
     }
 
     /// The one line that refuses `path` to `role`, if anything does. `NEVER_BROKERED` holds for
@@ -849,7 +885,13 @@ impl Service {
         );
         // The broker's caller is never the outside one, which is the Bookkeeper's state's only
         // concern.
-        match Policy::judge(&caller, path, &self.forbidden, BookkeeperState::Off) {
+        match Policy::judge_named(
+            &caller,
+            path,
+            &self.forbidden,
+            BookkeeperState::Off,
+            &self.release_key,
+        ) {
             McpVerdict::Run => None,
             McpVerdict::Refuse { what, way_on } => Some(format!("{what} is refused: {way_on}")),
         }
@@ -947,7 +989,9 @@ pub fn serve_running(
     let version = version.map(str::to_owned);
     let root = composition.root().to_path_buf();
     let epic_root = root.clone();
+    let release_root = root.clone();
     let service = Service {
+        release_key: Box::new(move |name| release_key(&release_root, name)),
         epic_release: Box::new(move |epic| {
             let composition = Composition::discover(&epic_root).ok()?;
             let board = composition.board().ok()?;
@@ -972,8 +1016,8 @@ pub fn serve_running(
 
 /// Serves the tools of one planning session of `version` on `socket` (mode 600) to the caller
 /// that holds `key`, which only this process knows (0.6.5 D39, I6): no launch record names it.
-/// Its verbs run by `process` in the project's root, with `ZAF_ROOT`, `ZAF_VERSION` and the
-/// mark that they came through the broker. `checker` parses a call's line as the binary would.
+/// Its verbs run by `process` in the project's root, with the variables of [`session_runner`].
+/// `checker` parses a call's line as the binary would.
 pub fn serve_for_session(
     composition: &Composition,
     socket: &Path,
@@ -985,13 +1029,11 @@ pub fn serve_for_session(
     let commands = &composition.manifest().forbidden.commands;
     let root = composition.root().to_path_buf();
     let epic_root = root.clone();
-    let vars = vec![
-        (ROOT_VAR.into(), root.as_os_str().to_owned()),
-        (VERSION_VAR.into(), version.as_str().into()),
-        (BROKERED_VAR.into(), BROKERED.into()),
-    ];
-    let runner = process.without(vec![RUN_VAR.into()]).brokered(vars);
+    let folder = ReleaseFolder::of(&root, composition.manifest(), version.as_str());
+    let (planned, runner_root) = (version.clone(), root.clone());
+    let release_root = root.clone();
     let service = Service {
+        release_key: Box::new(move |name| release_key(&release_root, name)),
         epic_release: Box::new(move |epic| {
             let composition = Composition::discover(&epic_root).ok()?;
             let board = composition.board().ok()?;
@@ -1002,13 +1044,38 @@ pub fn serve_for_session(
             key,
             version: version.clone(),
             root,
-            runner: Box::new(runner),
+            runner_for: Box::new(move || {
+                session_runner(process.clone(), &runner_root, &folder, &planned)
+            }),
         }),
         checker,
         forbidden: ForbiddenSection::new(commands.iter().map(AsRef::as_ref)),
         runner_for: Box::new(|_| Box::new(VerbProcess::new())),
     };
     listen(socket, service)
+}
+
+/// `process` made the runner of one call of the planning session of `release`, whose papers are
+/// in `folder` (0.6.6 D26): `ZAF_RELEASE` is the release's key, and `ZAF_VERSION` its number,
+/// read as it stands now. With no number, or a `release.toml` that does not read, the verb has no
+/// `ZAF_VERSION`, not even one of the host's.
+fn session_runner(
+    process: VerbProcess,
+    root: &Path,
+    folder: &ReleaseFolder,
+    release: &ReleaseVersion,
+) -> VerbProcess {
+    let mut vars = vec![
+        (ROOT_VAR.into(), root.as_os_str().to_owned()),
+        (RELEASE_VAR.into(), release.as_str().into()),
+        (BROKERED_VAR.into(), BROKERED.into()),
+    ];
+    if let Ok(Some(number)) = number_of(folder, release) {
+        vars.push((VERSION_VAR.into(), number.as_str().into()));
+    }
+    process
+        .without(vec![RUN_VAR.into(), VERSION_VAR.into()])
+        .brokered(vars)
 }
 
 /// `process` made the runner of `record`'s verbs: [`brokered_vars`] set over the scheduler's

@@ -3,8 +3,8 @@
 //! [`start`] checks first and acts after. It refuses, changing nothing, when the release folder's
 //! objectives (or scope) or design is not signed or was edited since, and when the repository has no
 //! remote. Then it runs the actions `base-open` and `papers-commit` through the one actions runner,
-//! with `ZAF_VERSION`, `ZAF_BASE` and `ZAF_RELEASE_DIR` set, and reads [`Started`] from what they
-//! printed. The board, the signatures, the scheduler and its lock are not touched here, and nobody
+//! with `ZAF_VERSION` (the release's number), `ZAF_BASE` and `ZAF_RELEASE_DIR` (its key's folder)
+//! set, and reads [`Started`] from what they printed. The board, the signatures, the scheduler and its lock are not touched here, and nobody
 //! calling it is told anything but the result.
 //!
 //! In isolated mode (0.6.1 D3) the start runs `store-sync` first, copies the checkout's untracked
@@ -26,16 +26,18 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use super::actions::{
-    Caller, MINUTE, NO_SUCH_ACTION, Nesting, PhaseEnv, RunOutcome, RunRequest, RunResult,
-    SliceContext, Terminal, run_action,
+    Caller, MINUTE, NO_SUCH_ACTION, Nesting, PhaseEnv, RunOutcome, RunRelease, RunRequest,
+    RunResult, SliceContext, Terminal, run_action,
 };
 use super::container::{BuildContainer, container_name, prepared_spec};
-use super::deliver::{DeliverRefusal, Delivered, deliver_with_home};
+use super::deliver::{DeliverRefusal, Delivered, deliver_release};
 use super::isolate::copy_instructions;
 use super::release::{Phase, ReleaseFolder, phase_due};
 use super::spawn::start_record::StartStep;
+use super::versions::refuse_build;
 use crate::composition::Composition;
-use crate::manifest::IsolatedSection;
+use crate::domain::{ReleaseNumber, ReleaseVersion};
+use crate::manifest::{EnvRelease, IsolatedSection};
 use crate::ports::{BranchName, ContainerRuntime, PrNumber};
 
 /// The action that opens the integration branch on the remote.
@@ -147,7 +149,10 @@ impl BuildError {
     }
 }
 
-/// `start(composition, version)`: opens `version`'s build from signed papers.
+/// `start(composition, version)`: opens the build of the release stored under the key `version`,
+/// from signed papers. The folder is the key's; the branch, `ZAF_VERSION` and the build's container
+/// take the release's number (0.6.6 D25, D29), and a release with none is [`BuildError::Refused`]
+/// before any action runs.
 ///
 /// Refuses with [`BuildError::Unsigned`] naming the objectives or the design document that is not
 /// signed, and with [`BuildError::NoRemote`] when the repository has none, before any action runs.
@@ -223,7 +228,16 @@ fn start_on_stepped(
         return Err(BuildError::NoRemote);
     }
 
-    let branch = integration_branch(composition, version)?;
+    if let Some(why) = refuse_build(composition, version) {
+        return Err(BuildError::Refused(why));
+    }
+    let release = RunRelease::read(folder.path(), version);
+    let Some(number) = release.number() else {
+        return Err(BuildError::Refused(format!(
+            "{version} has no number: its build cannot start until its release.toml gives one"
+        )));
+    };
+    let branch = integration_branch(composition, number)?;
     let run = Runs {
         composition,
         home,
@@ -248,7 +262,7 @@ fn start_on_stepped(
     };
     if let Some(runtime) = runtime {
         // The bind sources are made first (D71), and the profiles copied (D69).
-        let spec = prepared_spec(composition, version).map_err(|error| {
+        let spec = prepared_spec(composition, number).map_err(|error| {
             BuildError::Refused(format!(
                 "the build's container did not start: cannot make its mounts: {error}"
             ))
@@ -287,50 +301,61 @@ fn open_isolated(
     run.action(OPEN_ACTION)
 }
 
-/// `open_release(composition, version)`: the one release step every caller takes (0.6.1 D7): the
-/// scheduler's, the hub's watch and `zaf begin` at the built stage. It runs the action
-/// `release-open` for `version` and hands back the pull request it names, the one already open
-/// when there is one. An action's exit 1 is [`BuildError::Refused`] with the sentence it ended on;
-/// any other failure, an action that never ran, and an answer that holds no pull request number
-/// are [`BuildError::Backend`].
+/// `open_release(composition, key, number)`: the one release step every caller takes (0.6.1 D7):
+/// the scheduler's, the hub's watch and `zaf begin` at the built stage. The release is named by its
+/// two names (0.6.6 D25): its number names the build, its key the papers; a release numbered before
+/// labels has its number for its key. It runs the action `release-open` for the number, with
+/// `ZAF_VERSION` and the branch from the number and `ZAF_RELEASE` and `ZAF_RELEASE_DIR` from the
+/// key's folder, and hands back the pull request it names, the one already open when there is one.
+/// An action's exit 1 is [`BuildError::Refused`] with the sentence it ended on; any other failure,
+/// an action that never ran, and an answer that holds no pull request number are
+/// [`BuildError::Backend`].
 ///
-/// In isolated mode it runs the delivery ([`deliver_with_home`]) in place of `release-open` and
-/// hands back the branch delivered: a failed check is [`BuildError::Refused`], its question
-/// raised, and a port that failed is [`BuildError::Backend`].
+/// In isolated mode it runs the delivery ([`deliver_release`]: the branch by the number, the
+/// release folder and the epics by the key) in place of `release-open` and hands back the branch
+/// delivered: a failed check is [`BuildError::Refused`], its question raised, and a port that
+/// failed is [`BuildError::Backend`].
 ///
 /// It is the build's finish: once the pull request is open or the branch delivered, the build's
-/// container is ended. A container that would not end is [`BuildError::Backend`], naming the
-/// release; a call again hands back the same release and ends it then.
-pub fn open_release(composition: &Composition, version: &str) -> Result<Released, BuildError> {
-    open_release_with_home(composition, version, &actions_home(composition))
+/// container, named by the number, is ended. A container that would not end is
+/// [`BuildError::Backend`], naming the release; a call again hands back the same release and ends
+/// it then.
+pub fn open_release(
+    composition: &Composition,
+    key: &ReleaseVersion,
+    number: &ReleaseNumber,
+) -> Result<Released, BuildError> {
+    open_release_with_home(composition, key, number, &actions_home(composition))
 }
 
 /// [`open_release`] with the zaf home given instead of read from the environment.
 pub fn open_release_with_home(
     composition: &Composition,
-    version: &str,
+    key: &ReleaseVersion,
+    number: &ReleaseNumber,
     home: &Path,
 ) -> Result<Released, BuildError> {
     let runtime = composition.container_runtime();
-    open_release_on(composition, version, home, runtime.as_deref())
+    open_release_on(composition, key, number, home, runtime.as_deref())
 }
 
 /// [`open_release_with_home`] on the container runtime `runtime`, none without `[container]`.
 fn open_release_on(
     composition: &Composition,
-    version: &str,
+    key: &ReleaseVersion,
+    number: &ReleaseNumber,
     home: &Path,
     runtime: Option<&dyn ContainerRuntime>,
 ) -> Result<Released, BuildError> {
     let released = if composition.manifest().isolated.is_some() {
-        Released::Delivered(deliver_with_home(composition, version, home).map_err(refused)?)
+        Released::Delivered(deliver_release(composition, key, number, home).map_err(refused)?)
     } else {
-        Released::PullRequest(pull_request(composition, version, home)?)
+        Released::PullRequest(pull_request(composition, key, number, home)?)
     };
     if let Some(runtime) = runtime {
         let container = BuildContainer {
             runtime,
-            name: container_name(composition, version),
+            name: container_name(composition, number.as_str()),
         };
         container.end().map_err(|error| {
             BuildError::Backend(format!(
@@ -341,24 +366,26 @@ fn open_release_on(
     Ok(released)
 }
 
-/// Runs `release-open` for `version` and hands back the pull request it names.
+/// Runs `release-open` for the release numbered `number`, stored under `key`, and hands back the
+/// pull request it names: the action is given the number, and runs from the key's folder.
 fn pull_request(
     composition: &Composition,
-    version: &str,
+    key: &ReleaseVersion,
+    number: &ReleaseNumber,
     home: &Path,
 ) -> Result<ReleasePullRequest, BuildError> {
-    let folder = ReleaseFolder::of(composition.root(), composition.manifest(), version);
+    let folder = ReleaseFolder::of(composition.root(), composition.manifest(), key.as_str());
     let vcs = composition
         .vcs()
         .map_err(|error| BuildError::Backend(error.to_string()))?;
     let run = Runs {
         composition,
         home,
-        version,
+        version: key.as_str(),
         folder: folder.path(),
         vcs: vcs.as_ref(),
     };
-    let printed = run.action_with(RELEASE_OPEN_ACTION, &[OsString::from(version)])?;
+    let printed = run.action_with(RELEASE_OPEN_ACTION, &[OsString::from(number.as_str())])?;
     pull_request_of(&printed)
 }
 
@@ -414,10 +441,10 @@ fn check_signed(folder: &ReleaseFolder, version: &str) -> Result<(), BuildError>
     Err(BuildError::Unsigned { document: name })
 }
 
-/// The integration branch of `version`, from `[branches] integration`.
-fn integration_branch(composition: &Composition, version: &str) -> Result<BranchName, BuildError> {
+/// The integration branch of the release numbered `number`, from `[branches] integration`.
+fn integration_branch(composition: &Composition, number: &str) -> Result<BranchName, BuildError> {
     let pattern: &str = composition.manifest().branches.integration.as_ref();
-    let branch = pattern.replace(VERSION_PLACEHOLDER, version);
+    let branch = pattern.replace(VERSION_PLACEHOLDER, number);
     if branch.contains("{task}") || branch.contains("{epic}") {
         return Err(BuildError::Backend(format!(
             "[branches] integration {pattern} names a ticket: there is none to build a version from"
@@ -448,20 +475,20 @@ impl Runs<'_> {
     }
 
     /// Runs the action `name` with `args` and hands back how it ended, for a caller that reads
-    /// an exit itself; an `[env]` that does not resolve is [`BuildError::Backend`].
+    /// an exit itself.
     pub(super) fn outcome(&self, name: &str, args: &[OsString]) -> Result<RunOutcome, BuildError> {
         let root = self.composition.root();
         let manifest = self.composition.manifest();
+        let release = RunRelease::read(self.folder, self.version);
         let env = manifest
             .env
-            .resolve(root, Some(self.version))
-            .map_err(|error| BuildError::Backend(error.to_string()))?;
+            .resolve(root, EnvRelease::new(release.number(), release.key()));
         let slice = SliceContext {
             board: Err("the build start reads no board".to_owned()),
             forge: Err("the build start reads no forge".to_owned()),
             vcs: Ok(self.vcs),
             branches: &manifest.branches,
-            version: Some(self.version),
+            release: Some(release.clone()),
         };
         let request = RunRequest {
             name,
@@ -489,9 +516,8 @@ impl Runs<'_> {
                 .collect(),
         }
         .with_phase(PhaseEnv {
-            version: self.version.to_owned(),
+            release,
             phase: PHASE.to_owned(),
-            release_dir: PathBuf::from(self.folder),
             input: None,
             ready: None,
             deliverable: None,

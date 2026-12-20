@@ -50,8 +50,12 @@ leave `ZAF_INSTANCE` unset, since a session with `ZAF_INSTANCE` and no launch ke
 refused every call):
 - `ZAF_INSTANCE`: who you are, as `<role> instance <n> on #<epic>`. The `board` tool's
   `claim` and `report` exit 2 without it; `brief` and `ask` use `local`.
-- `ZAF_VERSION`: the release your branches build toward, for `{version}` in the
-  branch patterns; by hand, set it yourself.
+- `ZAF_VERSION`: the release's number, which your branches build toward, for `{version}` in
+  the branch patterns; set only once the release has a number. By hand, set it yourself.
+- `ZAF_RELEASE`: the release's key, which its papers and epics are named by, for `{release}`;
+  `ZAF_RELEASE_LABEL` its label, when it has one; `ZAF_RELEASE_DIR` the key's folder.
+  `begin`, `epic file`, `spawn`, `bookkeeper` and `check base` take any of a release's names
+  in `--version`: its number, its ID or its label; `slice drop` takes the number.
 
 Each row names the tool, then its `args`.
 

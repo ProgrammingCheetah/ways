@@ -24,6 +24,7 @@ use crate::app::bookkeeper::rulings::read_cached;
 use crate::app::bookkeeper::runs::{bookkeeper_runs_ruled, failure_of};
 use crate::app::bookkeeper::waits::Waits;
 use crate::app::chair::ReleaseVersion;
+use crate::app::releases::release_key;
 use crate::app::schedule::scheduler::until_batch;
 use crate::composition::Composition;
 use crate::domain::{BatchDue, BatchRule, TicketId, VersionState, WaitsOn, due};
@@ -113,7 +114,7 @@ pub fn next_batch(
         return None;
     }
     let board = composition.board().ok()?;
-    let version = ReleaseVersion::from(version);
+    let version = release_key(composition, version);
     let vcs = composition.vcs().ok();
     let state = crate::app::versions::Versions::read(
         composition.root(),

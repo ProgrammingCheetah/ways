@@ -183,6 +183,9 @@ impl Scene {
         for var in [
             "ZAF_INSTANCE",
             "ZAF_VERSION",
+            "ZAF_RELEASE",
+            "ZAF_RELEASE_LABEL",
+            "ZAF_RELEASE_DIR",
             "ZAF_VCS",
             "ZAF_ROOT",
             "ZAF_STATE",

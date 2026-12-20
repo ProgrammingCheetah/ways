@@ -17,7 +17,7 @@ fn question(number: u64, title: &str) -> InboxItem {
         link: None,
         number: Some(TicketId::from(number)),
         question: None,
-        begins: None,
+        release: None,
     }
 }
 
@@ -79,7 +79,7 @@ fn an_item_is_new_by_its_id_not_its_words() {
         link: None,
         number: None,
         question: None,
-        begins: None,
+        release: None,
     };
     before
         .inbox
@@ -216,20 +216,10 @@ fn zaf_notify_0_turns_the_desktop_off() {
 }
 
 #[test]
-fn the_offer_to_begin_the_next_version_rings_nothing() {
+fn new_release_rings_nothing() {
     let before = ways();
     let mut after = ways();
-    after.inbox.push(InboxItem {
-        kind: NextKind::Phase,
-        title: "Begin 0.5.4: its objectives come first".to_owned(),
-        blocks: 0,
-        how: String::new(),
-        command: Some("zaf begin --version 0.5.4".to_owned()),
-        link: None,
-        number: None,
-        question: None,
-        begins: Some(crate::app::chair::ReleaseVersion::from("0.5.4")),
-    });
+    after.inbox.push(InboxItem::new_release());
 
     assert_eq!(pings(Some(&before), &after), []);
 }

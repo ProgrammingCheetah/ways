@@ -181,8 +181,8 @@ fn the_palette_lists_the_actions_over_the_panes() {
     assert!(has(&shown, "│ Answer the top question            a │"));
     assert!(has(&shown, "│ Stop the build                     B │"));
     assert!(
-        has(&shown, "└─────────────────────────── ↓ 6 more ─┘"),
-        "at 80×24 the last six wait below: {}",
+        has(&shown, "└─────────────────────────── ↓ 8 more ─┘"),
+        "at 80×24 the last eight wait below: {}",
         shown[21]
     );
     assert!(!has(&shown, "Quit (the build goes on)"));
@@ -194,7 +194,7 @@ fn the_palette_lists_the_actions_over_the_panes() {
     chair.key(Key::Char('k'), Instant::now());
     let shown = rows(&frame(&chair, Instant::now()));
     assert!(has(&shown, "│ Quit (the build goes on)           q │"));
-    assert!(has(&shown, "┌─ actions ───────────────── ↑ 6 more ─┐"));
+    assert!(has(&shown, "┌─ actions ───────────────── ↑ 8 more ─┐"));
     assert!(!has(&shown, "Answer the top question"));
 }
 

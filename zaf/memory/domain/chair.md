@@ -26,7 +26,7 @@ Bare `zaf` on a terminal opens the chair (release 0.5.3): one full-screen view o
 - [rule] Nothing in the chair asks where a ticket sits: why and the tree use the square's waits, phase and phases done that `ProjectState` already carries; `place`, `current_phase` and `phase_status` stay forbidden outside the core #determinism
 - [rule] The status fields (slots, guard, unparsed tasks, blocker cycles, dead blockers, the next version) are `ProjectState.status`, filled by the same gather as the rest; a ticket's time and tokens are `LineTask.cost`, from the ledger already read for the hub #determinism
 - [rule] Signing an epic waits 5 s in `PendingQueue` like a ruling (`ChairAction::Sign`) and goes through `app::epic::sign` with the instance guard; it shows as signing until a read shows the epic signed #undo
-- [rule] With no release due, the inbox offers to begin the next version; the offer has `begins` set, waits on no one (`ChairState::waiting`, the badge and the pings skip it) and runs nothing from the inbox #inbox
+- [rule] Waiting on You always ends with New Release (`NextKind::NewRelease`, 0.6.6 D33): it waits on no one (`ChairState::waiting`, the badge and the pings skip it); Enter on it, or `N` anywhere, makes a release labelled New Release, or hands back the one there not archived, and the cursor goes to its Understanding line. A line about a release names it as shown (D9) and carries its key in `InboxItem::release`, which `R`, Enter and that cursor read, never the title #inbox
 - [gotcha] A phase run's log is found from its run folder: the log its `output` names, else `.zaf/logs/<stamp>_<action>.log` (and `.2.log`…) for the second the `task` file was written and a few around it, the one naming the ticket first; a `claude -p` phase writes its log only at its end, so Live says "working" #logs
 - [gotcha] Now's limits line comes last, so at 80×24 with a release due it gives its row to the scheduler and its keys #layout
 - [rule] The build controls (F9, F15) never use the hub's in-process watch, which ends with its process: `b` spawns `zaf spawn --watch --version <v>` detached (`setsid` in `pre_exec`, stdin `/dev/null`, log `.zaf/logs/<stamp>_spawn-watch-<v>.log`, every `ZAF_` variable but `ZAF_HOME` dropped), `<v>` the one version whose epics are signed and open, asked by digit when there are several #build
@@ -78,6 +78,13 @@ From 0.6.5 the chair opens one project, the folder `zaf` is typed in. This is a 
 - [rule] A key typed before the box was drawn answers nothing, and a box that came up by itself ignores keys for a moment (D48); signing no longer waits 5 s for an undo (D51), which replaces the pending queue's wait for a signature #question-box
 - [rule] Why nothing can move: one pure function (`why_stuck`) gives each cause with its way out (an open question, a held epic, tasks waiting on either, a failed login, the budget, papers not on the branch, no scheduler); the chair shows it at the top and `zaf status` prints the same; a board with nothing to build is not stuck (D15) #stuck
 - [rule] How the scheduler ended: it writes why in its lock line (stopped by hand, asked to end, terminal closed, version built, version archived); a line with no end and a dead process reads as died, with the last tick and the last log line, so the chair and `zaf status` tell stopped from died (D16) #scheduler-end
+
+## Releases (0.6.6)
+
+- [rule] `V` opens Releases: every release in the one order, the released ones dim with their release date, the current one marked; the foot names the folder of the one under the cursor. ↑ and ↓ move, Enter makes the one under the cursor current (an active one only), Esc leaves #keys
+- [rule] `N` makes a New Release, anywhere (Waiting on You ends with it too), and puts the cursor on its Understanding line; while one is being made, `N` makes no other and says so; Releases has no `+` #keys
+- [rule] `R` renames the release under the cursor, in Releases or on its line in Waiting on You, a building one included: the box is filled with its label, Enter renames, and a label in use, New Release itself or an invalid one is refused naming why. Only `release.toml` changes #keys
+- [rule] The number box comes up by itself when the sign box signs a release's last unsigned epic: the release as shown and a field filled with the next number, which Enter gives and Esc leaves. A Selected release with no number keeps a line in Waiting on You that opens it #keys
 
 ## Relations
 

@@ -81,6 +81,7 @@ mod paint;
 mod phases;
 mod profile_gaps;
 mod profile_mcp;
+mod release_files;
 mod release_told;
 mod repository;
 mod session_lock;
@@ -99,6 +100,7 @@ pub use overrides::{RoleOverrideNote, bash_zaf_lines};
 pub use phases::PhaseCheck;
 pub use profile_gaps::{GapKind, ProfileGap};
 pub use profile_mcp::ProfileMcpCheck;
+pub use release_files::UnreadReleaseFile;
 pub use release_told::ReleaseUntold;
 pub use repository::{GIT_FLOOR, GitVersionCheck, RepositoryCheck};
 pub use session_lock::SessionLockCheck;
@@ -609,6 +611,10 @@ pub struct Report {
     /// no version's release can be told (D29); a warning, it never fails the report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_untold: Option<ReleaseUntold>,
+    /// One entry per release whose `release.toml` does not read, so it reads as unknown and
+    /// nothing of it starts (0.6.6 design D4); any fails the report.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub release_files: Vec<UnreadReleaseFile>,
 }
 
 impl Report {
@@ -637,6 +643,7 @@ impl Report {
             && self.local_board.as_ref().is_none_or(|check| check.ok)
             && self.home_actions.as_ref().is_none_or(HomeActionsCheck::ok)
             && self.old_guard_file.is_none()
+            && self.release_files.is_empty()
     }
 
     /// The tools that are missing, too old or unknown.
@@ -708,6 +715,11 @@ impl Report {
         ));
         groups.extend(each(&self.older_actions, |_| false, OlderAction::painted));
         groups.extend(each(&self.old_guard_file, |_| true, OldGuardFile::painted));
+        groups.extend(each(
+            &self.release_files,
+            |_| true,
+            UnreadReleaseFile::painted,
+        ));
         groups.extend(each(
             &self.release_untold,
             |_| false,
@@ -1188,6 +1200,7 @@ pub fn doctor_with(
         preflight: Vec::new(),
         old_guard_file: old_guard_file::check(root, manifest),
         release_untold: release_told::check(manifest),
+        release_files: release_files::check(root, manifest),
     }
 }
 

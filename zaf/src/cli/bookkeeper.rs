@@ -32,6 +32,7 @@ use std::io::Read as _;
 
 use serde_json::json;
 
+use super::build_release::{self, NameError};
 use super::exit::{self, BACKEND, OK, REFUSED};
 use super::json::{or_say, print_json};
 use super::{BookkeeperAction, Cli};
@@ -222,8 +223,12 @@ fn version_report(cli: &Cli, path: &str, version: &str) -> u8 {
                 return BACKEND;
             }
         };
+    let key = match build_release::find(&composition, version) {
+        Ok(release) => release.key,
+        Err(error) => return build_release::fail(path, &NameError::Resolve(error)),
+    };
     let version = ReleaseVersion::from(version);
-    match crate::app::bookkeeper::report(board.as_ref(), &runs, &version) {
+    match crate::app::bookkeeper::report(board.as_ref(), &runs, &key) {
         Ok(report) => {
             if cli.json {
                 or_say(print_json(&report.to_json(&version)));

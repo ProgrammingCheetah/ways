@@ -21,6 +21,7 @@ const SPAWN: [&str; 4] = ["spawn", "--once", "--version", "0.3.0"];
 /// A project with current profiles and an empty board.
 fn project() -> Project {
     let mut project = Project::new(MANIFEST);
+    project.release("0.3.0");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));
@@ -186,6 +187,7 @@ fn three_failed_ticks_escalate_from_the_tick_itself() {
     let project = Project::new(
         "[project]\nname = \"example\"\n\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n",
     );
+    project.release("0.3.0");
     let epic = project.root.join(".zaf/board/tickets/1");
     fs::create_dir_all(&epic).expect("the epic's folder");
     fs::write(

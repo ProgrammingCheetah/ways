@@ -232,6 +232,7 @@ fn with_the_bookkeeper_on_a_ruling_is_refused_without_a_terminal_and_taken_at_on
 #[test]
 fn bookkeeper_report_runs_for_a_version() {
     let mut project = Project::new(MANIFEST);
+    project.release("0.6.2");
     project.on("*", "[]");
     let (code, stdout, stderr) =
         outcome(&project.zaf(&["bookkeeper", "report", "--version", "0.6.2"]));

@@ -72,6 +72,7 @@ use super::hub::stty;
 use super::screen::{Screen, window_size};
 use crate::adapters::process;
 use crate::app::build::Released;
+use crate::app::chair::ReleaseVersion;
 use crate::app::hub::controls::Failure;
 use crate::app::hub::state::{ProjectState, QuestionState, gather_project};
 use crate::app::hub::{LineState, Mark};
@@ -113,16 +114,14 @@ enum Event {
     Stop,
 }
 
-/// What the end screen says: the version that is built, its release (the release pull request,
-/// or in isolated mode the branch delivered) and the version the next release is.
+/// What the end screen says: the version that is built and its release (the release pull
+/// request, or in isolated mode the branch delivered).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct End {
     /// The version that is built.
     pub version: Version,
     /// How it was released.
     pub released: Released,
-    /// The version after it, from the one next-version function.
-    pub next: Version,
     /// Whether the Bookkeeper is on (`[bookkeeper] enabled`): the screen then names its report
     /// (design 0.6.2, D20).
     pub bookkeeper: bool,
@@ -229,6 +228,7 @@ impl WatchView {
         root: &Path,
         state_dir: &Path,
         version: &str,
+        key: &ReleaseVersion,
         bookkeeper: BookkeeperState,
     ) -> Option<WatchView> {
         let version = Version::parse(version).ok()?;
@@ -275,6 +275,7 @@ impl WatchView {
             root: root.to_owned(),
             state_dir: state_dir.to_owned(),
             version,
+            key: key.clone(),
             started: Instant::now(),
             bookkeeper,
         };
@@ -357,6 +358,8 @@ struct View {
     root: PathBuf,
     state_dir: PathBuf,
     version: Version,
+    /// What the build's epics name their release by.
+    key: ReleaseVersion,
     /// When the watch started: the end screen's minutes count from here.
     started: Instant,
     /// Whether the Bookkeeper is on: then only escalated questions are asked.
@@ -364,6 +367,16 @@ struct View {
 }
 
 impl View {
+    /// `state` with the build's epics naming its number, which the frame and the end screen read.
+    fn numbered(&self, mut state: ProjectState) -> ProjectState {
+        for epic in &mut state.epics {
+            if epic.release.as_deref() == Some(self.key.as_ref()) {
+                epic.release = Some(self.version.to_string());
+            }
+        }
+        state
+    }
+
     /// Runs until the host ends the view; gives the number of the question being asked then, if
     /// one was.
     fn run(self, inbox: &Receiver<Event>, asking: &AtomicBool) -> Option<u64> {
@@ -392,7 +405,8 @@ impl View {
                 }
                 Ok(Event::Built(end)) => {
                     // The last frame is drawn from the state as it stands now, read here.
-                    state = Some(gather_project(&self.root, SystemTime::now()));
+                    let gathered = gather_project(&self.root, SystemTime::now());
+                    state = Some(self.numbered(gathered));
                     ending = Some(end);
                 }
                 Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => {
@@ -412,7 +426,7 @@ impl View {
             if let Some(inbox) = &gathering {
                 match inbox.try_recv() {
                     Ok(gathered) => {
-                        state = Some(gathered);
+                        state = Some(self.numbered(gathered));
                         gathering = None;
                     }
                     Err(TryRecvError::Empty) => {}
@@ -797,7 +811,7 @@ fn merged(state: &ProjectState, version: &Version) -> usize {
 }
 
 /// The end screen's lines: what was built and in how many minutes, the pull request to merge and
-/// the command that starts the next release, a blank line around them as the mock has it. With the
+/// New Release as the next step, a blank line around them as the mock has it. With the
 /// Bookkeeper on, one more line names the command that works out its report (design 0.6.2, D20).
 pub fn end_lines(end: &End, merged: usize, minutes: u64) -> Vec<Line> {
     let tickets = if merged == 1 { "ticket" } else { "tickets" };
@@ -834,11 +848,12 @@ pub fn end_lines(end: &End, merged: usize, minutes: u64) -> Vec<Line> {
         ],
         vec![
             (Meaning::Dim, "Then start the next release: ".into()),
+            (Meaning::Dim, "New Release (".into()),
+            (Meaning::Verb, "N".into()),
+            (Meaning::Dim, " in the chair, or ".into()),
             (Meaning::Program, "zaf".into()),
-            (
-                Meaning::Verb,
-                format!(" begin --version {}", end.next).into(),
-            ),
+            (Meaning::Verb, " release new".into()),
+            (Meaning::Dim, ")".into()),
         ],
     ];
     if end.bookkeeper {

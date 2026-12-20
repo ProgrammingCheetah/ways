@@ -9,9 +9,8 @@
 //! to the pid its lock names, which the scheduler takes as its stop. `x` stops the instance
 //! running a ticket and frees its claim, as the hub's stop control does (`zaf spawn stop`); `t`
 //! asks the running scheduler for a tick, as `zaf spawn --once` does while one runs. `q` stops
-//! none of it. `V` selects the current version: the status line takes the version typed, and its
-//! release folder is made, so its objectives are due and it waits on the Engineer
-//! ([`crate::app::release::select_version`]); a version released or already begun is refused.
+//! none of it. `V` opens the Releases box ([`super::releases`]), whose Enter runs
+//! [`Control::KeepVersion`].
 //! `S` sets this machine's `[spawn] slots`: the number typed is written to the local layer
 //! through the settings writer ([`crate::app::settings::set_local`]), then a tick is asked for.
 //!
@@ -22,6 +21,7 @@
 
 pub mod machine;
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -36,13 +36,12 @@ use crate::app::hub::controls::{Failure, valid_version};
 #[cfg(test)]
 use crate::app::spawn::scheduler::{log_name, watch_args};
 use crate::app::versions::archive::{ArchivePreview, preview};
-use crate::app::versions::{active_versions, version_order};
 use crate::domain::screen::{Line, Meaning};
 use crate::domain::{EpicStage, TicketId};
 
-/// The keys that ask for a control: start and stop the build, tick now, stop a task, select the
-/// current version, switch the Bookkeeper, set the slots.
-pub const KEYS: [char; 7] = ['b', 'B', 't', 'x', 'V', 'K', 'S'];
+/// The keys that ask for a control: start and stop the build, tick now, stop a task, switch the
+/// Bookkeeper, set the slots.
+pub const KEYS: [char; 6] = ['b', 'B', 't', 'x', 'K', 'S'];
 
 /// A control the chair runs once the Engineer said yes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,8 +50,10 @@ pub enum Control {
     StartBuild {
         /// The project's root.
         root: PathBuf,
-        /// The version it builds.
+        /// The version it builds, as zaf is given it.
         version: ReleaseVersion,
+        /// What the Engineer reads for it (0.6.6 D9).
+        name: String,
     },
     /// Stop the scheduler whose lock names `pid`, after its tick.
     StopBuild {
@@ -80,13 +81,8 @@ pub enum Control {
         root: PathBuf,
         /// The version picked.
         version: ReleaseVersion,
-    },
-    /// Select `version` as the current one: its release folder is made, so its objectives are due.
-    SelectVersion {
-        /// The project's root.
-        root: PathBuf,
-        /// The version typed, checked when it runs.
-        version: String,
+        /// What the Engineer reads for it.
+        name: String,
     },
     /// Write `[bookkeeper] enabled = on` to the local layer.
     SwitchBookkeeper {
@@ -111,8 +107,10 @@ pub enum Control {
     Archive {
         /// The project's root.
         root: PathBuf,
-        /// The version.
+        /// The version, as zaf is given it.
         version: ReleaseVersion,
+        /// What the Engineer reads for it (0.6.6 D9).
+        name: String,
     },
 }
 
@@ -124,7 +122,6 @@ impl Control {
             | Self::StopBuild { root, .. }
             | Self::StopTask { root, .. }
             | Self::KeepVersion { root, .. }
-            | Self::SelectVersion { root, .. }
             | Self::SwitchBookkeeper { root, .. }
             | Self::SetSlots { root, .. }
             | Self::ResumeBookkeeper { root }
@@ -136,18 +133,17 @@ impl Control {
     /// What is said while it runs.
     pub fn doing_words(&self) -> String {
         match self {
-            Self::StartBuild { version, .. } => format!("starting the build of {version}…"),
+            Self::StartBuild { name, .. } => format!("starting the build of {name}…"),
             Self::StopBuild { pid, .. } => format!("stopping the scheduler (pid {pid})…"),
             Self::StopTask { task, .. } => format!("stopping {task}…"),
             Self::Tick { .. } => "asking the scheduler for a tick…".to_owned(),
-            Self::KeepVersion { version, .. } => format!("selecting {version}…"),
-            Self::SelectVersion { version, .. } => format!("selecting {version}…"),
+            Self::KeepVersion { name, .. } => format!("making {name} current…"),
             Self::SwitchBookkeeper { on, .. } => {
                 format!("switching the Bookkeeper {}…", on_off(*on))
             }
             Self::SetSlots { slots, .. } => format!("setting the slots to {slots}…"),
             Self::ResumeBookkeeper { .. } => "resuming the Bookkeeper…".to_owned(),
-            Self::Archive { version, .. } => format!("archiving {version}…"),
+            Self::Archive { name, .. } => format!("archiving {name}…"),
         }
     }
 
@@ -158,7 +154,7 @@ impl Control {
             Self::StopBuild { .. } => "Stop the build",
             Self::StopTask { .. } => "Stop a task",
             Self::Tick { .. } => "Tick now",
-            Self::KeepVersion { .. } | Self::SelectVersion { .. } => "Select the version",
+            Self::KeepVersion { .. } => "Make the release current",
             Self::SwitchBookkeeper { .. } => "Switch the Bookkeeper",
             Self::SetSlots { .. } => "Set the slots",
             Self::ResumeBookkeeper { .. } => "Resume the Bookkeeper",
@@ -169,8 +165,8 @@ impl Control {
     /// What a yes does, for the question box.
     fn yes_does(&self) -> String {
         match self {
-            Self::StartBuild { version, .. } => {
-                format!("Starts the scheduler for {version}, detached from zaf.")
+            Self::StartBuild { name, .. } => {
+                format!("Starts the scheduler for {name}, detached from zaf.")
             }
             Self::StopBuild { pid, .. } => {
                 format!("Sends SIGTERM to the scheduler (pid {pid}); it stops after its tick.")
@@ -179,8 +175,7 @@ impl Control {
                 format!("Ends the instance running {task} and frees its claim.")
             }
             Self::Tick { .. } => "Asks the running scheduler for a tick.".to_owned(),
-            Self::KeepVersion { version, .. } => format!("Selects {version} as the current one."),
-            Self::SelectVersion { version, .. } => format!("Selects {version} as the current one."),
+            Self::KeepVersion { name, .. } => format!("Makes {name} the current release."),
             Self::SwitchBookkeeper { on, .. } => {
                 format!(
                     "Writes the Bookkeeper {} to this machine's settings.",
@@ -189,7 +184,7 @@ impl Control {
             }
             Self::SetSlots { slots, .. } => format!("Sets this machine's slots to {slots}."),
             Self::ResumeBookkeeper { .. } => "Resumes the Bookkeeper's runs.".to_owned(),
-            Self::Archive { version, .. } => format!("Archives {version}. This is final."),
+            Self::Archive { name, .. } => format!("Archives {name}. This is final."),
         }
     }
 
@@ -200,28 +195,28 @@ impl Control {
             Self::StopBuild { .. } => "the scheduler was not stopped".to_owned(),
             Self::StopTask { task, .. } => format!("{task} was not stopped"),
             Self::Tick { .. } => "no tick was asked for".to_owned(),
-            Self::KeepVersion { .. } | Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
+            Self::KeepVersion { .. } => NOT_SELECTED.to_owned(),
             Self::SwitchBookkeeper { .. } => "the Bookkeeper was not switched".to_owned(),
             Self::SetSlots { .. } => SLOTS_NOT_SET.to_owned(),
             Self::ResumeBookkeeper { .. } => "the Bookkeeper was not resumed".to_owned(),
-            Self::Archive { version, .. } => format!("{version} was not archived"),
+            Self::Archive { name, .. } => format!("{name} was not archived"),
         }
     }
 
     /// What is said, before the reason, when it failed.
     fn failed_words(&self) -> String {
         match self {
-            Self::StartBuild { version, .. } => format!("the build of {version} did not start"),
+            Self::StartBuild { name, .. } => format!("the build of {name} did not start"),
             Self::StopBuild { .. } => "the scheduler was not stopped".to_owned(),
             Self::StopTask { task, .. } => format!("{task} was not stopped"),
             Self::Tick { .. } => "no tick was asked for".to_owned(),
-            Self::KeepVersion { .. } | Self::SelectVersion { .. } => NOT_SELECTED.to_owned(),
+            Self::KeepVersion { .. } => NOT_SELECTED.to_owned(),
             Self::SwitchBookkeeper { on, .. } => {
                 format!("the Bookkeeper was not switched {}", on_off(*on))
             }
             Self::SetSlots { .. } => SLOTS_NOT_SET.to_owned(),
             Self::ResumeBookkeeper { .. } => "the Bookkeeper did not resume".to_owned(),
-            Self::Archive { version, .. } => format!("{version} was not archived"),
+            Self::Archive { name, .. } => format!("{name} was not archived"),
         }
     }
 }
@@ -255,20 +250,8 @@ pub enum Ask {
         root: PathBuf,
         /// The versions whose epics are signed and open.
         versions: Vec<ReleaseVersion>,
-    },
-    /// Which active version is the current one, a digit each, lowest first; `+` types a new one.
-    Pick {
-        /// The project's root.
-        root: PathBuf,
-        /// The active versions.
-        versions: Vec<ReleaseVersion>,
-    },
-    /// Which version is the current one, typed on the status line.
-    Select {
-        /// The project's root.
-        root: PathBuf,
-        /// What was typed so far.
-        typed: String,
+        /// Each of `versions` as the Engineer reads it (0.6.6 D9), in the same order.
+        names: Vec<String>,
     },
     /// How many slots this machine runs, typed on the status line.
     Slots {
@@ -285,11 +268,8 @@ const SLOTS_NOT_SET: &str = "the slots were not set";
 /// The most digits the status line takes for the slots.
 const SLOTS_DIGITS: usize = 3;
 
-/// What is said when no version is selected.
-const NOT_SELECTED: &str = "no version was selected";
-
-/// The longest version the status line takes.
-const TYPED_LIMIT: usize = 64;
+/// What is said when no release is made current.
+const NOT_SELECTED: &str = "no release was made current";
 
 /// What a key does while the chair asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,44 +306,25 @@ pub fn answer(ask: &Ask, key: Key) -> Answered {
         (Ask::Archive { root, preview }, Key::Char('n' | 'N') | Key::Esc | Key::Enter) => {
             Answered::Cancelled(archive_control(root, preview).not_words())
         }
-        (Ask::Version { root, versions }, Key::Char(digit @ '1'..='9')) => {
+        (
+            Ask::Version {
+                root,
+                versions,
+                names,
+            },
+            Key::Char(digit @ '1'..='9'),
+        ) => {
             let index = digit as usize - '1' as usize;
             versions.get(index).map_or(Answered::Waiting, |version| {
-                Answered::Ask(confirm_start(root, version))
+                let name = names
+                    .get(index)
+                    .map_or_else(|| version.to_string(), Clone::clone);
+                Answered::Ask(confirm_start(root, version, &name))
             })
         }
         (Ask::Version { .. }, Key::Esc | Key::Char('n' | 'N')) => {
             Answered::Cancelled("the build was not started".to_owned())
         }
-        (Ask::Pick { root, versions }, Key::Char(digit @ '1'..='9')) => {
-            let index = digit as usize - '1' as usize;
-            versions.get(index).map_or(Answered::Waiting, |version| {
-                Answered::Run(Control::KeepVersion {
-                    root: root.clone(),
-                    version: version.clone(),
-                })
-            })
-        }
-        (Ask::Pick { root, .. }, Key::Char('+')) => Answered::Ask(retyped(root, String::new())),
-        (Ask::Pick { .. }, Key::Esc) => Answered::Cancelled(NOT_SELECTED.to_owned()),
-        (Ask::Select { .. }, Key::Esc) => Answered::Cancelled(NOT_SELECTED.to_owned()),
-        (Ask::Select { root, typed }, Key::Enter) if !typed.is_empty() => {
-            Answered::Run(Control::SelectVersion {
-                root: root.clone(),
-                version: typed.clone(),
-            })
-        }
-        (Ask::Select { root, typed }, Key::Char(c))
-            if !c.is_whitespace() && typed.chars().count() < TYPED_LIMIT =>
-        {
-            Answered::Ask(retyped(root, format!("{typed}{c}")))
-        }
-        (Ask::Select { root, typed }, Key::Backspace) => {
-            let mut shorter = typed.clone();
-            shorter.pop();
-            Answered::Ask(retyped(root, shorter))
-        }
-        (Ask::Select { root, .. }, Key::CtrlU) => Answered::Ask(retyped(root, String::new())),
         (Ask::Slots { .. }, Key::Esc) => Answered::Cancelled(SLOTS_NOT_SET.to_owned()),
         (Ask::Slots { root, typed }, Key::Enter) => {
             typed.parse().map_or(Answered::Waiting, |slots| {
@@ -393,7 +354,7 @@ fn say(meaning: Meaning, words: impl AsRef<str>) -> Line {
 }
 
 /// The question box's form of `ask`, or none for a question typed on the status line (the
-/// version selected and the slots). A key the box hands back answers through [`answer`], so a
+/// slots). A key the box hands back answers through [`answer`], so a
 /// yes runs what the status line's yes ran.
 pub fn question(ask: &Ask) -> Option<Question> {
     let key = |key: Key, words: &str| AnswerKey {
@@ -431,7 +392,7 @@ pub fn question(ask: &Ask) -> Option<Question> {
             ],
             came: Came::FromAKey,
         }),
-        Ask::Version { versions, .. } => Some(Question {
+        Ask::Version { names, .. } => Some(Question {
             title: "Build which version?".to_owned(),
             lines: vec![
                 say(Meaning::Bold, "Which version should the build be for?"),
@@ -440,14 +401,14 @@ pub fn question(ask: &Ask) -> Option<Question> {
                     "A digit starts the scheduler for that version.",
                 ),
             ],
-            keys: versions
+            keys: names
                 .iter()
                 .zip('1'..='9')
-                .map(|(version, digit)| key(Key::Char(digit), version.as_ref()))
+                .map(|(name, digit)| key(Key::Char(digit), name))
                 .collect(),
             came: Came::FromAKey,
         }),
-        Ask::Pick { .. } | Ask::Select { .. } | Ask::Slots { .. } => None,
+        Ask::Slots { .. } => None,
     }
 }
 
@@ -492,6 +453,7 @@ fn archive_control(root: &Path, preview: &ArchivePreview) -> Control {
     Control::Archive {
         root: root.to_owned(),
         version: preview.version.clone(),
+        name: preview.name.clone(),
     }
 }
 
@@ -502,12 +464,13 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 /// What the archive question says: the version, what stops, what stays, and that it is final.
 fn archive_lines(preview: &ArchivePreview) -> Vec<Line> {
     let ArchivePreview {
-        version,
+        name,
         epics,
         done,
         running,
         pull_requests,
         questions,
+        ..
     } = preview;
     let stops = if running.is_empty() {
         "Stops: no task runs under it.".to_owned()
@@ -520,7 +483,7 @@ fn archive_lines(preview: &ArchivePreview) -> Vec<Line> {
         )
     };
     vec![
-        say(Meaning::Bold, format!("Archive {version}?")),
+        say(Meaning::Bold, format!("Archive {name}?")),
         say(
             Meaning::Dim,
             format!("{}, {done} done.", plural(*epics, "epic", "epics")),
@@ -544,13 +507,6 @@ fn archive_lines(preview: &ArchivePreview) -> Vec<Line> {
     ]
 }
 
-fn retyped(root: &Path, typed: String) -> Ask {
-    Ask::Select {
-        root: root.to_owned(),
-        typed,
-    }
-}
-
 fn slots_typed(root: &Path, typed: String) -> Ask {
     Ask::Slots {
         root: root.to_owned(),
@@ -563,22 +519,8 @@ pub fn slots(state: &ChairState) -> Ask {
     slots_typed(&state.root, String::new())
 }
 
-/// What `V` asks on `state`: the active versions to pick from, or with none the version to
-/// select, typed. `+` types a new number.
-pub fn select(state: &ChairState) -> Ask {
-    let versions = active_versions(&state.versions);
-    if versions.is_empty() {
-        retyped(&state.root, String::new())
-    } else {
-        Ask::Pick {
-            root: state.root.clone(),
-            versions,
-        }
-    }
-}
-
 /// The versions whose epics are signed and open (signed, planned or challenged, a `Release:`
-/// line naming a version a command line may take), lowest first, the current one before them.
+/// line naming a version a command line may take), in the one order, the current one before them.
 pub fn versions(state: &ChairState) -> Vec<ReleaseVersion> {
     let mut versions: Vec<ReleaseVersion> = state
         .epics
@@ -592,8 +534,9 @@ pub fn versions(state: &ChairState) -> Vec<ReleaseVersion> {
         .filter_map(|epic| epic.release.clone())
         .filter(|version| valid_version(version.as_str()))
         .collect();
-    versions.sort_by_key(|version| version_order(version.as_str()));
-    versions.dedup();
+    let mut seen = BTreeSet::new();
+    versions.retain(|version| seen.insert(version.clone()));
+    versions.sort_by_key(|version| state.place(Some(version)));
     if let Some(at) = state
         .current()
         .and_then(|current| versions.iter().position(|version| version == current))
@@ -613,10 +556,13 @@ pub fn stop_target(watch: Option<&WatchView>) -> Option<u32> {
 
 const UNREAD: &str = "the scheduler could not be read; r reads again";
 
-fn confirm_start(root: &Path, version: &ReleaseVersion) -> Ask {
+/// What `b` asks before it starts the build of `version`, which the Engineer reads as `name`
+/// (0.6.6 D9).
+fn confirm_start(root: &Path, version: &ReleaseVersion, name: &str) -> Ask {
     let control = Control::StartBuild {
         root: root.to_owned(),
         version: version.clone(),
+        name: name.to_owned(),
     };
     // A build stopped by hand starts nothing until its mark is lifted (0.6.5 design D4): the
     // question says when it was stopped, and a yes lifts the mark as `zaf spawn start` does
@@ -625,14 +571,14 @@ fn confirm_start(root: &Path, version: &ReleaseVersion) -> Ask {
         Some(mark) => Ask::Confirm {
             words: format!(
                 "The build was stopped by hand at {}. Lift the stop and start the build of \
-                 {version}? It runs on after zaf closes.",
+                 {name}? It runs on after zaf closes.",
                 humantime::format_rfc3339_seconds(mark.at)
             ),
             control,
             yes: false,
         },
         None => Ask::Confirm {
-            words: format!("Start the build of {version}? It runs on after zaf closes."),
+            words: format!("Start the build of {name}? It runs on after zaf closes."),
             control,
             yes: true,
         },
@@ -662,7 +608,7 @@ pub fn start(state: &ChairState) -> Result<Ask, String> {
         let version = watch
             .version
             .as_ref()
-            .map_or_else(|| "a version".to_owned(), ToString::to_string);
+            .map_or_else(|| "a version".to_owned(), |key| state.release_name(key));
         return Err(format!(
             "a scheduler already builds {version}; B stops it after its tick"
         ));
@@ -670,9 +616,17 @@ pub fn start(state: &ChairState) -> Result<Ask, String> {
     let versions = versions(state);
     match versions.as_slice() {
         [] => Err("no signed epic is open: sign one, then b builds its version".to_owned()),
-        [version] => Ok(confirm_start(&state.root, version)),
+        [version] => Ok(confirm_start(
+            &state.root,
+            version,
+            &state.release_name(version),
+        )),
         _ => Ok(Ask::Version {
             root: state.root.clone(),
+            names: versions
+                .iter()
+                .map(|version| state.release_name(version))
+                .collect(),
             versions,
         }),
     }
@@ -686,10 +640,9 @@ pub fn stop(state: &ChairState) -> Result<Ask, String> {
     }
     let pid = stop_target(Some(watch))
         .ok_or_else(|| "the scheduler's lock names no process; r reads again".to_owned())?;
-    let version = watch
-        .version
-        .as_ref()
-        .map_or_else(String::new, |version| format!(" of {version}"));
+    let version = watch.version.as_ref().map_or_else(String::new, |key| {
+        format!(" of {}", state.release_name(key))
+    });
     Ok(Ask::Confirm {
         words: format!("Stop the scheduler{version} (pid {pid}) after its tick?"),
         control: Control::StopBuild {
@@ -706,10 +659,9 @@ pub fn tick(state: &ChairState) -> Result<Ask, String> {
     if !watch.running {
         return Err("no scheduler runs to tick; b starts one, and it ticks at once".to_owned());
     }
-    let version = watch
-        .version
-        .as_ref()
-        .map_or_else(String::new, |version| format!(" of {version}"));
+    let version = watch.version.as_ref().map_or_else(String::new, |key| {
+        format!(" of {}", state.release_name(key))
+    });
     Ok(Ask::Confirm {
         words: format!("Ask the scheduler{version} for a tick now?"),
         control: Control::Tick {
@@ -784,7 +736,6 @@ pub fn asked(
         'B' => stop(state),
         't' => tick(state),
         'x' => stop_task(state, ticket),
-        'V' => Ok(select(state)),
         'K' => Ok(bookkeeper(state)),
         'S' => Ok(slots(state)),
         _ => return None,
@@ -798,18 +749,12 @@ pub fn hints(ask: &Ask) -> Vec<Hint> {
         Ask::Confirm { yes: false, .. } => vec![hint("y", "yes"), hint("Enter/n/Esc", "no")],
         Ask::Archive { .. } => vec![hint("y", "archive"), hint("Enter/n/Esc", "no")],
         Ask::Version { .. } => vec![hint("1-9", "build that version"), hint("Esc", "cancel")],
-        Ask::Pick { .. } => vec![
-            hint("1-9", "select that version"),
-            hint("+", "a new number"),
-            hint("Esc", "cancel"),
-        ],
-        Ask::Select { .. } => vec![hint("Enter", "select"), hint("Esc", "cancel")],
         Ask::Slots { .. } => vec![hint("Enter", "set"), hint("Esc", "cancel")],
     }
 }
 
 /// The status line while the chair asks: the question, then `[Y/n]` with the answer Enter gives
-/// in capitals and colour, or the versions to pick from.
+/// in capitals and colour, or the versions to build.
 pub fn spans(ask: &Ask, theme: Theme) -> Vec<Span<'static>> {
     let paint = |meaning: Meaning, text: String| Span::styled(text, theme.style(meaning));
     let mut spans = vec![paint(Meaning::Waiting, "? ".to_owned())];
@@ -828,51 +773,24 @@ pub fn spans(ask: &Ask, theme: Theme) -> Vec<Span<'static>> {
         }
         Ask::Archive { preview, .. } => {
             spans.push(Span::styled(
-                format!("Archive {}? This is final. [y/", preview.version),
+                format!("Archive {}? This is final. [y/", preview.name),
                 theme.bold(),
             ));
             spans.push(paint(Meaning::Done, "N".to_owned()));
             spans.push(Span::raw("]"));
         }
-        Ask::Version { versions, .. } => {
+        Ask::Version { names, .. } => {
             spans.push(Span::styled(
                 "Build which version?".to_owned(),
                 theme.bold(),
             ));
-            for (index, version) in versions.iter().take(9).enumerate() {
+            for (index, name) in names.iter().take(9).enumerate() {
                 spans.push(Span::raw("  "));
                 spans.push(paint(Meaning::Verb, (index + 1).to_string()));
                 spans.push(Span::raw(" "));
-                spans.push(paint(Meaning::Noun, version.to_string()));
+                spans.push(paint(Meaning::Noun, name.clone()));
             }
             spans.push(paint(Meaning::Dim, "  · Esc cancels".to_owned()));
-        }
-        Ask::Pick { versions, .. } => {
-            spans.push(Span::styled(
-                "Select current version:".to_owned(),
-                theme.bold(),
-            ));
-            for (index, version) in versions.iter().take(9).enumerate() {
-                spans.push(Span::raw("  "));
-                spans.push(paint(Meaning::Verb, (index + 1).to_string()));
-                spans.push(Span::raw(" "));
-                spans.push(paint(Meaning::Noun, version.to_string()));
-            }
-            spans.push(paint(
-                Meaning::Dim,
-                "  · + types a new one · Esc cancels".to_owned(),
-            ));
-        }
-        Ask::Select { typed, .. } => {
-            spans.push(Span::styled(
-                "Select current version: ".to_owned(),
-                theme.bold(),
-            ));
-            spans.push(paint(Meaning::Noun, format!("{typed}▏")));
-            spans.push(paint(
-                Meaning::Dim,
-                "  · such as 0.7.0 · Enter selects · Esc cancels".to_owned(),
-            ));
         }
         Ask::Slots { typed, .. } => {
             spans.push(Span::styled(
@@ -892,41 +810,54 @@ pub fn spans(ask: &Ask, theme: Theme) -> Vec<Span<'static>> {
 /// What runs the controls: this machine's processes, or a fake in a test. A refusal of the state
 /// and a failure of the machine are told apart, as for the hub's controls.
 pub trait Controls: Send + Sync {
-    /// Starts the scheduler of the project at `root` for `version`, detached; what it says.
-    fn start(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure>;
+    /// Starts the scheduler of the project at `root` for `version`, detached; what it says, the
+    /// release named `name` (0.6.6 D9).
+    fn start(&self, root: &Path, version: &ReleaseVersion, name: &str) -> Result<String, Failure>;
     /// Sends SIGTERM to the scheduler of the project at `root` when its lock still names `pid`.
     fn stop(&self, root: &Path, pid: u32) -> Result<String, Failure>;
     /// Ends the instance running `task` in the project at `root` and frees its claim.
     fn stop_task(&self, root: &Path, task: TicketId) -> Result<String, Failure>;
     /// Asks the running scheduler of the project at `root` for a tick.
     fn tick(&self, root: &Path) -> Result<String, Failure>;
-    /// Keeps `version`, an active one, as the current one of the project at `root`.
-    fn keep(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure>;
-    /// Selects `version` as the current one of the project at `root`: makes its release folder.
-    fn select(&self, root: &Path, version: &str) -> Result<String, Failure>;
+    /// Keeps `version`, an active one read as `name`, as the current one of the project at
+    /// `root`.
+    fn keep(&self, root: &Path, version: &ReleaseVersion, name: &str) -> Result<String, Failure>;
     /// Writes `[bookkeeper] enabled = on` to the local layer of the project at `root`.
     fn switch_bookkeeper(&self, root: &Path, on: bool) -> Result<String, Failure>;
     /// Writes `[spawn] slots` to the local layer of the project at `root`, then asks for a tick.
     fn set_slots(&self, root: &Path, slots: NonZeroU32) -> Result<String, Failure>;
     /// Resumes the failed Bookkeeper of the project at `root`.
     fn resume_bookkeeper(&self, root: &Path) -> Result<String, Failure>;
-    /// Archives `version` of the project at `root`, stopping what runs under it.
-    fn archive(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure>;
+    /// Archives `version` of the project at `root`, stopping what runs under it; what it says,
+    /// the release named `name` (0.6.6 D9).
+    fn archive(&self, root: &Path, version: &ReleaseVersion, name: &str)
+    -> Result<String, Failure>;
 }
 
 /// Runs `control` through `controls`: what it did, or why it did not, in a line.
 pub fn carry_out(controls: &dyn Controls, control: &Control) -> Result<String, String> {
     let done = match control {
-        Control::StartBuild { root, version } => controls.start(root, version),
+        Control::StartBuild {
+            root,
+            version,
+            name,
+        } => controls.start(root, version, name),
         Control::StopBuild { root, pid } => controls.stop(root, *pid),
         Control::StopTask { root, task } => controls.stop_task(root, *task),
         Control::Tick { root } => controls.tick(root),
-        Control::KeepVersion { root, version } => controls.keep(root, version),
-        Control::SelectVersion { root, version } => controls.select(root, version),
+        Control::KeepVersion {
+            root,
+            version,
+            name,
+        } => controls.keep(root, version, name),
         Control::SwitchBookkeeper { root, on } => controls.switch_bookkeeper(root, *on),
         Control::SetSlots { root, slots } => controls.set_slots(root, *slots),
         Control::ResumeBookkeeper { root } => controls.resume_bookkeeper(root),
-        Control::Archive { root, version } => controls.archive(root, version),
+        Control::Archive {
+            root,
+            version,
+            name,
+        } => controls.archive(root, version, name),
     };
     done.map_err(|(Failure::Refused(why) | Failure::Failed(why))| {
         format!("{}: {why}", control.failed_words())

@@ -27,6 +27,7 @@ fn manifest(command: &str, forbidden: &str) -> String {
 /// A project with its profiles generated and the board empty.
 fn generated() -> Project {
     let mut project = Project::new(&manifest("true", "git push"));
+    project.release("0.2.1");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));

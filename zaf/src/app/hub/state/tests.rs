@@ -919,6 +919,7 @@ fn a_line_task_carries_its_waits_and_the_releases_due_are_read() {
         seen.set(epics.len());
         vec![DueRelease {
             version: "0.5.3".to_owned(),
+            shown: "0.5.3".to_owned(),
             phase: crate::app::release::Phase::Design,
             unclear: Vec::new(),
         }]
@@ -963,6 +964,7 @@ fn a_line_task_carries_its_waits_and_the_releases_due_are_read() {
         state.releases_due,
         [ReleaseDueState {
             version: "0.5.3".to_owned(),
+            shown: "0.5.3".to_owned(),
             phase: "design".to_owned(),
             command: "zaf begin --version 0.5.3".to_owned(),
             unclear: Vec::new(),
@@ -1002,6 +1004,24 @@ fn counted_board() -> FakeBoard {
         .expect("opens");
     board.reset_calls();
     board
+}
+
+#[test]
+fn hub_next_version_is_the_number_offered() {
+    let (dir, composition) = phased_project();
+    let folder = dir
+        .path()
+        .join(".teams/releases/01a3185c-5000-7bab-abab-abababababab");
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(
+        folder.join("release.toml"),
+        "label = \"Labels first\"\nnumber = \"0.5.2\"\n",
+    )
+    .expect("release.toml");
+
+    let state = read_project(&composition, Ok(&counted_board()), Vec::new(), at(10));
+
+    assert_eq!(state.status.next_version.as_deref(), Some("0.5.3"));
 }
 
 #[test]

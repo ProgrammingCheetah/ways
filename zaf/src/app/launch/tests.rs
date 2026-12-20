@@ -300,6 +300,70 @@ fn names(vars: &BTreeMap<String, String>) -> BTreeSet<&str> {
 }
 
 #[test]
+fn launch_env_names_a_labelled_release_by_its_number_and_its_key() {
+    const ID: &str = "019b3f2a-7c10-7abc-8def-0123456789ab";
+    let place = Place::new("[env]\nSEEN = \"{version} {release}\"\n");
+    let folder = place.root.join(".teams/releases").join(ID);
+    fs::create_dir_all(&folder).expect("the release folder");
+    fs::write(
+        folder.join("release.toml"),
+        "label = \"Steadier build\"\nnumber = \"0.6.7\"\n",
+    )
+    .expect("release.toml");
+    let run = place.root.join(".zaf/runs/programmer-instance-7-on-1415");
+    let mut vars = place.inherited().into_vars();
+    vars.insert("ZAF_VERSION".to_owned(), "0.6.7".to_owned());
+
+    let env_of = |vars: &BTreeMap<String, String>| {
+        launch_env(
+            &place.composition,
+            &place.request("programmer"),
+            &Env::from(vars.clone()),
+            None,
+            &run,
+        )
+        .expect("an environment")
+        .into_vars()
+    };
+    let named = |env: &BTreeMap<String, String>| {
+        ["SEEN", "ZAF_VERSION", "ZAF_RELEASE", "ZAF_RELEASE_LABEL"]
+            .map(|name| env.get(name).cloned().unwrap_or_default())
+    };
+    let labelled = [
+        format!("0.6.7 {ID}"),
+        "0.6.7".to_owned(),
+        ID.to_owned(),
+        "Steadier build".to_owned(),
+    ];
+
+    // Told only the number, as the scheduler tells a launch: every name is the release's.
+    assert_eq!(named(&env_of(&vars)), labelled);
+
+    // Told the key, and a label and a number the release no longer has, as a launcher started
+    // before a rename or a numbering is: the instance is told the release as it reads now.
+    vars.remove("ZAF_VERSION");
+    vars.insert("ZAF_RELEASE".to_owned(), ID.to_owned());
+    vars.insert("ZAF_RELEASE_LABEL".to_owned(), "An old label".to_owned());
+    assert_eq!(named(&env_of(&vars)), labelled);
+
+    // A release numbered before labels is told as it was: its number, and its key the same.
+    vars.clear();
+    vars.extend(place.inherited().into_vars());
+    vars.insert("ZAF_VERSION".to_owned(), "0.6.1".to_owned());
+    let env = env_of(&vars);
+    assert_eq!(
+        named(&env),
+        [
+            "0.6.1 0.6.1".to_owned(),
+            "0.6.1".to_owned(),
+            "0.6.1".to_owned(),
+            String::new()
+        ]
+    );
+    assert!(!env.contains_key("ZAF_RELEASE_LABEL"));
+}
+
+#[test]
 fn launch_env_holds_only_allowed_variables() {
     let place = Place::new(
         "[environment.instances]\nclean = true\nkeep = [\"PATH\", \"HOME\", \"BOARD_TOKEN\"]\n",
@@ -323,12 +387,13 @@ fn launch_env_holds_only_allowed_variables() {
             "ZAF_INSTANCE",
             "ZAF_RUN",
             "ZAF_VERSION",
+            "ZAF_RELEASE",
             KEY_VAR,
             BROKER_VAR,
             "CLAUDE_CONFIG_DIR",
         ]),
-        "a clean table keeps its names, the role's ZAF_ variables and the profile; no token, no \
-         inherited ZAF_ variable"
+        "a clean table keeps its names, the role's ZAF_ variables, the release's names and the \
+         profile; no token, no inherited ZAF_ variable"
     );
     assert_eq!(vars["ZAF_INSTANCE"], "programmer instance 7 on #1415");
     assert_eq!(vars["ZAF_RUN"], run.display().to_string());
@@ -359,6 +424,7 @@ fn launch_env_holds_only_allowed_variables() {
             "ZAF_BROKER",
             "ZAF_INSTANCE",
             "ZAF_KEY",
+            "ZAF_RELEASE",
             "ZAF_RUN",
             "ZAF_VERSION"
         ],

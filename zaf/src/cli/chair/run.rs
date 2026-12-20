@@ -26,7 +26,10 @@ use super::source::{self, Update, Writes};
 use super::terminal::{self, Session};
 use super::theme::Theme;
 use crate::app::chair::gatherer::{Cadence, Gatherer};
-use crate::app::chair::{ChairAction, ChairActions, Outcome, VersionSigning, commit_guarded};
+use crate::app::chair::{
+    ChairAction, ChairActions, ChairState, NumberGiving, Outcome, Renaming, VersionSigning,
+    commit_guarded,
+};
 use crate::app::hub::controls::Failure;
 use crate::cli::screen::Screen;
 use crate::domain::printable;
@@ -138,6 +141,15 @@ pub fn run(mut project: Project, home: Option<PathBuf>, log: &std::path::Path) -
                 Command::SignVersion(signing) => {
                     start_sign_version(Arc::clone(&writes), signing, controlled.clone());
                 }
+                Command::GiveNumber(giving) => {
+                    start_give_number(Arc::clone(&writes), giving, controlled.clone());
+                }
+                Command::NewRelease(root) => {
+                    start_new_release(Arc::clone(&writes), root, controlled.clone());
+                }
+                Command::Rename(renaming) => {
+                    start_rename(Arc::clone(&writes), renaming, controlled.clone());
+                }
             }
         }
     }
@@ -145,7 +157,10 @@ pub fn run(mut project: Project, home: Option<PathBuf>, log: &std::path::Path) -
 
     let left = chair.pending.drain();
     if !left.is_empty() {
-        let words: Vec<String> = left.iter().map(ChairAction::done_words).collect();
+        let words: Vec<String> = left
+            .iter()
+            .map(|action| action.done_words(chair.project.state.as_ref()))
+            .collect();
         chair.say(
             Tone::Plain,
             format!("writing before closing: {}", words.join(", ")),
@@ -155,7 +170,14 @@ pub fn run(mut project: Project, home: Option<PathBuf>, log: &std::path::Path) -
             .screen
             .draw(|frame| draw(&chair, frame, Instant::now(), SystemTime::now()));
     }
-    let said = close(to_write, writer, &heard, &left, writes.as_ref());
+    let said = close(
+        to_write,
+        writer,
+        &heard,
+        &left,
+        writes.as_ref(),
+        chair.project.state.as_ref(),
+    );
     drop(gatherer);
     drop(session);
     let screen = Screen::detect();
@@ -255,13 +277,72 @@ fn start_sign_version(
         });
 }
 
-/// Lets the writes under way end, then writes what still waited: what each did, in a line.
+/// Gives a release its number on a thread of its own, as [`start_sign_version`] signs.
+fn start_give_number(writes: Arc<dyn ChairActions>, giving: NumberGiving, updates: Sender<Update>) {
+    let _ = std::thread::Builder::new()
+        .name("chair-give-number".to_owned())
+        .spawn(move || {
+            let result = writes
+                .give_number(&giving)
+                .map(|shown| printable(&shown))
+                .map_err(|failure| match failure {
+                    Failure::Refused(why) | Failure::Failed(why) => printable(&why),
+                });
+            let _ = updates.send(Update::NumberGiven(giving.version, result));
+        });
+}
+
+/// Makes a New Release on a thread of its own, as [`start_sign_version`] signs. Whatever happens,
+/// an answer comes back, a thread not started or a panic as a failure: `N` makes no other until
+/// it does.
+fn start_new_release(writes: Arc<dyn ChairActions>, root: PathBuf, updates: Sender<Update>) {
+    let unstarted = updates.clone();
+    let started = std::thread::Builder::new()
+        .name("chair-new-release".to_owned())
+        .spawn(move || {
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                writes.new_release(&root)
+            }))
+            .unwrap_or_else(|_| {
+                Err(Failure::Failed(
+                    "zaf failed while making it: the chair's log says why".to_owned(),
+                ))
+            })
+            .map_err(|failure| match failure {
+                Failure::Refused(why) | Failure::Failed(why) => printable(&why),
+            });
+            let _ = updates.send(Update::ReleaseMade(made));
+        });
+    if started.is_err() {
+        let why = "zaf could not start a thread to make it".to_owned();
+        let _ = unstarted.send(Update::ReleaseMade(Err(why)));
+    }
+}
+
+/// Renames a release on a thread of its own, as [`start_sign_version`] signs.
+fn start_rename(writes: Arc<dyn ChairActions>, renaming: Renaming, updates: Sender<Update>) {
+    let _ = std::thread::Builder::new()
+        .name("chair-rename".to_owned())
+        .spawn(move || {
+            let result = writes
+                .rename(&renaming)
+                .map(|shown| printable(&shown))
+                .map_err(|failure| match failure {
+                    Failure::Refused(why) | Failure::Failed(why) => printable(&why),
+                });
+            let _ = updates.send(Update::Renamed(result));
+        });
+}
+
+/// Lets the writes under way end, then writes what still waited: what each did, in a line, a
+/// release named as `state` shows it (0.6.6 D9).
 fn close(
     to_write: Sender<ChairAction>,
     writer: Option<std::thread::JoinHandle<()>>,
     heard: &Receiver<Update>,
     left: &[ChairAction],
     writes: &dyn ChairActions,
+    state: Option<&ChairState>,
 ) -> Vec<String> {
     drop(to_write);
     if let Some(writer) = writer {
@@ -270,17 +351,20 @@ fn close(
     let mut said: Vec<String> = heard
         .try_iter()
         .filter_map(|update| match update {
-            Update::Written(_, outcome) => Some(outcome.line()),
+            Update::Written(_, outcome) => Some(outcome.line_in(state)),
             Update::Gathered(..)
             | Update::Controlled(..)
             | Update::Looked(..)
-            | Update::VersionSigned(..) => None,
+            | Update::VersionSigned(..)
+            | Update::NumberGiven(..)
+            | Update::ReleaseMade(..)
+            | Update::Renamed(..) => None,
         })
         .collect();
     said.extend(left.iter().map(|action| {
         format!(
             "{} (written as zaf closed)",
-            commit_guarded(writes, action).line()
+            commit_guarded(writes, action).line_in(state)
         )
     }));
     said
@@ -328,9 +412,13 @@ fn on_update(chair: &mut Chair, update: Update) -> Vec<Command> {
             chair.controlled(&control, &outcome, Instant::now())
         }
         Update::VersionSigned(version, result) => {
-            chair.version_signed(&version, &result, Instant::now());
-            Vec::new()
+            chair.version_signed(&version, &result, Instant::now())
         }
+        Update::NumberGiven(version, result) => {
+            chair.number_given(&version, &result, Instant::now())
+        }
+        Update::ReleaseMade(made) => chair.release_made(&made, Instant::now()),
+        Update::Renamed(result) => chair.renamed(&result, Instant::now()),
     }
 }
 

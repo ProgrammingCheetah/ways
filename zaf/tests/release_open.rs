@@ -284,7 +284,10 @@ fn open_release_reads_the_number_past_stderr_lines() {
 
     let composition =
         Composition::load_with_home(&project.root, Some(&project.home)).expect("the manifest");
-    let opened = open_release_with_home(&composition, VERSION, &project.home).expect("opened");
+    let key = zaf::domain::ReleaseVersion::from(VERSION);
+    let number = zaf::domain::ReleaseNumber::parse(VERSION).expect("a number");
+    let opened =
+        open_release_with_home(&composition, &key, &number, &project.home).expect("opened");
 
     assert_eq!(
         opened,

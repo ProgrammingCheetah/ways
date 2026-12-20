@@ -2,10 +2,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::{
-    MOST_REPORTS, document, log_names, pick_log, read_ticket, release_read, reports_of, tail,
+    MOST_REPORTS, document, log_names, pick_log, read_closed_epics, read_ticket, release_read,
+    reports_of, tail,
 };
 use crate::app::hub::reports_file;
-use crate::domain::{DocumentSignature, TicketId};
+use crate::composition::Composition;
+use crate::domain::{DocumentSignature, NewEpic, ReleaseVersion, TicketId, TicketTitle};
 use crate::manifest::Manifest;
 use crate::ports::Holder;
 
@@ -66,6 +68,46 @@ fn a_release_read_takes_scope_when_there_are_no_objectives() {
         read.design.map(|design| design.text),
         Some("# Design".to_owned())
     );
+}
+
+#[test]
+fn closed_epics_of_a_released_labelled_release_are_read_by_its_key() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let root = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        root.path().join(".zaf.toml"),
+        "[project]\nname = \"ways\"\n\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n",
+    )
+    .expect("a manifest");
+    let folder = root.path().join(".teams/releases").join(ID);
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(
+        folder.join("release.toml"),
+        "label = \"Steadier build\"\nnumber = \"0.6.7\"\n",
+    )
+    .expect("the release file");
+    let board = Composition::load(root.path())
+        .expect("the project")
+        .board()
+        .expect("the board");
+    let epic = board
+        .file_epic(&NewEpic {
+            title: TicketTitle::from("shipped"),
+            body: format!("Release: {ID}\n\nGoal: a.").as_str().into(),
+        })
+        .expect("the epic is filed");
+    board.close_epic(epic).expect("closed");
+
+    // Asked by the number it shipped under, as its tag names it.
+    for asked in ["0.6.7", ID] {
+        let read = read_closed_epics(root.path(), &[ReleaseVersion::from(asked)]).expect("read");
+
+        let seen: Vec<_> = read
+            .iter()
+            .map(|one| (one.id, one.version.as_str()))
+            .collect();
+        assert_eq!(seen, [(epic, ID)], "{asked}");
+    }
 }
 
 #[test]
@@ -271,5 +313,32 @@ fn only_a_logs_last_64_kib_are_read_for_its_tail() {
     assert!(
         read.lines.iter().all(|line| line.starts_with("line ")),
         "whole lines only"
+    );
+}
+
+/// D21, D22: Waiting on You asks a number only of an active release with an ID and none; a
+/// folder that is neither an ID nor `x.y.z` is not asked about, nor is one numbered before
+/// labels.
+#[test]
+fn unnumbered_takes_only_a_release_with_an_id() {
+    use crate::app::releases::{ReleaseFile, Releases, write_release_file};
+    use crate::domain::Label;
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path();
+    for key in [ID, "0.6.5", "0.6"] {
+        std::fs::create_dir_all(root.join(".teams/releases").join(key)).expect("a folder");
+    }
+    let file = ReleaseFile {
+        label: Some(Label::parse("Steadier build").expect("a label")),
+        ..ReleaseFile::default()
+    };
+    write_release_file(&root.join(".teams/releases").join(ID), &file).expect("its file");
+    let releases = Releases::read(root, &manifest(), &root.join("state"), None, None);
+    assert_eq!(releases.all().len(), 3, "three folders read");
+
+    assert_eq!(
+        super::unnumbered(&releases),
+        [(ReleaseVersion::from(ID), "Steadier build".to_owned())]
     );
 }

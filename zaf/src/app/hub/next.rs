@@ -48,12 +48,17 @@ pub enum NextKind {
     Held,
     /// A release's objectives or design are due.
     Phase,
+    /// A Selected release with no number (0.6.6 D21): the chair's alone, never on this list.
+    Number,
+    /// New Release, the last line of the chair's Waiting on You (0.6.6 D33): the chair's alone,
+    /// never on this list.
+    NewRelease,
 }
 
 /// One thing that waits on the Engineer.
 ///
 /// Interface: `app::hub::next::NextItem { kind, project, title, blocks, how, link, command,
-/// number, proposal }`.
+/// number, proposal, release }`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NextItem {
     /// What it is.
@@ -74,6 +79,10 @@ pub struct NextItem {
     pub number: Option<u64>,
     /// The answer a question proposes ([`proposal_of`]); none when it proposes none.
     pub proposal: Option<String>,
+    /// The key of the release a phase item is about, which its title names as the Engineer reads
+    /// it (0.6.6 D9); none for the others. Not in the JSON: the page reads the title.
+    #[serde(skip)]
+    pub release: Option<String>,
 }
 
 /// The longest a question's title is, in characters.
@@ -260,6 +269,7 @@ fn signs(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                 )),
                 number: Some(epic.number),
                 proposal: None,
+                release: None,
             },
         ));
     }
@@ -281,6 +291,7 @@ fn held(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                 command: None,
                 number: Some(epic.number),
                 proposal: None,
+                release: None,
             },
         ));
     }
@@ -359,6 +370,7 @@ fn asked(project: &Inbox, question: &QuestionState, blocks: u32) -> NextItem {
         command: Some(ruling_command(project, question.number, ruling)),
         number: Some(question.number),
         proposal,
+        release: None,
     }
 }
 
@@ -385,6 +397,7 @@ fn failed(project: &Inbox, question: &QuestionState, blocks: u32) -> NextItem {
         command: Some(ruling_command(project, question.number, "<ruling>")),
         number: Some(question.number),
         proposal: None,
+        release: None,
     }
 }
 
@@ -435,6 +448,7 @@ fn unticked(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
             )),
             number: None,
             proposal: None,
+            release: None,
         },
     ));
 }
@@ -475,13 +489,15 @@ fn broken(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                 command: problem.fix.clone(),
                 number: None,
                 proposal: None,
+                release: None,
             },
         ));
     }
 }
 
-/// A release whose objectives or design are due: one item each. It holds back the open tasks of
-/// the release's epics, none before its epics are filed; its age is its place among the due.
+/// A release whose objectives or design are due: one item each, its title naming the release as
+/// shown (0.6.6 D9) and its command and `release` the key. It holds back the open tasks of the
+/// release's epics, none before its epics are filed; its age is its place among the due.
 fn phases(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
     if project.missing {
         return;
@@ -500,7 +516,7 @@ fn phases(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                 project: project.project.clone(),
                 title: format!(
                     "Release {}: {} due",
-                    due.version,
+                    due.shown,
                     match due.phase.as_str() {
                         "understanding" => "its Understanding is",
                         "objectives" => "its objectives are",
@@ -511,7 +527,7 @@ fn phases(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                 how: format!(
                     "Nothing of {} is built before its {} are written and signed: run the session \
                      and sign the document it leaves.",
-                    due.version, due.phase
+                    due.shown, due.phase
                 ),
                 link: None,
                 command: Some(format!(
@@ -521,6 +537,7 @@ fn phases(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                 )),
                 number: None,
                 proposal: None,
+                release: Some(due.version.clone()),
             },
         ));
         for flag in &due.unclear {
@@ -531,7 +548,7 @@ fn phases(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                     project: project.project.clone(),
                     title: format!(
                         "Release {}: the {} flags {} as unclear",
-                        due.version, flag.document, flag.id
+                        due.shown, flag.document, flag.id
                     ),
                     blocks,
                     how: format!("{} Why: {}", flag.way_on(&due.version), flag.why),
@@ -544,6 +561,7 @@ fn phases(project: &Inbox, items: &mut Vec<(u64, NextItem)>) {
                     )),
                     number: None,
                     proposal: None,
+                    release: Some(due.version.clone()),
                 },
             ));
         }

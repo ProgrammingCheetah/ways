@@ -169,11 +169,27 @@ fn spawn_start_verb_with_a_bad_version_keeps_the_stop_mark() {
 
 #[test]
 fn spawn_start_refuses_a_red_base() {
-    let why = red_base_refusal(&Ok(CheckState::Failed), "0.6.3").expect("refused");
+    let why = red_base_refusal(&Ok(CheckState::Failed), "0.6.3", "0.6.3").expect("refused");
 
     assert!(why.starts_with("red base"), "{why}");
     assert!(why.contains("0.6.3"), "{why}");
-    assert_eq!(red_base_refusal(&Ok(CheckState::Passed), "0.6.3"), None);
+    assert_eq!(
+        red_base_refusal(&Ok(CheckState::Passed), "0.6.3", "0.6.3"),
+        None
+    );
+}
+
+#[test]
+fn red_base_names_the_number_and_a_command_taking_the_key() {
+    let key = "019b3f2a-7c10-7abc-8def-0123456789ab";
+
+    let why = red_base_refusal(&Ok(CheckState::Failed), "0.6.7", key).expect("refused");
+
+    assert!(why.contains("the base of 0.6.7;"), "{why}");
+    assert!(
+        why.contains(&format!("zaf check base --version {key} ")),
+        "{why}"
+    );
 }
 
 #[test]

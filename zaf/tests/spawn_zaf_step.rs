@@ -15,6 +15,7 @@ use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{Project, outcome};
+use zaf::domain::{BodyHash, TicketBody};
 
 const MANIFEST: &str = "[project]\nname = \"example\"\n\n\
     [board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n\
@@ -40,6 +41,7 @@ const TASK_BODY: &str = "Goal: Members export their reading list as CSV.\n\
 /// `merged`. The default task branch pattern, `feature/{version}-{epic}-{task}`, names the version.
 fn project() -> Project {
     let mut project = Project::new(MANIFEST);
+    project.release("0.1");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));
@@ -390,4 +392,71 @@ fn an_inline_run_whose_tick_died_still_reads_as_running_while_its_action_lives()
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!folders[0].join("exit").exists());
+}
+
+/// 0.6.6 D22: the tick the scheduler runs starts nothing of a release with no number, neither a
+/// task's phase nor an epic's planning, and says why; with its number, the same tick goes on.
+#[test]
+fn scheduler_launches_nothing_for_a_release_without_a_number() {
+    const RELEASE: &str = "019b2f3a-0000-7000-8000-000000000001";
+    let mut project = project();
+    let folder = project.root.join(".teams/releases").join(RELEASE);
+    fs::create_dir_all(&folder).expect("release folder");
+    let release_file = folder.join("release.toml");
+    fs::write(&release_file, "label = \"Steadier\"\n").expect("release file");
+    let body = format!("Release: {RELEASE}\n\nMembers export their reading list.");
+    let signed = format!(
+        "<!-- zaf:signature sha256={} at=2026-11-01T00:00:00Z -->\nSigned.",
+        BodyHash::of(&TicketBody::from(body.as_str())).as_str()
+    );
+    let comment = |text: &str| {
+        serde_json::json!({
+            "body": text,
+            "createdAt": "2026-11-01T00:00:00Z",
+            "author": {"login": common::OWN_LOGIN},
+        })
+    };
+    let epic = |number: u64, comments: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "number": number,
+            "title": "Export",
+            "body": body,
+            "labels": [{"name": "epic"}],
+            "comments": comments,
+        })
+    };
+    // #1 is signed and challenged, so its task is ready; #2 is signed with no task, so its
+    // planning is due.
+    let report = "<!-- zaf:report challenger instance 3 on #1 -->\nEvery task is exact.";
+    let challenged = epic(1, vec![comment(&signed), comment(report)]);
+    let unplanned = epic(2, vec![comment(&signed)]);
+    project.on_first(
+        "issue list --label epic *",
+        &serde_json::json!([challenged, unplanned]).to_string(),
+    );
+    let tick = ["spawn", "--once", "--version", "0.1"];
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&tick));
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("Steadier has no number yet"),
+        "{stdout}{stderr}"
+    );
+    for ticket in ["#2", "#7"] {
+        let line = format!("{ticket} skipped: its release has no number yet");
+        assert!(stdout.contains(&line), "{stdout}{stderr}");
+    }
+    assert!(!project.root.join("merged").exists(), "{stdout}{stderr}");
+    assert!(run_folders(&project).is_empty(), "{stdout}{stderr}");
+
+    // Numbered, and with no planning due, the task's action runs.
+    fs::write(&release_file, "label = \"Steadier\"\nnumber = \"0.1.0\"\n").expect("number");
+    project.on_first(
+        "issue list --label epic *",
+        &serde_json::json!([challenged]).to_string(),
+    );
+    let (code, stdout, stderr) = outcome(&project.zaf(&tick));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(project.root.join("merged").exists(), "{stdout}{stderr}");
 }

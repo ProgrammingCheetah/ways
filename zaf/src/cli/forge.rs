@@ -22,6 +22,8 @@ use super::screen::Screen;
 use super::{Cli, ForgeAction};
 use crate::app::forge::pr_templates::{self, PrFields};
 use crate::app::forge::{self, ForgeError};
+use crate::app::release::build_name;
+use crate::app::releases::release_key;
 use crate::composition::Composition;
 use crate::domain::TicketId;
 use crate::ports::{
@@ -168,9 +170,20 @@ pub fn run(cli: &Cli, action: &ForgeAction) -> u8 {
     }
 }
 
+/// What `{version}` is for the release `named` names, the text of `ZAF_VERSION` (0.6.6 D8, D31):
+/// its number, as the build's names take it (D25); empty with no name or no number yet.
+fn pr_version(composition: &Composition, named: &str) -> String {
+    let named = named.trim();
+    if named.is_empty() {
+        return String::new();
+    }
+    let key = release_key(composition, named);
+    build_name(composition.root(), composition.manifest(), key.as_str()).unwrap_or_default()
+}
+
 /// The pull request's title and body as `zaf forge open` sends them: with a task, rendered
 /// through `[forge] pr_title` and `pr_body` (0.6.1 D17), the epic read from the board by the task
-/// and the version from `ZAF_VERSION`; with none, as given (ruling #1645). A board that cannot be
+/// and the version from the release `ZAF_VERSION` names; with none, as given (ruling #1645). A board that cannot be
 /// read is exit 2 and a task under no epic is refused, each already reported.
 fn pr_text(
     path: &str,
@@ -199,7 +212,10 @@ fn pr_text(
         body: body.to_owned(),
         task,
         epic,
-        version: std::env::var("ZAF_VERSION").unwrap_or_default(),
+        version: pr_version(
+            composition,
+            &std::env::var("ZAF_VERSION").unwrap_or_default(),
+        ),
     };
     Ok(pr_templates::render_pr(
         forge,

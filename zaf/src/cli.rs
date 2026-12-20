@@ -21,6 +21,7 @@ pub mod begin;
 pub mod board;
 pub mod bookkeeper;
 pub mod brief;
+mod build_release;
 pub mod chair;
 pub mod changes;
 pub mod check;
@@ -39,6 +40,7 @@ pub mod mcp;
 pub mod plan;
 pub mod profile;
 pub mod progress;
+pub mod release;
 pub mod report;
 pub mod scheduler;
 pub mod screen;
@@ -58,6 +60,7 @@ pub mod status;
 pub mod steps;
 pub mod test;
 pub mod update;
+mod version_name;
 pub mod watch_view;
 
 pub use exit::NOT_IMPLEMENTED;
@@ -288,6 +291,13 @@ pub enum Verb {
         #[arg(long, requires = "phase")]
         deliverable: Option<String>,
     },
+    /// The Engineer's verbs on a release: New Release, its label, its number, and turning one
+    /// numbered before labels into a label. Refused inside an instance.
+    Release {
+        /// What to do with the release.
+        #[command(subcommand)]
+        action: ReleaseAction,
+    },
     /// The forge `[forge]` names: open and merge pull requests, read their checks and head.
     Forge {
         /// What to do on the forge.
@@ -319,6 +329,38 @@ pub enum Verb {
     /// docs/zaf-actions.md (§5.4).
     #[command(hide = true)]
     Mcp,
+}
+
+/// `zaf release …`.
+#[derive(Debug, clap::Subcommand, strum::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
+pub enum ReleaseAction {
+    /// Make a release labelled New Release and print its key; one not archived is handed back.
+    New,
+    /// Rename a release that is not out.
+    Label {
+        /// The release, by any of its names.
+        release: String,
+        /// Its new label.
+        label: String,
+    },
+    /// Give a release whose epics are all signed its number.
+    Number {
+        /// The release, by any of its names.
+        release: String,
+        /// The number, `x.y.z`; the next patch when none is given.
+        number: Option<String>,
+    },
+    /// Turn a release numbered before labels into a label, under a new ID, which is printed.
+    ToLabel {
+        /// The number it goes by now.
+        number: String,
+        /// The label it takes.
+        label: String,
+        /// When it was made, an RFC 3339 time (`2026-11-17T00:00:00Z`).
+        #[arg(long, value_name = "TIME", value_parser = humantime::parse_rfc3339)]
+        made: std::time::SystemTime,
+    },
 }
 
 /// `zaf login …`.
@@ -836,6 +878,7 @@ impl Verb {
             Self::Forge { action } => Some(action.into()),
             Self::Bookkeeper { action } => Some(action.into()),
             Self::Login { action } => Some(action.into()),
+            Self::Release { action } => Some(action.into()),
             Self::Begin { action, .. } => action.as_ref().map(Into::into),
             _ => None,
         };
@@ -1128,6 +1171,7 @@ fn run_verb(cli: &Cli) -> u8 {
         Verb::Forge { action } => forge::run(cli, action),
         Verb::Bookkeeper { action } => bookkeeper::run(cli, action),
         Verb::Login { action } => login::run(cli, action),
+        Verb::Release { action } => release::run(cli, action),
         Verb::Mcp => mcp::run(cli),
     }
 }

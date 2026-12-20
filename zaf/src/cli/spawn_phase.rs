@@ -186,11 +186,15 @@ fn post_phase(path: &str, run_dir: &Path, launch: &phase::Launch, code: i32) {
         Ok(caller) => caller,
         Err(reason) => return failure(format!("NOT_RUN {name}: {reason}\n")),
     };
+    // The phase's release: its `ZAF_RELEASE` when it has one, else the one its number names.
     let version = std::env::var(VERSION_VAR).ok();
-    let env = match composition.manifest().env.resolve(root, version.as_deref()) {
-        Ok(env) => env,
-        Err(error) => return failure(format!("NOT_RUN {name}: {error}\n")),
-    };
+    let release = std::env::var(crate::app::actions::RELEASE_VAR).ok();
+    let env = crate::app::actions::run_env(
+        root,
+        composition.manifest(),
+        version.as_deref(),
+        release.as_deref(),
+    );
     let input = phase::post_phase_input(launch.task, &launch.action, code);
     let outcome = run_hook_with_input(
         &ActionRequest {

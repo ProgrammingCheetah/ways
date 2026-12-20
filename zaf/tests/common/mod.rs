@@ -82,6 +82,13 @@ impl Project {
         }
     }
 
+    /// Gives the project a release folder for `version`, so a verb given that name finds the
+    /// release (0.6.6 D8).
+    pub fn release(&self, version: &str) {
+        fs::create_dir_all(self.root.join(".teams/releases").join(version))
+            .expect("the release folder");
+    }
+
     /// Serves the project's broker for as long as the project lives, as its scheduler would
     /// (0.6.1 D10): an action's `zaf launch` then finds one answering, and a launched instance's
     /// calls through it run the built `zaf` with the environment every run of this project gets,
@@ -538,6 +545,15 @@ pub fn zaf_command(zaf_home: &Path, user_home: &Path) -> Command {
     zaf_command_of(zaf_binary(), zaf_home, user_home)
 }
 
+/// The variables that make a run one for a release (0.6.6 design I4), which every test's zaf
+/// runs without unless the test sets them.
+pub const RELEASE_VARS: [&str; 4] = [
+    "ZAF_VERSION",
+    "ZAF_RELEASE",
+    "ZAF_RELEASE_LABEL",
+    "ZAF_RELEASE_DIR",
+];
+
 /// [`zaf_command`] of the zaf binary at `program`: a copy, for a test that replaces the binary a
 /// scheduler runs.
 pub fn zaf_command_of(program: &Path, zaf_home: &Path, user_home: &Path) -> Command {
@@ -554,8 +570,11 @@ pub fn zaf_command_of(program: &Path, zaf_home: &Path, user_home: &Path) -> Comm
         .env("GIT_COMMITTER_NAME", "Test Author")
         .env("GIT_COMMITTER_EMAIL", "a@example.com")
         .env_remove("ZAF_INSTANCE")
-        .env_remove("ZAF_BROKERED")
-        .env_remove("ZAF_VERSION");
+        .env_remove("ZAF_BROKERED");
+    // A suite run inside an instance must not make a test's run one for the instance's release.
+    for var in RELEASE_VARS {
+        command.env_remove(var);
+    }
     command
 }
 
@@ -580,7 +599,8 @@ pub fn zaf_wrapper(
 ) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
-    let mut script = String::from("#!/bin/sh\nunset ZAF_INSTANCE ZAF_VERSION\n");
+    let mut script = String::from("#!/bin/sh\nunset ZAF_INSTANCE ZAF_ROOT\n");
+    script.push_str(&format!("unset {}\n", RELEASE_VARS.join(" ")));
     for (key, value) in [
         ("ZAF_HOME", &*zaf_home.to_string_lossy()),
         ("HOME", &*user_home.to_string_lossy()),

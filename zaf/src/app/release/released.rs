@@ -1,10 +1,11 @@
 //! The releases zaf has seen merged, kept in `<state>/cache/` so the forge is asked once per
-//! version (0.6.5 design D29).
+//! version (0.6.5 design D29), each with the time it was released (0.6.6 design D13).
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::domain::ReleaseVersion;
+
+pub mod time;
 
 /// The folder under the state directory that holds one file per released version.
 const FOLDER: &str = "cache/released";
@@ -18,23 +19,4 @@ fn file_of(state_dir: &Path, version: &ReleaseVersion) -> Option<PathBuf> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'));
     safe.then(|| state_dir.join(FOLDER).join(text))
-}
-
-/// Whether `version`'s release is kept in `state_dir`.
-pub fn seen(state_dir: &Path, version: &ReleaseVersion) -> bool {
-    file_of(state_dir, version).is_some_and(|file| file.is_file())
-}
-
-/// Keeps in `state_dir` that `version` is released.
-pub fn keep(state_dir: &Path, version: &ReleaseVersion) -> io::Result<()> {
-    let file = file_of(state_dir, version).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the version is not a name a file can hold",
-        )
-    })?;
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    std::fs::write(file, b"released\n")
 }

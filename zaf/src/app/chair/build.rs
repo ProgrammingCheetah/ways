@@ -2,8 +2,8 @@
 //! Pure: it reads no port, no file and no clock.
 //!
 //! The inbox is the Next for you list as it comes, most blocking first, each question with its
-//! whole text and the tickets that wait on it; with no release due it ends with the offer to begin
-//! the next version (F16). The problems lead with what keeps the project from running, then the
+//! whole text and the tickets that wait on it; it always ends with New Release (0.6.6 D33). The
+//! problems lead with what keeps the project from running, then the
 //! orphaned claims, the failed phases and the tasks the spawner skips or can never start, most
 //! work held first. Every string is made printable: a board, a file or a process may hand back
 //! any byte.
@@ -122,7 +122,7 @@ pub fn build_with(
             .as_ref()
             .is_some_and(|question| question.escalation.is_some())
     });
-    inbox.extend(begin_offer(project));
+    inbox.push(InboxItem::new_release());
     ChairState {
         project: ProjectName::from(printable(&project.project)),
         root: project.root.clone(),
@@ -138,32 +138,10 @@ pub fn build_with(
             .map(|epic| epic_view(epic, &orphaned, &pulls))
             .collect(),
         versions: Vec::new(),
+        releases: Vec::new(),
         closed: Vec::new(),
         bookkeeper,
     }
-}
-
-/// The offer to begin the next version, when the board was read and no release is due (F16): a
-/// phase item for `zaf begin --version <next>`, the next version pre-filled, that holds nothing.
-fn begin_offer(project: &ProjectState) -> Option<InboxItem> {
-    if project.missing || project.reason.is_some() || !project.releases_due.is_empty() {
-        return None;
-    }
-    let version = ReleaseVersion::from(printable(project.status.next_version.as_deref()?));
-    Some(InboxItem {
-        kind: NextKind::Phase,
-        title: format!("Begin {version}: its objectives come first"),
-        blocks: 0,
-        how: format!(
-            "No release is due. Beginning {version} opens a Claude session that writes its \
-             objectives with you; you sign them when they say what you mean."
-        ),
-        command: Some(format!("zaf begin --version {version}")),
-        link: None,
-        number: None,
-        question: None,
-        begins: Some(version),
-    })
 }
 
 /// The tasks the spawner skips or can never start, from what the read found: a ready task whose
@@ -297,7 +275,10 @@ fn inbox_item(item: &NextItem, questions: &[QuestionState], tasks: &[&LineTask])
         link: item.link.as_deref().map(printable),
         number: item.number.map(TicketId::from),
         question,
-        begins: None,
+        release: item
+            .release
+            .as_deref()
+            .map(|key| ReleaseVersion::from(printable(key))),
     }
 }
 
@@ -421,6 +402,7 @@ fn now_view(project: &ProjectState) -> NowView {
             .iter()
             .map(|due| ReleaseDue {
                 version: ReleaseVersion::from(printable(&due.version)),
+                shown: printable(&due.shown),
                 phase: printable(&due.phase),
                 command: printable(&due.command),
             })

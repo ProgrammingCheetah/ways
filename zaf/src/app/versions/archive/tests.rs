@@ -418,7 +418,7 @@ fn archive_preview_counts_what_stops_and_what_stays() {
                 escalation: None,
                 holds: Vec::new(),
             }),
-            begins: None,
+            release: None,
         }
     }
     let state = ChairState {
@@ -450,6 +450,7 @@ fn archive_preview_counts_what_stops_and_what_stays() {
         ],
         bookkeeper: BookkeeperView::default(),
         versions: Vec::new(),
+        releases: Vec::new(),
         closed: Vec::new(),
     };
     let found = preview(&state, &version("0.6.5"));

@@ -171,7 +171,7 @@ fn stored(verdict: Verdict, head: Option<&str>, at: &str) -> String {
 const CHILD_VAR: &str = "ZAF_TEST_PHASE_CHILD_OUTPUT";
 
 /// Every variable the children set or clear: zaf's own, and names a guard might be tempted by.
-const VARIABLES: [&str; 14] = [
+const VARIABLES: [&str; 17] = [
     INSTANCE_VAR,
     PR_VAR,
     SLICE_VAR,
@@ -183,6 +183,9 @@ const VARIABLES: [&str; 14] = [
     LOG_VAR,
     ROOT_VAR,
     "ZAF_VERSION",
+    "ZAF_RELEASE",
+    "ZAF_RELEASE_LABEL",
+    "ZAF_RELEASE_DIR",
     "ZAF_PHASE",
     "ZAF_TASK",
     "ZAF_HEAD",

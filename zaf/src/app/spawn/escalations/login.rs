@@ -11,9 +11,11 @@ use std::path::Path;
 use super::{one_line, raise};
 use crate::adapters::runner::{ERRORS_FILE, REPORT_FILE};
 use crate::app::broker::LAUNCH_ENDED;
+use crate::app::releases::Releases;
 use crate::app::spawn::runs::{self, Run};
 use crate::domain::{
     Epic, Escalation, EscalationReason, Escalator, Instance, RulingText, RunId, TicketId,
+    of_version,
 };
 use crate::ports::{Board, NewQuestion, PortError};
 
@@ -97,12 +99,13 @@ fn failure_of(run: &Run, failed: &dyn Fn(&str) -> bool) -> Option<Failed> {
     })
 }
 
-/// Raises and escalates the login-failed question when a run of `version` under `state_dir` failed
-/// on the login, naming the latest such run, and gives its number. None when no run did, when
+/// Raises and escalates the login-failed question when a run of the release `version` names among
+/// `releases`, under `state_dir`, failed on the login, naming the latest such run, and gives its number. None when no run did, when
 /// there is no `board`, and when an open epic of `version` has the question already. A board or a
 /// run folder that cannot be read is the error.
 pub fn escalate_login_failure(
     board: Option<&dyn Board>,
+    releases: &Releases,
     version: &str,
     state_dir: &Path,
     failed: &dyn Fn(&str) -> bool,
@@ -119,18 +122,16 @@ pub fn escalate_login_failure(
         return Ok(None);
     }
     let epics = board.epics()?;
-    let of_version: Vec<&Epic> = epics
-        .iter()
-        .filter(|epic| epic.release() == Some(version))
-        .collect();
+    let key = releases.key_of(version);
+    let of_release: Vec<&Epic> = of_version(&epics, key.as_str()).collect();
     let Some(latest) = failures
         .iter()
-        .filter(|run| of_version.iter().any(|epic| epic.id == run.instance.epic))
+        .filter(|run| of_release.iter().any(|epic| epic.id == run.instance.epic))
         .max_by_key(|run| run.instance.number.get())
     else {
         return Ok(None);
     };
-    for epic in &of_version {
+    for epic in &of_release {
         let raised = board.questions_on(epic.id)?;
         if raised
             .iter()
@@ -139,7 +140,7 @@ pub fn escalate_login_failure(
             return Ok(None);
         }
     }
-    let Some(epic) = of_version.iter().map(|epic| epic.id).min() else {
+    let Some(epic) = of_release.iter().map(|epic| epic.id).min() else {
         return Ok(None);
     };
     let escalation = Escalation {
@@ -187,7 +188,8 @@ mod tests {
     }
 
     fn escalate(board: &FakeBoard, state: &Path) -> Option<TicketId> {
-        escalate_login_failure(Some(board), VERSION, state, &|line| {
+        let releases = Releases::default();
+        escalate_login_failure(Some(board), &releases, VERSION, state, &|line| {
             line.contains("Invalid API key")
         })
         .expect("escalates")

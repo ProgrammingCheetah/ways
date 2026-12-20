@@ -126,7 +126,7 @@ fn context<'a>(
         forge: Err("no forge in this test".to_owned()),
         vcs: Err("no version control in this test".to_owned()),
         branches,
-        version,
+        release: version.map(|version| crate::app::actions::RunRelease::bare(version, "")),
     }
 }
 
@@ -136,7 +136,7 @@ fn failing<'a>(branches: &'a BranchesSection, version: Option<&'a str>) -> Slice
         forge: Err("no forge in this test".to_owned()),
         vcs: Err("no version control in this test".to_owned()),
         branches,
-        version,
+        release: version.map(|version| crate::app::actions::RunRelease::bare(version, "")),
     }
 }
 

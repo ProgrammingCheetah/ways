@@ -87,11 +87,13 @@ pub enum ManifestError {
         /// The phase that opens the pull request.
         publish: String,
     },
-    /// An `[env]` value uses `{version}` and no version was given to resolve it with.
-    #[error("[env] `{name}` uses `{{version}}`, and no version was given")]
-    EnvNeedsVersion {
-        /// The variable.
-        name: String,
+    /// Two `[versions."<name>"]` tables whose names are of one release (release 0.6.6, D31a).
+    #[error("[versions.\"{first}\"] and [versions.\"{second}\"] name one release: keep one table")]
+    VersionTabledTwice {
+        /// One table's name.
+        first: String,
+        /// The other's.
+        second: String,
     },
     /// A root `ZAF.toml` beside `.zaf.toml` or `.zaf/config.toml`: the retired name and the
     /// new ones never mix.

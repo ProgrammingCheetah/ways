@@ -19,6 +19,60 @@ fn cli(args: &[&str]) -> Cli {
     Cli::try_parse_from(std::iter::once("zaf").chain(args.iter().copied())).expect("parses")
 }
 
+/// The name the status reads a release by, its ID among them, gives the key its epics are read
+/// by; a name no release has stands as it is (0.6.6 D27).
+#[test]
+fn status_takes_a_release_by_its_id() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let (dir, composition) = project();
+    let folder = crate::app::release::ReleaseFolder::of(dir.path(), composition.manifest(), ID);
+    folder.ensure().expect("the release folder");
+    std::fs::write(
+        folder.path().join("release.toml"),
+        "label = \"Steadier build\"\nnumber = \"0.6.7\"\n",
+    )
+    .expect("release.toml");
+
+    for name in [ID, "0.6.7", "steadier build"] {
+        assert_eq!(
+            line_release(&composition, name),
+            ReleaseVersion::from(ID),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        line_release(&composition, "0.9.0"),
+        ReleaseVersion::from("0.9.0")
+    );
+}
+
+#[test]
+fn status_resolves_zaf_version_to_the_release() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let (dir, composition) = project();
+    let folder = crate::app::release::ReleaseFolder::of(dir.path(), composition.manifest(), ID);
+    folder.ensure().expect("the release folder");
+    std::fs::write(
+        folder.path().join("release.toml"),
+        "label = \"Steadier build\"\nnumber = \"0.6.7\"\n",
+    )
+    .expect("release.toml");
+
+    for name in ["0.6.7", " steadier build\n"] {
+        assert_eq!(
+            line_version(&composition, None, Some(name)),
+            Some(ReleaseVersion::from(ID)),
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        line_version(&composition, Some("0.9.0"), Some("0.6.7")),
+        Some(ReleaseVersion::from("0.9.0"))
+    );
+    assert_eq!(line_version(&composition, None, Some(" ")), None);
+    assert_eq!(line_version(&composition, None, None), None);
+}
+
 #[test]
 fn the_screen_exits_ok_over_a_fake_board_and_a_scripted_spawn_state() {
     let (dir, composition) = project();
@@ -223,10 +277,102 @@ fn status_json_lists_versions_and_their_state() {
     assert_eq!(one["state"], "active");
     assert!(one["archived_by"].is_null());
     assert!(one["phase"].is_string());
-    // The terse screen does not draw them.
+}
+
+const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+
+/// Two releases out, dated against their text order, a labelled one with no number and a
+/// numbered one with no paper.
+fn releases_project() -> (tempfile::TempDir, Composition) {
+    let (dir, composition) = project();
+    let releases = dir.path().join(".teams/releases");
+    for name in ["0.10.0", "0.9.0", "0.2.0", ID] {
+        std::fs::create_dir_all(releases.join(name)).expect("release folder");
+    }
+    std::fs::write(
+        releases.join(ID).join("release.toml"),
+        "label = \"Steadier build\"\n",
+    )
+    .expect("release.toml");
+    for (key, seconds) in [("0.10.0", 1_700_000_000), ("0.9.0", 1_750_000_000)] {
+        crate::app::release::released::time::keep(
+            &composition.state_dir(),
+            &ReleaseVersion::from(key),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+        )
+        .expect("kept");
+    }
+    (dir, composition)
+}
+
+fn releases_json(composition: &Composition) -> serde_json::Value {
+    let screen = screen(composition, &FakeBoard::default()).expect("status");
+    serde_json::from_str(&screen.to_json()).expect("json")
+}
+
+#[test]
+fn status_json_lists_versions_in_the_one_order() {
+    let (_dir, composition) = releases_project();
+    let json = releases_json(&composition);
+    let keys: Vec<&str> = json["versions"]
+        .as_array()
+        .expect("a versions list")
+        .iter()
+        .filter_map(|entry| entry["version"].as_str())
+        .collect();
+    assert_eq!(keys, ["0.10.0", "0.9.0", ID, "0.2.0"]);
+}
+
+#[test]
+fn status_json_versions_carry_id_label_number_folder_and_dates() {
+    let (_dir, composition) = releases_project();
+    let json = releases_json(&composition);
     assert_eq!(
-        screen.render_text(),
-        screen.clone().with_versions(Vec::new()).render_text()
+        json["versions"][0],
+        serde_json::json!({
+            "version": "0.10.0",
+            "state": "archived",
+            "archived_by": "release",
+            "phase": "understanding",
+            "id": null,
+            "label": null,
+            "number": "0.10.0",
+            "folder": ".teams/releases/0.10.0",
+            "released_at": "2023-11-14T22:13:20Z",
+            "made_at": null,
+        })
+    );
+    let labelled = &json["versions"][2];
+    assert_eq!(labelled["id"], ID);
+    assert_eq!(labelled["label"], "Steadier build");
+    assert!(labelled["number"].is_null());
+    assert_eq!(labelled["folder"], format!(".teams/releases/{ID}"));
+    assert!(labelled["released_at"].is_null());
+    assert!(labelled["made_at"].is_string());
+}
+
+#[test]
+fn status_json_due_releases_carry_their_label() {
+    let (_dir, composition) = releases_project();
+    let json = releases_json(&composition);
+    let due = json["releases"]
+        .as_array()
+        .expect("releases")
+        .iter()
+        .find(|entry| entry["version"] == ID)
+        .expect("the labelled release is due");
+    assert_eq!(due["label"], "Steadier build");
+    assert_eq!(due["command"], format!("zaf begin --version {ID}"));
+}
+
+#[test]
+fn status_lists_every_release_in_the_one_order() {
+    let (_dir, composition) = releases_project();
+    let screen = screen(&composition, &FakeBoard::default()).expect("status");
+    let text = screen.render_text();
+    assert!(
+        text.contains("\nreleases: 0.10.0, 0.9.0 · not out: Steadier build, 0.2.0\n"),
+        "{text}"
     );
 }
 
@@ -277,6 +423,8 @@ fn busy_status() -> Status {
     });
     status.releases.push(status::ReleaseLine {
         version: "0.5.3".to_owned(),
+        shown: "0.5.3".to_owned(),
+        label: None,
         phase: "design".to_owned(),
         command: "zaf begin --version 0.5.3".to_owned(),
         way_on: crate::app::release::WAY_ON.to_owned(),

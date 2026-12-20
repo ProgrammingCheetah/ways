@@ -30,6 +30,7 @@ const REDRAW: &str = "A\r\x1b[J";
 /// exits with `hook_exit`.
 fn project(hook_exit: u8) -> Project {
     let mut project = Project::new(MANIFEST);
+    project.release("0.3.0");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));
@@ -936,7 +937,7 @@ fn built_version_ends_view_with_release_pr() {
         "{text:?}"
     );
     assert_eq!(
-        end[2], "Then start the next release: zaf begin --version 0.4.0",
+        end[2], "Then start the next release: New Release (N in the chair, or zaf release new)",
         "{text:?}"
     );
     // The last frame stays above the end screen, and the scheduler's own line is the log's.

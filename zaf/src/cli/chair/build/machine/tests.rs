@@ -130,7 +130,7 @@ fn starting_runs_the_verb_detached_in_the_project_with_its_log_under_zaf_logs() 
     let root = Path::new("/srv/ways");
 
     let said = machine
-        .start(root, &ReleaseVersion::from("0.5.2"))
+        .start(root, &ReleaseVersion::from("0.5.2"), "0.5.2")
         .expect("started");
 
     let launched = machine.processes.launched.lock().expect("not poisoned");
@@ -166,7 +166,7 @@ fn chair_start_lifts_the_stop_mark_on_a_yes() {
 
     let machine = Machine::with(None, Fake::default());
     machine
-        .start(dir.path(), &ReleaseVersion::from("0.6.5"))
+        .start(dir.path(), &ReleaseVersion::from("0.6.5"), "0.6.5")
         .expect("started");
 
     assert_eq!(stopped(&state_dir), None, "the mark is lifted");
@@ -183,7 +183,11 @@ fn starting_is_refused_while_a_scheduler_runs() {
             ..Fake::default()
         },
     );
-    let refused = machine.start(Path::new("/srv/ways"), &ReleaseVersion::from("0.5.2"));
+    let refused = machine.start(
+        Path::new("/srv/ways"),
+        &ReleaseVersion::from("0.5.2"),
+        "0.5.2",
+    );
     assert!(
         matches!(&refused, Err(Failure::Refused(why)) if why.starts_with("a scheduler already runs")),
         "{refused:?}"
@@ -370,7 +374,7 @@ fn chair_and_spawn_start_take_the_same_road() {
     let root = Path::new("/srv/ways");
     let chair = Machine::with(None, Fake::default());
     chair
-        .start(root, &ReleaseVersion::from("0.6.0"))
+        .start(root, &ReleaseVersion::from("0.6.0"), "0.6.0")
         .expect("the chair starts");
     let verb = Fake::default();
     // The state dir of `/srv/ways` is not there to lift a stop mark from; the verb's own path is
@@ -403,6 +407,7 @@ fn quitting_the_chair_during_the_base_check_leaves_the_start_running() {
         .start(
             Path::new("/nonexistent/project"),
             &ReleaseVersion::from("0.6.0"),
+            "0.6.0",
         )
         .expect("launched with no check of the chair's own");
     assert_eq!(

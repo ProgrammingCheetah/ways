@@ -56,6 +56,7 @@ fn action(project: &Project, name: &str, metadata: &str, body: &str) {
 /// its profiles are current, as a tick needs.
 fn project() -> Project {
     let mut project = Project::new(MANIFEST);
+    project.release("0.3.0");
     let ticket = serde_json::json!({
         "number": 4,
         "title": "A task",
@@ -78,6 +79,8 @@ fn project() -> Project {
     // Whatever else the tick reads is empty.
     project.on("*", "[]");
     project.provide_slice_actions();
+    // The hub ticks a numbered release only.
+    fs::create_dir_all(project.root.join(".teams/releases/0.3.0")).expect("release");
     let root = project.root.display().to_string();
     action(
         &project,

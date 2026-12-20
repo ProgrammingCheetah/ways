@@ -148,6 +148,37 @@ fn has_tag_says_whether_the_repository_holds_the_tag() {
 }
 
 #[test]
+fn jj_tag_time_is_the_committer_time_of_its_commit() {
+    let fixture = Fixture::new(true);
+    // git dates the commit, so the two times are set apart; jj imports it on its next command.
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test Author",
+            "-c",
+            "user.email=a@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(["commit", "--quiet", "--allow-empty", "-m", "Dated"])
+        .env("GIT_AUTHOR_DATE", "@1000000000 +0000")
+        .env("GIT_COMMITTER_DATE", "@1500000000 +0200")
+        .current_dir(&fixture.root)
+        .output()
+        .expect("spawn git");
+    assert!(output.status.success(), "commit failed");
+    run(&fixture.root, "git", &["tag", "app-v1.0.0"]);
+    jj(&fixture.root, &["status"]);
+    let committed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    let vcs = JjVcs::new();
+    assert_eq!(
+        vcs.tag_time(&fixture.root, "app-v1.0.0"),
+        Ok(Some(committed))
+    );
+    assert_eq!(vcs.tag_time(&fixture.root, "app-v2.0.0"), Ok(None));
+}
+
+#[test]
 fn jj_has_remote_false_without_remote() {
     let fixture = Fixture::new(true);
     assert!(!JjVcs::new().has_remote(&fixture.root).expect("remote"));

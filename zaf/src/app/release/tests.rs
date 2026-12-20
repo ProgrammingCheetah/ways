@@ -6,6 +6,7 @@ use crate::domain::{Signature, Ticket, TicketId, TicketState, all_signed, with_r
 use crate::fakes::{FakeBoard, FakeVcs};
 use crate::ports::Board;
 
+use super::released::time::Seen;
 use super::*;
 
 const MINIMAL: &str =
@@ -293,6 +294,36 @@ fn due_releases_leaves_out_a_built_version() {
     assert_eq!(due, Vec::new());
 }
 
+/// 0.6.6 D9: a due release carries its key and the name the Engineer reads, its label before it
+/// has a number; one numbered before labels shows its number.
+#[test]
+fn due_releases_carry_the_release_as_shown() {
+    use crate::app::releases::{ReleaseFile, write_release_file};
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let temp = tempfile::tempdir().expect("temp dir");
+    for key in [ID, "0.6.5"] {
+        ReleaseFolder::of(temp.path(), &manifest(""), key)
+            .ensure()
+            .expect("its folder");
+    }
+    let file = ReleaseFile {
+        label: Some(crate::domain::Label::parse("Steadier build").expect("a label")),
+        ..ReleaseFile::default()
+    };
+    let folder = ReleaseFolder::of(temp.path(), &manifest(""), ID);
+    write_release_file(folder.path(), &file).expect("its file");
+
+    let due = due_releases(temp.path(), &manifest(""), &[], &|_| false);
+
+    let named: Vec<(&str, &str)> = due
+        .iter()
+        .map(|due| (due.version.as_str(), due.shown.as_str()))
+        .collect();
+    // In the one order: the one with no paper after the one its ID dates (D14).
+    assert_eq!(named, [(ID, "Steadier build"), ("0.6.5", "0.6.5")]);
+    assert_eq!(due[0].command(), format!("zaf begin --version {ID}"));
+}
+
 #[test]
 fn all_signed_false_without_epics() {
     assert!(!all_signed(&[], VERSION));
@@ -508,10 +539,10 @@ fn next_version_from_folders_alone() {
     let vcs = crate::fakes::FakeVcs::default();
     vcs.tag("zaf-v9.0.0");
     // No `[release] tag`: the tags are not read.
-    assert_eq!(next(temp.path(), "", &vcs), "0.6.0");
+    assert_eq!(next(temp.path(), "", &vcs), "0.5.3");
     assert_eq!(
         next_version(temp.path(), &manifest(""), None).to_string(),
-        "0.6.0"
+        "0.5.3"
     );
 }
 
@@ -521,12 +552,12 @@ fn next_version_takes_the_highest_of_tags_and_folders() {
     release_folders(temp.path(), &["0.5.2"]);
     let vcs = crate::fakes::FakeVcs::default();
     vcs.tag("zaf-v0.5.1");
-    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.6.0");
+    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.5.3");
     vcs.tag("zaf-v0.7.0");
-    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.8.0");
+    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.7.1");
     // A tag of another pattern is no release tag.
     vcs.tag("other-v3.0.0");
-    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.8.0");
+    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.7.1");
 }
 
 #[test]
@@ -536,7 +567,39 @@ fn next_version_skips_names_that_are_not_versions() {
     let vcs = crate::fakes::FakeVcs::default();
     vcs.tag("zaf-vnext");
     vcs.tag("zaf-v2");
-    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.6.0");
+    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.5.3");
+}
+
+const CONVERTED_ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+
+fn release_file(root: &Path, folder: &str, text: &str) {
+    release_folders(root, &[folder]);
+    let path = root.join(".teams/releases").join(folder);
+    std::fs::write(path.join("release.toml"), text).expect("release.toml");
+}
+
+#[test]
+fn next_number_counts_numbers_out_or_not() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let vcs = crate::fakes::FakeVcs::default();
+    // Out: the tag alone holds 0.6.4. Not out: a folder's name, then a file's number.
+    vcs.tag("zaf-v0.6.4");
+    release_folders(temp.path(), &["0.6.5"]);
+    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.6.6");
+    release_file(temp.path(), CONVERTED_ID, "number = \"0.6.8\"\n");
+    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.6.9");
+    vcs.tag("zaf-v0.6.11");
+    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.6.12");
+}
+
+#[test]
+fn next_number_skips_a_converted_releases_old_number() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let vcs = crate::fakes::FakeVcs::default();
+    release_folders(temp.path(), &["0.6.6"]);
+    let file = "label = \"zaf for work\"\nwas = \"0.7.0\"\n";
+    release_file(temp.path(), CONVERTED_ID, file);
+    assert_eq!(next(temp.path(), TAGGED, &vcs), "0.6.7");
 }
 
 /// `git hash-object` run on the file: the value the signoff row must hold.
@@ -701,63 +764,6 @@ fn release_vocabulary_passes_a_parse_refusal_on() {
     assert!(error.to_string().contains("neither signature"), "{error}");
 }
 
-#[test]
-fn a_selected_version_gets_its_folder_and_its_understanding_is_due() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let manifest = manifest("");
-
-    let folder = select_version(dir.path(), &manifest, None, "0.6.3").expect("selected");
-
-    assert!(folder.is_dir(), "{}", folder.display());
-    let due = due_releases(dir.path(), &manifest, &[], &|_| false);
-    assert_eq!(
-        due,
-        [DueRelease {
-            version: "0.6.3".to_owned(),
-            phase: Phase::Understanding,
-            unclear: Vec::new(),
-        }]
-    );
-}
-
-#[test]
-fn a_version_released_or_already_begun_is_not_selected_again() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let manifest = manifest("[release]\ntag = \"zaf-v{version}\"\n");
-    let vcs = FakeVcs::default();
-    vcs.tag("zaf-v0.6.0");
-
-    assert_eq!(
-        select_version(dir.path(), &manifest, Some(&vcs), "0.6.0"),
-        Err(SelectRefusal::Released("0.6.0".to_owned()))
-    );
-    assert!(
-        !ReleaseFolder::of(dir.path(), &manifest, "0.6.0")
-            .path()
-            .exists(),
-        "a refusal makes nothing"
-    );
-
-    select_version(dir.path(), &manifest, Some(&vcs), "0.7.0").expect("selected");
-    assert!(matches!(
-        select_version(dir.path(), &manifest, Some(&vcs), "0.7.0"),
-        Err(SelectRefusal::Begun(version, _)) if version == "0.7.0"
-    ));
-}
-
-#[test]
-fn a_text_that_is_no_version_is_not_selected() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let manifest = manifest("");
-    for text in ["", "next", "-0.7.0", "0.7.0/../x", "0.7 0", "0.7", "7"] {
-        assert_eq!(
-            select_version(dir.path(), &manifest, None, text),
-            Err(SelectRefusal::NotAVersion(text.to_owned())),
-            "{text:?}"
-        );
-    }
-}
-
 const TWO_MISSING_DESIGN: &str = "# Design
 
 ```toml vocabulary
@@ -849,8 +855,78 @@ impl Scene {
     }
 
     fn seen(&self, version: &str) -> bool {
-        released::seen(self.state.path(), &ReleaseVersion::from(version))
+        self.kept(version) != Seen::No
     }
+
+    fn kept(&self, version: &str) -> Seen {
+        released::time::seen(self.state.path(), &ReleaseVersion::from(version))
+    }
+
+    /// Writes the release's file as `text`, as an older zaf or a broken write left it.
+    fn kept_as(&self, version: &str, text: &str) {
+        let folder = self.state.path().join("cache/released");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join(version), text).expect("file");
+    }
+}
+
+/// A time with a fraction of a second, which the cache must keep.
+fn merge_time() -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::new(1_800_000_000, 5)
+}
+
+fn forge_merged_at(at: SystemTime) -> crate::fakes::FakeForge {
+    let forge = forge_with_release_pull(true, false);
+    let pull = forge
+        .merged_from(&"feature/0.6.0".into(), &"main".into())
+        .expect("answers")
+        .expect("merged");
+    forge.set_merged_at(pull.number, at).expect("arranged");
+    forge
+}
+
+#[test]
+fn untagged_release_date_is_its_pull_requests_merge() {
+    let (scene, manifest) = (Scene::new(), manifest(""));
+    let forge = forge_merged_at(merge_time());
+    assert!(scene.released(&manifest, None, &forge, "0.6.0"));
+    assert_eq!(scene.kept("0.6.0"), Seen::At(merge_time()));
+}
+
+#[test]
+fn released_cache_keeps_the_time() {
+    let scene = Scene::new();
+    let (state, key) = (scene.state.path(), ReleaseVersion::from("0.6.0"));
+    assert_eq!(scene.kept("0.6.0"), Seen::No);
+    released::time::keep(state, &key, merge_time()).expect("kept");
+    assert_eq!(scene.kept("0.6.0"), Seen::At(merge_time()));
+    for text in ["released\n", "released", "", "2027-01"] {
+        scene.kept_as("0.6.0", text);
+        assert_eq!(scene.kept("0.6.0"), Seen::TimeUnknown, "{text:?}");
+    }
+    let before_1970 = UNIX_EPOCH - std::time::Duration::from_secs(1);
+    assert!(released::time::keep(state, &key, before_1970).is_err());
+}
+
+#[test]
+fn released_cache_without_a_time_asks_the_forge_again() {
+    let (scene, manifest) = (Scene::new(), manifest(""));
+    scene.kept_as("0.6.0", "released\n");
+    // A forge with no such merge takes nothing back.
+    let silent = crate::fakes::FakeForge::default();
+    assert!(scene.released(&manifest, None, &silent, "0.6.0"));
+    assert_eq!(scene.kept("0.6.0"), Seen::TimeUnknown);
+    // Nor does a key with no number, so with no branch to ask about.
+    scene.kept_as("unnumbered", "released\n");
+    assert!(scene.released(&manifest, None, &silent, "unnumbered"));
+
+    let forge = forge_merged_at(merge_time());
+    let asked = forge.calls("merged_from");
+    for _ in 0..2 {
+        assert!(scene.released(&manifest, None, &forge, "0.6.0"));
+    }
+    assert_eq!(forge.calls("merged_from"), asked + 1);
+    assert_eq!(scene.kept("0.6.0"), Seen::At(merge_time()));
 }
 
 #[test]
@@ -879,6 +955,73 @@ fn tag_pattern_is_the_only_answer_when_there_is_one() {
     assert_eq!(forge.calls("merged_from"), 0, "the forge is not asked");
     vcs.tag("v0.6.0");
     assert!(scene.released(&manifest, Some(&vcs), &forge, "0.6.0"));
+}
+
+const LABELLED: &str = "019b0000-0000-7000-8000-000000000001";
+
+/// The folder of a labelled release, with the number its `release.toml` gives, if any.
+fn labelled(scene: &Scene, manifest: &Manifest, number: Option<&str>) {
+    let folder = ReleaseFolder::of(scene.dir.path(), manifest, LABELLED);
+    std::fs::create_dir_all(folder.path()).expect("folder");
+    let number = number.map_or_else(String::new, |number| format!("number = \"{number}\"\n"));
+    let text = format!("label = \"Steadier build\"\n{number}");
+    std::fs::write(folder.path().join("release.toml"), text).expect("release.toml");
+}
+
+#[test]
+fn integration_branch_of_a_labelled_release_is_made_from_its_number() {
+    let (scene, manifest) = (Scene::new(), manifest(""));
+    labelled(&scene, &manifest, Some("0.6.0"));
+    assert_eq!(
+        release_branch(scene.dir.path(), &manifest, LABELLED),
+        Some(BranchName::from("feature/0.6.0"))
+    );
+    let forge = forge_with_release_pull(true, false);
+    assert!(scene.released(&manifest, None, &forge, LABELLED));
+}
+
+#[test]
+fn labelled_release_with_no_number_has_no_integration_branch() {
+    let (scene, manifest) = (Scene::new(), manifest(""));
+    labelled(&scene, &manifest, None);
+    assert_eq!(release_branch(scene.dir.path(), &manifest, LABELLED), None);
+    let forge = forge_with_release_pull(true, false);
+    assert!(!scene.released(&manifest, None, &forge, LABELLED));
+    assert_eq!(forge.calls("merged_from"), 0, "the forge is not asked");
+}
+
+#[test]
+fn labelled_release_is_out_when_its_numbers_tag_exists() {
+    let scene = Scene::new();
+    let manifest = manifest("[release]\ntag = \"v{version}\"\n");
+    let vcs = FakeVcs::default();
+    let out = || is_released(scene.dir.path(), &manifest, Some(&vcs), LABELLED);
+    labelled(&scene, &manifest, None);
+    vcs.tag(&format!("v{LABELLED}"));
+    assert!(!out(), "no number, so no tag is its own");
+    labelled(&scene, &manifest, Some("0.6.7"));
+    assert!(!out());
+    vcs.tag("v0.6.7");
+    assert!(out());
+}
+
+#[test]
+fn labelled_release_vocabulary_reads_existing_paths_at_its_numbers_branch() {
+    let (scene, manifest) = (Scene::new(), manifest(""));
+    let root = scene.dir.path();
+    labelled(&scene, &manifest, Some("0.6.0"));
+    let folder = ReleaseFolder::of(root, &manifest, LABELLED);
+    write_signed(&folder, "design.md", VOCABULARY_DESIGN);
+    let vcs = vcs_holding(&["zaf/src/cli.rs"]);
+    let loaded = release_vocabulary(root, &manifest, &vcs, &epic_of(LABELLED)).expect("loads");
+    assert!(loaded.existing.contains(&Name::from("cli")));
+
+    // With no number there is no integration branch: the base branch is read.
+    labelled(&scene, &manifest, None);
+    vcs.set_paths("main", &["zaf/src/cli.rs"]);
+    let read = |base| release_vocabulary_of(root, &manifest, &vcs, LABELLED, Design::Signed, base);
+    assert!(read(Some("main")).is_ok());
+    assert!(matches!(read(None), Err(VocabularyLoadError::NoBase(_))));
 }
 
 #[test]

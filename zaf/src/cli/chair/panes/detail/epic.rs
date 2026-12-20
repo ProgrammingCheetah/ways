@@ -73,10 +73,9 @@ fn head(page: &mut Page<'_, '_>, state: &ChairState, epic: &EpicView) {
             format!("□ {}", count(&[SquareState::Ready, SquareState::Waiting])),
         ),
     ]));
-    let release = epic
-        .release
-        .as_ref()
-        .map_or_else(String::new, |release| format!(" · release {release}"));
+    let release = epic.release.as_ref().map_or_else(String::new, |release| {
+        format!(" · release {}", state.release_name(release))
+    });
     if view.looks.signs(&state.root, epic.number) {
         page.line(Line::from(vec![
             view.paint(Meaning::Waiting, "signing…"),
@@ -97,7 +96,9 @@ fn head(page: &mut Page<'_, '_>, state: &ChairState, epic: &EpicView) {
 }
 
 /// What signing says at the foot of both views: the button while it is unsigned, and once every
-/// epic of its version is signed and no scheduler builds it, that `b` starts the build.
+/// epic of its version is signed and no scheduler builds it, what follows
+/// ([`ChairState::after_signing`]: its number when it has none, else `b` starts the build). The
+/// release is named as shown (0.6.6 D9).
 fn sign_foot(page: &mut Page<'_, '_>, state: &ChairState, epic: &EpicView) {
     let view = *page.view();
     let signing = view.looks.signs(&state.root, epic.number);
@@ -120,8 +121,10 @@ fn sign_foot(page: &mut Page<'_, '_>, state: &ChairState, epic: &EpicView) {
         page.text(
             Some(Meaning::Waiting),
             &format!(
-                "Every epic of {version} is signed{}: b starts the build.",
-                if signing { " once this one is" } else { "" }
+                "Every epic of {} is signed{}: {}.",
+                state.release_name(version),
+                if signing { " once this one is" } else { "" },
+                state.after_signing(version),
             ),
         );
     } else if !signing {
@@ -192,8 +195,8 @@ fn planner_report(page: &mut Page<'_, '_>, read: &EpicRead) {
     page.blank();
 }
 
-/// The read epic's body and its release's documents.
-fn read_body(page: &mut Page<'_, '_>, read: &EpicRead) {
+/// The read epic's body and its release's documents, the release named as shown (0.6.6 D9).
+fn read_body(page: &mut Page<'_, '_>, state: &ChairState, read: &EpicRead) {
     page.text(Some(Meaning::Bold), &format!("The epic · {}", read.epic));
     match &read.body {
         Ok(body) if body.trim().is_empty() => page.text(Some(Meaning::Dim), "Its body is empty."),
@@ -208,7 +211,11 @@ fn read_body(page: &mut Page<'_, '_>, read: &EpicRead) {
         Some(release) => {
             page.text(
                 Some(Meaning::Dim),
-                &format!("Release {} · {}", release.version, release.folder),
+                &format!(
+                    "Release {} · {}",
+                    state.release_name(&release.version),
+                    release.folder
+                ),
             );
             page.blank();
             document(
@@ -249,7 +256,7 @@ pub fn read_page(page: &mut Page<'_, '_>, state: &ChairState, cursor: &Cursor) {
             if epic.hold.is_some() {
                 planner_report(page, read);
             }
-            read_body(page, read);
+            read_body(page, state, read);
         }
         None => {
             page.line(Line::from(vec![

@@ -267,6 +267,7 @@ mod tests {
             preflight: Vec::new(),
             old_guard_file: None,
             release_untold: None,
+            release_files: Vec::new(),
             repository: None,
             git_version: None,
         }

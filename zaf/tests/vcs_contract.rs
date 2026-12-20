@@ -119,6 +119,16 @@ fn has_tag_is_true_for_a_tag_and_false_for_none(arrange: &dyn Arrange) {
     );
 }
 
+fn tag_time_is_some_for_a_tag_and_none_for_none(arrange: &dyn Arrange) {
+    let vcs = arrange.vcs();
+    arrange.tag("app-v1.0.0");
+    let read = |tag: &str| vcs.tag_time(arrange.root(), tag);
+    assert!(matches!(read("app-v1.0.0"), Ok(Some(_))));
+    assert_eq!(read("app-v2.0.0"), Ok(None));
+    assert_eq!(read("app-v1"), Ok(None), "a prefix is no tag");
+    assert_eq!(read("app-v1.0.0~1"), Ok(None), "a revision is no tag");
+}
+
 fn the_latest_commit_is_the_workspaces_last_commit(arrange: &dyn Arrange) {
     let vcs = arrange.vcs();
     let committed = arrange.commit("added.txt", "a\nb\n");
@@ -368,6 +378,7 @@ fn a_plain_directory_is_not_found(arrange: &dyn Arrange) {
     is_not_found(vcs.has_tag(plain, "app-v1.0.0").map(drop), "has_tag");
     is_not_found(vcs.has_remote(plain).map(drop), "has_remote");
     is_not_found(vcs.tags(plain).map(drop), "tags");
+    is_not_found(vcs.tag_time(plain, "app-v1.0.0").map(drop), "tag_time");
     is_not_found(vcs.file_at(plain, "main", "notes.txt").map(drop), "file_at");
     is_not_found(vcs.holds(plain, &unseen()).map(drop), "holds");
     is_not_found(vcs.tree_of(plain, &unseen()).map(drop), "tree_of");
@@ -955,6 +966,7 @@ contract![
     a_repository_without_a_remote_has_none,
     tags_lists_every_tag,
     has_tag_is_true_for_a_tag_and_false_for_none,
+    tag_time_is_some_for_a_tag_and_none_for_none,
     the_latest_commit_is_the_workspaces_last_commit,
     the_diff_stat_counts_committed_unstaged_and_untracked_files,
     the_diff_stat_of_a_workspace_without_work_is_empty,

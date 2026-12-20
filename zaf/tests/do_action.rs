@@ -29,7 +29,7 @@ repo = "example/tracker"
 
 /// The variables a run reads from its caller: a test suite run inside an action must not
 /// hand them to the runs it makes.
-const CALLER_VARS: [&str; 12] = [
+const CALLER_VARS: [&str; 15] = [
     "ZAF_HEAD",
     "ZAF_VCS",
     "ZAF_VCS_PROGRAM",
@@ -42,6 +42,9 @@ const CALLER_VARS: [&str; 12] = [
     "ZAF_ACTION_LOG",
     "ZAF_INSTANCE",
     "ZAF_VERSION",
+    "ZAF_RELEASE",
+    "ZAF_RELEASE_LABEL",
+    "ZAF_RELEASE_DIR",
 ];
 
 /// A project whose homes exist, so the first-run notice never reaches a test's output.
@@ -464,7 +467,7 @@ fn do_runs_with_env() {
 }
 
 #[test]
-fn do_env_fills_the_version_or_starts_nothing() {
+fn do_env_fills_the_version_or_leaves_its_variable_unset() {
     let project = project_with_env("RELEASE = \"v{version}\"\n");
     action(
         &project,
@@ -487,9 +490,9 @@ fn do_env_fills_the_version_or_starts_nothing() {
 
     fs::remove_file(project.root.join("ran")).expect("reset");
     let run = zaf(&project, &["do", "dump"]);
-    assert_eq!(outcome(&run).0, 125, "{}", said(&run));
-    assert!(said(&run).contains("{version}"), "{}", said(&run));
-    assert!(!project.root.join("ran").exists(), "the body ran");
+    assert_eq!(outcome(&run).0, 0, "{}", said(&run));
+    assert!(project.root.join("ran").exists(), "the body did not run");
+    assert!(!env_lines(&read(&project.root.join("env"))).contains_key("RELEASE"));
 }
 
 #[test]

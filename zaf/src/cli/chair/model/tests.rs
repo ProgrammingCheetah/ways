@@ -501,6 +501,7 @@ fn starting_a_build_asks_in_the_box() {
     let start_build = Control::StartBuild {
         root: root(),
         version: ReleaseVersion::from("0.5.2"),
+        name: "0.5.2".to_owned(),
     };
     assert_eq!(chair.mode, Mode::Normal, "the status line asks nothing");
     assert!(matches!(chair.status(now), Status::Idle));
@@ -682,7 +683,7 @@ fn enter_on_ready_work_no_scheduler_ticks_starts_the_build() {
         link: None,
         number: None,
         question: None,
-        begins: None,
+        release: None,
     });
     chair.gathered(GatherEvent::Gathered(Box::new(state)));
     chair.cursor.inbox = 3;
@@ -844,7 +845,7 @@ fn signature_asks_for_a_tick_at_once() {
     assert!(chair.pending.is_empty(), "no 5-second undo is queued");
     assert!(chair.looks.signs(&root(), epic));
 
-    // Once written, the chair asks for a read at once, as before.
+    // Once written, the chair asks for a read at once, and whether the release asks its number.
     let after = chair.written(
         action,
         &Outcome::Signed {
@@ -854,7 +855,8 @@ fn signature_asks_for_a_tick_at_once() {
         },
         now,
     );
-    assert_eq!(after, [Command::ReadNow]);
+    let look = Command::Look(Look::Number(ReleaseVersion::from("0.5.2")));
+    assert_eq!(after, [Command::ReadNow, look]);
 }
 
 #[test]
@@ -915,7 +917,8 @@ fn s_signs_at_once_and_the_last_of_a_version_says_b_builds_it() {
         },
         now,
     );
-    assert_eq!(commands, [Command::ReadNow]);
+    let look = Command::Look(Look::Number(ReleaseVersion::from("0.5.2")));
+    assert_eq!(commands, [Command::ReadNow, look]);
     assert!(note(&chair).is_some_and(|(tone, words)| tone == Tone::Done
         && words.contains("every epic of 0.5.2 is signed: b starts the build")));
     assert!(
@@ -1011,7 +1014,7 @@ fn a_sign_item_in_the_inbox_signs_its_epic() {
             link: None,
             number: Some(TicketId::from(226)),
             question: None,
-            begins: None,
+            release: None,
         },
     );
     chair.gathered(GatherEvent::Gathered(Box::new(state)));
@@ -1085,29 +1088,6 @@ fn live_follows_the_running_ticket_and_reads_it_again_with_each_read() {
     let commands = press(&mut chair, &[Key::Char('j'), Key::Char('l')], start());
     assert_eq!(chair.cursor.live, Some(TicketId::from(255)));
     assert_eq!(commands, [Command::Look(Look::Ticket(TicketId::from(255)))]);
-}
-
-#[test]
-fn with_no_release_due_the_begin_offer_runs_nothing() {
-    let mut chair = chair(SMALL);
-    let mut state = ways();
-    state.inbox[2].begins = Some(ReleaseVersion::from("0.5.3"));
-    state.inbox[2].command = Some("zaf begin --version 0.5.3".to_owned());
-    chair.gathered(GatherEvent::Gathered(Box::new(state)));
-    let now = start();
-    assert_eq!(chair.badge(), 2, "an offer waits on no one");
-
-    chair.cursor.inbox = 2;
-    press(&mut chair, &[Key::Enter], now);
-
-    assert_eq!(
-        note(&chair).map(|(_, words)| words),
-        Some(
-            "the phase pane runs zaf begin --version 0.5.3 once it comes (F8); nothing ran"
-                .to_owned()
-        )
-    );
-    assert!(chair.pending.is_empty());
 }
 
 #[test]
@@ -1465,6 +1445,7 @@ fn archive_question_lists_what_stops_and_what_stays() {
         root: root(),
         preview: ArchivePreview {
             version: ReleaseVersion::from("0.5.2"),
+            name: "0.5.2".to_owned(),
             epics: 4,
             done: 3,
             running: vec![TicketId::from(2768), TicketId::from(2769)],

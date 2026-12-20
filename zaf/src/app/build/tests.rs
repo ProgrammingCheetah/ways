@@ -11,6 +11,15 @@ use crate::fakes::FakeContainerRuntime;
 const VERSION: &str = "0.5.2";
 const BRANCH: &str = "feature/0.5.2";
 const FOLDER: &str = ".teams/releases/0.5.2";
+const ID: &str = "019b3f2a-7c10-7abc-8def-0123456789ab";
+/// The two names of `VERSION`, a release numbered before labels: its number is its key.
+fn names() -> (ReleaseVersion, ReleaseNumber) {
+    (
+        ReleaseVersion::from(VERSION),
+        ReleaseNumber::parse(VERSION).expect("a number"),
+    )
+}
+
 const MANIFEST: &str = "[project]\nname = \"example\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n\n[vcs]\nkind = \"jj\"\n";
 
 struct Project {
@@ -159,6 +168,118 @@ fn stub(project: &Project, name: &str, code: u8, text: &str) {
 
 fn ran(project: &Project) -> String {
     std::fs::read_to_string(project.root.join("ran")).unwrap_or_default()
+}
+
+/// A release stored under an ID: its signed papers in the ID's folder, with `release.toml`
+/// holding `release_file`, and both actions replaced by one that writes what it was run with.
+fn labelled(release_file: &str) -> (Project, PathBuf) {
+    let project = project(true);
+    let folder = project.root.join(".teams/releases").join(ID);
+    write(&folder.join("release.toml"), release_file);
+    for (name, body) in [
+        ("objectives.md", "# Objectives\n"),
+        ("design.md", "# Design\n"),
+    ] {
+        write(
+            &folder.join(name),
+            &DocumentSignature::sign(body, UNIX_EPOCH),
+        );
+    }
+    for name in ["base-open", "papers-commit"] {
+        executable(
+            &project.root.join(".zaf/actions").join(name),
+            "#!/bin/sh\n# zaf description: a stub\n# zaf 1: refused\n# zaf 2: failed\n# zaf mode: 750\nprintf '%s\\n' \"$ZAF_VERSION\" \"$ZAF_RELEASE\" \"$ZAF_RELEASE_DIR\" \"$ZAF_BASE\" \"$SEEN\" >>\"$ZAF_ROOT/ran\"\n",
+        );
+    }
+    let manifest = project.root.join(".zaf.toml");
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    write(
+        &manifest,
+        &format!("{text}SEEN = \"{{version}} {{release}}\"\n"),
+    );
+    (project, folder)
+}
+
+#[test]
+fn build_start_runs_with_the_number_and_the_keys_folder() {
+    let (project, folder) = labelled("number = \"0.6.7\"\n");
+    with_container(&project);
+    let runtime = FakeContainerRuntime::default();
+
+    let started =
+        start_on(&composition_of(&project), ID, &project.home, Some(&runtime)).expect("started");
+
+    assert_eq!(started.branch, BranchName::from("feature/0.6.7"));
+    let dir = folder.display();
+    let run = format!("0.6.7\n{ID}\n{dir}\nfeature/0.6.7\n0.6.7 {ID}\n");
+    assert_eq!(ran(&project), run.repeat(2), "both actions");
+    assert_eq!(runtime.running()[0].0.name.as_str(), "zaf-example-0.6.7");
+}
+
+#[test]
+fn labelled_release_open_runs_with_the_number_and_the_key_folder() {
+    let (project, folder) = labelled("label = \"Steadier build\"\nnumber = \"0.6.7\"\n");
+    with_container(&project);
+    executable(
+        &project.root.join(".zaf/actions/release-open"),
+        "#!/bin/sh\n# zaf description: a stub\n# zaf 1: refused\n# zaf 2: failed\n# zaf mode: 750\nprintf '%s\\n' \"$1\" \"$ZAF_VERSION\" \"$ZAF_RELEASE\" \"$ZAF_RELEASE_DIR\" \"$ZAF_BASE\" >>\"$ZAF_ROOT/ran\"\necho 41\necho https://forge.example/pulls/41\n",
+    );
+    let runtime = FakeContainerRuntime::default();
+    runtime.leave(&left("zaf-example-0.6.7"));
+    let number = ReleaseNumber::parse("0.6.7").expect("a number");
+
+    let opened = open_release_on(
+        &composition_of(&project),
+        &ReleaseVersion::from(ID),
+        &number,
+        &project.home,
+        Some(&runtime),
+    )
+    .expect("opened");
+
+    assert!(
+        matches!(&opened, Released::PullRequest(pull_request) if pull_request.number == PrNumber::from(41)),
+        "{opened:?}"
+    );
+    // The action is given the number, with the number's branch and the key's folder.
+    let dir = folder.display();
+    assert_eq!(
+        ran(&project),
+        format!("0.6.7\n0.6.7\n{ID}\n{dir}\nfeature/0.6.7\n")
+    );
+    assert!(
+        runtime.running().is_empty(),
+        "the container named by the number ended"
+    );
+}
+
+#[test]
+fn release_without_a_number_starts_no_work() {
+    let (project, _) = labelled("label = \"Steadier build\"\n");
+    let composition = composition_of(&project);
+    let why = "Steadier build has no number yet: give it one in Waiting on You";
+
+    // The start `b`, `zaf spawn start` and `zaf begin`'s build all reach.
+    let error = start_with_home(&composition, ID, &project.home).expect_err("refused");
+    // The hub's watch asks before it starts anything.
+    let watch = crate::cli::spawn_start::pre_start_refusal(&composition, ID);
+
+    assert!(
+        matches!(&error, BuildError::Refused(text) if text == why),
+        "{error:?}"
+    );
+    assert_eq!(watch.as_deref(), Some(why));
+    assert_eq!(ran(&project), "", "no action ran");
+}
+
+#[test]
+fn release_without_a_number_still_runs_its_phases() {
+    let (project, _) = labelled("label = \"Steadier build\"\n");
+
+    // What `zaf begin` asks before it runs a phase.
+    let why = crate::cli::spawn_start::archived_refusal(&composition_of(&project), ID);
+
+    assert_eq!(why, None);
 }
 
 #[test]
@@ -338,7 +459,8 @@ fn build_start_and_release_take_their_actions_from_the_state_home() {
     assert!(started.made);
     assert_eq!(remote_ref(&project, BRANCH), started.commit);
 
-    let released = open_release(&composition, VERSION).expect("released");
+    let (key, number) = names();
+    let released = open_release(&composition, &key, &number).expect("released");
     assert!(
         matches!(&released, Released::PullRequest(opened) if opened.number == PrNumber::from(41)),
         "{released:?}"
@@ -348,10 +470,15 @@ fn build_start_and_release_take_their_actions_from_the_state_home() {
 fn open_of(project: &Project) -> Result<ReleasePullRequest, BuildError> {
     let composition =
         Composition::load_with_home(&project.root, Some(&project.home)).expect("the manifest");
-    open_release_with_home(&composition, VERSION, &project.home).map(|released| match released {
-        Released::PullRequest(pull_request) => pull_request,
-        Released::Delivered(delivered) => panic!("a project not isolated delivered {delivered:?}"),
-    })
+    let (key, number) = names();
+    open_release_with_home(&composition, &key, &number, &project.home).map(
+        |released| match released {
+            Released::PullRequest(pull_request) => pull_request,
+            Released::Delivered(delivered) => {
+                panic!("a project not isolated delivered {delivered:?}")
+            }
+        },
+    )
 }
 
 #[test]
@@ -798,9 +925,11 @@ fn build_finish_ends_the_container() {
     let runtime = FakeContainerRuntime::default();
     runtime.leave(&left("zaf-example-0.5.2"));
 
+    let (key, number) = names();
     let opened = open_release_on(
         &composition_of(&project),
-        VERSION,
+        &key,
+        &number,
         &project.home,
         Some(&runtime),
     )
@@ -821,9 +950,11 @@ fn build_finish_refused_keeps_the_container() {
     let runtime = FakeContainerRuntime::default();
     runtime.leave(&left("zaf-example-0.5.2"));
 
+    let (key, number) = names();
     let refused = open_release_on(
         &composition_of(&project),
-        VERSION,
+        &key,
+        &number,
         &project.home,
         Some(&runtime),
     );

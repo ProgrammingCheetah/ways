@@ -42,6 +42,7 @@ use std::time::{Duration, Instant, SystemTime};
 use clap::CommandFactory;
 
 use super::Cli;
+use super::build_release::{self, BuildRelease};
 use super::exit::{self, BACKEND, OK, REFUSED};
 use super::json::{or_say, print_json};
 use super::mcp::Catalog;
@@ -53,8 +54,6 @@ use crate::app::bookkeeper::due;
 use crate::app::broker::{Broker, BrokerError};
 use crate::app::build::Released;
 use crate::app::build::{BuildError, Started};
-use crate::app::chair::ReleaseVersion;
-use crate::app::release::next_version;
 use crate::app::schedule::binary::{self, Binary, Identity, Look, VersionError};
 use crate::app::schedule::lock::{
     LOCK_FILE, LOG_FILE, LockError, SchedulerEnd, SchedulerLock, Taken,
@@ -86,6 +85,12 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
         Ok(composition) => composition,
         Err(error) => return exit::fail_composition(&path, &error),
     };
+    let release = match build_release::build(&composition, version) {
+        Ok(release) => release,
+        Err(error) => return build_release::fail(&path, &error),
+    };
+    // The lock, the broker and the branches take the number; the epics are read by the key.
+    let version = release.number.as_str();
     let minutes = composition.manifest().spawn.tick_minutes;
     let state_dir = composition.state_dir();
     let Some(me) = process::this() else {
@@ -125,7 +130,7 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
         "scheduler {how}: {whereabouts}; a tick every {minutes} minutes and whenever asked, \
          until stopped"
     );
-    let mut host = CliHost::new(cli, version, &composition, binary, greeting);
+    let mut host = CliHost::new(cli, &release, &composition, binary, greeting);
     // The broker serves from here to the end of this function: every return drops it, and with it
     // the socket, before the lock is let go, so a successor never finds this broker answering. A
     // stop signal ends the loop, so it returns here too.
@@ -142,15 +147,16 @@ pub fn run(cli: &Cli, version: Option<&str>) -> u8 {
     // scheduler going on. One that takes over runs it too: its predecessor may have died before
     // the base was checked.
     if matches!(taken, Taken::Fresh | Taken::TookOver(_)) {
-        let release = ReleaseVersion::from(version);
-        match spawn::scheduler::run_start(&composition, &release, &me) {
+        // The papers are read by the key; the base is the number's branch (0.6.6 design D25).
+        let number = crate::domain::ReleaseNumber::parse(&release.number);
+        match spawn::scheduler::run_start(&composition, &release.key, number.as_ref(), &me) {
             Ok(started) => {
                 for line in start_lines(&started) {
                     host.say(&line);
                 }
             }
             Err(error) => {
-                host.warn(&error.sentence(version));
+                host.warn(&error.sentence(release.key.as_ref()));
                 drop(broker);
                 lock.release();
                 return match error {
@@ -251,7 +257,7 @@ fn start_lines(started: &Started) -> Vec<String> {
 struct CliHost<'a> {
     cli: &'a Cli,
     path: String,
-    version: &'a str,
+    release: &'a BuildRelease,
     state_dir: PathBuf,
     /// The binary started from; none when it cannot be watched.
     binary: Option<Binary>,
@@ -277,12 +283,12 @@ struct CliHost<'a> {
 }
 
 impl<'a> CliHost<'a> {
-    /// The host of `cli`'s loop building `version` in `composition`'s project, started from
+    /// The host of `cli`'s loop building `release` in `composition`'s project, started from
     /// `binary`, saying `greeting` once it is up. The view, when one starts, reads the project's
     /// root and whether its manifest turns the Bookkeeper on.
     fn new(
         cli: &'a Cli,
-        version: &'a str,
+        release: &'a BuildRelease,
         composition: &Composition,
         binary: Option<Binary>,
         greeting: String,
@@ -290,7 +296,7 @@ impl<'a> CliHost<'a> {
         Self {
             cli,
             path: cli.verb.path(),
-            version,
+            release,
             state_dir: composition.state_dir(),
             binary,
             ready: None,
@@ -316,7 +322,8 @@ impl<'a> CliHost<'a> {
                 screen,
                 &self.root,
                 &self.state_dir,
-                self.version,
+                &self.release.number,
+                &self.release.key,
                 self.bookkeeper,
             );
         }
@@ -475,7 +482,7 @@ impl Host for CliHost<'_> {
                 self.cli,
                 &self.path,
                 &composition,
-                self.version,
+                self.release,
                 false,
                 Some(Scheduled { asked, memory }),
             ),
@@ -497,7 +504,7 @@ impl Host for CliHost<'_> {
     fn next_batch(&mut self) -> Option<Duration> {
         let ticked_at = self.ticked_at?;
         let composition = Composition::discover(&self.root).ok()?;
-        due::next_batch(&composition, self.version, ticked_at)
+        due::next_batch(&composition, self.release.key.as_ref(), ticked_at)
     }
 
     fn archived(&mut self) -> bool {
@@ -511,23 +518,36 @@ impl Host for CliHost<'_> {
             vcs.as_deref(),
             None,
         )
-        .state(&crate::domain::ReleaseVersion::from(self.version));
+        .state(&self.release.key);
         matches!(state, crate::domain::VersionState::Archived(_))
     }
 
     fn version_built(&mut self) -> bool {
         Composition::discover_here_quiet()
-            .is_ok_and(|composition| built::version_built(&composition, self.version))
+            .is_ok_and(|composition| built::version_built(&composition, &self.release.key))
     }
 
     fn delivery_waits(&mut self) -> bool {
         Composition::discover_here_quiet()
-            .is_ok_and(|composition| built::delivery_waits(&composition, self.version))
+            .is_ok_and(|composition| built::delivery_waits(&composition, &self.release.key))
     }
 
     fn open_release(&mut self) -> Result<Opened, String> {
         let composition = Composition::discover_here_quiet().map_err(|error| error.to_string())?;
-        built::open_release(&composition, self.version, None)
+        let number = crate::domain::ReleaseNumber::parse(&self.release.number)
+            .ok_or_else(|| format!("`{}` is not a release number", self.release.number))?;
+        if let Err(BuildError::Refused(sentence)) =
+            built::ship_order(&composition, &self.release.number)
+        {
+            // The live view sends warnings to its log: it ends here, so the sentence is read on
+            // the screen, and the watch goes on in lines until the release opens.
+            if let Some(view) = self.view.take() {
+                view.end();
+                self.say(&sentence);
+            }
+            return Err(sentence);
+        }
+        built::open_release(&composition, &self.release.key, &number, None)
     }
 
     fn built(&mut self, version: &Version, released: &Released) {
@@ -537,22 +557,16 @@ impl Host for CliHost<'_> {
         let Some(view) = self.view.take() else {
             return;
         };
-        let read = Composition::discover_here_quiet().ok().map(|composition| {
-            let next = next_version(
-                composition.root(),
-                composition.manifest(),
-                composition.vcs().ok().as_deref(),
-            );
-            (next, built::bookkeeper_on(&composition))
-        });
-        let Some((next, bookkeeper)) = read else {
+        let read = Composition::discover_here_quiet()
+            .ok()
+            .map(|composition| built::bookkeeper_on(&composition));
+        let Some(bookkeeper) = read else {
             self.view = Some(view);
             return;
         };
         view.finish(End {
             version: version.clone(),
             released: released.clone(),
-            next,
             bookkeeper,
         });
         self.ended = true;
@@ -609,7 +623,14 @@ mod tests {
     use clap::Parser;
 
     use super::*;
-    use crate::domain::{NewEpic, TicketTitle};
+    use crate::domain::{NewEpic, ReleaseVersion, TicketTitle};
+
+    fn numbered(version: &str) -> BuildRelease {
+        BuildRelease {
+            key: ReleaseVersion::from(version),
+            number: version.to_owned(),
+        }
+    }
     use crate::ports::NewQuestion;
 
     const PROJECT: &str =
@@ -631,7 +652,8 @@ mod tests {
             let dir = tempfile::tempdir().expect("temp dir");
             std::fs::write(dir.path().join(".zaf.toml"), manifest).expect("manifest");
             let composition = Composition::load_with_home(dir.path(), None).expect("loads");
-            let host = CliHost::new(&cli, "0.6.2", &composition, None, String::new());
+            let release = numbered("0.6.2");
+            let host = CliHost::new(&cli, &release, &composition, None, String::new());
             assert_eq!(host.bookkeeper, state);
         }
     }
@@ -661,7 +683,8 @@ mod tests {
                 door: false,
             })
             .expect("the question");
-        let mut host = CliHost::new(&cli, "0.6.3", &composition, None, String::new());
+        let release = numbered("0.6.3");
+        let mut host = CliHost::new(&cli, &release, &composition, None, String::new());
         assert_eq!(host.next_batch(), None, "no tick has run");
         host.ticked_at = Some(SystemTime::now());
 

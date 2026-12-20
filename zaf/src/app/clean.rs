@@ -24,8 +24,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crate::app::actions::{
-    Caller, MINUTE, Nesting, PHASES_DIR, RunRequest, RunResult, SliceRecords, Terminal,
-    VERSION_VAR, run_action,
+    Caller, MINUTE, Nesting, PHASES_DIR, RELEASE_VAR, RunRequest, RunResult, SliceRecords,
+    Terminal, VERSION_VAR, run_action, run_env,
 };
 use crate::app::schedule::record::{groups, task_of};
 use crate::app::spawn::RUNS_DIR;
@@ -251,13 +251,10 @@ fn drop_workspace(composition: &Composition, slice: &SliceName) -> Result<(), St
     let home = zaf_home().ok_or("no zaf home: neither ZAF_HOME nor HOME is set")?;
     let nesting = Nesting::from_env()?;
     let caller = Caller::from_env()?;
-    let version = std::env::var(VERSION_VAR)
-        .ok()
-        .filter(|version| !version.is_empty());
-    let env = manifest
-        .env
-        .resolve(root, version.as_deref())
-        .map_err(|error| error.to_string())?;
+    // The caller's release: `ZAF_RELEASE` when it has one, else the one its number names.
+    let version = std::env::var(VERSION_VAR).ok();
+    let release = std::env::var(RELEASE_VAR).ok();
+    let env = run_env(root, manifest, version.as_deref(), release.as_deref());
     let args = [OsString::from(slice.as_ref())];
     let request = RunRequest {
         name: WORKSPACE_DROP,

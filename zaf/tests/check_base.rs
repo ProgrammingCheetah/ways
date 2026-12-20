@@ -40,19 +40,19 @@ fn commit(dir: &Path, verdict: &str) {
     git(dir, &["commit", "-q", "-m", "one"]);
 }
 
-/// A repository whose `feature/1.0` holds `integration` while the checked-out branch holds `other`.
+/// A repository whose `feature/1.0.0` holds `integration` while the checked-out branch holds `other`.
 fn project(manifest: &str, integration: &str, other: &str) -> Project {
     let project = Project::new(manifest);
     let root = &project.root;
     git(root, &["init", "-q"]);
     commit(root, integration);
-    git(root, &["branch", "feature/1.0"]);
+    git(root, &["branch", "feature/1.0.0"]);
     commit(root, other);
     project
 }
 
 fn check(project: &Project) -> (i32, String, String) {
-    outcome(&project.zaf(&["check", "base", "--version", "1.0"]))
+    outcome(&project.zaf(&["check", "base", "--version", "1.0.0"]))
 }
 
 #[test]
@@ -87,8 +87,33 @@ fn check_base_reads_the_remote_head_over_a_lagging_local_branch() {
     let url = remote.path().display().to_string();
     git(&project.root, &["remote", "add", "origin", &url]);
     // The remote's integration branch is the red commit; the local one stays green.
-    let refspec = "HEAD:refs/heads/feature/1.0";
+    let refspec = "HEAD:refs/heads/feature/1.0.0";
     git(&project.root, &["push", "-q", "origin", refspec]);
     let (code, stdout, stderr) = check(&project);
     assert_eq!(code, 1, "{stdout}{stderr}");
+}
+
+#[test]
+fn check_base_takes_any_of_a_releases_names_and_checks_its_numbers_branch() {
+    const ID: &str = "019b3f2a-7c10-7abc-8def-0123456789ab";
+    let project = project(&format!("{HEAD}{GATE}"), "green\n", "red\n");
+    let folder = project.root.join(".teams/releases").join(ID);
+    std::fs::create_dir_all(&folder).expect("the release folder");
+    std::fs::write(
+        folder.join("release.toml"),
+        "label = \"Steadier build\"\nnumber = \"1.0.0\"\n",
+    )
+    .expect("release.toml");
+
+    for name in [ID, "steadier build", "1.0.0"] {
+        let (code, stdout, stderr) = outcome(&project.zaf(&["check", "base", "--version", name]));
+        assert_eq!(
+            (code, stdout.trim()),
+            (0, "base passes"),
+            "{name}: {stderr}"
+        );
+    }
+    let (code, _, stderr) = outcome(&project.zaf(&["check", "base", "--version", "Nothing"]));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("no release is called Nothing"), "{stderr}");
 }

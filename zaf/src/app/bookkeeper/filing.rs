@@ -14,6 +14,7 @@ use super::rulings;
 use super::runs::{BATCH_FILE, BOOKKEEPER_ROLE};
 use crate::app::board::marker_of;
 use crate::app::chair::ReleaseVersion;
+use crate::app::releases::release_key;
 use crate::composition::Composition;
 use crate::domain::answer_check::{self, AnswerFacts, EpicStanding};
 use crate::domain::answer_set::{self, AnswerEntry};
@@ -137,11 +138,17 @@ fn board_of(composition: &Composition) -> Result<Box<dyn Board>, FileRefusal> {
     })
 }
 
-/// Every ruled question, through the rulings cache of the release `ZAF_VERSION` names (the cache
-/// rebuilds itself whole for another one).
+/// The key of the release `named` names, the text of `ZAF_VERSION` (0.6.6 D8, D31).
+fn filing_release(composition: &Composition, named: &str) -> ReleaseVersion {
+    release_key(composition, named.trim())
+}
+
+/// Every ruled question, through the rulings cache of the release `ZAF_VERSION` names, kept by
+/// its key (the cache rebuilds itself whole for another one).
 fn ruled_of(composition: &Composition) -> Result<Vec<RuledQuestion>, FileRefusal> {
     let version = std::env::var(VERSION_VAR).unwrap_or_default();
-    rulings::rulings(composition, &ReleaseVersion::from(version.trim())).map_err(FileRefusal::Board)
+    rulings::rulings(composition, &filing_release(composition, &version))
+        .map_err(FileRefusal::Board)
 }
 
 /// Parses `set` and gathers the facts its checks read, for the run `run`.

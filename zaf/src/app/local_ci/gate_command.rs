@@ -80,11 +80,8 @@ pub(super) fn gate_env(
     version: &str,
     inherited: &Env,
 ) -> Result<Env, PortError> {
-    let project = composition
-        .project_env(Some(version))
-        .map_err(|error| PortError::Unavailable(format!("[env]: {error}")))?;
     let mut base = inherited.vars().clone();
-    base.extend(project);
+    base.extend(composition.project_env(Some(version)));
     Ok(environment_for(
         composition.manifest(),
         Consumer::Gate,

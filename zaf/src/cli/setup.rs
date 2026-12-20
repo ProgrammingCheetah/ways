@@ -17,7 +17,6 @@ use crate::app::actions::Terminal;
 use crate::app::init::{InitError, Question, init_with_home};
 use crate::app::isolate::isolate;
 use crate::app::profile::{ProfileError, current_pack_tag, zaf_has_login};
-use crate::app::release::next_version;
 use crate::app::setup::{
     LegacyMove, ReplaceAction, SetupError, SetupReport, move_legacy_manifest, plan, setup, writes,
 };
@@ -419,9 +418,7 @@ pub fn run(cli: &Cli) -> u8 {
     // run later is the last thing on the screen; a run with fixes ends with the fixes alone.
     let mcp = report.mcp.lines();
     if ready {
-        let vcs = composition.vcs().ok();
-        let version = next_version(composition.root(), composition.manifest(), vcs.as_deref());
-        print!("{}", draw_next(&screen, &version.to_string()));
+        print!("{}", draw_next(&screen));
         for line in mcp {
             println!("{line}");
         }
@@ -619,14 +616,13 @@ pub fn draw_fixes(screen: &Screen, fixes: &[Fix]) -> String {
     out
 }
 
-/// The green end, as the setup mock draws it: zaf is set up, and the command that starts the
-/// work on `version`.
-pub fn draw_next(screen: &Screen, version: &str) -> String {
+/// The green end, as the setup mock draws it: zaf is set up, and New Release is the next step.
+pub fn draw_next(screen: &Screen) -> String {
     format!(
         "\n{} is set up here. {}\n\n  {} {}\n\n",
         screen.program("zaf"),
         screen.paint(Meaning::Bold, "Next:"),
-        draw_command(screen, &format!("zaf begin --version {version}")),
+        super::begin::new_release_step(screen),
         dim_with_program(
             screen,
             "you say what you want; it becomes objectives, a design, tickets"
@@ -1025,10 +1021,10 @@ mod tests {
     }
 
     #[test]
-    fn a_green_setup_names_the_next_begin() {
+    fn setup_end_names_new_release() {
         assert_eq!(
-            draw_next(&PLAIN, "0.1.0"),
-            "\nzaf is set up here. Next:\n\n  zaf begin --version 0.1.0 \
+            draw_next(&PLAIN),
+            "\nzaf is set up here. Next:\n\n  New Release (N in the chair, or zaf release new) \
              you say what you want; it becomes objectives, a design, tickets\n\n"
         );
     }
@@ -1069,7 +1065,7 @@ mod tests {
     #[test]
     fn no_color_gives_the_same_words_with_no_codes() {
         for (plain, coloured) in [
-            (draw_next(&PLAIN, "0.2.0"), draw_next(&COLOUR, "0.2.0")),
+            (draw_next(&PLAIN), draw_next(&COLOUR)),
             (
                 draw_fixes(&PLAIN, &[gh_fix()]),
                 draw_fixes(&COLOUR, &[gh_fix()]),
@@ -1092,14 +1088,14 @@ mod tests {
             term: Some("xterm"),
         });
         assert!(!piped.colour && !piped.live);
-        for text in [draw_next(&piped, "0.1.0"), draw_fixes(&piped, &[gh_fix()])] {
+        for text in [draw_next(&piped), draw_fixes(&piped, &[gh_fix()])] {
             assert!(!text.contains('\x1b') && !text.contains('\r'), "{text:?}");
         }
     }
 
     #[test]
     fn the_program_word_is_painted_but_not_paths() {
-        let next = draw_next(&COLOUR, "0.1.0");
+        let next = draw_next(&COLOUR);
         assert!(
             next.contains("\x1b[1;38;5;201mzaf\x1b[0m is set up here."),
             "{next:?}"
@@ -1108,6 +1104,6 @@ mod tests {
         assert!(fixes.contains("\x1b[1;38;5;201mzaf\x1b[0m"), "{fixes:?}");
         // The Write row's file is a noun in its own colour, and the program's colour is never in it.
         assert_eq!(COLOUR.program(".zaf.toml"), ".zaf.toml");
-        assert!(!draw_next(&COLOUR, "0.1.0").contains("38;5;201m.zaf"));
+        assert!(!draw_next(&COLOUR).contains("38;5;201m.zaf"));
     }
 }

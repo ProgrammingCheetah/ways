@@ -538,3 +538,27 @@ fn closing_hangs_up_a_session_then_kills_it_and_waits_for_its_thread() {
         "the session that ignored the hang-up was killed and reaped"
     );
 }
+
+#[test]
+fn the_status_line_says_the_label_given_or_why_new_release_stays() {
+    use crate::app::releases::Suggested;
+    use crate::domain::Label;
+
+    let shown = ".teams/releases/0.6.6/understanding.md";
+    let given = Suggested::Given(Label::parse("Steadier build").expect("a label"));
+    assert_eq!(
+        super::signed_words(shown, Some(&given)),
+        format!("signed {shown} · labelled Steadier build")
+    );
+    let kept = Suggested::Kept("its Understanding has no Label: line under its title".to_owned());
+    assert_eq!(
+        super::signed_words(shown, Some(&kept)),
+        format!(
+            "signed {shown} · it stays New Release: its Understanding has no Label: line under \
+             its title"
+        )
+    );
+    for quiet in [None, Some(&Suggested::NotAsked)] {
+        assert_eq!(super::signed_words(shown, quiet), format!("signed {shown}"));
+    }
+}

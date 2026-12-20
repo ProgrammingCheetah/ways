@@ -4421,6 +4421,105 @@ fn understanding_template_holds_a_deliverables_section() {
     );
 }
 
+/// What the pack's and the project's `action` hand `claude` in its phase, given `env` alone beside
+/// `ZAF_ROOT`, `ZAF_PHASE` and `PATH`; none for a copy that is not there.
+fn phase_prompts(action: &str, env: &[(&str, &str)]) -> Vec<String> {
+    let temp = tempfile::tempdir().expect("tempdir");
+    write(temp.path(), "claude", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+    fs::set_permissions(
+        temp.path().join("claude"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod");
+    let path = format!("{}:/usr/bin:/bin", temp.path().display());
+    ["plugins/teams/actions", ".zaf/actions"]
+        .iter()
+        .map(|folder| repository().join(folder).join(action))
+        .filter(|file| file.is_file())
+        .map(|file| {
+            let ran = Command::new("sh")
+                .arg(&file)
+                .env_clear()
+                .env("PATH", &path)
+                .env("ZAF_ROOT", temp.path())
+                .env("ZAF_PHASE", action)
+                .envs(env.iter().copied())
+                .output()
+                .expect("the action runs");
+            assert!(ran.status.success(), "{file:?}: {ran:?}");
+            String::from_utf8_lossy(&ran.stdout).into_owned()
+        })
+        .collect()
+}
+
+/// The `understanding`, `objectives` and `design` phase headers name the release as shown, its key
+/// and its version or none (0.6.6 design D9, D30, I4).
+#[test]
+fn phase_header_names_the_release_its_key_and_its_version() {
+    let id = "0192f0c1-2b3a-7c4d-8e5f-60718293a4b5";
+    /// The variables given, then the release as shown, its key and its version.
+    type Case<'a> = (&'a [(&'a str, &'a str)], [&'a str; 3]);
+    let cases: [Case; 4] = [
+        (
+            &[
+                ("ZAF_RELEASE", id),
+                ("ZAF_RELEASE_LABEL", "Steadier $build"),
+            ],
+            ["Steadier $build", id, "none"],
+        ),
+        (
+            &[
+                ("ZAF_RELEASE", id),
+                ("ZAF_RELEASE_LABEL", "Steadier build"),
+                ("ZAF_VERSION", "0.6.7"),
+            ],
+            ["0.6.7 Steadier build", id, "0.6.7"],
+        ),
+        (
+            &[("ZAF_RELEASE", "0.6.5"), ("ZAF_VERSION", "0.6.5")],
+            ["0.6.5", "0.6.5", "0.6.5"],
+        ),
+        (&[("ZAF_RELEASE", id)], [id, id, "none"]),
+    ];
+    for action in ["understanding", "objectives", "design"] {
+        for (env, [shown, key, version]) in cases {
+            for prompt in phase_prompts(action, env) {
+                let lines: Vec<&str> = prompt
+                    .lines()
+                    .skip_while(|line| !line.starts_with("Phase: "))
+                    .skip(1)
+                    .take(3)
+                    .collect();
+                assert_eq!(
+                    lines,
+                    [
+                        format!("Release: {shown}"),
+                        format!("Release key: {key}"),
+                        format!("Version: {version}"),
+                    ],
+                    "{action}: {prompt}"
+                );
+            }
+        }
+    }
+}
+
+/// The `design` phase header files epics with `--version` set to the release's key, which is not
+/// its number (0.6.6 design D30).
+#[test]
+fn design_header_files_epics_with_the_key() {
+    let id = "0192f0c1-2b3a-7c4d-8e5f-60718293a4b5";
+    for env in [
+        &[("ZAF_RELEASE", id)][..],
+        &[("ZAF_RELEASE", id), ("ZAF_VERSION", "0.6.7")],
+    ] {
+        for prompt in phase_prompts("design", env) {
+            let filing = format!("'zaf epic file --version {id} --title <title>'");
+            assert!(prompt.contains(&filing), "{filing}: {prompt}");
+        }
+    }
+}
+
 /// The flag line a later phase writes on a Deliverable it cannot serve (0.6.4 design D13, I3).
 const FLAG_LINE: &str = "Unclear: DL<n>: <why>";
 
@@ -4747,6 +4846,22 @@ fn understanding_header_names_the_reopened_deliverable() {
     assert!(
         prompt.contains("change that Deliverable alone unless the Engineer widens it"),
         "the header keeps the session to DL3: {prompt}"
+    );
+}
+
+/// The `understanding` header asks for a `Label:` line of its own under the document's title
+/// (design D34, I11).
+#[test]
+fn understanding_header_asks_for_a_label_line() {
+    let Some(args) = understanding_run(&UNDERSTANDING_PHASE) else {
+        return;
+    };
+    let prompt = &args[2];
+    let line = "Under the document's title, write one line of its own, 'Label: <label>', \
+                the label 1 to 48 printable characters starting with a letter.";
+    assert!(
+        prompt.lines().any(|l| l == line),
+        "the header asks for a Label line: {prompt}"
     );
 }
 

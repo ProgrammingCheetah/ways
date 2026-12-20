@@ -442,25 +442,10 @@ const PASTE_START: &str = "\x1b[200~";
 /// What closes it.
 const PASTE_END: &str = "\x1b[201~";
 
-/// The version the inbox's phase item `item` is due for: its title's (`Release 0.5.3: its design
-/// is due`), else the one its command begins (`… zaf begin --version 0.5.3`).
+/// The release the inbox's phase item `item` is due for: the key it carries (0.6.6 D35), never
+/// its title, which names the release as shown.
 pub fn version_of(item: &InboxItem) -> Option<ReleaseVersion> {
-    let from_title = item
-        .title
-        .strip_prefix("Release ")
-        .and_then(|rest| rest.split_once(':'))
-        .map(|(version, _)| version);
-    let from_command = || {
-        item.command
-            .as_deref()?
-            .rsplit_once("zaf begin --version ")
-            .map(|(_, version)| version)
-    };
-    from_title
-        .or_else(from_command)
-        .map(str::trim)
-        .filter(|version| !version.is_empty() && !version.contains(char::is_whitespace))
-        .map(ReleaseVersion::from)
+    item.release.clone()
 }
 
 /// The version `o` runs the phase of in `state`: the current version's release phase item when
@@ -477,6 +462,12 @@ pub fn first_due(state: &ChairState) -> Option<ReleaseVersion> {
         .and_then(|current| due.iter().find(|version| *version == current))
         .or_else(|| due.first())
         .cloned()
+}
+
+/// The release `key` as the Engineer reads it (0.6.6 D9); its key before the state is read.
+fn release_name(view: &View<'_>, key: &ReleaseVersion) -> String {
+    view.state
+        .map_or_else(|| key.to_string(), |state| state.release_name(key))
 }
 
 /// The phase pane.
@@ -499,7 +490,7 @@ impl Pane for Phase {
             after: vec![
                 view.paint(Meaning::Verb, session.phase_word().to_owned()),
                 View::plain(" "),
-                view.paint(Meaning::Noun, session.version.to_string()),
+                view.paint(Meaning::Noun, release_name(view, &session.version)),
             ],
             right: vec![right],
         }
@@ -519,7 +510,7 @@ impl Pane for Phase {
                 format!(
                     " starting the {} of {}…",
                     session.phase_word(),
-                    session.version
+                    release_name(view, &session.version)
                 )
             },
         );

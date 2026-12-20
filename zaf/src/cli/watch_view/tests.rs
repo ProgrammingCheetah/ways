@@ -234,11 +234,10 @@ fn pull_request(number: u64) -> Released {
 }
 
 #[test]
-fn the_end_screen_names_the_pull_request_and_the_next_release() {
+fn scheduler_end_screen_names_new_release() {
     let end = End {
         version: Version::new(0, 1, 0),
         released: pull_request(30),
-        next: Version::new(0, 2, 0),
         bookkeeper: false,
     };
     assert_eq!(
@@ -248,7 +247,7 @@ fn the_end_screen_names_the_pull_request_and_the_next_release() {
             "✓ zaf built 0.1.0: 9 tickets merged in 23 min.",
             "",
             "Next: merge pull request #30 on the forge to ship 0.1.0.",
-            "Then start the next release: zaf begin --version 0.2.0",
+            "Then start the next release: New Release (N in the chair, or zaf release new)",
             "",
         ]
     );
@@ -267,7 +266,6 @@ fn built_screen_names_the_bookkeeper_report() {
     let off = End {
         version: Version::new(0, 6, 2),
         released: pull_request(30),
-        next: Version::new(0, 6, 3),
         bookkeeper: false,
     };
     let on = End {
@@ -436,6 +434,7 @@ fn view_on(calls: &Calls) -> (WatchView, tempfile::TempDir) {
         root: dir.path().to_owned(),
         state_dir: dir.path().join(".zaf"),
         version: Version::new(0, 5, 2),
+        key: crate::app::chair::ReleaseVersion::from("0.5.2"),
         started: Instant::now(),
         bookkeeper: BookkeeperState::Off,
     };
@@ -451,7 +450,6 @@ fn every_way_out_restores_through_put_back() {
     let end = End {
         version: Version::new(0, 5, 2),
         released: pull_request(1),
-        next: Version::new(0, 5, 3),
         bookkeeper: false,
     };
     let ways: [(&str, Leave); 3] = [
@@ -575,6 +573,7 @@ fn watch_view_refuses_a_zaf_line() {
         root: dir.path().to_owned(),
         state_dir: dir.path().join(".zaf"),
         version: Version::new(0, 6, 2),
+        key: crate::app::chair::ReleaseVersion::from("0.6.2"),
         started: Instant::now(),
         bookkeeper: BookkeeperState::On,
     };

@@ -35,10 +35,13 @@ use super::panes::phase::{PhaseCommand, PhaseEvent, first_due};
 use crate::adapters::process;
 use crate::app::actions::{PhaseEnv, PtySide, RunOutcome, RunResult, Terminal};
 use crate::app::begin::window::{WindowEnd, WindowRecord, WindowState};
-use crate::app::begin::{self, BeginOutcome, BeginRequest, Completion, PhaseRun, phase_word};
+use crate::app::begin::{
+    self, BeginOutcome, BeginRequest, Completion, EndSteps, PhaseRun, phase_word,
+};
 use crate::app::chair::ReleaseVersion;
 use crate::app::epic::SignGuard;
 use crate::app::release::{Phase, ReleaseFolder};
+use crate::app::releases::Suggested;
 use crate::cli::do_action::{run_named_args_in, run_named_phase_in};
 use crate::composition::Composition;
 use crate::domain::DeliverableId;
@@ -681,13 +684,17 @@ impl Work<'_> {
                 io::Error::other("the chair closed before it was answered")
             })
         };
+        let steps = EndSteps {
+            refusal: &|| crate::cli::begin::design_refusal(&composition, self.version),
+            label: &|| crate::cli::begin::suggest_label(&composition, self.version),
+        };
         let completion = begin::complete_phase_checked(
             board.as_ref(),
             &folder,
             self.version,
             phase,
             SystemTime::now(),
-            &|| crate::cli::begin::design_refusal(&composition, self.version),
+            &steps,
             &ask,
         );
         // The question is answered: its record has done its work (D21). One left unanswered (the
@@ -705,7 +712,7 @@ impl Work<'_> {
                 .to_string()
         };
         match completion {
-            Ok(Completion::Signed(path)) => {
+            Ok(Completion::Signed(path, label)) => {
                 // What is due now, not the phase a reopen asked for by name (D22).
                 let now = BeginRequest {
                     phase: None,
@@ -718,7 +725,11 @@ impl Work<'_> {
                     }
                     _ => None,
                 };
-                self.done(Tone::Done, format!("signed {}", shown(&path)), next);
+                self.done(
+                    Tone::Done,
+                    signed_words(&shown(&path), label.as_ref()),
+                    next,
+                );
             }
             Ok(Completion::NotSigned(path)) => {
                 self.done(Tone::Plain, format!("{} is not signed", shown(&path)), None);
@@ -738,6 +749,15 @@ impl Work<'_> {
             }
             Err(error) => self.done(Tone::Failed, error.to_string(), None),
         }
+    }
+}
+
+/// What the status line says once `shown` is signed: with the label a signed Understanding gave a
+/// New Release, or why it stays New Release (0.6.6 D34). The chair adds no word of its own.
+fn signed_words(shown: &str, label: Option<&Suggested>) -> String {
+    match label.and_then(Suggested::said) {
+        Some(said) => format!("signed {shown} · {said}"),
+        None => format!("signed {shown}"),
     }
 }
 

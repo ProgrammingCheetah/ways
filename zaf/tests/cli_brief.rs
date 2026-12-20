@@ -109,6 +109,51 @@ fn brief_carries_the_signed_release_design() {
     assert!(!project.root.join(".zaf/runs/local/papers").exists());
 }
 
+/// A labelled release keeps its papers in its key's folder while the build takes its number
+/// (0.6.6 D3, D25): the number in `ZAF_VERSION` finds the release, and the branch is the number's.
+#[test]
+fn brief_stages_the_papers_from_the_keys_folder() {
+    const KEY: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let mut project = project();
+    let manifest = project.root.join(".zaf.toml");
+    let text = fs::read_to_string(&manifest).expect("manifest");
+    let release = "[branches]\nintegration = \"feature/{version}\"\n\
+                   [release]\nfolder = \"releases/{version}\"\n";
+    fs::write(&manifest, format!("{text}\n{release}")).expect("manifest");
+    let folder = format!("releases/{KEY}");
+    let objectives = DocumentSignature::sign("# Objectives\n", UNIX_EPOCH);
+    let design = DocumentSignature::sign("# Design\n", UNIX_EPOCH);
+    write(
+        &project.root,
+        &format!("{folder}/release.toml"),
+        "label = \"Steadier build\"\nnumber = \"0.6.7\"\n",
+    );
+    write(
+        &project.root,
+        &format!("{folder}/objectives.md"),
+        &objectives,
+    );
+    write(&project.root, &format!("{folder}/design.md"), &design);
+    git(&project.root, &["init", "-q"]);
+    git(&project.root, &["add", "releases"]);
+    git(&project.root, &["commit", "-q", "-m", "The papers"]);
+    git(&project.root, &["branch", "feature/0.6.7"]);
+    project.env("ZAF_VERSION", "0.6.7");
+    let (code, stdout, stderr) = outcome(&project.zaf(&["brief", "4"]));
+    assert_eq!(code, 0, "{stderr}");
+    let text = pack(&stdout);
+    let root = fs::canonicalize(&project.root).expect("the root");
+    let papers = root.join(".zaf/briefs/local/papers");
+    let staged = fs::read_to_string(papers.join("design.md")).expect("the staged design");
+    assert_eq!(staged, design);
+    let listed = format!(
+        "## Release papers\n\n- `{}`: signed\n- `{}`: signed\n",
+        papers.join("objectives.md").display(),
+        papers.join("design.md").display()
+    );
+    assert!(text.contains(&listed), "{text}");
+}
+
 #[test]
 fn brief_leaves_out_an_unsigned_design() {
     // Signed, then edited: the signature no longer verifies.
@@ -262,6 +307,23 @@ fn brief_for_fast_carries_fasts_brief() {
     assert!(
         !pack(&stdout).contains("## Fast"),
         "only fast's pack has it"
+    );
+}
+
+/// D46: the `write` phase's pack carries the leg's brief as `## Leg`, and no other phase's does.
+#[test]
+fn brief_for_write_carries_the_legs_brief() {
+    let project = project_with_phases(r#"["work", "write"]"#);
+    let (code, stdout, stderr) = outcome(&project.zaf(&["brief", "4", "--phase", "write"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let text = pack(&stdout);
+    assert!(text.contains("## Leg\n\nYou are writing one leg"), "{text}");
+
+    let (code, stdout, stderr) = outcome(&project.zaf(&["brief", "4", "--phase", "work"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !pack(&stdout).contains("## Leg"),
+        "only write's pack has it"
     );
 }
 

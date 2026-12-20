@@ -437,11 +437,9 @@ fn a_green_setup_names_the_next_begin() {
     );
     assert!(lines.contains(&"zaf is set up here. Next:"), "{stdout}");
     assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("  zaf begin --version 0.1.0 ")
-                && line
-                    .ends_with("you say what you want; it becomes objectives, a design, tickets")),
+        lines.iter().any(|line| line
+            .starts_with("  New Release (N in the chair, or zaf release new) ")
+            && line.ends_with("you say what you want; it becomes objectives, a design, tickets")),
         "{stdout}"
     );
     for printed in ["wrote .zaf.toml", "claude:", "gh:", "ok"] {

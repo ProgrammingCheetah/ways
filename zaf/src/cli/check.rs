@@ -21,15 +21,14 @@ use super::screen::Screen;
 use super::slice::{VERSION_VAR, refuse_not_open};
 use crate::app::actions::{RunOutcome, Terminal};
 use crate::app::brief::RUNS_DIR;
-use crate::app::chair::ReleaseVersion;
 use crate::app::check::base::check_base;
 use crate::app::check::{
     CheckRecord, Engine, EngineSettings, Shell, Step, StepPorts, Target, TaskInputs, check_task,
 };
-use crate::app::schedule::gather::integration_branch;
+use crate::app::schedule::gather::integration_branch_of;
 use crate::composition::{Composition, CompositionError};
 use crate::domain::screen::{Line, Meaning, Text, clean};
-use crate::domain::{SecurityTrigger, TaskBody, TicketId};
+use crate::domain::{ReleaseNumber, SecurityTrigger, TaskBody, TicketId};
 use crate::manifest::{CheckTarget, CommandLine, RunnerName};
 use crate::ports::{
     Board, BranchName, CheckState, Forge, Gate, GateRun, PortError, PrNumber, Runner,
@@ -72,17 +71,11 @@ fn check(cli: &Cli, target: Target, status: bool) -> u8 {
         return show_stored(cli, &path, &stored);
     }
     // The manifest's `[env]` for every command the check runs. A value that needs a version the
-    // caller has not set runs nothing, rather than run without it.
+    // caller has not set is left unset.
     let version = std::env::var(VERSION_VAR)
         .ok()
         .filter(|version| !version.is_empty());
-    let env = match composition.project_env(version.as_deref()) {
-        Ok(env) => env,
-        Err(error) => {
-            crate::eprintln_zaf!("zaf {path}: {error}; set {VERSION_VAR}");
-            return BACKEND;
-        }
-    };
+    let env = composition.project_env(version.as_deref());
     let (record, slice_line) = match target {
         Target::Task(task) => match check_task_target(&path, &composition, &target, task, &env) {
             Ok((record, line)) => (record, Some(line)),
@@ -329,15 +322,13 @@ impl StepPorts for LivePorts {
     }
 
     fn base_branch(&self) -> Option<BranchName> {
-        integration_branch(
-            &self.composition.manifest().branches,
-            self.version.as_deref(),
-        )
+        let number = ReleaseNumber::parse(self.version.as_deref()?)?;
+        integration_branch_of(&self.composition.manifest().branches, &number)
     }
 
     fn base_gate(&self) -> Option<CheckState> {
-        let version = ReleaseVersion::from(self.version.as_deref()?);
-        check_base(&self.composition, &version).ok()
+        let number = ReleaseNumber::parse(self.version.as_deref()?)?;
+        check_base(&self.composition, &number).ok()
     }
 
     /// Runs the action as `zaf do <name>` would from here: the same tiers, modes and log. A step
@@ -802,7 +793,7 @@ HOME = "/overridden"
         record_workspace(dir.path(), 46, &workspace);
         let board = crate::fakes::FakeBoard::default();
         board.add_ticket(ticket());
-        let env = composition.project_env(None).expect("resolves");
+        let env = composition.project_env(None);
         let target = Target::Task(TicketId::from(46));
         let (record, _) = check_task_with_board(
             "check",
@@ -826,7 +817,7 @@ HOME = "/overridden"
     fn a_command_line_runs_with_env_over_the_inherited_environment() {
         let dir = project(ENV_MANIFEST);
         let composition = Composition::load_with_home(dir.path(), None).expect("loads");
-        let env = composition.project_env(None).expect("resolves");
+        let env = composition.project_env(None);
         let shell = LivePorts {
             composition,
             env,
@@ -843,15 +834,16 @@ HOME = "/overridden"
     }
 
     #[test]
-    fn a_version_placeholder_without_a_version_names_the_key_and_the_placeholder() {
+    fn a_version_placeholder_without_a_version_leaves_the_key_unset() {
         let manifest = ENV_MANIFEST.replace("{root}/.zaf/target", "{root}/target-{version}");
         let dir = project(&manifest);
         let composition = Composition::load_with_home(dir.path(), None).expect("loads");
-        let error = composition.project_env(None).expect_err("needs a version");
-        let text = error.to_string();
-        assert!(text.contains("CARGO_TARGET_DIR"), "{text}");
-        assert!(text.contains("{version}"), "{text}");
-        let env = composition.project_env(Some("0.2.0")).expect("resolves");
+        assert!(
+            !composition
+                .project_env(None)
+                .contains_key("CARGO_TARGET_DIR")
+        );
+        let env = composition.project_env(Some("0.2.0"));
         assert!(env["CARGO_TARGET_DIR"].ends_with("/target-0.2.0"));
     }
 

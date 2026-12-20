@@ -30,6 +30,7 @@ use crate::app::spawn::built;
 use crate::app::spawn::stop::mark;
 use crate::app::spawn::watch::{SCHEDULED_BY_VAR, Tick, WatchHandle};
 use crate::composition::{Composition, state_dir_of};
+use crate::domain::{ReleaseNumber, ReleaseVersion};
 
 /// Starts and stops the watches of the hub's [`Watches`](crate::app::spawn::watch::Watches).
 #[derive(Debug, Clone)]
@@ -191,18 +192,24 @@ impl Tick for Process {
     }
 
     fn version_built(&self) -> bool {
-        self.composition()
-            .is_ok_and(|composition| built::version_built(&composition, &self.version))
+        self.composition().is_ok_and(|composition| {
+            built::version_built(&composition, &ReleaseVersion::from(self.version.as_str()))
+        })
     }
 
     fn delivery_waits(&self) -> bool {
-        self.composition()
-            .is_ok_and(|composition| built::delivery_waits(&composition, &self.version))
+        self.composition().is_ok_and(|composition| {
+            built::delivery_waits(&composition, &ReleaseVersion::from(self.version.as_str()))
+        })
     }
 
     fn open_release(&self) -> Result<Opened, String> {
         let composition = self.composition()?;
-        built::open_release(&composition, &self.version, self.home.as_deref())
+        let number = ReleaseNumber::parse(&self.version)
+            .ok_or_else(|| format!("`{}` is not a release number", self.version))?;
+        // The hub's version is a number (D31) and names the papers too, as its built read does.
+        let key = ReleaseVersion::from(self.version.as_str());
+        built::open_release(&composition, &key, &number, self.home.as_deref())
     }
 }
 

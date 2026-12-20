@@ -85,6 +85,8 @@ impl LineChecker for Checker {
                 ["bookkeeper", sub @ ("file" | "check"), ..] => {
                     Ok(CommandPath::new(["bookkeeper", *sub]))
                 }
+                // The `release` verb is not in the command line yet (0.6.6 D36).
+                ["release", sub, ..] => Ok(CommandPath::new(["release", *sub])),
                 _ => Err(refused),
             }
         })
@@ -125,6 +127,8 @@ impl Bench {
             checker: Arc::new(Checker(Catalog::new(Cli::command()))),
             forbidden: ForbiddenSection::new(["zaf forge merge"]),
             runner_for,
+            // A release is named by its key alone here.
+            release_key: Box::new(|name| Some(ReleaseVersion::from(name))),
             // Epic 2000 builds 0.6.5, epic 2001 builds 0.6.4.
             epic_release: Box::new(|epic| match epic.get() {
                 2000 => Some("0.6.5".to_owned()),
@@ -344,6 +348,32 @@ fn broker_refuses_sign_and_ruling_to_the_bookkeepers_key() {
                 .is_some_and(|text| text.contains("refused through the broker")),
             "{refused}"
         );
+    }
+    assert!(bench.ran().is_empty());
+}
+
+#[test]
+fn release_verbs_are_never_brokered() {
+    let bench = Bench::new();
+    for (run, instance) in [
+        ("programmer-1", "programmer instance 1 on #1836"),
+        ("release-1", "release instance 1 on #1836"),
+        ("planning-1", "planning instance 1 on #1836"),
+        ("bookkeeper-1", "bookkeeper instance 1 on #1836"),
+    ] {
+        let key = bench.launch(run, instance).key.to_string();
+        for verb in ["new", "label", "number", "to-label"] {
+            for (tool, args) in [("release", &[verb][..]), ("--json", &["release", verb][..])] {
+                let refused = bench.call(&key, tool, args);
+                assert_eq!(refused["exit"], REFUSED_EXIT, "{instance}: {refused}");
+                assert!(
+                    refused["stderr"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("refused through the broker")),
+                    "{instance}: {refused}"
+                );
+            }
+        }
     }
     assert!(bench.ran().is_empty());
 }
@@ -635,6 +665,7 @@ fn the_socket_is_mode_600_and_goes_with_the_broker() {
                 unreachable!("nothing runs")
             }),
             epic_release: Box::new(|_| None),
+            release_key: Box::new(|_| None),
         },
     );
     assert!(second.is_err());
@@ -927,4 +958,52 @@ fn a_brokered_verb_carries_the_version_the_scheduler_builds() {
         Some("0.6.3".into())
     );
     assert_eq!(version(brokered_vars(Path::new("/"), &record, None)), None);
+}
+
+/// 0.6.6 D26: every call of a planning session's broker has the release's key as `ZAF_RELEASE`,
+/// and `ZAF_VERSION` only once the release has a number.
+#[test]
+fn planning_box_broker_sets_zaf_release_and_no_version_without_a_number() {
+    use crate::adapters::verb_process::TICK_INTERVAL;
+
+    const KEY: &str = "0192f0c1-7a2b-7c3d-8e4f-5a6b7c8d9e0f";
+    let project = tempfile::tempdir().expect("a project");
+    let root = project.path();
+    let manifest = "[project]\nname = \"p\"\n\n\
+        [board]\nkind = \"github-issues\"\nrepo = \"example/tracker\"\n";
+    fs::write(root.join(".zaf.toml"), manifest).expect("a manifest");
+    let composition = Composition::load_with_home(root, None).expect("the project");
+    let folder = ReleaseFolder::of(composition.root(), composition.manifest(), KEY);
+    fs::create_dir_all(folder.path()).expect("a release folder");
+    // The stand-in reads this script as `zaf`'s arguments and prints what it was given.
+    let program = root.join("zaf");
+    fs::write(
+        &program,
+        "#!/bin/sh\necho \"${ZAF_RELEASE-unset} ${ZAF_VERSION-unset}\"\n",
+    )
+    .expect("a stand-in");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let state = tempfile::tempdir().expect("a state folder");
+    let key = LaunchKey::generate().expect("a key");
+    let broker = serve_for_session(
+        &composition,
+        &socket_in(state.path()),
+        key.clone(),
+        &ReleaseVersion::from(KEY),
+        Arc::new(Checker(Catalog::new(Cli::command()))),
+        VerbProcess::standing_in(&program, TICK_INTERVAL),
+    )
+    .expect("serves");
+    let client = BrokerClient::new(broker.socket().to_path_buf(), key);
+    let seen = || {
+        let outcome = client.send("board", vec!["ready".to_owned()], None, &Cancel::new());
+        assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
+        outcome.stdout.trim_end().to_owned()
+    };
+
+    assert_eq!(seen(), format!("{KEY} unset"));
+    // A number given while the session runs is on its next call.
+    fs::write(folder.path().join("release.toml"), "number = \"0.6.7\"\n").expect("a number");
+    assert_eq!(seen(), format!("{KEY} 0.6.7"));
 }

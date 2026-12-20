@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ports::{
     BaseName, CommitId, DiffStat, FileStat, HOST_GIT_CONFIG, PortError, TreeId, Vcs,
@@ -334,6 +335,29 @@ impl Vcs for GitVcs {
         names.sort();
         names.dedup();
         Ok(names)
+    }
+
+    fn tag_time(&self, root: &Path, tag: &str) -> Result<Option<SystemTime>, PortError> {
+        // The exact name first: a revision such as `<tag>~1` is no tag.
+        if !self.has_tag(root, tag)? {
+            return Ok(None);
+        }
+        // `^{commit}` peels an annotated tag to its commit; `%ct` is the committer's time.
+        let commit = format!("refs/tags/{tag}^{{commit}}");
+        let args = [
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--format=%ct",
+            &commit,
+            "--",
+        ];
+        let printed = self.run(root, &args)?;
+        let seconds = printed
+            .trim()
+            .parse()
+            .map_err(|_| PortError::Backend(format!("git: no committer time for the tag {tag}")))?;
+        Ok(Some(UNIX_EPOCH + Duration::from_secs(seconds)))
     }
 
     fn path_at(&self, root: &Path, revision: &str, path: &str) -> Result<bool, PortError> {

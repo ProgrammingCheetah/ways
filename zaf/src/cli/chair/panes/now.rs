@@ -92,12 +92,16 @@ fn scheduler(view: &View<'_>, watch: Option<&WatchView>, cells: usize) -> Line<'
             vec![
                 View::plain("  "),
                 view.paint(Meaning::Dim, "scheduler builds "),
+                // The release as the Engineer reads it (0.6.6 D9).
                 view.paint(
                     Meaning::Noun,
-                    watch
-                        .version
-                        .as_ref()
-                        .map_or_else(|| "?".to_owned(), ToString::to_string),
+                    watch.version.as_ref().map_or_else(
+                        || "?".to_owned(),
+                        |key| {
+                            view.state
+                                .map_or_else(|| key.to_string(), |state| state.release_name(key))
+                        },
+                    ),
                 ),
             ],
             ("B", " stops it"),
@@ -234,11 +238,17 @@ impl Pane for Now {
             view.paint(Meaning::Dim, format!("waiting {}", now.waiting)),
         ]));
         for due in &now.due {
+            // A last-known screen saved before the name was kept shows the key.
+            let name = if due.shown.is_empty() {
+                due.version.to_string()
+            } else {
+                due.shown.clone()
+            };
             lines.push(Line::from(vec![
                 View::plain("  "),
                 view.paint(Meaning::Verb, "▶"),
                 View::plain(" "),
-                view.paint(Meaning::Noun, due.version.to_string()),
+                view.paint(Meaning::Noun, name),
                 View::plain(format!(" {} due", due.phase)),
             ]));
         }

@@ -3087,6 +3087,7 @@ fn launches_wait_until_a_newer_login_is_saved() {
             &Vec::new,
             &|| login_held,
             &|_| std::collections::BTreeMap::new(),
+            &|_| None,
         )
         .expect("prepares")
         .plan

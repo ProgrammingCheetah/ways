@@ -69,12 +69,13 @@ use std::process::{Command, Stdio};
 
 use super::Cli;
 use super::board::INSTANCE_VAR;
+use super::build_release::{self, BuildRelease};
 use super::exit::{self, BACKEND, OK, REFUSED};
 use super::json::{or_say, print_json};
 use super::slice::VERSION_VAR;
 use crate::adapters::{clock, process};
 use crate::app::actions::{
-    ActionName, Caller, HOOKS_DIR, MINUTE, NOT_RUN_EXIT, Nesting, RunOutcome,
+    ActionName, Caller, HOOKS_DIR, MINUTE, NOT_RUN_EXIT, Nesting, RELEASE_VAR, RunOutcome,
     RunRequest as ActionRequest, RunResult, RunStep, Terminal, hook, last_lines,
     run_hook_with_input,
 };
@@ -83,6 +84,7 @@ use crate::app::chair::ReleaseVersion;
 use crate::app::plan::again::PlanAgain;
 use crate::app::preflight::{PreflightCheck, PreflightFailure, preflight};
 use crate::app::profile;
+use crate::app::releases::releases_of;
 use crate::app::schedule::gather::Gathered;
 use crate::app::schedule::labels::{self, Labelling};
 use crate::app::schedule::scheduler::{Asked, Memory};
@@ -96,9 +98,11 @@ use crate::app::spawn::watch::{SCHEDULED_BY_VAR, is_scheduled_by};
 use crate::app::spawn::{
     self, DryLaunch, LaunchContext, PlannedModel, Prepared, SpawnError, TickOutcome,
 };
+use crate::app::versions::refuse_build;
 use crate::composition::Composition;
 use crate::domain::schedule::{GroupBase, Placement};
 use crate::domain::{Budget, CommitId, Instance, RuledQuestion, TicketId};
+use crate::manifest::EnvRelease;
 use crate::ports::{Board, Holder, PortError, PrNumber, RunRequest, e_is_live, live_use};
 
 /// Runs one tick; refuses without `--once` or `--version`. With `dry_run`, launches
@@ -127,6 +131,11 @@ pub fn run(cli: &Cli, once: bool, version: Option<&str>, dry_run: bool, no_wait:
     if !dry_run && let Some(code) = refuse_if_stopped(&path, &composition) {
         return code;
     }
+    let release = match build_release::build(&composition, version) {
+        Ok(release) => release,
+        Err(error) => return build_release::fail(&path, &error),
+    };
+    let version = release.number.as_str();
     // Then: the scheduler that runs does what this tick would.
     if !dry_run && let Some(code) = defer_to_scheduler(cli, &path, &composition, version) {
         return code;
@@ -138,7 +147,7 @@ pub fn run(cli: &Cli, once: bool, version: Option<&str>, dry_run: bool, no_wait:
     {
         return code;
     }
-    one_tick(cli, &path, &composition, version, dry_run, None)
+    one_tick(cli, &path, &composition, &release, dry_run, None)
 }
 
 /// While the build is marked stopped ([`mark::stopped`]): its line on stderr and exit `1`, with
@@ -164,11 +173,11 @@ pub struct Scheduled<'a> {
 /// none) or for the scheduler. A scheduled tick's block names who asked; one that read the facts
 /// leaves its placement in the scheduler's memory, and one that could not read them keeps the last
 /// placement, starts nothing and says so in its block and in its trace line.
-pub fn one_tick(
+pub(super) fn one_tick(
     cli: &Cli,
     path: &str,
     composition: &Composition,
-    version: &str,
+    release: &BuildRelease,
     dry_run: bool,
     scheduled: Option<Scheduled<'_>>,
 ) -> u8 {
@@ -179,13 +188,13 @@ pub fn one_tick(
     let began = std::time::SystemTime::now();
     // Then, before any forge read: a hook that fails fails the tick, with nothing started.
     // A dry run is no tick, starts nothing and writes nothing, so it runs no hook either.
-    if !dry_run && let Some(code) = pre_tick(path, composition, version) {
+    if !dry_run && let Some(code) = pre_tick(path, composition, release) {
         write_trace(
             path,
             composition,
             &Entry::stopped(began, "the pre-tick hook failed"),
         );
-        escalate_after_tick(path, composition, version);
+        escalate_after_tick(path, composition, release);
         return code;
     }
     // What the tick's own steps did (the model phase started, the waits launched, the `zaf` actions
@@ -204,7 +213,7 @@ pub fn one_tick(
         cli,
         path,
         composition,
-        version,
+        release,
         dry_run,
         &when,
         &mut outcome,
@@ -223,8 +232,8 @@ pub fn one_tick(
             }
             write_trace(path, composition, &Entry::stopped(began, why));
         }
-        post_tick(path, composition, version, &outcome);
-        escalate_after_tick(path, composition, version);
+        post_tick(path, composition, release, &outcome);
+        escalate_after_tick(path, composition, release);
     }
     if let Some(scheduled) = scheduled {
         match (traced.placement.take(), &traced.unread) {
@@ -250,10 +259,14 @@ pub fn one_tick(
 /// `spawn --once`, or a hand): three failed ticks in a row raise one escalated question (0.6.3 D4),
 /// and a run that failed on the model login raises its one per version (D59). With no board
 /// nothing is raised: the screens show the failures.
-fn escalate_after_tick(path: &str, composition: &Composition, version: &str) {
+fn escalate_after_tick(path: &str, composition: &Composition, release: &BuildRelease) {
+    // The escalations go on the build's epics, which are read by the key.
+    let version: &str = release.key.as_ref();
     let board = composition.board().ok();
     let records = ticks::records(&composition.state_dir(), 8);
-    match spawn::escalations::escalate_failed_ticks(board.as_deref(), version, &records) {
+    let releases = releases_of(composition);
+    match spawn::escalations::escalate_failed_ticks(board.as_deref(), &releases, version, &records)
+    {
         Ok(Some(question)) => crate::eprintln_zaf!(
             "zaf {path}: escalated {question}: the scheduler's ticks keep failing"
         ),
@@ -264,6 +277,7 @@ fn escalate_after_tick(path: &str, composition: &Composition, version: &str) {
     }
     match spawn::escalations::escalate_login_failure(
         board.as_deref(),
+        &releases,
         version,
         &composition.state_dir(),
         &crate::domain::failed_on_login,
@@ -522,13 +536,14 @@ fn tick(
     cli: &Cli,
     path: &str,
     composition: &Composition,
-    version: &str,
+    release: &BuildRelease,
     dry_run: bool,
     when: &When<'_>,
     outcome: &mut TickOutcome,
     traced: &mut Traced,
 ) -> u8 {
     let began = when.began;
+    let version = release.number.as_str();
     let path = path.to_owned();
     let board = match composition.board() {
         Ok(board) => board,
@@ -563,11 +578,9 @@ fn tick(
         }
         return stopped_by(&path, composition, &failure, traced);
     }
-    // Resolved before anything is reserved, so a bad table holds no slot.
-    let project_env = match spawn::manifest_env(manifest, composition.root(), version) {
-        Ok(env) => env,
-        Err(error) => return refused(&path, traced, error.to_string(), REFUSED),
-    };
+    let project_env = manifest
+        .env
+        .resolve(composition.root(), env_release(release));
     // Read once, so the epic launches, the phases and the Bookkeeper agree (0.6.3 D59). The read
     // asks the board, so a real tick makes it under the lock, inside `prepare_reading`.
     let read_login_hold = || {
@@ -582,7 +595,7 @@ fn tick(
     };
     if dry_run {
         let login_held = read_login_hold();
-        return dry(cli, &path, composition, version, &project_env, login_held);
+        return dry(cli, &path, composition, release, &project_env, login_held);
     }
     // This tick holds each launch it reserves until the runner starts the instance.
     let Some(holder) = process::this() else {
@@ -607,7 +620,7 @@ fn tick(
         manifest,
         &process::alive,
         &holder,
-        &|| tick_rulings(&path, composition, version),
+        &|| tick_rulings(&path, composition, &release.key),
         &read_login_hold,
         &|versions| match composition.vcs() {
             Ok(vcs) => {
@@ -621,6 +634,7 @@ fn tick(
             // A project with no version control keeps no papers on a branch.
             Err(_) => BTreeMap::new(),
         },
+        &|release| refuse_build(composition, release.as_str()),
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -646,6 +660,7 @@ fn tick(
             .iter()
             .map(|(version, why)| format!("planning of {version} waits: {why}")),
     );
+    block.warnings.extend(prepared.unnumbered.values().cloned());
     block
         .did
         .extend(finished.iter().map(spawn::HalfFinished::line));
@@ -759,7 +774,7 @@ fn tick(
             composition,
             board.as_ref(),
             &prepared,
-            version,
+            release,
             // Only the scheduler's own tick runs under the broker it serves (0.6.2 D3).
             when.asked.is_some(),
             login_held,
@@ -833,10 +848,10 @@ fn tick(
     if !cli.json {
         print!("{}", block.head());
     }
-    let jobs = jobs(composition, &prepared, version, &project_env);
+    let jobs = jobs(composition, &prepared, release, &project_env);
     // Every launch is started and left running (D52): the tick returns while its planners and
     // challengers run, and each one's end is recorded by the process that supervises it.
-    let starter = |run_dir: &Path| detach_launch(composition.root(), run_dir, version);
+    let starter = |run_dir: &Path| detach_launch(composition.root(), run_dir, release);
     let mut launched: Vec<spawn::Detached> = Vec::new();
     for (planned, context) in &jobs {
         match spawn::detach(board.as_ref(), context, planned, &starter) {
@@ -852,7 +867,7 @@ fn tick(
         }
     }
     if !cli.json {
-        read_block(composition, board.as_ref(), version, &mut block);
+        read_block(composition, board.as_ref(), &release.key, &mut block);
         print!("{}", block.tail());
     }
     if cli.json {
@@ -899,7 +914,7 @@ fn held_json(held: &[Held]) -> serde_json::Value {
 fn read_block(
     composition: &Composition,
     board: &dyn Board,
-    version: &str,
+    release: &ReleaseVersion,
     block: &mut spawn::digest::Block,
 ) {
     let now = std::time::SystemTime::now();
@@ -927,15 +942,14 @@ fn read_block(
     };
     // Who each question waits on (D21): with the Bookkeeper off nothing more is read, and a failed
     // one is as off (0.6.3, D10).
-    let release = ReleaseVersion::from(version);
     let on = composition.bookkeeper_on()
         && !crate::app::bookkeeper::runs::counts_as_failed(
             &composition.state_dir(),
             board,
-            &release,
+            release,
             &process::alive,
         );
-    let waits = crate::app::bookkeeper::waits::Waits::read(board, on, &release)
+    let waits = crate::app::bookkeeper::waits::Waits::read(board, on, release)
         .map_err(|error| error.to_string());
     block.read_waits(
         questions.as_deref().map_err(Clone::clone),
@@ -1150,7 +1164,7 @@ fn phase_tick(
     composition: &Composition,
     board: &dyn Board,
     prepared: &Prepared,
-    version: &str,
+    build: &BuildRelease,
     under_broker: bool,
     login_held: bool,
 ) -> (PhaseTick, u8, Observed, Labelling) {
@@ -1167,6 +1181,8 @@ fn phase_tick(
             );
         }
     };
+    let version = build.number.as_str();
+    let release = &build.key;
     let root = composition.root();
     let state_dir = composition.state_dir();
     // The project's home: `[state] home` when it names one, else the machine's (0.6.1 D8).
@@ -1204,8 +1220,7 @@ fn phase_tick(
         // First, an escalation comment a dying write left without its label (D13), so the
         // question is read as escalated by the steps below and passed over.
         let healed = spawn::escalations::heal_unlabelled_escalations(board);
-        let release = ReleaseVersion::from(version);
-        let cached = || crate::app::bookkeeper::rulings::read_cached(board, &state_dir, &release);
+        let cached = || crate::app::bookkeeper::rulings::read_cached(board, &state_dir, release);
         let on_sight = spawn::escalations::escalate_on_sight(
             board,
             &manifest.bookkeeper,
@@ -1239,8 +1254,24 @@ fn phase_tick(
             );
         }
     };
+    let unnumbered = gathered
+        .beside
+        .iter()
+        .filter(|(_, beside)| {
+            gathered.epics.iter().any(|epic| {
+                epic.id == beside.epic
+                    && epic.release().is_some_and(|release| {
+                        prepared
+                            .unnumbered
+                            .contains_key(&ReleaseVersion::from(release))
+                    })
+            })
+        })
+        .map(|(ticket, _)| *ticket)
+        .collect();
     let gathered = Gathered {
         login_held,
+        unnumbered,
         ..gathered
     };
     let observed = Observed {
@@ -1274,8 +1305,15 @@ fn phase_tick(
         this: this.as_ref(),
         group: &group,
     };
-    let run_inline = |task: TicketId, action: &ActionName, version: &str| {
-        run_zaf_action(&record, task, action, version)
+    // The action's run reads the release by its key, and its number from that.
+    let run_inline = |task: TicketId, action: &ActionName, _: &str| {
+        run_zaf_action(&record, task, action, release.as_ref())
+    };
+    let zaf = || {
+        this_zaf().map(|mut command| {
+            command.env(RELEASE_VAR, release.as_ref() as &str);
+            command
+        })
     };
     // The pull request's number, read before each merge (a landed merge forgets the record), and
     // the forge's word on whether that number merged, asked after it (D30).
@@ -1294,18 +1332,18 @@ fn phase_tick(
     // The Bookkeeper's step: only for a scheduler serving the broker, with the Bookkeeper on. A
     // tick from `--once`, the hub or a phase's end gets none, and so does a project that left it
     // off, whose tick reads nothing more (0.6.2 D3).
-    let release = ReleaseVersion::from(version);
     let mut launch_batch = |batch: &[TicketId]| {
-        crate::app::bookkeeper::launch::launch_batch(composition, &release, batch)
+        crate::app::bookkeeper::launch::launch_batch(composition, release, batch)
             .map_err(|error| error.to_string())
     };
     let version_state =
         crate::app::versions::Versions::read(composition.root(), manifest, vcs.as_deref(), None)
-            .state(&release);
+            .state(release);
+    // The Bookkeeper's batch is a launch too: none for a release the start check refuses (D22).
     let bookkeeper = DueStep::when_due(
-        under_broker,
+        under_broker && refuse_build(composition, version).is_none(),
         &manifest.bookkeeper,
-        &release,
+        release,
         &process::alive,
         &mut launch_batch,
     )
@@ -1318,7 +1356,7 @@ fn phase_tick(
         &machine,
         &manifest.spawn.budget(),
         version,
-        &this_zaf,
+        &zaf,
         &run_inline,
         &pr_of,
         &merged,
@@ -1469,7 +1507,7 @@ fn spawn_phase_with(mut zaf: Command, task: TicketId, action: &ActionName) -> Re
 /// path every planning and challenger launch takes (D52): it supervises `zaf launch`, the one
 /// launcher (0.6.1 D9), never the role's runner line itself. Returns it as a holder, without
 /// waiting on it. A binary that cannot be found is the reason no instance starts.
-fn detach_launch(root: &Path, run_dir: &Path, version: &str) -> Result<Holder, String> {
+fn detach_launch(root: &Path, run_dir: &Path, release: &BuildRelease) -> Result<Holder, String> {
     let exe = binary::path_to_start().map_err(|why| format!("{why}, to start the launcher"))?;
     let log = std::fs::File::create(run_dir.join(spawn::LAUNCHER_LOG))
         .map_err(|error| format!("cannot write {}: {error}", spawn::LAUNCHER_LOG))?;
@@ -1484,7 +1522,8 @@ fn detach_launch(root: &Path, run_dir: &Path, version: &str) -> Result<Holder, S
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(errors)
-        .env(VERSION_VAR, version)
+        .env(VERSION_VAR, &release.number)
+        .env(RELEASE_VAR, release.key.as_ref() as &str)
         .process_group(0);
     super::spawn_phase::clear_action_state(&mut command);
     #[allow(
@@ -1524,7 +1563,7 @@ pub(super) fn launch_context(
 fn jobs<'a>(
     composition: &Composition,
     prepared: &'a Prepared,
-    version: &str,
+    release: &BuildRelease,
     project_env: &BTreeMap<String, String>,
 ) -> Vec<(&'a spawn::PlannedLaunch, LaunchContext)> {
     prepared
@@ -1532,14 +1571,17 @@ fn jobs<'a>(
         .launches
         .iter()
         .map(|planned| {
-            let context = launch_context(
+            let mut context = launch_context(
                 composition,
                 &planned.instance,
-                version,
+                &release.number,
                 project_env,
                 prepared.replans.clone(),
                 &prepared.marks,
             );
+            context
+                .env
+                .insert(RELEASE_VAR.to_owned(), release.key.to_string());
             (planned, context)
         })
         .collect()
@@ -1549,14 +1591,15 @@ fn jobs<'a>(
 /// (D18). Rulings that cannot be read launch no re-plan this tick: that is said, and the tick goes
 /// on, its own board reads failing it as before. Whoever rules, a ruling is a ruling: the read
 /// does not depend on the Bookkeeper's switch.
-fn tick_rulings(path: &str, composition: &Composition, version: &str) -> Vec<RuledQuestion> {
-    crate::app::bookkeeper::rulings::rulings(composition, &ReleaseVersion::from(version))
-        .unwrap_or_else(|error| {
-            crate::eprintln_zaf!(
-                "zaf {path}: the rulings could not be read, so no re-plan: {error}"
-            );
-            Vec::new()
-        })
+fn tick_rulings(
+    path: &str,
+    composition: &Composition,
+    release: &ReleaseVersion,
+) -> Vec<RuledQuestion> {
+    crate::app::bookkeeper::rulings::rulings(composition, release).unwrap_or_else(|error| {
+        crate::eprintln_zaf!("zaf {path}: the rulings could not be read, so no re-plan: {error}");
+        Vec::new()
+    })
 }
 
 /// The dry run: plans the tick without reserving it and prints what each launch would run.
@@ -1564,7 +1607,7 @@ fn dry(
     cli: &Cli,
     path: &str,
     composition: &Composition,
-    version: &str,
+    release: &BuildRelease,
     project_env: &BTreeMap<String, String>,
     login_held: bool,
 ) -> u8 {
@@ -1591,7 +1634,7 @@ fn dry(
     if login_held {
         prepared.plan.hold_for_login();
     }
-    let jobs = jobs(composition, &prepared, version, project_env);
+    let jobs = jobs(composition, &prepared, release, project_env);
     // The lines the tick runs, built by the one launcher: the `zaf launch` line, then the runner
     // line it runs inside the run folder.
     let describe = |instance: &Instance, request: &RunRequest| {
@@ -1610,7 +1653,7 @@ fn dry(
     // that failed while reading them fails the dry run, as it fails the tick; the rest is still
     // printed. A gather that fails sets no label in the tick either.
     let now = std::time::SystemTime::now();
-    let gathered = dry_gather(composition, board.as_ref(), version);
+    let gathered = dry_gather(composition, board.as_ref(), &release.number);
     let labelling = match &gathered {
         Ok(Some(gathered)) => labels::read(board.as_ref(), gathered, now),
         Ok(None) => unplaced_labels(board.as_ref(), &prepared, labels::read),
@@ -1715,17 +1758,17 @@ const HOOK_TAIL_LINES: usize = 10;
 /// project root, its output and exit code in its log. A hook that exits non-zero, or that cannot
 /// run (a file not executable, a mode or a manifest `[env]` that refuses it), fails the tick: the
 /// tick does not guess that a hook that did not run did not matter.
-fn pre_tick(path: &str, composition: &Composition, version: &str) -> Option<u8> {
-    run_tick_hook(path, composition, version, "pre-tick", None)
+fn pre_tick(path: &str, composition: &Composition, release: &BuildRelease) -> Option<u8> {
+    run_tick_hook(path, composition, release, "pre-tick", None)
 }
 
 /// The `post-tick` hook (docs/zaf-actions.md §5.1, #421 ruling 12): runs after every tick, idle
 /// ones too, with the tick's outcome as JSON on its stdin. A hook that fails is reported on stderr
 /// as `pre-tick`'s is and changes nothing: the tick's exit code is not read from it.
-fn post_tick(path: &str, composition: &Composition, version: &str, outcome: &TickOutcome) {
+fn post_tick(path: &str, composition: &Composition, release: &BuildRelease, outcome: &TickOutcome) {
     spawn::post_tick::run(
         outcome,
-        &mut |input| match run_tick_hook(path, composition, version, "post-tick", Some(input)) {
+        &mut |input| match run_tick_hook(path, composition, release, "post-tick", Some(input)) {
             None => Ok(()),
             Some(code) => Err(format!("exit {code}")),
         },
@@ -1739,7 +1782,7 @@ fn post_tick(path: &str, composition: &Composition, version: &str, outcome: &Tic
 fn run_tick_hook(
     path: &str,
     composition: &Composition,
-    version: &str,
+    release: &BuildRelease,
     event: &str,
     input: Option<&str>,
 ) -> Option<u8> {
@@ -1761,10 +1804,7 @@ fn run_tick_hook(
         Ok(caller) => caller,
         Err(reason) => return failed(reason),
     };
-    let env = match manifest.env.resolve(root, Some(version)) {
-        Ok(env) => env,
-        Err(error) => return failed(error.to_string()),
-    };
+    let env = manifest.env.resolve(root, env_release(release));
     let request = ActionRequest {
         name: &name,
         args: &[],
@@ -1805,6 +1845,11 @@ fn run_tick_hook(
     Some(BACKEND)
 }
 
+/// What of the build's release fills `[env]`.
+fn env_release(release: &BuildRelease) -> EnvRelease<'_> {
+    EnvRelease::new(Some(&release.number), release.key.as_ref())
+}
+
 /// The manifest's `[env]` first, then zaf's own variables over it (no `[env]` key may
 /// start with `ZAF_`, so none is shadowed).
 fn with_project_env(
@@ -1840,6 +1885,46 @@ mod tests {
     use crate::cli;
     use crate::domain::{InstanceNumber, RoleName, TicketId};
 
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+
+    /// The failed ticks of a build named by its number are raised on the epic that names the
+    /// release by its ID (0.6.6 D25, D27).
+    #[test]
+    fn spawn_takes_a_release_by_its_number_and_reads_its_keyed_epics() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join(".zaf.toml"),
+            "[project]\nname = \"p\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n",
+        )
+        .expect("manifest");
+        let composition = Composition::load_with_home(dir.path(), None).expect("loads");
+        let folder = crate::app::release::ReleaseFolder::of(dir.path(), composition.manifest(), ID);
+        folder.ensure().expect("the release folder");
+        std::fs::write(
+            folder.path().join("release.toml"),
+            "label = \"Steadier build\"\nnumber = \"0.6.7\"\n",
+        )
+        .expect("release.toml");
+        let board = composition.board().expect("the board on disk");
+        let epic = board
+            .file_epic(&crate::domain::NewEpic {
+                title: crate::domain::TicketTitle::from("an epic"),
+                body: format!("Release: {ID}").into(),
+            })
+            .expect("the epic is filed");
+
+        let release = build_release::build(&composition, "0.6.7").expect("found by number");
+
+        assert_eq!(release.key.as_ref() as &str, ID);
+        assert_eq!(release.number, "0.6.7");
+        for _ in 0..3 {
+            ticks::append_stopped(&composition.state_dir(), "the board is down");
+        }
+        escalate_after_tick("spawn", &composition, &release);
+        let questions = board.questions().expect("the questions");
+        assert_eq!(questions.len(), 1, "raised on the keyed epic {epic}");
+    }
+
     /// Ticks once over `board` in a project of its own and gives the brief of the one planning
     /// launch, begun under the context the tick gives it ([`jobs`], [`launch_context`]).
     fn planning_brief_of_a_tick(board: &crate::fakes::FakeBoard) -> String {
@@ -1864,7 +1949,11 @@ mod tests {
             &holder,
         )
         .expect("prepares");
-        let jobs = jobs(&composition, &prepared, "0.6.5", &BTreeMap::new());
+        let release = BuildRelease {
+            key: ReleaseVersion::from("0.6.5"),
+            number: "0.6.5".to_owned(),
+        };
+        let jobs = jobs(&composition, &prepared, &release, &BTreeMap::new());
         let [(planned, context)] = jobs.as_slice() else {
             panic!("one launch, not {}", jobs.len());
         };

@@ -12,6 +12,7 @@ use super::build::{self, Answered, Ask, Control};
 use super::keys::Key;
 use super::layout::{Axis, Direction, Layout, PaneId, STEP};
 use super::modal::{self, Questions};
+use super::new_release::UnderstandingWait;
 use super::palette::{self, Run};
 use super::panes::detail::AnswerView;
 use super::panes::phase::{PhaseCommand, PhaseState};
@@ -19,13 +20,16 @@ use super::panes::{
     self, AnswerBox, Context, Cursor, DetailView, Effect, Hint, Looks, Tone, View, hint, pane,
 };
 use super::pings::{self, Notice, Ping};
+use super::rename::RenameAsk;
 use super::theme::Theme;
-use super::version_question::VersionAsk;
+use super::version_question::{NumberAsk, VersionAsk, title as version_title};
 use crate::app::chair::gatherer::GatherEvent;
 use crate::app::chair::load::{Had, Load};
 use crate::app::chair::look::{Look, Looked};
 use crate::app::chair::pending::PendingQueue;
-use crate::app::chair::{ChairAction, ChairState, Outcome, Ruling, Signing, VersionSigning};
+use crate::app::chair::{
+    ChairAction, ChairState, NumberGiving, Outcome, Renaming, Ruling, Signing, VersionSigning,
+};
 use crate::app::hub::next::NextKind;
 use crate::domain::{ClosedEpic, EpicStage, ReleaseVersion, TicketId, printable};
 use crate::manifest::ProjectName;
@@ -93,6 +97,8 @@ pub enum Mode {
     Palette(usize),
     /// The list of Deliverables to reopen Understanding on is open on this one (D12).
     Reopen(usize),
+    /// The Releases box is open, its cursor on the release of this key (D15).
+    Releases(Option<ReleaseVersion>),
     /// The answer box is open.
     Answer(AnswerBox),
     /// The status line asks before a control runs (F9, F15).
@@ -131,6 +137,12 @@ pub enum Command {
     Phase(PhaseCommand),
     /// Sign a version's epics as the box showed them (D50).
     SignVersion(VersionSigning),
+    /// Give a release its number; the result comes back.
+    GiveNumber(NumberGiving),
+    /// Make a New Release in the project at this root (0.6.6 D33); its key comes back.
+    NewRelease(PathBuf),
+    /// Give a release the label typed (0.6.6 D35); the release as shown comes back.
+    Rename(Renaming),
 }
 
 /// What the status line says.
@@ -195,11 +207,24 @@ pub struct Chair {
     pub box_signs: Vec<(modal::Question, BoxSign)>,
     /// The version question asked and not yet answered, with the hashes its yes passes on.
     pub version_ask: Option<VersionAsk>,
+    /// The number box asked and not yet answered, with what its field reads.
+    pub number_ask: Option<NumberAsk>,
+    /// The release whose number box Enter asked for: that box did not come by itself.
+    pub(super) number_by_key: Option<ReleaseVersion>,
     /// The version whose question the chair asked for itself, until its text is read.
     pub(super) by_itself: Option<ReleaseVersion>,
     /// The titles of the questions the Engineer dismissed: none comes up by itself again for the
     /// life of the chair (D47). Held in memory only; the question stays in Waiting on You.
     pub(super) dismissed: BTreeSet<String>,
+    /// The release New Release gave: the cursor goes to its Understanding line once a read shows
+    /// it (0.6.6 D33).
+    pub(super) to_understanding: Option<UnderstandingWait>,
+    /// Whether a New Release is being made: `N` waits for it, so two quick presses make one.
+    pub(super) making_release: bool,
+    /// The rename box asked and not yet answered, with what its field reads (0.6.6 D35).
+    pub(super) rename_ask: Option<RenameAsk>,
+    /// The release the Releases box shows first: the current one when it opens (0.6.6 D15).
+    pub(super) releases_top: Option<ReleaseVersion>,
 }
 
 /// What a signing question in the box signs on a yes.
@@ -237,8 +262,14 @@ impl Chair {
             box_asks: Vec::new(),
             box_signs: Vec::new(),
             version_ask: None,
+            number_ask: None,
+            number_by_key: None,
             by_itself: None,
             dismissed: BTreeSet::new(),
+            to_understanding: None,
+            making_release: false,
+            rename_ask: None,
+            releases_top: None,
         }
     }
 
@@ -266,6 +297,15 @@ impl Chair {
             .filter(|(hidden_root, _)| hidden_root == root)
             .map(|(_, question)| *question)
             .collect()
+    }
+
+    /// The release `key` as the Engineer reads it (0.6.6 D9), from the last read; its key before
+    /// one.
+    pub fn release_name(&self, key: &ReleaseVersion) -> String {
+        self.project
+            .state
+            .as_ref()
+            .map_or_else(|| key.to_string(), |state| state.release_name(key))
     }
 
     /// The project's state as shown: its hidden questions taken out.
@@ -317,7 +357,7 @@ impl Chair {
         }
         if let Some(newest) = self.pending.newest() {
             return Status::Pending {
-                words: newest.action.done_words(),
+                words: newest.action.done_words(self.project.state.as_ref()),
                 left: newest.seconds_left(now),
                 more: self.pending.len() - 1,
             };
@@ -347,6 +387,13 @@ impl Chair {
             Mode::Reopen(_) => vec![
                 hint("j/k", "move"),
                 hint("Enter", "reopen on it"),
+                hint("Esc", "close"),
+            ],
+            Mode::Releases(_) => vec![
+                hint("↑/↓", "move"),
+                hint("Enter", "make current"),
+                hint("R", "rename"),
+                hint("N", "New Release"),
                 hint("Esc", "close"),
             ],
             Mode::Ask(ask) => build::hints(ask),
@@ -452,6 +499,7 @@ impl Chair {
             Mode::Window => self.window(key, now),
             Mode::Palette(selected) => self.palette(key, selected, now),
             Mode::Reopen(selected) => self.reopen(key, selected, now),
+            Mode::Releases(on) => self.releases_key(key, on.as_ref(), now),
             Mode::Answer(answer) => self.answer(key, answer, now),
             Mode::Ask(ask) => self.ask(key, &ask, now),
             Mode::Normal => self.normal(key, now),
@@ -565,6 +613,7 @@ impl Chair {
                 }
             }
             Looked::Version(read) => self.version_read(read, Instant::now()),
+            Looked::Number(read) => self.number_read(read, Instant::now()),
             Looked::Deliverables(read) => {
                 if matches!(self.mode, Mode::Reopen(_)) {
                     self.looks.deliverables = Some(read);
@@ -587,6 +636,9 @@ impl Chair {
 
     /// What `key` does to the question the box shows: a yes runs what the status line's yes ran.
     fn box_key(&mut self, key: Key, now: Instant) -> Vec<Command> {
+        if self.number_typed(key, now) || self.rename_typed(key, now) {
+            return Vec::new();
+        }
         let answered = self.questions.key(key, now);
         self.box_answered(answered, now)
     }
@@ -601,6 +653,23 @@ impl Chair {
             }
             modal::Answered::Nothing => return Vec::new(),
         };
+        if self
+            .number_ask
+            .as_ref()
+            .is_some_and(|ask| ask.title == question.title)
+        {
+            return self.number_answered(key);
+        }
+        if self.renames(&question.title) {
+            return self.rename_answered(key, now);
+        }
+        if self
+            .version_ask
+            .as_ref()
+            .is_some_and(|ask| question.title == version_title(&ask.name))
+        {
+            return self.version_answered(&modal::Answered::Chosen { question, key });
+        }
         if let Some(at) = self
             .box_signs
             .iter()
@@ -718,6 +787,19 @@ impl Chair {
                     Err(words) => Effect::Note(Tone::Plain, words),
                 }
             }
+            Key::Char('V') => {
+                if !self.waits_for_fresh_read(now) {
+                    self.open_releases(state);
+                }
+                Effect::Done
+            }
+            Key::Char('N') => Effect::NewRelease,
+            Key::Char('R') => Effect::Note(
+                Tone::Plain,
+                "R renames a release: on its phase, Ready to Sign or number line in Waiting on \
+                 You, or in Releases (V)"
+                    .to_owned(),
+            ),
             Key::Char(control) if build::KEYS.contains(&control) => {
                 if self.waits_for_fresh_read(now) {
                     return Effect::Done;
@@ -821,7 +903,8 @@ impl Chair {
                     fix.root = self.project.root.clone();
                     self.fixing = Some(format!("zaf {}", fix.args().join(" ")));
                 }
-                self.say(Tone::Plain, format!("{}…", action.done_words()), now);
+                let words = action.done_words(self.project.state.as_ref());
+                self.say(Tone::Plain, format!("{words}…"), now);
                 vec![Command::Write(action)]
             }
             Effect::Note(tone, words) => {
@@ -829,6 +912,13 @@ impl Chair {
                 Vec::new()
             }
             Effect::RunPhase(version) => self.run_phase(version, None, now),
+            Effect::AskNumber(version) => {
+                if self.waits_for_fresh_read(now) {
+                    return Vec::new();
+                }
+                self.number_by_key = Some(version.clone());
+                vec![Command::Look(Look::Number(version))]
+            }
             Effect::ToggleArchived => {
                 let switches = &mut self.cursor.switches;
                 switches.archived = !switches.archived;
@@ -857,6 +947,13 @@ impl Chair {
                 Vec::new()
             }
             Effect::Reopen(version, id) => self.run_phase(version, Some(id), now),
+            Effect::NewRelease => self.new_release(now),
+            Effect::Rename(key) => {
+                if let Some(state) = self.shown() {
+                    self.open_rename(&state, &key, now);
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -1004,7 +1101,7 @@ impl Chair {
 
     /// Whether the keys that sign, rule, start or stop a build must wait: the tab's `Load` may
     /// not act yet. Says so on the status line when they do.
-    fn waits_for_fresh_read(&mut self, now: Instant) -> bool {
+    pub(super) fn waits_for_fresh_read(&mut self, now: Instant) -> bool {
         if self.project.load.may_act() {
             return false;
         }
@@ -1263,7 +1360,11 @@ impl Chair {
         }
         match self.mode {
             Mode::Answer(_) => return Vec::new(),
-            Mode::Palette(_) | Mode::Reopen(_) | Mode::Window | Mode::Ask(_) => {
+            Mode::Palette(_)
+            | Mode::Reopen(_)
+            | Mode::Releases(_)
+            | Mode::Window
+            | Mode::Ask(_) => {
                 self.mode = Mode::Normal;
                 return Vec::new();
             }
@@ -1403,6 +1504,7 @@ impl Chair {
             self.cursor.clamp(&state);
             commands.extend(self.follow(true));
         }
+        self.go_to_understanding();
         self.follow_phase();
         self.drop_stale_questions(Instant::now());
         commands.extend(self.sign_epics_by_itself());
@@ -1486,11 +1588,20 @@ impl Chair {
         } else {
             Tone::Failed
         };
-        self.say(tone, outcome.line(), now);
-        (self.project.root == action.root())
-            .then_some(Command::ReadNow)
-            .into_iter()
-            .collect()
+        self.say(tone, outcome.line_in(self.project.state.as_ref()), now);
+        if self.project.root != action.root() {
+            return Vec::new();
+        }
+        let mut commands = vec![Command::ReadNow];
+        // The last unsigned epic of its release: the release may ask for its number (D20).
+        if let Outcome::Signed {
+            builds: Some(version),
+            ..
+        } = outcome
+        {
+            commands.push(Command::Look(Look::Number(version.clone())));
+        }
+        commands
     }
 }
 

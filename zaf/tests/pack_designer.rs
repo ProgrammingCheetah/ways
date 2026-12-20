@@ -82,6 +82,8 @@ impl Scene {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("ZAF_PHASE")
             .env_remove("ZAF_VERSION")
+            .env_remove("ZAF_RELEASE")
+            .env_remove("ZAF_RELEASE_LABEL")
             .env_remove("ZAF_RELEASE_DIR")
             .env_remove("ZAF_PHASE_INPUT")
             .env_remove("ZAF_INSTANCE")

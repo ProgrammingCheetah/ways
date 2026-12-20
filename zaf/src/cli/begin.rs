@@ -1,4 +1,6 @@
-//! `zaf begin --version <version>`: the Engineer's start of a release.
+//! `zaf begin --version <name>`: the Engineer's start of a release, named by its number, ID or
+//! label and passed on by its key; a name no release has is refused (exit 1), naming New Release,
+//! and starts nothing.
 //!
 //! Exit 2 with one sentence inside an instance or where stdin or stdout is no terminal; with a
 //! phase (objectives or design) due, the action of that name runs on the terminal with the phase
@@ -20,7 +22,7 @@
 //! and the spawn line (the begin mock) instead; `--json` keeps its keys. At the built stage (every
 //! open epic of the version done) it draws the five stages done, runs the action `release-open` for
 //! the release pull request (in isolated mode, the delivery: the one `open_release`, 0.6.1 D7) and
-//! prints it with `zaf begin --version <next>`; a release that is refused or fails prints its
+//! prints it with New Release as the next step; a release that is refused or fails prints its
 //! sentence and exits 1 or 2.
 //!
 //! `zaf begin ready` is what a phase's session runs once it judges its document done: it writes the
@@ -35,30 +37,34 @@ use std::time::SystemTime;
 use serde_json::json;
 
 use super::Cli;
+use super::build_release;
 use super::do_action::{print_outcome, run_named_phase, run_named_window, this_terminal};
 use super::epic::build_question;
 use super::exit::{self, BACKEND, OK, REFUSED};
 use super::json::{or_say, print_json};
 use super::screen::{DefaultAnswer, Screen, ask_yes};
 use super::spawn_start::{follow_real, start_said};
+use super::version_name;
 use crate::adapters::process::{self, Signal};
 use crate::app::actions::{PhaseEnv, READY_VAR, SessionBox, Terminal};
 use crate::app::begin::window::resume::{resume_ended, running_session};
 use crate::app::begin::window::session::{WindowOutcome, WindowRequest, run_window};
 use crate::app::begin::window::{WindowEnd, WindowRefusal, project_of};
 use crate::app::begin::{
-    self, BeginOutcome, BeginRequest, CompleteError, Completion, PhaseRun, ReadyError, SessionRun,
-    phase_word,
+    self, BeginOutcome, BeginRequest, CompleteError, Completion, EndSteps, PhaseRun, ReadyError,
+    SessionRun, phase_word,
 };
 use crate::app::build::{BuildError, ReleasePullRequest, Released, open_release};
 use crate::app::epic::{EpicError, SignGuard};
 use crate::app::release::{
-    Design, EpicToSign, Phase, ReleaseFolder, Stage, missing_paths_refusal, next_version, stage,
+    Design, EpicToSign, Phase, ReleaseFolder, Stage, missing_paths_refusal, stage,
 };
+use crate::app::releases::{NEW_RELEASE, ResolveError, Suggested, apply_suggested_label};
+use crate::app::spawn::built;
 use crate::app::spawn::scheduler::Processes;
 use crate::composition::Composition;
-use crate::domain::DeliverableId;
 use crate::domain::screen::{Meaning, clean};
+use crate::domain::{DeliverableId, Release, ReleaseNumber, ReleaseVersion};
 use crate::manifest::Manifest;
 use crate::ports::Board;
 
@@ -85,6 +91,20 @@ impl From<BeginPhase> for Phase {
     }
 }
 
+/// The key `zaf begin` goes on with for the release `name` names, and the release as its screens
+/// show it (0.6.6 D9). With no terminal nothing is looked up: the begin refuses such a caller
+/// whatever the name, and the name is both.
+fn begun_version(
+    name: &str,
+    terminal: Terminal,
+    find: impl FnOnce(&str) -> Result<Release, ResolveError>,
+) -> Result<(String, String), ResolveError> {
+    match terminal {
+        Terminal::Absent => Ok((name.to_owned(), name.to_owned())),
+        _ => find(name).map(|release| (release.key.to_string(), release.shown())),
+    }
+}
+
 /// Runs the verb.
 pub fn run(cli: &Cli, version: &str, phase: Option<BeginPhase>, deliverable: Option<&str>) -> u8 {
     let path = cli.verb.path();
@@ -92,6 +112,40 @@ pub fn run(cli: &Cli, version: &str, phase: Option<BeginPhase>, deliverable: Opt
         Ok(composition) => composition,
         Err(error) => return exit::fail_composition(&path, &error),
     };
+    let ancestors = process::ancestors();
+    let state_dir = composition.state_dir();
+    let guard = SignGuard {
+        state_dir: &state_dir,
+        ancestors: &ancestors,
+        alive: &process::alive,
+    };
+    // The name is any of the release's (D8); what follows takes its key. One that finds no
+    // release is refused only where an Engineer is: elsewhere the pass says why no one may begin.
+    let named = begun_version(version, this_terminal(), version_name::finder(&composition));
+    let (version, shown) = match named {
+        Ok(named) => named,
+        Err(error) => match begin::no_engineer(this_terminal(), &guard) {
+            Ok(Some(_)) => (version.to_owned(), version.to_owned()),
+            Ok(None) => match error {
+                ResolveError::NoSuchRelease(name) => {
+                    let why = format!("no release is called {name}: make one with {NEW_RELEASE}");
+                    if cli.json {
+                        or_say(print_json(&json!({ "refused": why })));
+                    }
+                    crate::eprintln_zaf!("zaf {path}: {why}");
+                    return REFUSED;
+                }
+                unreadable @ ResolveError::Unreadable(_) => {
+                    return version_name::fail(&path, &unreadable);
+                }
+            },
+            Err(error) => {
+                crate::eprintln_zaf!("zaf {path}: {error}");
+                return BACKEND;
+            }
+        },
+    };
+    let version = version.as_str();
     if let Some(why) = super::spawn_start::archived_refusal(&composition, version) {
         crate::eprintln_zaf!("zaf {path}: {why}");
         return REFUSED;
@@ -111,13 +165,6 @@ pub fn run(cli: &Cli, version: &str, phase: Option<BeginPhase>, deliverable: Opt
         Err(error) => return exit::fail_composition(&path, &error),
     };
     let folder = ReleaseFolder::of(composition.root(), composition.manifest(), version);
-    let ancestors = process::ancestors();
-    let state_dir = composition.state_dir();
-    let guard = SignGuard {
-        state_dir: &state_dir,
-        ancestors: &ancestors,
-        alive: &process::alive,
-    };
     let mut request = BeginRequest {
         version,
         folder: &folder,
@@ -136,6 +183,7 @@ pub fn run(cli: &Cli, version: &str, phase: Option<BeginPhase>, deliverable: Opt
             root: composition.root(),
             manifest: composition.manifest(),
             composition: &composition,
+            shown: &shown,
         };
         match pass(cli, board.as_ref(), &request, last, &place) {
             Pass::Over(code) => return code,
@@ -160,20 +208,25 @@ fn resume_ended_windows(
 ) {
     let path = cli.verb.path();
     let screen = Screen::detect();
+    let steps = EndSteps {
+        refusal: &|| design_refusal(composition, version),
+        label: &|| suggest_label(composition, version),
+    };
     let resumed = resume_ended(
         board,
         folder,
         &composition.state_dir(),
         version,
         SystemTime::now(),
-        &|| design_refusal(composition, version),
+        &steps,
         &ask_on_terminal,
     );
     for one in resumed {
         match one.completion {
-            Ok(Completion::Signed(file)) => {
+            Ok(Completion::Signed(file, label)) => {
                 let shown = file.strip_prefix(composition.root()).unwrap_or(&file);
                 println!("{}", signed_text(&screen, &shown.display().to_string()));
+                say_label(&path, label.as_ref());
             }
             Ok(Completion::NotSigned(file)) => {
                 crate::eprintln_zaf!("zaf {path}: {} is not signed", file.display());
@@ -330,6 +383,25 @@ enum Pass {
     Signed(Phase),
 }
 
+/// The end step's label step for the release `version` keys (0.6.6 D34): its releases read as the
+/// Understanding is signed, and a New Release given the label the Understanding suggests.
+pub fn suggest_label(composition: &Composition, version: &str) -> Suggested {
+    apply_suggested_label(
+        composition.root(),
+        composition.manifest(),
+        &super::release::releases(composition),
+        &ReleaseVersion::from(version),
+    )
+}
+
+/// What became of the label a signed Understanding suggests, on stderr: the label given, or why
+/// the release stays New Release. Nothing when none was asked.
+fn say_label(path: &str, label: Option<&Suggested>) {
+    if let Some(said) = label.and_then(Suggested::said) {
+        crate::eprintln_zaf!("zaf {path}: {said}");
+    }
+}
+
 /// The refusal that stops the signing of `version`'s design: the `existing` paths of its
 /// vocabulary that the integration branch (the forge's default branch before it exists) does not
 /// hold. `None` when all are there, or the project has no version control to ask.
@@ -406,6 +478,7 @@ fn pass(
                 let opened = before_session(
                     &screen,
                     version,
+                    place.shown,
                     here,
                     phase,
                     &mut io::stdin().lock(),
@@ -450,20 +523,25 @@ fn pass(
                         let yes = sign_it(&screen, &file, &mut io::stdin().lock(), &mut out)?;
                         Ok(if yes { "y\n" } else { "n\n" }.to_owned())
                     };
+                    let steps = EndSteps {
+                        refusal: &|| design_refusal(place.composition, version),
+                        label: &|| suggest_label(place.composition, version),
+                    };
                     let completion = begin::complete_phase_checked(
                         board,
                         folder,
                         version,
                         phase,
                         SystemTime::now(),
-                        &|| design_refusal(place.composition, version),
+                        &steps,
                         &ask_sign,
                     );
                     match completion {
-                        Ok(Completion::Signed(_)) => {
+                        Ok(Completion::Signed(_, label)) => {
                             if !cli.json {
                                 println!("{}", signed_text(&screen, &file));
                             }
+                            say_label(&path, label.as_ref());
                             return Pass::Signed(phase);
                         }
                         Ok(Completion::NotSigned(document)) => {
@@ -538,7 +616,12 @@ fn pass(
                     Ok(Stage::Build)
                 )
             {
-                return Pass::Over(build_stage(&Screen::detect(), place.root, version));
+                return Pass::Over(build_stage(
+                    &Screen::detect(),
+                    place.root,
+                    version,
+                    place.shown,
+                ));
             }
             if cli.json {
                 or_say(print_json(&nothing_due_json(version, &epics)));
@@ -549,18 +632,18 @@ fn pass(
                     stage(place.root, place.manifest, board, version).ok(),
                     Phase::Nothing,
                 );
-                print!("{}", epics_stage_text(&screen, version, here, &epics));
+                print!(
+                    "{}",
+                    epics_stage_text(&screen, version, place.shown, here, &epics)
+                );
             } else if matches!(
                 stage(place.root, place.manifest, board, version),
                 Ok(Stage::Built)
             ) {
-                let vcs = place.composition.vcs().ok();
-                let next = next_version(place.root, place.manifest, vcs.as_deref());
                 return Pass::Over(built_stage(
                     &Screen::detect(),
-                    version,
-                    &next.to_string(),
-                    || open_release(place.composition, version),
+                    place.shown,
+                    || open_built(place.composition, version),
                     &mut io::stdout().lock(),
                     &mut io::stderr().lock(),
                 ));
@@ -580,26 +663,46 @@ fn pass(
     Pass::Over(code)
 }
 
-/// Where `pass` stands: the project root and its manifest, to read the stage and show paths.
+/// Where `pass` stands: the project root and its manifest, to read the stage and show paths, and
+/// the release as the screens show it (0.6.6 D9).
 struct Place<'a> {
     root: &'a Path,
     manifest: &'a Manifest,
     composition: &'a Composition,
+    shown: &'a str,
 }
 
-/// The built stage: all five stages drawn done, then the release pull request `open` names and the
-/// command that begins `next`. Exit 0; when `open` fails its sentence goes to `err` and the exit is
-/// its class (1 refused, 2 a backend).
+/// The built stage's release step for the release `version` names: the ship order first (D24),
+/// then the release opened by its two names (0.6.6 D25), resolved here: the number for the build,
+/// the key for the papers. A release with no number, or a name no release has, is refused, and
+/// releases that cannot be read are a backend's failure.
+fn open_built(composition: &Composition, version: &str) -> Result<Released, BuildError> {
+    built::ship_order(composition, version)?;
+    let release = build_release::build(composition, version).map_err(|error| {
+        if error.is_unreadable() {
+            BuildError::Backend(error.sentence())
+        } else {
+            BuildError::Refused(error.sentence())
+        }
+    })?;
+    let number = ReleaseNumber::parse(&release.number).ok_or_else(|| {
+        BuildError::Refused(format!("`{}` is not a release number", release.number))
+    })?;
+    open_release(composition, &release.key, &number)
+}
+
+/// The built stage: all five stages drawn done for the release as `shown`, then the release pull
+/// request `open` names and the New Release as the next step. Exit 0; when `open` fails its
+/// sentence goes to `err` and the exit is its class (1 refused, 2 a backend).
 fn built_stage<W: Write, E: Write>(
     screen: &Screen,
-    version: &str,
-    next: &str,
+    shown: &str,
     open: impl FnOnce() -> Result<Released, BuildError>,
     out: &mut W,
     err: &mut E,
 ) -> u8 {
     // A closed stream has no one to tell, so a failed write is let go.
-    let _ = write!(out, "{}", stages_text(screen, version, STAGES));
+    let _ = write!(out, "{}", stages_text(screen, shown, STAGES));
     let _ = out.flush();
     let released = match open() {
         Ok(released) => released,
@@ -630,7 +733,7 @@ fn built_stage<W: Write, E: Write>(
         out,
         "\n  {what} {}\n  Next release: {}",
         screen.paint(Meaning::Noun, &named),
-        begin_again(screen, next),
+        new_release_step(screen),
     );
     OK
 }
@@ -640,8 +743,8 @@ const STAGES: usize = 5;
 
 const ORDINALS: [&str; STAGES] = ["first", "second", "third", "fourth", "fifth"];
 
-/// The stages: name and what each is for, from the begin mock.
-fn stage_lines(version: &str) -> [(&'static str, String); STAGES] {
+/// The stages: name and what each is for, from the begin mock, the release as `shown` (0.6.6 D9).
+fn stage_lines(shown: &str) -> [(&'static str, String); STAGES] {
     [
         (
             "Understanding",
@@ -650,7 +753,7 @@ fn stage_lines(version: &str) -> [(&'static str, String); STAGES] {
         ),
         (
             "Objectives",
-            format!("you say what {version} is for; Claude asks, writes it down, you sign"),
+            format!("you say what {shown} is for; Claude asks, writes it down, you sign"),
         ),
         (
             "Design",
@@ -698,19 +801,20 @@ fn styled(screen: &Screen, meaning: Meaning, text: &str) -> String {
     format!("{open}{inner}\x1b[0m")
 }
 
-/// The header and the five stage lines: each stage before `here` is done (`✓`), the one at it is
-/// marked `▸`, the rest are later. A blank line leads and follows the header.
-fn stages_text(screen: &Screen, version: &str, here: usize) -> String {
+/// The header and the five stage lines of the release as `shown` (0.6.6 D9): each stage before
+/// `here` is done (`✓`), the one at it is marked `▸`, the rest are later. A blank line leads and
+/// follows the header.
+fn stages_text(screen: &Screen, shown: &str, here: usize) -> String {
     let mut out = format!(
         "\nRelease {} goes through {}.",
-        screen.paint(Meaning::Noun, version),
+        screen.paint(Meaning::Noun, shown),
         screen.paint(Meaning::Bold, &format!("{STAGES} stages")),
     );
     if let Some(ordinal) = ORDINALS.get(here) {
         out.push_str(&format!(" You are at the {ordinal}:"));
     }
     out.push_str("\n\n");
-    for (at, (name, what)) in stage_lines(version).iter().enumerate() {
+    for (at, (name, what)) in stage_lines(shown).iter().enumerate() {
         let mark = if at < here {
             screen.paint(Meaning::Done, "✓")
         } else if at == here {
@@ -782,11 +886,18 @@ fn epic_text(screen: &Screen, epic: &EpicToSign) -> String {
     )
 }
 
-/// What the epics stage draws: the stages with `here` marked, each open epic with the commands
-/// that read and sign it, and the command that starts the build once they are signed.
-fn epics_stage_text(screen: &Screen, version: &str, here: usize, epics: &[EpicToSign]) -> String {
+/// What the epics stage draws: the stages of the release as `shown` with `here` marked, each open
+/// epic with the commands that read and sign it, and the command that starts the build once they
+/// are signed, which names `version`.
+fn epics_stage_text(
+    screen: &Screen,
+    version: &str,
+    shown: &str,
+    here: usize,
+    epics: &[EpicToSign],
+) -> String {
     let count = epics.len();
-    let mut out = stages_text(screen, version, here);
+    let mut out = stages_text(screen, shown, here);
     out.push_str(&format!(
         "\nThe design became {}. Read each, then sign it to let {} build it:\n\n",
         screen.paint(
@@ -843,17 +954,27 @@ fn begin_again(screen: &Screen, version: &str) -> String {
     )
 }
 
-/// What the screen shows before a session: the stages, the preface and the `Open it?` question;
-/// true to go on.
+/// New Release as an end screen names it, its key and command in the colour of what is typed.
+pub(super) fn new_release_step(screen: &Screen) -> String {
+    format!(
+        "New Release ({} in the chair, or {})",
+        screen.paint(Meaning::Verb, "N"),
+        styled(screen, Meaning::Verb, "zaf release new"),
+    )
+}
+
+/// What the screen shows before a session: the stages of the release as `shown`, the preface and
+/// the `Open it?` question; true to go on.
 fn before_session<R: BufRead, W: Write>(
     screen: &Screen,
     version: &str,
+    shown: &str,
     here: usize,
     phase: Phase,
     input: &mut R,
     out: &mut W,
 ) -> io::Result<bool> {
-    write!(out, "{}", stages_text(screen, version, here))?;
+    write!(out, "{}", stages_text(screen, shown, here))?;
     write!(out, "{}", preface_text(screen, phase))?;
     open_it(screen, version, input, out)
 }
@@ -878,13 +999,13 @@ fn open_it<R: BufRead, W: Write>(
     Ok(false)
 }
 
-/// The build stage: the stages with the last marked, then Q5's question. Yes starts the build in
-/// a process of its own ([`start_detached_build`], 0.6.5 design E4) and follows its record; no, or
-/// closed input, prints the spawn line and exits 0.
-fn build_stage(screen: &Screen, root: &Path, version: &str) -> u8 {
+/// The build stage: the stages of the release as `shown` with the last marked, then Q5's
+/// question. Yes starts the build of `version` in a process of its own ([`start_detached_build`],
+/// 0.6.5 design E4) and follows its record; no, or closed input, prints the spawn line and exits 0.
+fn build_stage(screen: &Screen, root: &Path, version: &str, shown: &str) -> u8 {
     let yes = {
         let mut out = io::stdout().lock();
-        start_build_question(screen, version, &mut io::stdin().lock(), &mut out)
+        start_build_question(screen, version, shown, &mut io::stdin().lock(), &mut out)
     };
     match yes {
         Ok(false) => OK,
@@ -921,17 +1042,18 @@ fn start_detached_build(
     }
 }
 
-/// Draws the stages with the last marked and asks Q5's question; true on a yes. On a no (or
-/// closed input) it prints the spawn line.
+/// Draws the stages of the release as `shown` with the last marked and asks Q5's question; true
+/// on a yes. On a no (or closed input) it prints the spawn line, which names `version`.
 fn start_build_question<R: BufRead, W: Write>(
     screen: &Screen,
     version: &str,
+    shown: &str,
     input: &mut R,
     out: &mut W,
 ) -> io::Result<bool> {
-    write!(out, "{}", stages_text(screen, version, STAGES - 1))?;
+    write!(out, "{}", stages_text(screen, shown, STAGES - 1))?;
     writeln!(out)?;
-    let prompt = screen.paint(Meaning::Bold, &build_question(version));
+    let prompt = screen.paint(Meaning::Bold, &build_question(shown));
     if ask_yes(screen, &prompt, DefaultAnswer::Yes, input, out) {
         writeln!(out)?;
         return Ok(true);

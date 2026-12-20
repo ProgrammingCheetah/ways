@@ -36,6 +36,7 @@ pub mod preflight;
 pub mod profile;
 pub mod projects;
 pub mod release;
+pub mod releases;
 pub mod report;
 pub mod schedule;
 pub mod settings;

@@ -8,8 +8,8 @@ use super::theme::Theme;
 use crate::app::chair::gatherer::GatherEvent;
 use crate::app::chair::{
     BookkeeperView, ChairState, EpicView, InboxItem, NowView, ProblemItem, QuestionView,
-    ReleaseDue, ReleaseVersion, RunningLine, SlotsView, Square, SquareState, TroubleKind,
-    WatchView,
+    ReleaseDue, ReleaseRow, ReleaseVersion, RunningLine, SlotsView, Square, SquareState,
+    TroubleKind, WatchView,
 };
 use crate::app::hub::next::NextKind;
 use crate::app::hub::state::{FixVerb, ProblemKind, TicketCost, WaitKind, WaitState};
@@ -49,7 +49,7 @@ fn ask(
             escalation: None,
             holds: holds.iter().copied().map(TicketId::from).collect(),
         }),
-        begins: None,
+        release: None,
     }
 }
 
@@ -160,7 +160,7 @@ pub fn ways() -> ChairState {
                 link: None,
                 number: None,
                 question: None,
-                begins: None,
+                release: Some(ReleaseVersion::from("0.5.3")),
             },
         ],
         problems: vec![
@@ -198,6 +198,7 @@ pub fn ways() -> ChairState {
             waiting: 2,
             due: vec![ReleaseDue {
                 version: ReleaseVersion::from("0.5.3"),
+                shown: "0.5.3".to_owned(),
                 phase: "design".to_owned(),
                 command: "zaf begin --version 0.5.3".to_owned(),
             }],
@@ -250,9 +251,62 @@ pub fn ways() -> ChairState {
             },
         ],
         versions: Vec::new(),
+        releases: Vec::new(),
         closed: Vec::new(),
         bookkeeper: BookkeeperView::default(),
     }
+}
+
+/// The key of Steadier build, a release labelled before it has a number (0.6.6 D9).
+pub const STEADIER: &str = "01a3185c-5000-7bab-abab-abababababab";
+
+/// A row of Releases for `key`, read as `name`: its number the first word of `name` when that is
+/// one.
+pub fn release_row(key: &str, name: &str, unnumbered: bool) -> ReleaseRow {
+    ReleaseRow {
+        key: ReleaseVersion::from(key),
+        name: name.to_owned(),
+        label: None,
+        out: false,
+        active: true,
+        standing: "build".to_owned(),
+        folder: Some(format!(".teams/releases/{key}")),
+        current: false,
+        unnumbered,
+        number: name
+            .split(' ')
+            .next()
+            .filter(|first| first.starts_with(|c: char| c.is_ascii_digit()))
+            .map(str::to_owned),
+    }
+}
+
+/// ways with both epics of Steadier build, which has no number, its design due, and Releases
+/// listing it by its label beside 0.5.3, a release numbered before labels.
+pub fn steadier() -> ChairState {
+    let mut state = ways();
+    let key = ReleaseVersion::from(STEADIER);
+    for epic in &mut state.epics {
+        epic.release = Some(key.clone());
+    }
+    for item in &mut state.inbox {
+        if item.kind == NextKind::Phase {
+            item.title = "Release Steadier build: its design is due".to_owned();
+            item.command = Some(format!("cd /srv/ways && zaf begin --version {STEADIER}"));
+            item.release = Some(key.clone());
+        }
+    }
+    state.now.due = vec![ReleaseDue {
+        version: key.clone(),
+        shown: "Steadier build".to_owned(),
+        phase: "design".to_owned(),
+        command: format!("zaf begin --version {STEADIER}"),
+    }];
+    state.releases = vec![
+        release_row(STEADIER, "Steadier build", true),
+        release_row("0.5.3", "0.5.3", false),
+    ];
+    state
 }
 
 /// The chair over ways, read, in a terminal of `size`.

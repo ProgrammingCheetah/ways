@@ -83,3 +83,51 @@ fn state_home_replaces_machine_actions_for_the_project() {
     .expect("a place");
     assert_eq!(place.home, std::path::absolute(&machine).expect("absolute"));
 }
+
+/// A phase run of a labelled release with no number leaves `{version}` unset and fills
+/// `{release}` with its key (0.6.6 D31a), where it once filled `{version}` with the key too.
+#[test]
+fn a_phase_run_of_a_release_with_no_number_leaves_version_unset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().join("project");
+    let key = "019b3c2e-5a40-7abc-8def-0123456789ab";
+    let folder = root.join(".teams/releases").join(key);
+    fs::create_dir_all(&folder).expect("release folder");
+    fs::write(folder.join("release.toml"), "label = \"Steadier build\"\n").expect("release.toml");
+    let manifest =
+        format!("{PROJECT}[env]\nSEEN_VERSION = \"{{version}}\"\nSEEN_RELEASE = \"{{release}}\"\n");
+    fs::write(root.join(".zaf.toml"), manifest).expect("manifest");
+    let actions = root.join(".zaf/actions");
+    fs::create_dir_all(&actions).expect("actions");
+    let body = "#!/bin/sh\n# zaf description: dump\n# zaf 1: failed\n\
+                echo \"v=${SEEN_VERSION-unset} r=${SEEN_RELEASE-unset}\" > \"$ZAF_ROOT/seen\"\n";
+    let path = actions.join("dump");
+    fs::write(&path, body).expect("action");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+
+    let phase = PhaseEnv {
+        release: RunRelease::read(&folder, key),
+        phase: "understanding".to_owned(),
+        input: None,
+        ready: None,
+        deliverable: None,
+        lock: None,
+        header: None,
+    };
+    let version = key.to_owned();
+    let outcome = run_named_at(
+        Some(&root),
+        "dump",
+        &[],
+        None,
+        Terminal::Absent,
+        VersionFrom::Given(&version),
+        None,
+        Some(phase),
+    );
+    assert_eq!(outcome.exit, 0, "{:?}", outcome.meaning);
+    let seen = fs::read_to_string(root.join("seen")).expect("the action wrote");
+    assert_eq!(seen.trim(), format!("v=unset r={key}"));
+}

@@ -121,6 +121,7 @@ mod tests {
             now: NowView::default(),
             epics: Vec::new(),
             versions: Vec::new(),
+            releases: Vec::new(),
             closed: Vec::new(),
             bookkeeper: BookkeeperView {
                 due: BatchDue::Now,

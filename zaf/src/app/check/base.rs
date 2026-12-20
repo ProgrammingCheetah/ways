@@ -9,10 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use crate::app::chair::ReleaseVersion;
 use crate::app::local_ci::{gate_repository, gate_tree_logged};
-use crate::app::schedule::gather::integration_branch;
+use crate::app::schedule::gather::integration_branch_of;
 use crate::composition::Composition;
+use crate::domain::ReleaseNumber;
 use crate::ports::{BranchName, CheckState, PortError, TreeId};
 
 /// The remote asked for a branch that tracks none.
@@ -30,34 +30,43 @@ pub struct BaseRun {
     pub output: Option<PathBuf>,
 }
 
-/// Run the gate on the version's integration head; `Passed` with no `[gate] full`.
+/// Run the gate on the integration head of the build numbered `number`; `Passed` with no `[gate]
+/// full`.
 pub fn check_base(
     composition: &Composition,
-    version: &ReleaseVersion,
+    number: &ReleaseNumber,
 ) -> Result<CheckState, PortError> {
-    run_base(composition, version).map(|run| run.state)
+    run_base(composition, number).map(|run| run.state)
 }
 
-/// [`check_base`], with where the gate's output is.
-pub fn run_base(composition: &Composition, version: &ReleaseVersion) -> Result<BaseRun, PortError> {
-    if composition.manifest().gate.is_none() {
-        return Ok(BaseRun {
-            state: CheckState::Passed,
-            output: None,
-        });
+/// [`check_base`], with where the gate's output is. The branch, the gate's key, its `ZAF_VERSION`
+/// and its container are the build's, so all are named by the number, never by a release's key
+/// (0.6.6 design D25).
+pub fn run_base(composition: &Composition, number: &ReleaseNumber) -> Result<BaseRun, PortError> {
+    if let Some(passed) = passed_without_gate(composition) {
+        return Ok(passed);
     }
-    let version: &str = version.as_ref();
     let branch =
-        integration_branch(&composition.manifest().branches, Some(version)).ok_or_else(|| {
+        integration_branch_of(&composition.manifest().branches, number).ok_or_else(|| {
             PortError::Rejected(format!(
-                "[branches] integration makes no usable branch for version {version:?}"
+                "[branches] integration makes no usable branch for version {:?}",
+                number.as_str()
             ))
         })?;
     let tree = head_tree(composition, &branch)?;
-    let (state, output) = gate_tree_logged(composition, version, &tree)?;
+    let (state, output) = gate_tree_logged(composition, number.as_str(), &tree)?;
     Ok(BaseRun {
         state,
         output: Some(output),
+    })
+}
+
+/// How any base answers in a project with no `[gate] full`: passed, with no output. A build with
+/// no number x.y.z, which names no integration branch, starts there as it always has.
+pub fn passed_without_gate(composition: &Composition) -> Option<BaseRun> {
+    composition.manifest().gate.is_none().then_some(BaseRun {
+        state: CheckState::Passed,
+        output: None,
     })
 }
 

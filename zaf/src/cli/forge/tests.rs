@@ -82,6 +82,32 @@ fn a_run_takes_its_meaning() {
 }
 
 #[test]
+fn forge_resolves_zaf_version_to_the_release() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    const UNNUMBERED: &str = "01a3185c-5001-7bab-abab-abababababab";
+    const MANIFEST: &str =
+        "[project]\nname = \"demo\"\n[board]\nkind = \"github-issues\"\nrepo = \"owner/demo\"\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join(".zaf.toml"), MANIFEST).expect("manifest");
+    let composition = Composition::load_with_home(dir.path(), None).expect("loads");
+    for (id, file) in [
+        (ID, "label = \"Steadier build\"\nnumber = \"0.6.7\"\n"),
+        (UNNUMBERED, "label = \"Through the night\"\n"),
+    ] {
+        let folder = crate::app::release::ReleaseFolder::of(dir.path(), composition.manifest(), id);
+        folder.ensure().expect("the release folder");
+        std::fs::write(folder.path().join("release.toml"), file).expect("release.toml");
+    }
+
+    for name in [ID, "0.6.7", " steadier build\n"] {
+        assert_eq!(pr_version(&composition, name), "0.6.7", "{name:?}");
+    }
+    assert_eq!(pr_version(&composition, "through the night"), "");
+    assert_eq!(pr_version(&composition, "0.9.0"), "0.9.0");
+    assert_eq!(pr_version(&composition, ""), "");
+}
+
+#[test]
 fn a_run_name_cannot_move_the_terminal() {
     let runs = [run(CheckBucket::Pass, "a\x1b[2Jb", None)];
     let coloured = drawn(&COLOUR, &runs);

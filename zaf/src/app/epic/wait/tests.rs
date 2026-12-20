@@ -32,10 +32,12 @@ impl Clock for FakeClock {
 }
 
 /// A fake board: one state per read, the last one standing once the script is spent, each with
-/// the same escalated questions.
+/// the same escalated questions. The release the scheduler builds is the one its state names,
+/// one numbered before labels whose number is its key, unless `building` says another key.
 struct FakeGather {
     script: RefCell<VecDeque<Result<ChairState, String>>>,
     escalated: Vec<TicketId>,
+    building: Option<ReleaseVersion>,
     reads: Cell<u32>,
 }
 
@@ -44,6 +46,7 @@ impl FakeGather {
         Self {
             script: RefCell::new(script.into()),
             escalated: Vec::new(),
+            building: None,
             reads: Cell::new(0),
         }
     }
@@ -63,9 +66,18 @@ impl Gather for FakeGather {
         } else {
             script.front().expect("a read").clone()
         }?;
+        let building = self.building.clone().or_else(|| {
+            state
+                .now
+                .watch
+                .as_ref()
+                .filter(|watch| watch.running)
+                .and_then(|watch| watch.version.clone())
+        });
         Ok(Seen {
             state,
             escalated: self.escalated.clone(),
+            building,
         })
     }
 }
@@ -115,6 +127,7 @@ fn state(stage: EpicStage) -> ChairState {
         now: NowView::default(),
         epics: vec![epic(stage)],
         versions: Vec::new(),
+        releases: Vec::new(),
         closed: Vec::new(),
         bookkeeper: crate::app::chair::BookkeeperView::default(),
     }
@@ -137,7 +150,7 @@ fn question_on(raised_on: u64, number: u64) -> InboxItem {
             escalation: None,
             holds: Vec::new(),
         }),
-        begins: None,
+        release: None,
     }
 }
 
@@ -251,6 +264,24 @@ fn with_no_scheduler_for_the_epics_version_its_questions_wait_on_the_engineer() 
         );
         assert_eq!(gather.reads.get(), 1, "{watch:?}: at once");
     }
+}
+
+#[test]
+fn labelled_releases_questions_wait_on_the_bookkeeper_while_its_number_builds() {
+    // The epic names the release by its key; the scheduler's lock holds its number, 0.6.7, which
+    // the read resolves to that key. Nothing escalated: both questions are the Bookkeeper's, so
+    // the wait runs on to its limit.
+    let key = "019b3f2a-7c10-7abc-8def-0123456789ab";
+    let mut asked = asked_of_a_version(EpicStage::Challenged);
+    asked.epics[0].release = Some(ReleaseVersion::from(key));
+    asked.now.watch = Some(scheduler(Some("0.6.7")));
+    let mut gather = FakeGather::new(vec![Ok(asked)]);
+    gather.building = Some(ReleaseVersion::from(key));
+
+    assert_eq!(
+        run_with_bookkeeper(&gather, &FakeClock::default(), 1),
+        Ok(Waited::NothingYet)
+    );
 }
 
 #[test]

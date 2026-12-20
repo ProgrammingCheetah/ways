@@ -73,6 +73,33 @@ fn has_tag_true_and_false() {
 }
 
 #[test]
+fn git_tag_time_is_the_committer_time_of_its_commit() {
+    let (_temp, root) = repository();
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test Author",
+            "-c",
+            "user.email=a@example.com",
+        ])
+        .args(["commit", "--quiet", "--allow-empty", "-m", "Dated"])
+        .env("GIT_AUTHOR_DATE", "@1000000000 +0000")
+        .env("GIT_COMMITTER_DATE", "@1500000000 +0200")
+        .current_dir(&root)
+        .output()
+        .expect("spawn git");
+    assert!(output.status.success(), "commit failed");
+    git(&root, &["tag", "light"]);
+    // An annotated tag carries a time of its own, which is not the commit's.
+    git(&root, &["tag", "-a", "-m", "Annotated", "annotated"]);
+    let committed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    let vcs = GitVcs::new();
+    assert_eq!(vcs.tag_time(&root, "light"), Ok(Some(committed)));
+    assert_eq!(vcs.tag_time(&root, "annotated"), Ok(Some(committed)));
+    assert_eq!(vcs.tag_time(&root, "never"), Ok(None));
+}
+
+#[test]
 fn not_a_repository_is_not_found() {
     let temp = tempfile::tempdir().expect("temp dir");
     let vcs = GitVcs::new();

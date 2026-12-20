@@ -28,17 +28,18 @@ use std::time::SystemTime;
 use crate::app::broker::{self, Broker, BrokerError, Keys};
 use crate::app::build::{self, BuildError, Started};
 use crate::app::chair::ReleaseVersion;
-use crate::app::check::base::run_base;
+use crate::app::check::base::{passed_without_gate, run_base};
 use crate::app::hub::controls::Failure;
 use crate::app::mcp::LineChecker;
 use crate::app::release::{Design, missing_paths_refusal};
+use crate::app::releases::releases_of;
 use crate::app::schedule::lock::Holding;
 use crate::app::spawn::start_record::{self, StartEnd, StartRecord, StartStep};
 use crate::app::spawn::stop::mark;
 use crate::composition::{Composition, state_dir_of};
-use crate::domain::{TestName, failing_tests};
+use crate::domain::{ReleaseNumber, TestName, failing_tests};
 use crate::manifest::scheduler_drops;
-use crate::ports::{CheckState, Holder};
+use crate::ports::{CheckState, Holder, PortError};
 
 /// The folder of the logs inside the state folder.
 const LOGS_DIR: &str = "logs";
@@ -153,13 +154,19 @@ pub fn start_detached(
     start(root, version, processes).map(|start| start.pid())
 }
 
-/// The start of `version`'s build, run inside the scheduler's own process, `process` (0.6.5 design
-/// D1): the integration branch is opened first, so a version's first start has a tree to check,
-/// then the base is checked ([`check_start`]), then the papers are put on the branch. Each step
-/// is written to the start's record before it runs, then how the start ended.
+/// The start of the build of the release stored under `version`, its key, run inside the
+/// scheduler's own process, `process` (0.6.5 design D1): the integration branch is opened first,
+/// so a version's first start has a tree to check, then the base is checked ([`check_start`]),
+/// then the papers are put on the branch. Each step is written to the start's record, which names
+/// the release by its key, before it runs, then how the start ended.
+///
+/// The papers are the key's and the base is the build's, `number`'s (0.6.6 design D25): a release
+/// numbered before labels has its key for its number. One with no number x.y.z has no branch whose
+/// base could be checked.
 pub fn run_start(
     composition: &Composition,
     version: &ReleaseVersion,
+    number: Option<&ReleaseNumber>,
     process: &Holder,
 ) -> Result<Started, BuildError> {
     let state_dir = composition.state_dir();
@@ -179,7 +186,9 @@ pub fn run_start(
         record.since = SystemTime::now();
         write_record(&state_dir, &record);
         match step {
-            StartStep::CheckingBase => check_start(composition, version, &mut output, &mut failing),
+            StartStep::CheckingBase => {
+                check_start(composition, version, number, &mut output, &mut failing)
+            }
             StartStep::OpeningBranch | StartStep::PlacingPapers | StartStep::Up => Ok(()),
         }
     });
@@ -199,11 +208,13 @@ pub fn run_start(
     started
 }
 
-/// Refuses a start whose design names `existing` paths the integration branch does not hold, and
-/// one whose base is red or cannot be checked; `output` takes the file of the gate's output.
+/// Refuses a start whose design, read by the key `version`, names `existing` paths the
+/// integration branch does not hold, and one whose base, the build `number`'s, is red or cannot be
+/// checked; `output` takes the file of the gate's output.
 fn check_start(
     composition: &Composition,
     version: &ReleaseVersion,
+    number: Option<&ReleaseNumber>,
     output: &mut Option<PathBuf>,
     failing: &mut Vec<TestName>,
 ) -> Result<(), BuildError> {
@@ -220,15 +231,16 @@ fn check_start(
     {
         return Err(BuildError::Refused(why));
     }
-    let run = run_base(composition, version).map_err(|error| {
-        BuildError::Refused(format!(
-            "the base of {text} could not be checked, so the build does not start: {error}"
-        ))
-    })?;
+    let run = match number {
+        Some(number) => run_base(composition, number),
+        None => passed_without_gate(composition).ok_or_else(|| no_number(text)),
+    }
+    .map_err(|error| BuildError::Refused(unchecked_base(text, &error)))?;
     *output = run.output;
     match run.state {
         CheckState::Failed => {
-            let (why, names) = base_refusal(text, output.as_deref());
+            let base = number.map_or(text, ReleaseNumber::as_str);
+            let (why, names) = base_refusal(base, text, output.as_deref());
             *failing = names;
             Err(BuildError::Refused(why))
         }
@@ -236,23 +248,38 @@ fn check_start(
     }
 }
 
-/// The sentence of a start refused on a red base of `version`.
-pub fn red_base(version: &str) -> String {
+/// Why the release stored under `key` has no base to check: it has no number x.y.z.
+pub fn no_number(key: &str) -> PortError {
+    PortError::Rejected(format!(
+        "{key} has no number x.y.z, so no integration branch is named by it"
+    ))
+}
+
+/// The sentence of a start refused because the base of the release stored under `key` could not
+/// be checked.
+fn unchecked_base(key: &str, error: &PortError) -> String {
+    format!("the base of {key} could not be checked, so the build does not start: {error}")
+}
+
+/// The sentence of a start refused on a red base: `base` is the build's, its number, and the
+/// command it names takes `key`, the release's key, as every command zaf prints for the Engineer
+/// to copy does (0.6.6 design D9); `zaf check base` resolves it to the number again (D8).
+pub fn red_base(base: &str, key: &str) -> String {
     format!(
-        "red base: the gate fails on the base of {version}; fix it, then start again \
-         (zaf check base --version {version} has the gate's lines)"
+        "red base: the gate fails on the base of {base}; fix it, then start again \
+         (zaf check base --version {key} has the gate's lines)"
     )
 }
 
 /// How many of the gate output's last lines a refusal quotes when no failing test is named.
 const QUOTED_LINES: usize = 15;
 
-/// The sentence of a start refused on a red base of `version`, and the failing tests the gate's
-/// `output` file names (0.6.5 design D3). With none named, the sentence quotes the output's last
-/// lines. The file's path is the record's `output`, which the screens print. An unreadable file
-/// adds nothing.
-pub fn base_refusal(version: &str, output: Option<&Path>) -> (String, Vec<TestName>) {
-    let mut why = red_base(version);
+/// The sentence of a start refused on a red base ([`red_base`] of `base` and `key`), and the
+/// failing tests the gate's `output` file names (0.6.5 design D3). With none named, the sentence
+/// quotes the output's last lines. The file's path is the record's `output`, which the screens
+/// print. An unreadable file adds nothing.
+pub fn base_refusal(base: &str, key: &str, output: Option<&Path>) -> (String, Vec<TestName>) {
+    let mut why = red_base(base, key);
     let Some(path) = output else {
         return (why, Vec::new());
     };
@@ -295,11 +322,12 @@ fn start_with(
         return Ok(Start::Running(holding));
     }
     let program = processes.program().map_err(Failure::Failed)?;
+    let build = build_name(root, version);
     let launch = Launch {
         program,
-        args: watch_args(version),
+        args: watch_args(&build),
         folder: root.to_owned(),
-        log: state_dir.join(LOGS_DIR).join(log_name(now, version)),
+        log: state_dir.join(LOGS_DIR).join(log_name(now, &build)),
         dropped: dropped(names.iter().map(OsString::as_os_str)),
     };
     let pid = processes.detach(&launch).map_err(Failure::Failed)?;
@@ -307,6 +335,25 @@ fn start_with(
         pid,
         log: launch.log,
     })
+}
+
+/// What the build of the release `version` names goes by: its number (0.6.6 design D25), which the
+/// scheduler's lock holds, so the detached log is found by the lock's version
+/// ([`crate::app::schedule::lock`]) whichever of the release's names the starter gave (the chair
+/// gives its key). The name as given when the project's releases do not say: a release numbered
+/// before labels is its number, and one with no number yet the scheduler refuses by that name.
+fn build_name(root: &Path, version: &ReleaseVersion) -> ReleaseVersion {
+    let Ok(composition) = Composition::load(root) else {
+        return version.clone();
+    };
+    releases_of(&composition)
+        .resolve(version.as_str())
+        .ok()
+        .and_then(|release| release.number.as_ref())
+        .map_or_else(
+            || version.clone(),
+            |number| ReleaseVersion::from(number.as_str()),
+        )
 }
 
 /// Serves the broker of the scheduler of `composition`'s project on [`broker_socket`], with

@@ -28,6 +28,7 @@ use crate::app::hub::next::NextKind;
 pub use crate::app::hub::state::FixVerb;
 use crate::app::hub::state::{ProblemKind, TicketCost, WaitState};
 use crate::app::release::Phase;
+use crate::app::releases::NewRelease;
 use crate::domain::{
     BatchDue, ClosedEpic, EpicStage, RulingText, TicketId, TypedRulingError, VersionState,
     check_typed_ruling, printable,
@@ -41,18 +42,44 @@ pub mod gatherer;
 pub mod load;
 pub mod look;
 pub mod pending;
+mod releases;
 pub mod snapshot;
 #[cfg(test)]
 mod versions_tests;
 
 pub use build::{SettingSource, build, build_with, slots_source, start_view};
 pub use facts::{BookkeeperFacts, archived_questions};
+pub use releases::{ReleaseRow, release_rows};
 
 pub use crate::domain::ReleaseVersion;
 
 text_newtype! {
     /// A problem's fix as it reads: `cd /srv/ways && zaf profile init`.
     FixCommand
+}
+
+/// The command of a number line, before the release's key.
+pub const NUMBER_COMMAND: &str = "zaf release number ";
+
+/// The command New Release runs by hand.
+pub const NEW_RELEASE_COMMAND: &str = "zaf release new";
+
+/// The title of a Ready to Sign line, before its release as shown.
+const READY_TO_SIGN: &str = "Ready to Sign: ";
+
+/// What follows the last signature of a release with no number (0.6.6 D22).
+const NUMBER_NEXT: &str = "its number is due";
+
+/// What follows the last signature of a numbered release.
+const BUILD_NEXT: &str = "b starts the build";
+
+/// The release `key` as `state` names it (0.6.6 D9), and what follows its last signature; its key
+/// and the build before a read.
+fn signed_release(state: Option<&ChairState>, key: &ReleaseVersion) -> (String, &'static str) {
+    state.map_or_else(
+        || (key.to_string(), BUILD_NEXT),
+        |state| (state.release_name(key), state.after_signing(key)),
+    )
 }
 
 /// One version as the chair shows it.
@@ -98,8 +125,12 @@ pub struct ChairState {
     pub now: NowView,
     /// The open epics, in issue order.
     pub epics: Vec<EpicView>,
-    /// The versions the epics are of, with each one's state (design 0.6.5, D30).
+    /// The versions the epics are of, with each one's state (design 0.6.5, D30), in the one
+    /// order of releases (0.6.6 design D10).
     pub versions: Vec<VersionView>,
+    /// Every release, in the one order, as the Releases box lists them (0.6.6 design D15).
+    #[serde(default)]
+    pub releases: Vec<ReleaseRow>,
     /// The closed epics of the active versions, read with every refresh: number, title and
     /// version only.
     pub closed: Vec<ClosedEpic>,
@@ -164,12 +195,11 @@ impl ChairState {
         }
     }
 
-    /// The inbox items that wait on the Engineer: all but the offer to begin the next version,
-    /// which waits on nobody.
+    /// The inbox items that wait on the Engineer: all but New Release, which waits on nobody.
     pub fn waiting(&self) -> usize {
         self.inbox
             .iter()
-            .filter(|item| item.begins.is_none())
+            .filter(|item| item.kind != NextKind::NewRelease)
             .count()
     }
 
@@ -225,26 +255,98 @@ impl ChairState {
         shown
     }
 
-    /// The Ready to Sign line of `version`, in the place of `first`, its first epic's line.
+    /// The Ready to Sign line of `version`, in the place of `first`, its first epic's line: the
+    /// release named as shown (0.6.6 D9), its key in [`InboxItem::release`].
     fn ready_to_sign(&self, version: &ReleaseVersion, first: &InboxItem) -> InboxItem {
         let none = BTreeSet::new();
         let epics: Vec<&EpicView> = self.unsigned_epics(Some(version), &none).collect();
         let n = epics.len();
         let word = if n == 1 { "epic" } else { "epics" };
+        let name = self.release_name(version);
         InboxItem {
             kind: NextKind::Sign,
-            title: format!("Ready to Sign: {version} ({n} {word})"),
+            title: format!("{READY_TO_SIGN}{name} ({n} {word})"),
             blocks: epics
                 .iter()
                 .map(|epic| epic.total.saturating_sub(epic.done))
                 .sum(),
-            how: format!("Read the {n} unsigned {word} of {version}, then sign them."),
+            how: format!("Read the {n} unsigned {word} of {name}, then sign them."),
             command: None,
             link: first.link.clone().filter(|_| n == 1),
             number: None,
             question: None,
-            begins: None,
+            release: Some(version.clone()),
         }
+    }
+
+    /// What the Engineer reads for the release `key` (0.6.6 D9): its name as Releases lists it,
+    /// else `key` itself.
+    pub fn release_name(&self, key: &ReleaseVersion) -> String {
+        self.release_row(key)
+            .map_or_else(|| key.to_string(), |row| row.name.clone())
+    }
+
+    /// The row of the release `key` in Releases, when it is listed: by its key, else by its
+    /// number, which a build started by its number holds (D8).
+    pub fn release_row(&self, key: &ReleaseVersion) -> Option<&ReleaseRow> {
+        self.releases
+            .iter()
+            .find(|row| &row.key == key)
+            .or_else(|| {
+                self.releases
+                    .iter()
+                    .find(|row| row.number.as_deref() == Some(key.as_ref()))
+            })
+    }
+
+    /// What follows once every epic of the release `key` is signed: its number when it has none,
+    /// since nothing of it builds without one (0.6.6 D22), else the build. The one place the
+    /// chair makes that choice: the epic's page, the status line while the signature waits and
+    /// what it says once written all read it.
+    pub fn after_signing(&self, key: &ReleaseVersion) -> &'static str {
+        if self.release_row(key).is_some_and(|row| row.unnumbered) {
+            NUMBER_NEXT
+        } else {
+            BUILD_NEXT
+        }
+    }
+
+    /// The state with a line in Waiting on You for each release of `unnumbered`, its key and
+    /// its shown name, that is Selected: it has an open epic and each one is signed (0.6.6 D21).
+    /// The lines stand before New Release, which ends the list (D33).
+    #[must_use]
+    pub fn with_number_lines(&self, unnumbered: &[(ReleaseVersion, String)]) -> Self {
+        let mut shown = self.clone();
+        let lines = unnumbered.iter().filter_map(|(key, name)| {
+            let epics: Vec<&EpicView> = self
+                .epics
+                .iter()
+                .filter(|epic| !epic.closed && epic.release.as_ref() == Some(key))
+                .collect();
+            let selected =
+                !epics.is_empty() && epics.iter().all(|epic| epic.stage != EpicStage::Unsigned);
+            selected.then(|| InboxItem {
+                kind: NextKind::Number,
+                title: format!("Number for {name}: its epics are signed"),
+                blocks: epics
+                    .iter()
+                    .map(|epic| epic.total.saturating_sub(epic.done))
+                    .sum(),
+                how: format!("Give {name} its number: nothing of it builds without one."),
+                command: Some(format!("{NUMBER_COMMAND}{key}")),
+                link: None,
+                number: None,
+                question: None,
+                release: Some(key.clone()),
+            })
+        });
+        let at = shown
+            .inbox
+            .iter()
+            .position(|item| item.kind == NextKind::NewRelease)
+            .unwrap_or(shown.inbox.len());
+        shown.inbox.splice(at..at, lines);
+        shown
     }
 
     /// The current version, when one is marked.
@@ -264,6 +366,16 @@ impl ChairState {
             .is_some_and(|view| matches!(view.state, VersionState::Archived(_)))
     }
 
+    /// Where `release` stands among [`versions`](Self::versions), which are in the one order;
+    /// no release, or one not among them, stands after them all.
+    #[must_use]
+    pub fn place(&self, release: Option<&ReleaseVersion>) -> usize {
+        self.versions
+            .iter()
+            .position(|view| Some(&view.version) == release)
+            .unwrap_or(usize::MAX)
+    }
+
     /// The archived versions among [`versions`](Self::versions).
     pub fn archived_versions(&self) -> Vec<ReleaseVersion> {
         self.versions
@@ -277,7 +389,8 @@ impl ChairState {
     /// every closed one of the active versions, each epic of an archived version only with
     /// `switches.archived` (its closed epics being `archived_closed`, read when that was first
     /// asked), and with `switches.only_current` only the current version's, which wins over the
-    /// other. An epic of no version shows, marked, unless only the current version does.
+    /// other. An epic of no version shows, marked, unless only the current version does. They are
+    /// grouped by release, in the one order, and by issue within one.
     #[must_use]
     pub fn listed(&self, switches: Switches, archived_closed: &[ClosedEpic]) -> Self {
         let mut shown = self.clone();
@@ -299,7 +412,7 @@ impl ChairState {
                 switches.archived || epic.release.as_ref().is_none_or(|v| !self.withheld(v))
             }
         });
-        epics.sort_by_key(|epic| epic.number);
+        epics.sort_by_key(|epic| (self.place(epic.release.as_ref()), epic.number));
         shown.epics = epics;
         shown
     }
@@ -355,12 +468,33 @@ pub struct InboxItem {
     pub number: Option<TicketId>,
     /// The question in full, for a question, a door or a failed phase's question.
     pub question: Option<QuestionView>,
-    /// The version it offers to begin, for the offer the inbox makes when no release is due
-    /// (F16); none for everything else.
-    pub begins: Option<ReleaseVersion>,
+    /// The key of the release the line is about (0.6.6 D35), which its title names as shown
+    /// (D9): a release's phase due, its Ready to Sign line and its number line; none for any
+    /// other. What needs the key (`R`, Enter, the cursor's wait after New Release) reads it here,
+    /// never from the title.
+    #[serde(default)]
+    pub release: Option<ReleaseVersion>,
 }
 
 impl InboxItem {
+    /// New Release, the last line of Waiting on You (0.6.6 D33): Enter on it, or `N`, makes a
+    /// release labelled New Release, its Understanding due. It waits on no one.
+    pub fn new_release() -> Self {
+        Self {
+            kind: NextKind::NewRelease,
+            title: "New Release".to_owned(),
+            blocks: 0,
+            how: "Makes a release labelled New Release, its Understanding due, or hands back the \
+                  one not archived; then Enter on its Understanding line opens it."
+                .to_owned(),
+            command: Some(NEW_RELEASE_COMMAND.to_owned()),
+            link: None,
+            number: None,
+            question: None,
+            release: None,
+        }
+    }
+
     /// Whether the answer box can rule it: it is a question.
     pub fn answerable(&self) -> bool {
         self.question.is_some() && self.number.is_some()
@@ -562,8 +696,11 @@ pub struct RunningLine {
 /// A release whose objectives or design are due.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseDue {
-    /// The version.
+    /// The release's key.
     pub version: ReleaseVersion,
+    /// What the Engineer reads (0.6.6 D9).
+    #[serde(default)]
+    pub shown: String,
     /// The phase due: `objectives` or `design`.
     pub phase: String,
     /// The command that runs it by hand.
@@ -780,8 +917,9 @@ impl ChairAction {
         }
     }
 
-    /// What it does, in a few words: `#285 ruled`.
-    pub fn done_words(&self) -> String {
+    /// What it does, in a few words: `#285 ruled`; the last signature of a release names it as
+    /// `state` shows it (0.6.6 D9) and what follows ([`ChairState::after_signing`]).
+    pub fn done_words(&self, state: Option<&ChairState>) -> String {
         match self {
             Self::Rule(ruling) => format!("{} ruled", ruling.question),
             Self::Fix(fix) => format!("zaf {} runs", fix.args().join(" ")),
@@ -790,7 +928,10 @@ impl ChairAction {
                 version: Some(version),
                 last: true,
                 ..
-            }) => format!("epic {epic} signed, the last of {version}: then b starts the build"),
+            }) => {
+                let (name, next) = signed_release(state, version);
+                format!("epic {epic} signed, the last of {name}: then {next}")
+            }
             Self::Sign(signing) => format!("epic {} signed", signing.epic),
         }
     }
@@ -893,6 +1034,34 @@ pub trait ChairActions: Send + Sync {
             "this chair cannot sign a version".to_owned(),
         ))
     }
+
+    /// Gives a release its number as `give_number` does, refused inside an instance: the release
+    /// as shown. The default says it cannot.
+    fn give_number(&self, giving: &NumberGiving) -> Result<String, Failure> {
+        let _ = giving;
+        Err(Failure::Failed(
+            "this chair cannot give a number".to_owned(),
+        ))
+    }
+
+    /// Gives a release the label typed as `rename` does (0.6.6 D35), refused inside an instance:
+    /// the release as shown now (D9). The default says it cannot.
+    fn rename(&self, renaming: &Renaming) -> Result<String, Failure> {
+        let _ = renaming;
+        Err(Failure::Failed(
+            "this chair cannot rename a release".to_owned(),
+        ))
+    }
+
+    /// Makes a New Release in the project at `root` as `new_release` does (0.6.6 D32, D33),
+    /// refused inside an instance: its key, or the key of the one not archived. The default says
+    /// it cannot.
+    fn new_release(&self, root: &Path) -> Result<NewRelease, Failure> {
+        let _ = root;
+        Err(Failure::Failed(
+            "this chair cannot make a release".to_owned(),
+        ))
+    }
 }
 
 /// The Engineer's yes to signing a version: each epic with the hash of the text the box asked on.
@@ -904,6 +1073,28 @@ pub struct VersionSigning {
     pub version: ReleaseVersion,
     /// Each epic as it read when the box asked.
     pub shown: Vec<ShownEpic>,
+}
+
+/// The number typed into the number box for a release whose epics are all signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberGiving {
+    /// The project's root.
+    pub root: PathBuf,
+    /// The release's key.
+    pub version: ReleaseVersion,
+    /// The number as typed.
+    pub number: String,
+}
+
+/// The label typed into the rename box for a release (0.6.6 D35).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renaming {
+    /// The project's root.
+    pub root: PathBuf,
+    /// The release's key.
+    pub version: ReleaseVersion,
+    /// The label as typed.
+    pub label: String,
 }
 
 /// How writing an action went.
@@ -1004,6 +1195,13 @@ impl Outcome {
 
     /// What happened, in one line: `#285 ruled; #273 ready`, or why it was not.
     pub fn line(&self) -> String {
+        self.line_in(None)
+    }
+
+    /// [`line`](Self::line), a release named as `state` shows it (0.6.6 D9): the last epic of a
+    /// release signed says what follows ([`ChairState::after_signing`]). Before a read, the key
+    /// and the build.
+    pub fn line_in(&self, state: Option<&ChairState>) -> String {
         match self {
             Self::Ruled {
                 question,
@@ -1029,7 +1227,8 @@ impl Outcome {
                 builds: Some(version),
                 ..
             } => {
-                format!("epic {epic} signed; every epic of {version} is signed: b starts the build")
+                let (name, next) = signed_release(state, version);
+                format!("epic {epic} signed; every epic of {name} is signed: {next}")
             }
             Self::Signed { epic, .. } => format!("epic {epic} signed; zaf plans its tickets"),
             Self::NotSigned { epic, why } => format!("epic {epic} was not signed: {why}"),

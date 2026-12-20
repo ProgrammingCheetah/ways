@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::domain::{Profile, ReleaseVersion, RuntimeKind};
+use crate::app::release::ReleaseFolder;
+use crate::composition::Composition;
+use crate::domain::{Profile, Release, ReleaseNumber, ReleaseVersion, RuntimeKind, VersionState};
 use crate::manifest::{
-    BranchPattern, CheckTarget, CommandLine, Effort, ForgeUrl, HomeKind, HomeLink, ModelName,
-    ProjectName, RepoName, Rung, RunnerName,
+    BranchPattern, CheckTarget, CommandLine, Effort, EnvRelease, ForgeUrl, HomeKind, HomeLink,
+    ModelName, ProjectName, RepoName, Rung, RunnerName,
 };
 
 const MINIMAL: &str = r#"
@@ -840,12 +842,57 @@ fn the_pack_comes_from_a_path_or_a_tag_never_both() {
     assert!(load(&with("[pack]\nbranch = \"x\"\n")).is_err());
 }
 
+/// A release made from 0.6.6 on: keyed by its ID, with `number` once given.
+fn labelled_release(number: Option<&str>) -> Release {
+    Release {
+        key: ReleaseVersion::from("019b2f00-0000-7000-8000-000000000000"),
+        id: None,
+        label: None,
+        number: number.map(|text| ReleaseNumber::parse(text).expect("a number")),
+        made: None,
+        released_at: None,
+        state: VersionState::Active,
+    }
+}
+
+const RELEASE_PATTERNS: &str =
+    "[env]\nBASE = \"feature/{version}\"\nPAPERS = \"papers/{release}\"\nPLAIN = \"x\"\n";
+
+#[test]
+fn env_version_pattern_is_the_number_and_release_pattern_the_key() {
+    let manifest = load(&with(RELEASE_PATTERNS)).expect("loads");
+    let release = labelled_release(Some("0.6.7"));
+    let resolved = manifest
+        .env
+        .resolve(Path::new("/p"), EnvRelease::from(&release));
+    assert_eq!(resolved["BASE"], "feature/0.6.7");
+    assert_eq!(
+        resolved["PAPERS"],
+        "papers/019b2f00-0000-7000-8000-000000000000"
+    );
+}
+
+#[test]
+fn env_value_naming_version_is_unset_for_an_unnumbered_release() {
+    let manifest = load(&with(RELEASE_PATTERNS)).expect("loads");
+    let release = labelled_release(None);
+    let resolved = manifest
+        .env
+        .resolve(Path::new("/p"), EnvRelease::from(&release));
+    assert!(!resolved.contains_key("BASE"), "{resolved:?}");
+    assert_eq!(
+        resolved["PAPERS"],
+        "papers/019b2f00-0000-7000-8000-000000000000"
+    );
+    assert_eq!(resolved["PLAIN"], "x");
+}
+
 #[test]
 fn env_table_parses_string_pairs() {
     // Without an [env] table nothing changes.
     let none = load(MINIMAL).expect("loads");
     assert!(none.env.is_empty());
-    let resolved = none.env.resolve(Path::new("/p"), None).expect("resolves");
+    let resolved = none.env.resolve(Path::new("/p"), EnvRelease::default());
     assert!(resolved.is_empty());
     // String pairs parse, and the placeholders resolve to the root and the version.
     let manifest = load(&with(
@@ -855,10 +902,10 @@ fn env_table_parses_string_pairs() {
     assert_eq!(manifest.env.vars().len(), 4);
     assert_eq!(manifest.env.vars()["PLAIN"], "x");
     assert_eq!(manifest.env.vars()["BASE"], "feature/{version}");
-    let resolved = manifest
-        .env
-        .resolve(Path::new("/work/proj"), Some("0.2.0"))
-        .expect("resolves");
+    let resolved = manifest.env.resolve(
+        Path::new("/work/proj"),
+        EnvRelease::of_version(Some("0.2.0")),
+    );
     assert_eq!(resolved["CARGO_TARGET_DIR"], "/work/proj/.cache/target");
     assert_eq!(resolved["BASE"], "feature/0.2.0");
     assert_eq!(resolved["PLAIN"], "x");
@@ -866,21 +913,12 @@ fn env_table_parses_string_pairs() {
         resolved["BRACES"], "{a} /work/proj/work/proj {",
         "other braces stay as written"
     );
-    // A value that uses {version} needs one; the error names the variable.
-    let error = manifest
-        .env
-        .resolve(Path::new("/p"), None)
-        .expect_err("no version");
-    assert!(
-        matches!(&error, ManifestError::EnvNeedsVersion { name } if name == "BASE"),
-        "{error}"
-    );
     // A root holding a placeholder is not resolved a second time.
     let manifest = load(&with("[env]\nA = \"{root}\"\nB = \"{version}\"\n")).expect("loads");
-    let resolved = manifest
-        .env
-        .resolve(Path::new("/odd/{version}"), Some("1"))
-        .expect("resolves");
+    let resolved = manifest.env.resolve(
+        Path::new("/odd/{version}"),
+        EnvRelease::of_version(Some("1")),
+    );
     assert_eq!(resolved["A"], "/odd/{version}");
     // Names a process cannot carry are refused.
     for name in ["\"A=B\"", "\"1A\"", "\"A-B\"", "\"\"", "\"A B\""] {
@@ -1107,6 +1145,55 @@ fn version_maps_a_type_to_another_strategy() {
     assert!(
         !bug.iter().any(|name| name.as_str() == "fast"),
         "a type the version leaves out keeps [phases]"
+    );
+}
+
+/// The project loaded with one release folder labelled `Steadier build`, keyed `ID`, and
+/// these `[versions]` tables.
+fn load_with_labelled_release(tables: &str) -> Result<Manifest, ManifestError> {
+    let text = with(&format!("{STRATEGIES}[phases]\nTask = \"build\"\n{tables}"));
+    let (_temp, root, _) = layered(&[(".zaf.toml", &text)]);
+    let loaded = Composition::load_with_home(&root, None).expect("loads before the release");
+    let folder = ReleaseFolder::of(&root, loaded.manifest(), ID);
+    folder.ensure().expect("a release folder");
+    std::fs::write(
+        folder.path().join("release.toml"),
+        "label = \"Steadier build\"\n",
+    )
+    .expect("the release file");
+    Composition::load_with_home(&root, None).map(|composition| composition.manifest().clone())
+}
+
+const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+
+#[test]
+fn versions_table_takes_a_release_by_its_label() {
+    let manifest = load_with_labelled_release(
+        "[versions.\"steadier build\".phases]\nTask = \"build-fast\"\n\
+         [versions.\"0.7.0\".phases]\nTask = \"build-fast\"\n",
+    )
+    .expect("loads");
+    for name in [ID, "0.7.0"] {
+        let list = manifest
+            .phase_list("Task", Some(&ReleaseVersion::from(name)))
+            .expect("Task");
+        assert!(
+            list.iter().any(|action| action.as_str() == "fast"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn two_versions_tables_of_one_release_are_refused() {
+    let error = load_with_labelled_release(&format!(
+        "[versions.\"Steadier build\".phases]\nTask = \"build-fast\"\n\
+         [versions.\"{ID}\".phases]\nTask = \"build\"\n"
+    ))
+    .expect_err("one release, two tables");
+    assert!(
+        matches!(error, ManifestError::VersionTabledTwice { .. }),
+        "{error}"
     );
 }
 

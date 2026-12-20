@@ -45,10 +45,11 @@ use std::time::SystemTime;
 
 use crate::adapters::process;
 use crate::adapters::runner::{ERRORS_FILE, ProcessRunner, single_quote};
+use crate::app::actions::{RunVars, run_vars};
 use crate::app::bookkeeper::brief::{BatchBrief, PAPERS_DIR, Paper, write_brief_ruled};
 use crate::app::bookkeeper::runs::{BATCH_FILE, BOOKKEEPER_ROLE};
 use crate::app::chair::ReleaseVersion;
-use crate::app::launch::stage_papers;
+use crate::app::launch::{papers_release, stage_papers};
 use crate::app::schedule::{binary, request as tick_request};
 use crate::app::spawn::runs;
 use crate::app::spawn::{BRIEF_FILE, LaunchExit, PlannedLaunch, ROLES_DIR, SpawnError, lock};
@@ -67,9 +68,6 @@ pub const BOOKKEEPER_BRIEF: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/spawn/bookkeeper-brief.md"
 ));
-
-/// The variable that names the release the build builds toward, kept for the instance.
-const VERSION_VAR: &str = crate::app::actions::VERSION_VAR;
 
 /// The Bookkeeper's workspace, under the state folder: a checkout of the main branch's head.
 pub const WORKSPACE_DIR: &str = "bookkeeper-workspace";
@@ -248,11 +246,8 @@ fn fill(
         &standing,
         &absolute_run.join(crate::app::bookkeeper::brief::BRIEF_FILE),
     );
-    let mut env: BTreeMap<String, String> = composition
-        .project_env(Some(version.as_ref()))
-        .map_err(|error| refused(&error.to_string()))?;
+    let mut env = release_env(composition, version);
     env.insert(INSTANCE_VAR.to_owned(), instance.to_string());
-    env.insert(VERSION_VAR.to_owned(), version.as_ref().to_owned());
     env.insert(RUN_VAR.to_owned(), absolute_run.display().to_string());
     let request = RunRequest {
         role: instance.role.clone(),
@@ -267,6 +262,19 @@ fn fill(
         .role_launch_in(&request, &workspace)
         .map_err(unbuilt)?;
     Ok((request, workspace))
+}
+
+/// The variables of the release the batch is of, `version` any of its names (0.6.6 design D8,
+/// D26): the manifest's `[env]` filled for it, then the variables that name it ([`run_vars`]).
+fn release_env(composition: &Composition, version: &ReleaseVersion) -> BTreeMap<String, String> {
+    let RunVars { mut env, names } = run_vars(
+        composition.root(),
+        composition.manifest(),
+        Some(version.as_ref()),
+        None,
+    );
+    env.extend(names);
+    env
 }
 
 /// The brief's facts: the batch, the other open questions, the open escalations, the papers and
@@ -312,7 +320,8 @@ fn run_papers(
     version: &ReleaseVersion,
     run_dir: &Path,
 ) -> Result<Vec<Paper>, SpawnError> {
-    let mut papers = stage_papers(composition, version, run_dir)?;
+    let release = papers_release(composition, version.as_ref())?;
+    let mut papers = stage_papers(composition, &release, run_dir)?;
     for paper in papers.iter_mut().filter(|paper| paper.signed) {
         if let Some(file) = Path::new(paper.name.as_str()).file_name() {
             let copy = run_dir.join(PAPERS_DIR).join(file);

@@ -934,8 +934,8 @@ fn the_open_epics_are_kept_for_the_challenge_deadline() {
     assert_eq!(epics, [id(EPIC), id(4)]);
 }
 
-/// The integration branch of version `v1` under the default pattern.
-const BASE: &str = "feature/v1";
+/// The integration branch of version `0.1.0` under the default pattern.
+const BASE: &str = "feature/0.1.0";
 
 fn base_check(state: CheckState) -> Check {
     Check {
@@ -946,28 +946,27 @@ fn base_check(state: CheckState) -> Check {
 }
 
 #[test]
-fn the_integration_branch_is_the_pattern_with_the_version_filled() {
+fn integration_branch_of_fills_the_number() {
     let branches = |pattern: &str| crate::manifest::BranchesSection {
         integration: pattern.into(),
         ..crate::manifest::BranchesSection::default()
     };
-    let default = crate::manifest::BranchesSection::default();
+    let number = ReleaseNumber::parse("0.6.7").expect("a number");
     assert_eq!(
-        integration_branch(&default, Some("0.4.0")),
-        Some(BranchName::from("feature/0.4.0"))
+        integration_branch_of(&crate::manifest::BranchesSection::default(), &number),
+        Some(BranchName::from("feature/0.6.7"))
     );
-    assert_eq!(integration_branch(&default, None), None);
-    assert_eq!(integration_branch(&default, Some("")), None);
-    // A pattern with no version needs none; one that names the epic is no one branch.
+    // A pattern with no version is the one branch of every release.
     assert_eq!(
-        integration_branch(&branches("develop"), None),
+        integration_branch_of(&branches("develop"), &number),
         Some(BranchName::from("develop"))
     );
+    // A pattern that names no one branch, or no usable name, gives none.
     assert_eq!(
-        integration_branch(&branches("feature/{version}-{epic}"), Some("1")),
+        integration_branch_of(&branches("feature/{version}-{epic}"), &number),
         None
     );
-    assert_eq!(integration_branch(&branches("-x"), None), None);
+    assert_eq!(integration_branch_of(&branches("-x"), &number), None);
 }
 
 #[test]
@@ -979,7 +978,7 @@ fn the_integration_branchs_checks_are_read_once_and_handed_to_every_ticket() {
     scene
         .forge
         .set_branch(BASE, "b1", vec![base_check(CheckState::Pending)]);
-    let gathered = scene.gather_for_version("v1");
+    let gathered = scene.gather_for_version("0.1.0");
     assert_eq!(scene.forge.branch_reads(), 1, "once a tick, not per ticket");
     let read = BaseFacts {
         head: Some(CommitId::from("b1")),
@@ -1011,7 +1010,7 @@ fn a_ticket_at_its_merge_waits_on_the_integration_branchs_pending_checks() {
     scene
         .forge
         .set_branch(BASE, "b1", vec![base_check(CheckState::Pending)]);
-    let gathered = scene.gather_for_version("v1");
+    let gathered = scene.gather_for_version("0.1.0");
     assert_eq!(
         place(&gathered.tickets[0], time(100)),
         Place::Waiting([WaitingOn::Base(CommitId::from("b1"))].into())
@@ -1019,7 +1018,7 @@ fn a_ticket_at_its_merge_waits_on_the_integration_branchs_pending_checks() {
     // Once they ended, green or red, it is in the lane at its merge.
     for ended in [CheckState::Passed, CheckState::Failed] {
         scene.forge.set_branch(BASE, "b1", vec![base_check(ended)]);
-        let gathered = scene.gather_for_version("v1");
+        let gathered = scene.gather_for_version("0.1.0");
         assert!(
             matches!(
                 place(&gathered.tickets[0], time(100)),
@@ -1039,7 +1038,7 @@ fn a_branch_read_that_fails_fails_nothing_holds_nothing_and_is_named() {
         .forge
         .set_branch(BASE, "b1", vec![base_check(CheckState::Pending)]);
     scene.forge.fail_branch_checks();
-    let gathered = scene.gather_for_version("v1");
+    let gathered = scene.gather_for_version("0.1.0");
     assert_eq!(gathered.base, None);
     assert_eq!(gathered.tickets[0].merging.base, BaseFacts::default());
     assert!(matches!(
@@ -1049,7 +1048,7 @@ fn a_branch_read_that_fails_fails_nothing_holds_nothing_and_is_named() {
     assert_eq!(
         gathered.warnings,
         [
-            "the checks of the integration branch feature/v1 were not read, so no merge waits on \
+            "the checks of the integration branch feature/0.1.0 were not read, so no merge waits on \
           them: backend failed: the forge is down"
         ]
     );
@@ -1060,7 +1059,7 @@ fn a_branch_the_forge_does_not_have_and_a_tick_with_no_version_read_as_unknown()
     let scene = Scene::new();
     scene.task(7, EPIC, TicketState::Ready, "—");
     // No such branch on the forge: asked, unknown, and nothing to warn of.
-    let gathered = scene.gather_for_version("v1");
+    let gathered = scene.gather_for_version("0.1.0");
     assert_eq!(scene.forge.branch_reads(), 1);
     assert_eq!(
         gathered.base,
@@ -1090,7 +1089,7 @@ fn a_finished_branch_check_without_a_time_is_a_failed_read_not_a_guess() {
             finished_at: None,
         }],
     );
-    let gathered = scene.gather_for_version("v1");
+    let gathered = scene.gather_for_version("0.1.0");
     assert_eq!(gathered.base, None);
     assert_eq!(gathered.tickets.len(), 1, "the ticket is still gathered");
     assert!(
@@ -1128,9 +1127,9 @@ fn one_ticket_gathered_alone_is_placed_as_the_tick_places_it() {
     scene
         .forge
         .set_branch(BASE, "b1", vec![base_check(CheckState::Pending)]);
-    let whole = scene.gather_for_version("v1");
+    let whole = scene.gather_for_version("0.1.0");
     let alone = |task: u64| {
-        scene.with_ports(Some("v1"), |ports| {
+        scene.with_ports(Some("0.1.0"), |ports| {
             gather_one(ports, id(task))
                 .expect("it reads")
                 .expect("it is open")
@@ -1177,7 +1176,7 @@ fn group_at(head: &str) -> GroupBase {
 /// #7 at its merge, and the place the re-check before its merge gives it for `group`, the branch
 /// being as `scene` set it.
 fn rechecked(scene: &Scene, group: Option<&GroupBase>) -> Place {
-    let (facts, _) = scene.with_ports(Some("v1"), |ports| {
+    let (facts, _) = scene.with_ports(Some("0.1.0"), |ports| {
         gather_one_in(ports, id(7), group)
             .expect("it reads")
             .expect("it is open")
@@ -1229,7 +1228,7 @@ fn a_foreign_push_mid_group_holds_the_next_merge() {
 fn the_next_tick_waits_at_the_groups_last_commit() {
     // A tick that follows the group gathers with no group, so the checks at b1 hold the merge.
     let scene = at_merge_behind_pending_checks_at("b1");
-    let gathered = scene.gather_for_version("v1");
+    let gathered = scene.gather_for_version("0.1.0");
     assert_eq!(
         place(&gathered.tickets[0], time(100)),
         Place::Waiting([WaitingOn::Base(CommitId::from("b1"))].into())
@@ -1288,7 +1287,7 @@ fn a_ruled_question_on_the_base_deadline_lets_its_ticket_through_at_that_head() 
         .forge
         .set_branch(BASE, "b1", vec![base_check(CheckState::Pending)]);
     let waits = Place::Waiting([WaitingOn::Base(CommitId::from("b1"))].into());
-    let place_of_seven = || place(&scene.gather_for_version("v1").tickets[0], time(100));
+    let place_of_seven = || place(&scene.gather_for_version("0.1.0").tickets[0], time(100));
     assert_eq!(place_of_seven(), waits);
 
     // The scheduler's question on it, as the tick words its marker; open, it rules nothing.
@@ -1309,7 +1308,7 @@ fn a_ruled_question_on_the_base_deadline_lets_its_ticket_through_at_that_head() 
         url: "".into(),
         kind: None,
     });
-    let gathered = scene.gather_for_version("v1");
+    let gathered = scene.gather_for_version("0.1.0");
     assert_eq!(gathered.tickets[0].merging.ruled_at, None);
     assert_eq!(
         place(&gathered.tickets[0], time(100)),
@@ -1321,7 +1320,7 @@ fn a_ruled_question_on_the_base_deadline_lets_its_ticket_through_at_that_head() 
         .board
         .record_ruling(id(50), &RulingRecord::engineer("Merge it."))
         .expect("rules");
-    let gathered = scene.gather_for_version("v1");
+    let gathered = scene.gather_for_version("0.1.0");
     assert_eq!(
         gathered.tickets[0].merging.ruled_at,
         Some(CommitId::from("b1"))
@@ -1336,7 +1335,7 @@ fn a_ruled_question_on_the_base_deadline_lets_its_ticket_through_at_that_head() 
     scene
         .forge
         .set_branch(BASE, "b2", vec![base_check(CheckState::Pending)]);
-    let gathered = scene.gather_for_version("v1");
+    let gathered = scene.gather_for_version("0.1.0");
     assert_eq!(gathered.tickets[0].merging.ruled_at, None);
     assert_eq!(
         place(&gathered.tickets[0], time(100)),
@@ -1380,8 +1379,8 @@ impl Scene {
     }
 }
 
-/// The integration branch of version `1.0`, where the workflows are read.
-const INTEGRATION: &str = "feature/1.0";
+/// The integration branch of version `1.0.0`, where the workflows are read.
+const INTEGRATION: &str = "feature/1.0.0";
 
 impl Scene {
     /// A scene whose forge has one workflow at the integration branch, which runs on a pull
@@ -1407,7 +1406,7 @@ impl Scene {
     /// The facts of `task` gathered for version `1.0`, the question it raises read as the tick
     /// reads it: whether its wait is overdue.
     fn facts_for_version(&self, task: u64) -> TicketFacts {
-        self.gather_for_version("1.0")
+        self.gather_for_version("1.0.0")
             .tickets
             .into_iter()
             .find(|facts| facts.ticket == id(task))
@@ -1523,7 +1522,7 @@ fn workflows_are_read_for_no_pull_request_with_a_check_and_once_per_base() {
     scene.unchecked_pr_changing(7, &["docs/x.md"]);
     scene.unchecked_pr_changing(8, &["docs/y.md"]);
     scene.open_changing_pr(9, CheckState::Pending);
-    let gathered = scene.gather_for_version("1.0");
+    let gathered = scene.gather_for_version("1.0.0");
     let expected: Vec<bool> = gathered
         .tickets
         .iter()
@@ -1545,7 +1544,7 @@ fn no_workflow_raises_no_check_question() {
     unset.unchecked_pr_changing(7, &["docs/x.md"]);
     let opened = time(20);
     let at_opening = |scene: &Scene| {
-        scene.with_ports_at(Some("1.0"), opened, |ports| {
+        scene.with_ports_at(Some("1.0.0"), opened, |ports| {
             gather(ports).expect("it reads").tickets.remove(0)
         })
     };

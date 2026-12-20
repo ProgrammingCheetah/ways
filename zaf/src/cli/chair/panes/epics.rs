@@ -6,7 +6,7 @@
 use ratatui::text::{Line, Span};
 
 use super::{Context, Cursor, DetailView, Effect, Hint, Pane, Title, View, hint, step};
-use crate::app::chair::{ChairState, EpicView, Square};
+use crate::app::chair::{ChairState, EpicView, ReleaseVersion, Square};
 use crate::cli::chair::keys::Key;
 use crate::cli::chair::layout::PaneId;
 use crate::cli::chair::text::pad;
@@ -96,9 +96,14 @@ fn row(view: &View<'_>, epic: &EpicView, at: usize, columns: Columns) -> Line<'s
         View::plain(pad(&epic.title, columns.name)),
         View::plain(" "),
     ];
-    // A closed epic read only its number, title and version: nothing to count.
+    // A closed epic read only its number, title and version: nothing to count. Its release is
+    // named as shown (0.6.6 D9).
     if epic.closed {
-        spans.push(view.paint(Meaning::Dim, format!("closed, {}", epic.version_text())));
+        let version = match (&epic.release, view.state) {
+            (Some(key), Some(state)) => state.release_name(key),
+            _ => epic.version_text(),
+        };
+        spans.push(view.paint(Meaning::Dim, format!("closed, {version}")));
         return Line::from(spans);
     }
     // A held epic with no ticket has nothing to count: its hold takes the rest of the line.
@@ -175,22 +180,23 @@ fn legend(view: &View<'_>, width: u16) -> Line<'static> {
 }
 
 /// The version every open epic is of, when they share one.
-fn release(state: &ChairState) -> Option<String> {
+fn release(state: &ChairState) -> Option<&ReleaseVersion> {
     let first = state.epics.first()?.release.as_ref()?;
     state
         .epics
         .iter()
         .all(|epic| epic.release.as_ref() == Some(first))
-        .then(|| first.to_string())
+        .then_some(first)
 }
 
 impl Pane for Epics {
     fn title(&self, view: &View<'_>) -> Title {
+        // The release as the Engineer reads it (0.6.6 D9).
         let named = view.state.and_then(|state| {
             state
                 .current()
-                .map(ToString::to_string)
                 .or_else(|| release(state))
+                .map(|key| state.release_name(key))
         });
         let mut text = named.map_or_else(
             || "Epics".to_owned(),

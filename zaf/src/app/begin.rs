@@ -20,9 +20,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::actions::{PhaseEnv, RunOutcome, RunResult, SessionBox, Terminal};
+use super::actions::{PhaseEnv, RunOutcome, RunRelease, RunResult, SessionBox, Terminal};
 use super::epic::{EpicError, EpicLine, SignGuard, instance_above};
 use super::release::{EpicToSign, MalformedBlock, Phase, ReleaseFolder, phase_due, stale};
+use super::releases::Suggested;
 use super::spawn::runs;
 use crate::domain::{
     DeliverableId, DocumentSignature, Epic, RowKind, SignatureState, deliverables, of_version,
@@ -109,14 +110,8 @@ pub fn phase_word(phase: Phase) -> &'static str {
 /// Begins `request.version`: refuses where no Engineer is, else reports the phase due or, with
 /// none due, the version's open epics.
 pub fn begin(board: &dyn Board, request: &BeginRequest) -> Result<BeginOutcome, EpicError> {
-    let runs = runs::read_all(request.guard.state_dir)?;
-    if let Some(instance) = instance_above(request.guard.ancestors, &runs, request.guard.alive) {
-        return Ok(BeginOutcome::Refused(BeginRefusal::InsideInstance {
-            instance,
-        }));
-    }
-    if matches!(request.terminal, Terminal::Absent) {
-        return Ok(BeginOutcome::Refused(BeginRefusal::NoTerminal));
+    if let Some(refusal) = no_engineer(request.terminal, request.guard)? {
+        return Ok(BeginOutcome::Refused(refusal));
     }
     if let Some(refusal) = deliverable_refusal(request) {
         return Ok(BeginOutcome::Refused(refusal));
@@ -154,6 +149,18 @@ pub fn begin(board: &dyn Board, request: &BeginRequest) -> Result<BeginOutcome, 
         })
         .collect();
     Ok(BeginOutcome::NothingDue(open))
+}
+
+/// Why no Engineer is here to begin: inside an instance, or with no terminal; none when one is.
+pub fn no_engineer(
+    terminal: Terminal,
+    guard: &SignGuard,
+) -> Result<Option<BeginRefusal>, EpicError> {
+    let runs = runs::read_all(guard.state_dir)?;
+    if let Some(instance) = instance_above(guard.ancestors, &runs, guard.alive) {
+        return Ok(Some(BeginRefusal::InsideInstance { instance }));
+    }
+    Ok(matches!(terminal, Terminal::Absent).then_some(BeginRefusal::NoTerminal))
 }
 
 /// Why the Deliverable the request names cannot be reopened on; none when it names none or
@@ -195,9 +202,8 @@ pub fn phase_env(folder: &ReleaseFolder, version: &str, phase: Phase) -> PhaseEn
         Phase::Understanding | Phase::Nothing => None,
     };
     PhaseEnv {
-        version: version.to_owned(),
+        release: RunRelease::read(folder.path(), version),
         phase: phase_word(phase).to_owned(),
-        release_dir: folder.path().to_owned(),
         input,
         ready: None,
         deliverable: None,
@@ -474,7 +480,31 @@ pub enum Completion {
     /// The Engineer said yes, but the document changed while the prompt waited: nothing was written.
     Changed(PathBuf),
     /// The document carries a valid block: just written on the Engineer's `y`, or there already.
-    Signed(PathBuf),
+    /// With it, what became of the label a just-signed Understanding suggests (0.6.6 D34); none
+    /// for another phase, or a document signed already.
+    Signed(PathBuf, Option<Suggested>),
+}
+
+/// What the end step runs on the project around the release's folder, each at its one moment and
+/// only for its phase: neither reads anything before then.
+pub struct EndSteps<'a> {
+    /// Run on the design before it is asked about: a line it gives (the missing `existing` paths
+    /// of the vocabulary, `release::missing_paths_refusal`) is [`Completion::Missing`], and the
+    /// document is not signed.
+    pub refusal: &'a dyn Fn() -> Option<String>,
+    /// Run once the Understanding's signature is taken, never before and never on a declined one:
+    /// a release still New Release takes the label it suggests (`apply_suggested_label`, D34).
+    pub label: &'a dyn Fn() -> Suggested,
+}
+
+impl EndSteps<'static> {
+    /// No refusal, and no label given.
+    pub fn none() -> Self {
+        Self {
+            refusal: &|| None,
+            label: &|| Suggested::NotAsked,
+        }
+    }
 }
 
 /// Why checking or signing a finished phase failed.
@@ -636,24 +666,23 @@ pub fn complete_phase(
     at: SystemTime,
     ask: &dyn Fn(&str) -> io::Result<String>,
 ) -> Result<Completion, CompleteError> {
-    complete_phase_checked(board, folder, version, phase, at, &|| None, ask)
+    complete_phase_checked(board, folder, version, phase, at, &EndSteps::none(), ask)
 }
 
-/// [`complete_phase`] with a `refusal` run on the design before it is asked about: a line it
-/// gives (the missing `existing` paths of the vocabulary, `release::missing_paths_refusal`) is
-/// [`Completion::Missing`], and the document is not signed.
+/// [`complete_phase`] with the end's `steps`: the refusal run on the design before it is asked
+/// about, and the label a just-signed Understanding gives a New Release.
 pub fn complete_phase_checked(
     board: &dyn Board,
     folder: &ReleaseFolder,
     version: &str,
     phase: Phase,
     at: SystemTime,
-    refusal: &dyn Fn() -> Option<String>,
+    steps: &EndSteps<'_>,
     ask: &dyn Fn(&str) -> io::Result<String>,
 ) -> Result<Completion, CompleteError> {
     let mut missing = missing_after(board, folder, version, phase)?;
     if missing.is_empty() && phase == Phase::Design {
-        missing.extend(refusal());
+        missing.extend((steps.refusal)());
     }
     if !missing.is_empty() {
         return Ok(Completion::Missing(missing));
@@ -677,7 +706,7 @@ pub fn complete_phase_checked(
         SignatureState::Signed { .. }
     ) && !stale(folder, phase)
     {
-        return Ok(Completion::Signed(path));
+        return Ok(Completion::Signed(path, None));
     }
     let prompt = format!("Sign {}? [Y/n] ", path.display());
     loop {
@@ -692,7 +721,9 @@ pub fn complete_phase_checked(
         return Ok(Completion::Changed(path));
     }
     replace_whole(&path, &DocumentSignature::sign(&text, at)).map_err(io_error)?;
-    Ok(Completion::Signed(path))
+    // The signature is taken: only now may the label inside the signed text be given.
+    let label = (phase == Phase::Understanding).then(|| (steps.label)());
+    Ok(Completion::Signed(path, label))
 }
 
 pub mod tools;

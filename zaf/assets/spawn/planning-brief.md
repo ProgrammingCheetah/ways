@@ -77,7 +77,12 @@ Exact means: one behaviour per task (a Goal with no "and"), size S or M; scope i
 words with what it leaves alone, not a list of files; design pages named by id;
 acceptance checkable by the `check` tool (`args` `["<task>"]`). The task that
 defines an interface provides the name the task that consumes it needs. A skeleton
-is a task that provides the stand-ins its fillers need. A change to stored data
+is a task that provides the stand-ins its fillers need.
+
+Lift only stand-ins: a task that provides an interface ahead of its real work is for
+a name whose users can work against a stand-in; otherwise they wait on the task that
+builds it. A stand-in returns real values of the agreed shape, so that its users'
+tests pass against it: never write an empty body (`todo!()`, `unimplemented!()`). A change to stored data
 shape is a door.
 
 A question of who owns a file, a type or a module, where a function lives, or whether

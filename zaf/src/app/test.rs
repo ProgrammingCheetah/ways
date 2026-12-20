@@ -28,14 +28,12 @@ pub fn test(composition: &Composition, name: &TestName) -> Result<GateRun, PortE
     let dir = std::env::current_dir().map_err(|error| {
         PortError::Backend(format!("the current directory cannot be read: {error}"))
     })?;
-    // A value of `[env]` that needs a version the caller has not set runs nothing, as in
+    // A value of `[env]` that needs a version the caller has not set is left unset, as in
     // `zaf check`.
     let version = std::env::var(VERSION_VAR)
         .ok()
         .filter(|version| !version.is_empty());
-    let env = composition
-        .project_env(version.as_deref())
-        .map_err(|error| PortError::Unavailable(format!("{error}; set {VERSION_VAR}")))?;
+    let env = composition.project_env(version.as_deref());
     let shell = composition.tests_shell_in_with_env(&dir, &env);
     run_test(template, shell.as_ref(), name)
 }

@@ -14,11 +14,11 @@ Run it in the main session, never in a Spawn: an interview can't be delegated. T
 
 A session started by a zaf phase (the `objectives` action) has `ZAF_PHASE` in its environment; with it unset, ignore this section and follow the steps as written. In a phase:
 
-- **Write into the release folder:** `objectives.md` (or `scope.md` for a small release) goes into `ZAF_RELEASE_DIR`, the version being `ZAF_VERSION`; never into another folder.
+- **Write into the release folder:** `objectives.md` (or `scope.md` for a small release) goes into `ZAF_RELEASE_DIR`, the folder of the release `ZAF_RELEASE` names; never into another folder.
 - **Write no `signoff.md`:** skip step 7's `git hash-object` table and its row. zaf takes the signature itself.
 - **Tell the Engineer to end the session to sign:** at step 7, once the questions are answered, fill `## Signed` as usual, then say in one line that ending this session signs the document.
 - **A document zaf signed is a signed document:** one whose first lines are zaf's signature block (a `---` line, `signed:`, `hash:`, a `---` line) is signed, with or without a `signoff.md` row; in a phase there is no row. Opening it again is a change to a signed document: open a round as step 1 says, change only the text below the block, never write or edit the block itself, and run steps 5 to 7. zaf signs again when the session ends. Never resume it as unfinished.
-- **Epics:** this skill files none. A session that also files epics does it with the `epic` tool: `args` `["file","--version","<v>","--title","<t>"]`, the body in `stdin`.
+- **Epics:** this skill files none. A session that also files epics does it with the `epic` tool: `args` `["file","--version","<key>","--title","<t>"]`, the `<key>` being `ZAF_RELEASE`, the body in `stdin`.
 
 ## 0. Config
 
@@ -28,7 +28,7 @@ No teams file: say so in one line. Test whether the repo is the Engineer's own (
 
 ## 1. The version
 
-- From the argument; else ask, pre-filled with the next version after the newest folder under `<docs>/releases/`, in `Release › version format`. A line after the version is the Engineer's first answer to **Why**.
+- In a zaf phase the release is `ZAF_RELEASE` and its papers go into `ZAF_RELEASE_DIR`; else from the argument; else ask, pre-filled with the next version after the newest folder under `<docs>/releases/`, in `Release › version format`. A line after the version is the Engineer's first answer to **Why**.
 - **A small release** (the Engineer calls it one, e.g. a patch) gets no interview: write a short `scope.md` (version, scope in the Engineer's words, what's out), unsigned and without QA; then stop. Its scope is a table, one row per line of scope, `| S<n> | <what> | <DL ids> |` (a bullet list is not read), and each `S<n>` row names the Deliverables it serves (`DL<n>`, from `understanding.md`); a Deliverable left for later gets a row under its `## Out of scope` naming it.
 - **`scope.md` already there:** that release runs on it to the end; say so and stop. Its design is checked against `scope.md`'s scope and what's out, and its acceptance against the design's Features' "done when".
 - **`objectives.md` there, not in `signoff.md`, and no signature block:** resume where it stopped. One of the six interview sections still holding the template's placeholder: carry on from the first such section. All six filled, the Summary still a placeholder: step 4. Summary written, no QA challenges: step 5. Challenges, no resolutions: step 6. Otherwise: step 7.
@@ -45,7 +45,7 @@ First the release folder's `understanding.md`, when it is there: its Deliverable
 
 ## 3. The interview
 
-Create `<docs>/releases/<version>/objectives.md` (and the folder) from `${CLAUDE_SKILL_DIR}/objectives-template.md`, header filled, before the first question. Then one section per message, in this order. Each message is one short open question, plus at most two probes drawn from step 2 or from earlier answers (e.g. "v0.2 parked offline mode: in or out?"). The Engineer answers in their own words, and may answer several sections at once, say "skip" (that section reads "— none stated") or say "done" (every remaining section reads "— none stated"). Objectives can't be skipped.
+Create `objectives.md` in the release folder (in a zaf phase `ZAF_RELEASE_DIR`; else `<docs>/releases/<version>/`, and the folder) from `${CLAUDE_SKILL_DIR}/objectives-template.md`, header filled, before the first question. Then one section per message, in this order. Each message is one short open question, plus at most two probes drawn from step 2 or from earlier answers (e.g. "v0.2 parked offline mode: in or out?"). The Engineer answers in their own words, and may answer several sections at once, say "skip" (that section reads "— none stated") or say "done" (every remaining section reads "— none stated"). Objectives can't be skipped.
 
 1. **Why:** who it's for, the problem or opportunity, why now.
 2. **Objectives:** the outcomes this release delivers, and how you'd check each one by hand. Once they're listed: which are musts, and if time runs short, which should goes first. More than about seven: ask whether it's two releases.

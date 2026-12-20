@@ -27,6 +27,8 @@ mod tests;
 pub struct ArchivePreview {
     /// The version.
     pub version: ReleaseVersion,
+    /// What the Engineer reads for it (0.6.6 D9).
+    pub name: String,
     /// Its epics.
     pub epics: usize,
     /// Those that are done.
@@ -73,6 +75,7 @@ pub fn preview(state: &ChairState, version: &ReleaseVersion) -> ArchivePreview {
         .count();
     ArchivePreview {
         version: version.clone(),
+        name: state.release_name(version),
         epics: epics.len(),
         done: epics
             .iter()
@@ -201,18 +204,42 @@ pub fn archive(
 /// Writes the table of `version` in `entries`, keeping every other table: `state = "archived"` and
 /// `at`, the time as RFC 3339 text in UTC (the text form is #2839's to rule).
 fn write_entry(entries: &Path, version: &ReleaseVersion, at: SystemTime) -> Result<(), String> {
+    let mut document = read_document(entries)?;
+    let mut table = Table::new();
+    table["state"] = value("archived");
+    table["at"] = value(humantime::format_rfc3339_seconds(at).to_string());
+    document[version.as_str()] = Item::Table(table);
+    write_document(entries, &document)
+}
+
+/// Moves the table of `from` in `entries` (the versions file) to `to`, leaving every other table
+/// as it is. No file, or no table of `from`, is left alone.
+pub fn rename_entry(
+    entries: &Path,
+    from: &ReleaseVersion,
+    to: &ReleaseVersion,
+) -> Result<(), String> {
+    let mut document = read_document(entries)?;
+    let Some(entry) = document.remove(from.as_str()) else {
+        return Ok(());
+    };
+    document.insert(to.as_str(), entry);
+    write_document(entries, &document)
+}
+
+/// The versions file at `entries`; a missing one is empty.
+fn read_document(entries: &Path) -> Result<DocumentMut, String> {
     let text = match std::fs::read_to_string(entries) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(format!("{} cannot be read: {error}", entries.display())),
     };
-    let mut document: DocumentMut = text
-        .parse()
-        .map_err(|error| format!("{} is not TOML: {error}", entries.display()))?;
-    let mut table = Table::new();
-    table["state"] = value("archived");
-    table["at"] = value(humantime::format_rfc3339_seconds(at).to_string());
-    document[version.as_str()] = Item::Table(table);
+    text.parse()
+        .map_err(|error| format!("{} is not TOML: {error}", entries.display()))
+}
+
+/// Writes `document` as the versions file at `entries`, whole.
+fn write_document(entries: &Path, document: &DocumentMut) -> Result<(), String> {
     if let Some(parent) = entries.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("{} cannot be made: {error}", parent.display()))?;

@@ -94,7 +94,9 @@ fn origin(detail: DetailView) -> PaneId {
     }
 }
 
-fn item_title(item: &InboxItem) -> String {
+/// The heading of the selected line's page; a release's phase line by the release as shown
+/// (0.6.6 D9), found by the key it carries, since a label may hold a `:`.
+fn item_title(state: &ChairState, item: &InboxItem) -> String {
     match (item.kind, &item.question, item.number) {
         (NextKind::Door, Some(question), Some(number)) => question.raised_on.map_or_else(
             || format!("Door {number}"),
@@ -105,10 +107,10 @@ fn item_title(item: &InboxItem) -> String {
             |on| format!("Question {number} on {on}"),
         ),
         (NextKind::Sign, _, Some(number)) => format!("Sign epic {number}"),
-        (NextKind::Phase, _, _) => item
-            .title
-            .split_once(':')
-            .map_or(item.title.clone(), |(release, _)| release.to_owned()),
+        (NextKind::Phase, _, _) => item.release.as_ref().map_or_else(
+            || item.title.clone(),
+            |key| format!("Release {}", state.release_name(key)),
+        ),
         (NextKind::Unticked, _, _) => "Ready work".to_owned(),
         (NextKind::Broken, _, _) => "The project cannot run".to_owned(),
         _ => item.title.clone(),
@@ -165,6 +167,8 @@ fn item_page(page: &mut Page<'_, '_>, item: &InboxItem) {
     match item.kind {
         NextKind::Phase => page.button("o", "start the phase"),
         NextKind::Sign => page.button("s", "sign the epic"),
+        NextKind::Number => page.button("Enter", "give its number"),
+        NextKind::NewRelease => page.button("Enter", "make it (N from anywhere)"),
         NextKind::Unticked => page.button("b", "start the build"),
         NextKind::Broken => page.button("Enter", "see the problems"),
         NextKind::Question | NextKind::Door | NextKind::Failed | NextKind::Held => {}
@@ -370,7 +374,7 @@ impl Pane for Detail {
         let cursor = view.cursor;
         let text = match cursor.detail {
             DetailView::Item => super::inbox::selected(state, cursor)
-                .map_or_else(|| "All clear".to_owned(), item_title),
+                .map_or_else(|| "All clear".to_owned(), |item| item_title(state, item)),
             DetailView::Problem => state
                 .problems
                 .get(cursor.problem)

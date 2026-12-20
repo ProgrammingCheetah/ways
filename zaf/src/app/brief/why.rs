@@ -20,7 +20,7 @@ use std::time::SystemTime;
 use super::RUNS_DIR;
 use crate::app::actions::{ActionKind, SliceRecords, parse, resolve};
 use crate::app::forge;
-use crate::app::schedule::gather::{Beside, gather_one, integration_branch};
+use crate::app::schedule::gather::{Beside, build_branch, gather_one};
 use crate::app::schedule::record::{PHASES_DIR, instance_of, output_of};
 use crate::app::schedule::tick::{failed_phase, kind_of};
 use crate::app::spawn::phase::Ports;
@@ -158,8 +158,7 @@ pub fn why_this_run(
     let conflict = Conflict::of(
         facts.pull.as_ref().and_then(|pull| pull.mergeable),
         task,
-        integration_branch(&ports.manifest.branches, ports.version)
-            .map(|branch| branch.as_str().to_owned()),
+        build_branch(ports).map(|branch| branch.as_str().to_owned()),
     );
     Ok(WhyThisRun {
         conflict,

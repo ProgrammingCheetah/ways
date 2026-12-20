@@ -81,52 +81,6 @@ fn merging_a_release_pull_request_archives_its_version_with_no_entry_written() {
     assert!(!root.path().join(".teams/releases/versions.toml").exists());
 }
 
-fn view(name: &str, state: VersionState) -> VersionView {
-    VersionView {
-        version: ReleaseVersion::from(name),
-        state,
-        phase: crate::app::release::Phase::Nothing,
-        current: false,
-        unsigned: Vec::new(),
-    }
-}
-
-fn views() -> Vec<VersionView> {
-    vec![
-        view("0.6.4", VersionState::Archived(ArchivedBy::Release)),
-        view("0.6.10", VersionState::Active),
-        view("0.6.5", VersionState::Active),
-    ]
-}
-
-#[test]
-fn current_version_is_the_lowest_active_until_one_is_selected() {
-    let dir = tempfile::tempdir().expect("a folder");
-    assert_eq!(
-        current_version(dir.path(), &views()),
-        Some(ReleaseVersion::from("0.6.5")),
-        "not 0.6.4, which is archived, and by number not letters"
-    );
-    assert_eq!(current_version(dir.path(), &[]), None);
-}
-
-#[test]
-fn selected_version_is_the_current_one_after_a_restart() {
-    let dir = tempfile::tempdir().expect("a folder");
-    select_current(dir.path(), &ReleaseVersion::from("0.6.10")).expect("kept");
-    // A restart reads it again from the folder alone.
-    assert_eq!(
-        current_version(dir.path(), &views()),
-        Some(ReleaseVersion::from("0.6.10"))
-    );
-    // A selection that is no longer active gives way to the lowest active one.
-    select_current(dir.path(), &ReleaseVersion::from("0.6.4")).expect("kept");
-    assert_eq!(
-        current_version(dir.path(), &views()),
-        Some(ReleaseVersion::from("0.6.5"))
-    );
-}
-
 fn write_versions_file(root: &Path, text: &str) -> std::path::PathBuf {
     let path = root.join(".teams/releases/versions.toml");
     std::fs::create_dir_all(path.parent().expect("a parent")).expect("the folder");

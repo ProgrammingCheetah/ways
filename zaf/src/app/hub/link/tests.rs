@@ -151,9 +151,8 @@ fn hub_refuses_its_key_inside_a_planning_session() {
         version: "0.6.5".to_owned(),
         phase: Phase::Design,
         env: PhaseEnv {
-            version: "0.6.5".to_owned(),
+            release: crate::app::actions::RunRelease::bare("0.6.5", project.path().join("release")),
             phase: "design".to_owned(),
-            release_dir: project.path().join("release"),
             input: None,
             ready: None,
             deliverable: None,

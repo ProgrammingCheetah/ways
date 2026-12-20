@@ -431,6 +431,35 @@ fn bookkeeper_file_goes_by_a_ruled_door_read_by_its_own_label() {
 }
 
 #[test]
+fn bookkeeper_filing_resolves_zaf_version_to_the_key() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    const MANIFEST: &str =
+        "[project]\nname = \"demo\"\n[board]\nkind = \"github-issues\"\nrepo = \"owner/demo\"\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join(".zaf.toml"), MANIFEST).expect("manifest");
+    let composition = Composition::load_with_home(dir.path(), None).expect("loads");
+    let folder = crate::app::release::ReleaseFolder::of(dir.path(), composition.manifest(), ID);
+    folder.ensure().expect("the release folder");
+    fs::write(
+        folder.path().join("release.toml"),
+        "label = \"Steadier build\"\nnumber = \"0.6.7\"\n",
+    )
+    .expect("release.toml");
+
+    for name in [ID, "0.6.7", " steadier build\n"] {
+        assert_eq!(
+            filing_release(&composition, name),
+            ReleaseVersion::from(ID),
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        filing_release(&composition, "0.9.0"),
+        ReleaseVersion::from("0.9.0")
+    );
+}
+
+#[test]
 fn a_run_with_no_batch_is_no_run() {
     let scene = Scene::new("12\n");
     let other = InstanceName::from("bookkeeper instance 9 on #10");

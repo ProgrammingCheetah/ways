@@ -30,6 +30,7 @@ use crate::app::container::container_spec;
 use crate::app::environment::{Consumer, Env, environment_for};
 use crate::app::forge::record::RecordingForge;
 use crate::app::profile::{self, CONFIG_DIR_VAR};
+use crate::app::releases::Releases;
 use crate::domain::{BookkeeperState, Caller, Profile, RoleName};
 use crate::manifest::{
     BoardKind, CommandLine, DEFAULT_STATE_FIELD, DEFAULT_STATE_ROOT, DesignKind, Effort,
@@ -255,7 +256,14 @@ impl Composition {
 
     /// [`load`](Self::load) with the zaf home given instead of read from the environment.
     pub fn load_with_home(project_root: &Path, home: Option<&Path>) -> Result<Self, ManifestError> {
-        let manifest = Manifest::load_layers(project_root, home)?;
+        let mut manifest = Manifest::load_layers(project_root, home)?;
+        if !manifest.versions.is_empty() {
+            // A key, a number and a label are all a release folder's, so neither the version
+            // control nor the forge is asked: a tagged version no folder holds is its own key.
+            let state_dir = manifest.state.root_in(project_root);
+            let releases = Releases::read(project_root, &manifest, &state_dir, None, None);
+            manifest.key_versions(|name| releases.resolve(name).ok().map(|one| one.key.clone()))?;
+        }
         Ok(Self {
             root: project_root.to_owned(),
             manifest,
@@ -906,14 +914,12 @@ impl Composition {
         )
     }
 
-    /// The manifest's `[env]` table with `{root}` the absolute project root and `{version}`
-    /// the given version. A value that uses `{version}` with none given is a
-    /// [`ManifestError`] naming the variable.
-    pub fn project_env(
-        &self,
-        version: Option<&str>,
-    ) -> Result<BTreeMap<String, String>, ManifestError> {
-        self.manifest.env.resolve(&self.root, version)
+    /// The manifest's `[env]` table with `{root}` the absolute project root, and `{version}` and
+    /// `{release}` the number and the key of the release `version` names, any of its names
+    /// (0.6.6 design D8, D31a): a release with no number leaves `{version}` out. With none given,
+    /// a value naming either is left out.
+    pub fn project_env(&self, version: Option<&str>) -> BTreeMap<String, String> {
+        crate::app::actions::run_env(&self.root, &self.manifest, version, None)
     }
 
     /// The runner `[runners.<name>]` declares.

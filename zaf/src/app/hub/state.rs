@@ -19,9 +19,9 @@ use super::reports::last_report;
 use crate::adapters::process;
 use crate::app::actions::{SliceRecords, derive_phase, gather_phase_facts_held};
 use crate::app::bookkeeper::runs::counts_as_failed;
-use crate::app::chair::ReleaseVersion;
 use crate::app::profile;
 use crate::app::release::{self, DueRelease};
+use crate::app::releases::release_key;
 use crate::app::report::PriceTable;
 use crate::app::report::ledger::{LEDGER_FILE, Ledger, LedgerRow};
 use crate::app::schedule::gather::{Gathered, gather_for};
@@ -117,8 +117,8 @@ pub struct StatusState {
     pub cycles: Vec<Vec<u64>>,
     /// The blockers open tasks name that never close: not an issue, or closed as not planned.
     pub dead_blockers: Vec<crate::app::spawn::blockers::DeadLine>,
-    /// The version `zaf begin` would begin next (`release::next_version`); none when the
-    /// manifest cannot be read.
+    /// The next number offered (`release::next_version`, D18); none when the manifest cannot be
+    /// read.
     pub next_version: Option<String>,
 }
 
@@ -315,8 +315,12 @@ pub struct OrphanedClaim {
 /// A release whose objectives or design are due.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ReleaseDueState {
-    /// The version.
+    /// The release's key.
     pub version: String,
+    /// What the Engineer reads (0.6.6 D9): the lines name the release by it; not in the JSON,
+    /// which keeps its key.
+    #[serde(skip)]
+    pub shown: String,
     /// The phase due: `objectives` or `design`.
     pub phase: String,
     /// The command that runs it: `zaf begin --version <version>`.
@@ -330,6 +334,7 @@ impl From<&DueRelease> for ReleaseDueState {
     fn from(due: &DueRelease) -> Self {
         Self {
             version: due.version.clone(),
+            shown: due.shown.clone(),
             phase: due.phase.name().to_owned(),
             command: due.command(),
             unclear: due.unclear.clone(),
@@ -846,10 +851,12 @@ fn read_project(
         .watch
         .as_ref()
         .and_then(|watch| watch.version.as_ref());
+    // The lock holds the number; the rulings are cached by the release's key, as the tick reads
+    // them (0.6.6 design D25), so one key is read each refresh.
     state.bookkeeper_failed = bookkeeper_board
         .zip(building)
-        .is_some_and(|(board, version)| {
-            let version = ReleaseVersion::from(version.as_str());
+        .is_some_and(|(board, number)| {
+            let version = release_key(composition, number.as_str());
             counts_as_failed(&state_dir, board, &version, &process::alive)
         });
     // The faults that stopped the board's read lead; a stale profile follows.
@@ -866,7 +873,7 @@ fn read_project(
     state.problems = problems;
     // What `zaf status` shows beside the board, from this same read: the slots the instances and
     // the live model runs hold (as the tick's budget counts them), the guard `zaf guard` last
-    // wrote, and the version `zaf begin` would begin next.
+    // wrote, and the next number offered.
     let model_runs = gathered
         .as_ref()
         .and_then(|gathered| gathered.model_runs.clone().ok())

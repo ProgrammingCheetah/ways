@@ -1,12 +1,14 @@
 #!/bin/sh
-# zaf description: the Engineer's Understanding session: the Designer (teams:designer) on this terminal, in the Engineer's own Claude profile, at the project root, opened on /teams:understanding for ZAF_VERSION; in a phase (ZAF_PHASE set) a header names the phase and its output, and the reopened Deliverable when ZAF_DELIVERABLE is set
+# zaf description: the Engineer's Understanding session: the Designer (teams:designer) on this terminal, in the Engineer's own Claude profile, at the project root, opened on /teams:understanding for the release's number (ZAF_VERSION, once it has one); in a phase (ZAF_PHASE set) a header names the phase and its output, and the reopened Deliverable when ZAF_DELIVERABLE is set
 # zaf 1: refused: no ZAF_ROOT, so it was not run by zaf in a project; or claude's own exit 1
 # zaf mode: 700
 # zaf terminal: yes
+# changed: its phase header asks for one `Label: <label>` line of its own under the title of understanding.md
+# changed: its phase header names the release as shown, its key and its version or none
 
 # Any other code is claude's own: the session ended that way.
 if [ -z "$ZAF_ROOT" ]; then
-    echo "usage: understanding, run by zaf in a project with ZAF_ROOT set (and ZAF_VERSION, the release)" >&2
+    echo "usage: understanding, run by zaf in a project with ZAF_ROOT set (and ZAF_RELEASE, the release, and ZAF_VERSION, its number once given)" >&2
     exit 1
 fi
 cd "$ZAF_ROOT" || exit 1
@@ -15,7 +17,11 @@ version=${ZAF_VERSION:-$*}
 command_line="/teams:understanding${version:+ $version}"
 
 if [ -n "$ZAF_PHASE" ]; then
+    # The release as shown: its number and its label, whichever it has, else its key.
+    shown=$ZAF_VERSION${ZAF_RELEASE_LABEL:+${ZAF_VERSION:+ }$ZAF_RELEASE_LABEL}
     prompt="Phase: $ZAF_PHASE
+Release: ${shown:-${ZAF_RELEASE:-none}}
+Release key: ${ZAF_RELEASE:-none}
 Version: ${ZAF_VERSION:-none}
 Release folder: ${ZAF_RELEASE_DIR:-none}"
     if [ -n "$ZAF_DELIVERABLE" ]; then
@@ -25,6 +31,7 @@ This session reopens the Understanding on $ZAF_DELIVERABLE: change that Delivera
     fi
     prompt="$prompt
 Output that must exist: understanding.md in the release folder.
+Under the document's title, write one line of its own, 'Label: <label>', the label 1 to 48 printable characters starting with a letter.
 zaf takes the Engineer's signature when this session ends, so write no sign-off.
 Run 'zaf begin ready' only when the Engineer says the interview is done; you may ask the Engineer whether it is. zaf then ends this session.
 

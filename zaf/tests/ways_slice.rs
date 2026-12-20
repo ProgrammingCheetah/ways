@@ -1603,7 +1603,12 @@ fn a_ticket_in_the_lane_is_always_claimable() {
     // set it ready.
     let blocked = task_two("blocked", serde_json::json!([]));
     let mut project = implementing_with(&blocked);
-    fs::write(project.root.join(".zaf.toml"), TICK_MANIFEST).expect("manifest");
+    // The branches stay the fixture's own, whatever number the tick builds.
+    let manifest = format!(
+        "{TICK_MANIFEST}\n[branches]\nintegration = \"{BASE}\"\n\
+         task = \"feature/v1-{{epic}}-{{task}}\"\n"
+    );
+    fs::write(project.root.join(".zaf.toml"), manifest).expect("manifest");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project
@@ -1672,7 +1677,8 @@ fn a_ticket_in_the_lane_is_always_claimable() {
     let (code, stdout, stderr) = outcome(&project.zaf(&["profile", "init"]));
     assert_eq!(code, 0, "{stdout}{stderr}");
 
-    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "--once", "--version", "v1"]));
+    project.release("1.0.0");
+    let (code, stdout, stderr) = outcome(&project.zaf(&["spawn", "--once", "--version", "1.0.0"]));
 
     assert_eq!(code, 0, "{stdout}{stderr}");
     // Relabelled from its place, then started in the same tick.

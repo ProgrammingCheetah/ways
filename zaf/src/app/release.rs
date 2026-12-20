@@ -8,12 +8,15 @@ use std::time::SystemTime;
 use semver::Version;
 
 use super::epic::EpicLine;
+use crate::app::releases::Releases;
+use crate::app::schedule::gather::integration_branch_of;
+use crate::app::spawn::papers::number_of;
 use crate::domain::plan::vocabulary::{self, VocabularyError};
 use crate::domain::plan::{Name, Vocabulary};
 use crate::domain::screen::{Line, Meaning, Text};
 use crate::domain::{
-    ArchivedBy, DocumentSignature, Epic, EpicStage, ReleaseVersion, SignatureState, VersionState,
-    of_version, signed_once,
+    ArchivedBy, DocumentSignature, Epic, EpicStage, ReleaseId, ReleaseNumber, ReleaseVersion,
+    SignatureState, VersionState, next_number, of_version, signed_once,
 };
 use crate::manifest::Manifest;
 use crate::ports::{Board, BranchName, Forge, PortError, Vcs};
@@ -399,9 +402,9 @@ fn stage_of_epics(epics: &[Epic], version: &str) -> Stage {
 }
 
 /// `release_versions(root, manifest)`: the versions of the release folders under `root`, the
-/// `{version}` segment of `[release] folder` read as the version, oldest first. A name that does
-/// not start with a digit is no version, and a folder that does not hold the pattern's rest is
-/// no release folder.
+/// `{version}` segment of `[release] folder` read as the version, in no order: a list asks the
+/// one order of [`Releases`]. A name that does not start with a digit is no version, and a folder
+/// that does not hold the pattern's rest is no release folder.
 pub fn release_versions(root: &Path, manifest: &Manifest) -> Vec<String> {
     let pattern = &manifest.release.folder;
     let components: Vec<_> = pattern.components().collect();
@@ -420,7 +423,7 @@ pub fn release_versions(root: &Path, manifest: &Manifest) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(root.join(parent)) else {
         return Vec::new();
     };
-    let mut versions: Vec<String> = entries
+    let versions: Vec<String> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter_map(|name| {
@@ -431,7 +434,6 @@ pub fn release_versions(root: &Path, manifest: &Manifest) -> Vec<String> {
         })
         .filter(|version| ReleaseFolder::of(root, manifest, version).path().is_dir())
         .collect();
-    versions.sort_by_cached_key(|version| version_key(version));
     versions
 }
 
@@ -536,15 +538,6 @@ fn system_time_of(at: &toml::value::Datetime) -> Option<SystemTime> {
     Some(base + nanos)
 }
 
-/// A version's numeric parts, so `0.9.0` sorts before `0.10.0`; the text breaks a tie.
-fn version_key(version: &str) -> (Vec<u64>, String) {
-    let numbers = version
-        .split(|c: char| !c.is_ascii_digit())
-        .filter_map(|part| part.parse().ok())
-        .collect();
-    (numbers, version.to_owned())
-}
-
 /// `version_state(released, archived_at)`: the state of a version from its two answers. A released
 /// version is archived by its release; else an entry in the versions file (`archived_at`, when the
 /// Engineer archived it) archives it by the Engineer; neither means active. No I/O.
@@ -556,23 +549,49 @@ pub fn version_state(released: bool, archived_at: Option<SystemTime>) -> Version
     }
 }
 
-/// `is_released(root, manifest, vcs, version)`: whether the version is released, which is when
-/// the version control holds the tag `[release] tag` names for it. With no such key, or a
-/// version control that cannot say, no version counts as released.
+/// What the build's names take for the release stored under `key` (0.6.6 design, D25, D28): its
+/// number ([`number_of`]), else the key as it stands, as for a release numbered before labels. A
+/// key that is an ID is never one, so a labelled release with no number has none.
+pub(crate) fn build_name(root: &Path, manifest: &Manifest, key: &str) -> Option<String> {
+    let folder = ReleaseFolder::of(root, manifest, key);
+    match number_of(&folder, &ReleaseVersion::from(key)) {
+        Ok(Some(number)) => Some(number.as_str().to_owned()),
+        _ => ReleaseId::parse(key).is_none().then(|| key.to_owned()),
+    }
+}
+
+/// The integration branch of the release stored under `key`, made from its number
+/// ([`integration_branch_of`]); none when it has no number.
+pub(crate) fn release_branch(root: &Path, manifest: &Manifest, key: &str) -> Option<BranchName> {
+    let number = ReleaseNumber::parse(&build_name(root, manifest, key)?)?;
+    integration_branch_of(&manifest.branches, &number)
+}
+
+/// The tag `[release] tag` names for the release stored under `key`, made from its number
+/// ([`build_name`]); none when the manifest names no tag or the release has no number.
+pub(crate) fn release_tag(root: &Path, manifest: &Manifest, key: &str) -> Option<String> {
+    let pattern = manifest.release.tag.as_ref()?;
+    Some(pattern.replace(VERSION_PLACEHOLDER, &build_name(root, manifest, key)?))
+}
+
+/// `is_released(root, manifest, vcs, version)`: whether the release stored under `version` is
+/// released, which is when the version control holds the tag `[release] tag` names for its number
+/// ([`build_name`]). With no such key, no number, or a version control that cannot say, it does
+/// not count as released.
 pub fn is_released(root: &Path, manifest: &Manifest, vcs: Option<&dyn Vcs>, version: &str) -> bool {
-    let (Some(pattern), Some(vcs)) = (&manifest.release.tag, vcs) else {
+    let (Some(vcs), Some(tag)) = (vcs, release_tag(root, manifest, version)) else {
         return false;
     };
-    let tag = pattern.replace(VERSION_PLACEHOLDER, version);
     vcs.has_tag(root, &tag).unwrap_or(false)
 }
 
 /// `is_released_by(state_dir, root, manifest, vcs, forge, version)`: whether the version is
 /// released. With `[release] tag` named, the tag alone answers ([`is_released`]). Without it, the
-/// version is released when its integration branch (`[branches] integration`) has a merged pull
+/// version is released when its number's integration branch ([`release_branch`]) has a merged pull
 /// request into the forge's default branch; one closed unmerged is no release. A merge once seen
-/// is kept in `state_dir` ([`released::keep`]) and the forge is not asked again. A forge that
-/// cannot say, or no forge, reads as not released.
+/// is kept in `state_dir` with that pull request's merge time ([`released::time::keep`]) and the
+/// forge is not asked again. One kept with no time stays released, and the forge is asked for the
+/// time until it gives it. Otherwise a forge that cannot say, or no forge, reads as not released.
 pub fn is_released_by(
     state_dir: &Path,
     root: &Path,
@@ -585,115 +604,44 @@ pub fn is_released_by(
         return is_released(root, manifest, vcs, version);
     }
     let release = ReleaseVersion::from(version);
-    if released::seen(state_dir, &release) {
+    let kept = released::time::seen(state_dir, &release);
+    if matches!(kept, released::time::Seen::At(_)) {
         return true;
     }
+    let known = kept == released::time::Seen::TimeUnknown;
     let Some(forge) = forge else {
-        return false;
+        return known;
     };
-    let pattern: &str = manifest.branches.integration.as_ref();
-    let head = pattern.replace(VERSION_PLACEHOLDER, version);
+    let Some(head) = release_branch(root, manifest, version) else {
+        return known;
+    };
     let Ok(base) = forge.default_branch() else {
-        return false;
+        return known;
     };
-    match forge.merged_from(&BranchName::from(head), &base) {
-        Ok(Some(_)) => {
-            // Not keeping it only costs another question next time.
-            let _ = released::keep(state_dir, &release);
-            true
-        }
-        _ => false,
-    }
+    let Ok(Some(pull)) = forge.merged_from(&head, &base) else {
+        return known;
+    };
+    let merged_at = forge
+        .pull_request(pull.number)
+        .ok()
+        .and_then(|pull| pull.merged_at);
+    // Not keeping it only costs another question next time.
+    let _ = match merged_at {
+        Some(at) => released::time::keep(state_dir, &release, at),
+        None => released::time::keep_without_time(state_dir, &release),
+    };
+    true
 }
 
-/// Why a version was not selected ([`select_version`]). Each message is one line.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SelectRefusal {
-    /// The text is no version a release folder may be named for.
-    #[error("{0:?} is not a version: give all three numbers, such as 0.7.0")]
-    NotAVersion(String),
-    /// The manifest's `[release] folder` names no `{version}`, so no folder is a version's.
-    #[error("the manifest's `[release] folder` holds no `{{version}}`: no release can be selected")]
-    NoPattern,
-    /// The version is already released.
-    #[error("{0} is already released: nothing was selected")]
-    Released(String),
-    /// The version already has its release folder.
-    #[error("{0} is already begun ({1}): nothing was selected")]
-    Begun(String, String),
-    /// The folder could not be made.
-    #[error("the release folder of {0} could not be made: {1}")]
-    Io(String, String),
-}
-
-/// The longest version [`select_version`] takes.
-const MAX_SELECTED: usize = 64;
-
-/// `select_version(root, manifest, vcs, version)`: makes `version` the release that is due next,
-/// by making its release folder, and hands back the folder. Nothing else is stored: a folder with
-/// no objectives is a release whose objectives are due ([`due_releases`]), so the version waits on
-/// the Engineer from the next read on.
+/// `next_version(root, manifest, vcs)`: the number offered for the next release (D18), the patch
+/// after the highest number given, out or not (0.5.2 gives 0.5.3), or 0.1.0 with none.
 ///
-/// Refused, with nothing made, for a text that is no full version (major, minor and patch, as
-/// the build's steps need it), a version already released ([`is_released`]) and one whose folder
-/// is already there.
-pub fn select_version(
-    root: &Path,
-    manifest: &Manifest,
-    vcs: Option<&dyn Vcs>,
-    version: &str,
-) -> Result<PathBuf, SelectRefusal> {
-    // A full version, as the build's own steps read it (`open_release`, the watch view): `0.7`
-    // would be selected here and refused there.
-    let named = version.len() <= MAX_SELECTED && Version::parse(version).is_ok();
-    if !named {
-        return Err(SelectRefusal::NotAVersion(version.to_owned()));
-    }
-    if !manifest
-        .release
-        .folder
-        .to_string_lossy()
-        .contains(VERSION_PLACEHOLDER)
-    {
-        return Err(SelectRefusal::NoPattern);
-    }
-    if is_released(root, manifest, vcs, version) {
-        return Err(SelectRefusal::Released(version.to_owned()));
-    }
-    let folder = ReleaseFolder::of(root, manifest, version);
-    let shown = folder
-        .path()
-        .strip_prefix(root)
-        .unwrap_or(folder.path())
-        .display()
-        .to_string();
-    if folder.path().exists() {
-        return Err(SelectRefusal::Begun(version.to_owned(), shown));
-    }
-    folder
-        .ensure()
-        .map_err(|error: io::Error| SelectRefusal::Io(version.to_owned(), error.to_string()))?;
-    Ok(folder.path().to_owned())
-}
-
-/// `next_version(root, manifest, vcs)`: the minor after the highest version among the release
-/// tags and the release folders, with patch 0 (0.5.2 gives 0.6.0), or 0.1.0 with neither.
-///
-/// The tags are those of `vcs` that match `[release] tag`, the `{version}` segment read as the
-/// version; with no such key, or no `vcs`, or one that cannot list its tags, only the folders
-/// count. A name that does not parse as a version is skipped. The one place setup, begin and the
-/// build view ask for the next version.
+/// The numbers are [`Releases::numbers_given`]'s: the release folders', the `release.toml`s' and
+/// the tags'. The one place the next number offered is asked for.
 pub fn next_version(root: &Path, manifest: &Manifest, vcs: Option<&dyn Vcs>) -> Version {
-    let from_folders = release_versions(root, manifest);
-    let from_tags = tag_versions(root, manifest, vcs);
-    from_folders
-        .iter()
-        .chain(&from_tags)
-        .filter_map(|text| Version::parse(text).ok())
-        .max()
-        .map_or(Version::new(0, 1, 0), |highest| {
-            Version::new(highest.major, highest.minor + 1, 0)
-        })
+    // The state folder only decides which releases read as out, and every number counts.
+    let releases = Releases::read(root, manifest, root, vcs, None);
+    next_number(&releases.numbers_given()).version().clone()
 }
 
 /// The version text of each tag of `vcs` that the `[release] tag` pattern matches.
@@ -714,8 +662,10 @@ pub(crate) fn tag_versions(root: &Path, manifest: &Manifest, vcs: Option<&dyn Vc
 /// A release whose objectives or design are due.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueRelease {
-    /// The version.
+    /// The release's key.
     pub version: String,
+    /// What the Engineer reads: its number and label (0.6.6 D9).
+    pub shown: String,
     /// The phase due: objectives or design.
     pub phase: Phase,
     /// Each Deliverable the objectives or the design flags as unclear (D13), in document order.
@@ -742,10 +692,11 @@ impl UnclearFlag {
         )
     }
 
-    /// The flag as the screens say it: `release <v>: the <document> flags DL<n> as unclear`.
-    pub fn headline(&self, version: &str) -> String {
+    /// The flag as the screens say it, the release as `shown` (0.6.6 D9): `release <shown>: the
+    /// <document> flags DL<n> as unclear`.
+    pub fn headline(&self, shown: &str) -> String {
         format!(
-            "release {version}: the {} flags {} as unclear",
+            "release {shown}: the {} flags {} as unclear",
             self.document, self.id
         )
     }
@@ -792,14 +743,15 @@ impl DueRelease {
     }
 }
 
-/// `due_lines(version, phase)`: a due release as `zaf status` and `zaf epic list` print it, its
-/// `release <v>: <phase> due` line and then the way-on line.
-pub fn due_lines(version: &str, phase: &str) -> Vec<Line> {
+/// `due_lines(shown, phase)`: a due release as `zaf status` and `zaf epic list` print it, its
+/// `release <shown>: <phase> due` line and then the way-on line; `shown` is the release as the
+/// Engineer reads it (0.6.6 D9).
+pub fn due_lines(shown: &str, phase: &str) -> Vec<Line> {
     let piece = |meaning, text: &str| -> (Meaning, Text) { (meaning, Text::from(text)) };
     vec![
         vec![
             piece(Meaning::Waiting, "release "),
-            piece(Meaning::Noun, version),
+            piece(Meaning::Noun, shown),
             piece(Meaning::Waiting, ": "),
             piece(Meaning::Waiting, phase),
             piece(Meaning::Waiting, " due"),
@@ -808,17 +760,15 @@ pub fn due_lines(version: &str, phase: &str) -> Vec<Line> {
     ]
 }
 
-/// `unclear_lines(version, flags)`: each flag as `zaf status` prints it, its
-/// `release <v>: the <document> flags DL<n> as unclear` line and then the way on.
-pub fn unclear_lines(version: &str, flags: &[UnclearFlag]) -> Vec<Line> {
+/// `unclear_lines(shown, version, flags)`: each flag as `zaf status` prints it, its
+/// `release <shown>: the <document> flags DL<n> as unclear` line and then the way on, whose
+/// command names the key, `version`.
+pub fn unclear_lines(shown: &str, version: &str, flags: &[UnclearFlag]) -> Vec<Line> {
     flags
         .iter()
         .flat_map(|flag| {
             [
-                vec![(
-                    Meaning::Waiting,
-                    Text::from(flag.headline(version).as_str()),
-                )],
+                vec![(Meaning::Waiting, Text::from(flag.headline(shown).as_str()))],
                 vec![(Meaning::Verb, Text::from(flag.way_on(version).as_str()))],
             ]
         })
@@ -826,7 +776,7 @@ pub fn unclear_lines(version: &str, flags: &[UnclearFlag]) -> Vec<Line> {
 }
 
 /// `due_releases(root, manifest, epics, released)`: each release folder whose phase due is
-/// objectives or design, oldest first.
+/// objectives or design, in the one order ([`Releases::all`]).
 ///
 /// A folder is left out when `released` says its version is already released, or when it holds a
 /// `signoff.md`: those were made the old way, and zaf leaves them alone.
@@ -836,10 +786,13 @@ pub fn due_releases(
     epics: &[Epic],
     released: &dyn Fn(&str) -> bool,
 ) -> Vec<DueRelease> {
-    release_versions(root, manifest)
-        .into_iter()
-        .filter(|version| !released(version))
-        .filter_map(|version| {
+    // With no version control, every release read is a folder's.
+    Releases::read(root, manifest, root, None, None)
+        .all()
+        .iter()
+        .map(|release| (release.key.as_str().to_owned(), release.shown()))
+        .filter(|(version, _)| !released(version))
+        .filter_map(|(version, shown)| {
             let folder = ReleaseFolder::of(root, manifest, &version);
             if folder.has_signoff() {
                 return None;
@@ -848,6 +801,7 @@ pub fn due_releases(
             let unclear = unclear_flags(&folder);
             (phase != Phase::Nothing).then_some(DueRelease {
                 version,
+                shown,
                 phase,
                 unclear,
             })
@@ -915,6 +869,12 @@ pub enum VocabularyLoadError {
     /// The integration branch pattern names a ticket, so no one branch is the integration head.
     #[error("[branches] integration {0} names a ticket: it must name a release alone")]
     IntegrationPattern(String),
+    /// The release has no number, so it has no integration branch, and the caller names no base
+    /// branch to read instead.
+    #[error(
+        "release {0} has no number and no base branch is known to read its `existing` paths at: give it its number"
+    )]
+    NoBase(String),
     /// The version control could not answer.
     #[error("the version control could not say what the integration head holds: {0}")]
     Vcs(String),
@@ -965,9 +925,9 @@ pub fn release_vocabulary(
 
 /// [`release_vocabulary`] for the release `version` itself: the one check the plan, the signing of
 /// a design and `spawn start` all run (D17). `design` says whether the design is read signed or as
-/// it stands to be signed. The `existing` paths are looked for at the integration branch; when
-/// that branch is not cut yet and `fallback` names the default branch, there. Every missing path
-/// is named in the one refusal.
+/// it stands to be signed. The `existing` paths are looked for at the integration branch made
+/// from the release's number ([`build_name`]); when that branch is not cut yet, or there is no
+/// number, at the base branch `fallback` names. Every missing path is named in the one refusal.
 pub fn release_vocabulary_of(
     root: &Path,
     manifest: &Manifest,
@@ -1003,8 +963,14 @@ pub fn release_vocabulary_of(
     })?;
     let existing = existing_paths(block, &parsed);
     if !existing.is_empty() {
-        let mut revision = integration_head(manifest, version)?;
-        let mut fallback = fallback;
+        let (mut revision, mut fallback) = match integration_head(root, manifest, version)? {
+            Some(head) => (head, fallback),
+            None => {
+                let base =
+                    fallback.ok_or_else(|| VocabularyLoadError::NoBase(version.to_owned()))?;
+                (base.to_owned(), None)
+            }
+        };
         let mut missing = Vec::new();
         for (name, path) in existing {
             let mut held = vcs.path_at(root, &revision, &path);
@@ -1129,13 +1095,18 @@ fn existing_paths(block: &str, parsed: &Vocabulary) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The integration branch of `version`, which names the head the paths are looked for at.
-fn integration_head(manifest: &Manifest, version: &str) -> Result<String, VocabularyLoadError> {
+/// The integration branch of the release stored under `key`, made from its number, which names the
+/// head the paths are looked for at; none when it has no number.
+fn integration_head(
+    root: &Path,
+    manifest: &Manifest,
+    key: &str,
+) -> Result<Option<String>, VocabularyLoadError> {
     let pattern: &str = manifest.branches.integration.as_ref();
     if pattern.contains("{task}") || pattern.contains("{epic}") {
         return Err(VocabularyLoadError::IntegrationPattern(pattern.to_owned()));
     }
-    Ok(pattern.replace(VERSION_PLACEHOLDER, version))
+    Ok(build_name(root, manifest, key).map(|name| pattern.replace(VERSION_PLACEHOLDER, &name)))
 }
 
 #[cfg(test)]

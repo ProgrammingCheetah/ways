@@ -8,17 +8,108 @@ use ratatui::backend::TestBackend;
 use super::{Bounded, bookkeeper_facts, bounded, fix_command, last_line, project_at};
 use crate::app::chair::gatherer::GatherEvent;
 use crate::app::chair::load::{Had, Load};
-use crate::app::chair::{ChairState, Fix, FixVerb, snapshot};
+use crate::app::chair::{ChairState, EpicView, Fix, FixVerb, ReleaseVersion, Switches, snapshot};
 use crate::app::hub::state::{WatchState, gather_project};
 use crate::app::projects::ProjectEntry;
+use crate::app::release::ReleaseFolder;
+use crate::app::versions::active_versions;
+use crate::cli::chair::build::versions as build_list;
 use crate::cli::chair::draw::draw;
+use crate::cli::chair::keys::Key;
 use crate::cli::chair::model::{Chair, Project};
 use crate::cli::chair::support::{root, ways};
 use crate::cli::chair::theme::Theme;
 use crate::composition::Composition;
-use crate::domain::{NewEpic, TicketTitle, WaitsOn};
+use crate::domain::{DocumentSignature, EpicStage, NewEpic, TicketId, TicketTitle, WaitsOn};
 use crate::manifest::ProjectName;
 use crate::ports::NewQuestion;
+
+/// Runs git in `root`, its commits and tags made at `seconds`.
+fn git(root: &Path, seconds: u64, args: &[&str]) {
+    let done = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+        .args(args)
+        .current_dir(root)
+        .env("GIT_COMMITTER_DATE", format!("@{seconds} +0000"))
+        .output()
+        .expect("git runs");
+    assert!(done.status.success(), "{args:?}: {done:?}");
+}
+
+#[test]
+fn chair_lists_follow_the_one_order() {
+    const FIRST: &str = "01a3185c-5000-7bab-abab-abababababab";
+    const SECOND: &str = "01a3185c-5001-7bab-abab-abababababab";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("real path");
+    std::fs::write(
+        root.join(".zaf.toml"),
+        "[project]\nname = \"ways\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\
+         [vcs]\nkind = \"git\"\n[release]\ntag = \"v{version}\"\n",
+    )
+    .expect("manifest");
+    // 0.10.0 went out before 0.9.0, so neither numbers nor text give the order.
+    git(&root, 0, &["init", "-q"]);
+    for (seconds, tag) in [(1_000, "v0.10.0"), (2_000, "v0.9.0")] {
+        git(
+            &root,
+            seconds,
+            &["commit", "-q", "--allow-empty", "-m", tag],
+        );
+        git(&root, seconds, &["tag", tag]);
+    }
+    let manifest = Composition::load_with_home(&root, None).expect("loads");
+    for name in ["0.9.0", "0.10.0", SECOND, FIRST] {
+        ReleaseFolder::of(&root, manifest.manifest(), name)
+            .ensure()
+            .expect("a release folder");
+    }
+    let entry = ProjectEntry {
+        folder: root,
+        name: "ways".to_owned(),
+        missing: false,
+        version: None,
+    };
+    let mut state = ways();
+    let like = state.epics[1].clone();
+    state.epics = [SECOND, "0.9.0", FIRST, "0.10.0"]
+        .into_iter()
+        .zip(1..)
+        .map(|(release, number)| EpicView {
+            number: TicketId::from(number),
+            release: Some(ReleaseVersion::from(release)),
+            stage: EpicStage::Signed,
+            ..like.clone()
+        })
+        .collect();
+
+    super::gather_versions(&entry, &mut state);
+
+    let keys = |versions: &[ReleaseVersion]| -> Vec<String> {
+        versions.iter().map(ToString::to_string).collect()
+    };
+    let grouped = |archived: bool| -> Vec<String> {
+        let switches = Switches {
+            archived,
+            only_current: false,
+        };
+        let listed = state.listed(switches, &[]);
+        let releases = listed.epics.iter().filter_map(|epic| epic.release.clone());
+        keys(&releases.collect::<Vec<_>>())
+    };
+    assert_eq!(state.reason, None);
+    assert_eq!(keys(&state.archived_versions()), ["0.10.0", "0.9.0"]);
+    assert_eq!(grouped(true), ["0.10.0", "0.9.0", FIRST, SECOND]);
+    assert_eq!(grouped(false), [FIRST, SECOND]);
+    assert_eq!(keys(&active_versions(&state.versions)), [FIRST, SECOND]);
+    assert_eq!(state.current(), Some(&ReleaseVersion::from(FIRST)));
+    // The build list: the current one, then the rest in the order.
+    assert_eq!(
+        keys(&build_list(&state)),
+        [FIRST, "0.10.0", "0.9.0", SECOND]
+    );
+}
 
 #[test]
 fn chair_reads_only_the_project_it_was_opened_in() {
@@ -362,5 +453,71 @@ fn chair_says_why_it_could_not_load() {
         shown.iter().any(|row| row.contains("Epics of 0.5.2")),
         "the last good screen stays: {}",
         shown.join("\n")
+    );
+}
+
+#[test]
+fn the_releases_box_shows_the_rows_the_project_gives() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("real path");
+    std::fs::write(
+        root.join(".zaf.toml"),
+        "[project]\nname = \"ways\"\n[board]\nkind = \"local\"\nlogin = \"zuri\"\n\
+         [vcs]\nkind = \"git\"\n[release]\ntag = \"v{version}\"\n",
+    )
+    .expect("manifest");
+    // 0.6.5 went out on 2026-12-17, at noon.
+    git(&root, 0, &["init", "-q"]);
+    git(
+        &root,
+        1_797_508_800,
+        &["commit", "-q", "--allow-empty", "-m", "0.6.5"],
+    );
+    git(&root, 1_797_508_800, &["tag", "v0.6.5"]);
+    let composition = Composition::load_with_home(&root, None).expect("loads");
+    let manifest = composition.manifest();
+    ReleaseFolder::of(&root, manifest, "0.6.5")
+        .ensure()
+        .expect("its folder");
+    // The ID's Understanding and objectives are signed, its design is not.
+    let folder = ReleaseFolder::of(&root, manifest, ID);
+    folder.ensure().expect("its folder");
+    for (name, at) in [("understanding.md", 1), ("objectives.md", 2)] {
+        let signed = DocumentSignature::sign(
+            "# A paper\n",
+            SystemTime::UNIX_EPOCH + Duration::from_secs(at),
+        );
+        std::fs::write(folder.path().join(name), signed).expect("a signed paper");
+    }
+    std::fs::write(folder.path().join("design.md"), "# The design\n").expect("a design");
+    let entry = ProjectEntry {
+        folder: root.clone(),
+        name: "ways".to_owned(),
+        missing: false,
+        version: None,
+    };
+    let mut state = ways();
+    state.root = root.clone();
+    state.epics.clear();
+
+    super::gather_versions(&entry, &mut state);
+
+    let rows: Vec<(&str, &str)> = state
+        .releases
+        .iter()
+        .map(|row| (row.key.as_str(), row.standing.as_str()))
+        .collect();
+    assert_eq!(rows, [("0.6.5", "released 2026-12-17"), (ID, "design due")]);
+    let project = Project::new(ProjectName::from("ways"), root);
+    let mut chair = Chair::new(project, Theme::new(true), (80, 24));
+    chair.gathered(GatherEvent::Gathered(Box::new(state)));
+    chair.key(Key::Char('V'), Instant::now());
+    let shown = drawn(&chair, SystemTime::now()).join("\n");
+    assert!(shown.contains("released 2026-12-17"), "{shown}");
+    assert!(shown.contains("design due"), "{shown}");
+    assert!(
+        shown.contains(&format!("folder: .teams/releases/{ID}")),
+        "{shown}"
     );
 }

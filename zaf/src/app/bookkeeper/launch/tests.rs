@@ -2,6 +2,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::app::actions::{RELEASE_LABEL_VAR, RELEASE_VAR, VERSION_VAR};
 use crate::app::bookkeeper::runs::{bookkeeper_runs, failure_of};
 use crate::app::schedule::lock::SchedulerLock;
 use crate::app::schedule::request::Requests;
@@ -199,6 +200,37 @@ fn bookkeeper_run_records_its_batch() {
         "bookkeeper instance 2 on #14",
         "the counter is the spawner's: the next batch is the next number"
     );
+}
+
+#[test]
+fn bookkeeper_of_a_labelled_release_is_told_its_number_its_key_and_its_label() {
+    const ID: &str = "019b3f2a-7c10-7abc-8def-0123456789ab";
+    let project = Project::new();
+    let folder = project.root.join(".teams/releases").join(ID);
+    fs::create_dir_all(&folder).expect("the release folder");
+    fs::write(
+        folder.join("release.toml"),
+        "label = \"Steadier build\"\nnumber = \"0.6.7\"\n",
+    )
+    .expect("release.toml");
+    let board = board();
+
+    // The scheduler names the batch's release by the number its lock holds, or by its key.
+    for name in ["0.6.7", ID] {
+        let batch = [ticket(12)];
+        let prepared = prepare(
+            &project.composition,
+            &ReleaseVersion::from(name),
+            &batch,
+            &board,
+        )
+        .expect("the launch is prepared");
+        let env = &prepared.request.env;
+        let told = |var: &str| env.get(var).map(String::as_str);
+        assert_eq!(told(VERSION_VAR), Some("0.6.7"), "{name}");
+        assert_eq!(told(RELEASE_VAR), Some(ID), "{name}");
+        assert_eq!(told(RELEASE_LABEL_VAR), Some("Steadier build"), "{name}");
+    }
 }
 
 fn prepared_second(project: &Project, board: &FakeBoard) -> Prepared {

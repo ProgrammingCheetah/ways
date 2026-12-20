@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::domain::{
-    Budget, DEFAULT_RESERVE, ImageRef, Login, Profile, RepoPath, RuntimeKind, SizeTable, StartAt,
-    TaskSize, VolumeName,
+    Budget, DEFAULT_RESERVE, ImageRef, Login, Profile, Release, ReleaseNumber, RepoPath,
+    RuntimeKind, SizeTable, StartAt, TaskSize, VolumeName,
 };
 use crate::newtype::text_newtype;
 
@@ -1554,8 +1554,47 @@ impl TryFrom<String> for PermissionRule {
 /// The placeholder in an `[env]` value for the absolute project root.
 const ROOT_PLACEHOLDER: &str = "{root}";
 
-/// The placeholder in an `[env]` value for the version of the epic.
+/// The placeholder in an `[env]` value for the release's number.
 const VERSION_PLACEHOLDER: &str = "{version}";
+
+/// The placeholder in an `[env]` value for the release's key.
+const RELEASE_PLACEHOLDER: &str = "{release}";
+
+/// What of a release fills `[env]`: its number and its key, each when there is one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnvRelease<'a> {
+    number: Option<&'a str>,
+    key: Option<&'a str>,
+}
+
+impl<'a> EnvRelease<'a> {
+    /// The release stored under `key`, numbered `number` once given.
+    pub fn new(number: Option<&'a str>, key: &'a str) -> Self {
+        Self {
+            number,
+            key: Some(key),
+        }
+    }
+
+    /// The release a run knows by its version alone, which is its number and its key, as for
+    /// one numbered before labels. A blank version names none.
+    pub fn of_version(version: Option<&'a str>) -> Self {
+        let version = version.filter(|version| !version.is_empty());
+        Self {
+            number: version,
+            key: version,
+        }
+    }
+}
+
+impl<'a> From<&'a Release> for EnvRelease<'a> {
+    fn from(release: &'a Release) -> Self {
+        Self {
+            number: release.number.as_ref().map(ReleaseNumber::as_str),
+            key: Some(release.key.as_ref()),
+        }
+    }
+}
 
 /// The prefix of the variables zaf sets itself; no `[env]` key may start with it.
 const RESERVED_PREFIX: &str = "ZAF_";
@@ -1566,8 +1605,8 @@ const PROFILE_HOME_VAR: &str = "CLAUDE_CONFIG_DIR";
 
 /// `[env]`: variables every child zaf starts gets, as `NAME = "value"` pairs.
 ///
-/// A value may use `{root}` for the absolute project root and `{version}` for the version
-/// of the epic. No name may start with `ZAF_` (whatever its case): those are zaf's own, and a
+/// A value may use `{root}` for the absolute project root, `{version}` for the release's
+/// number and `{release}` for its key. No namemay start with `ZAF_` (whatever its case): those are zaf's own, and a
 /// manifest setting `ZAF_INSTANCE` would dodge the modes. `CLAUDE_CONFIG_DIR` is refused too:
 /// zaf sets it for each profile, and a manifest pointing it elsewhere would take an instance
 /// out of its profile's denies. The check runs when the manifest
@@ -1611,43 +1650,46 @@ impl EnvSection {
         self.vars.is_empty()
     }
 
-    /// The variables with `{root}` and `{version}` filled in, by name.
+    /// The variables with `{root}`, `{version}` and `{release}` filled in, by name.
     ///
-    /// `root` is the absolute project root; `version` is the epic's version, which a value
-    /// that uses `{version}` needs: without one the error names that variable. Any other
-    /// text, braces included, is kept as written.
-    pub fn resolve(
-        &self,
-        root: &Path,
-        version: Option<&str>,
-    ) -> Result<BTreeMap<String, String>, super::ManifestError> {
+    /// `root` is the absolute project root. A value that names `{version}` when the release has
+    /// no number, or `{release}` when there is no release, is left out: its variable is not set.
+    /// Any other text, braces included, is kept as written.
+    pub fn resolve(&self, root: &Path, release: EnvRelease<'_>) -> BTreeMap<String, String> {
         let root = root.to_string_lossy();
-        let mut resolved = BTreeMap::new();
-        for (name, value) in &self.vars {
-            let mut text = String::with_capacity(value.len());
-            let mut rest = value.as_str();
-            while let Some(at) = rest.find('{') {
-                text.push_str(&rest[..at]);
-                rest = &rest[at..];
-                if let Some(after) = rest.strip_prefix(ROOT_PLACEHOLDER) {
-                    text.push_str(&root);
-                    rest = after;
-                } else if let Some(after) = rest.strip_prefix(VERSION_PLACEHOLDER) {
-                    let Some(version) = version else {
-                        return Err(super::ManifestError::EnvNeedsVersion { name: name.clone() });
-                    };
-                    text.push_str(version);
-                    rest = after;
-                } else {
-                    text.push('{');
-                    rest = &rest[1..];
-                }
-            }
-            text.push_str(rest);
-            resolved.insert(name.clone(), text);
-        }
-        Ok(resolved)
+        let patterns = [
+            (ROOT_PLACEHOLDER, Some(root.as_ref())),
+            (VERSION_PLACEHOLDER, release.number),
+            (RELEASE_PLACEHOLDER, release.key),
+        ];
+        self.vars
+            .iter()
+            .filter_map(|(name, value)| Some((name.clone(), fill_patterns(value, &patterns)?)))
+            .collect()
     }
+}
+
+/// `value` with each placeholder of `patterns` filled, once; none when it names one that has
+/// nothing to fill it.
+fn fill_patterns(value: &str, patterns: &[(&str, Option<&str>)]) -> Option<String> {
+    let mut text = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('{') {
+        text.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let found = patterns
+            .iter()
+            .find_map(|(placeholder, filler)| Some((rest.strip_prefix(placeholder)?, filler)));
+        if let Some((after, filler)) = found {
+            text.push_str((*filler)?);
+            rest = after;
+        } else {
+            text.push('{');
+            rest = &rest[1..];
+        }
+    }
+    text.push_str(rest);
+    Some(text)
 }
 
 /// Refuses a name a child process cannot carry or zaf reserves.

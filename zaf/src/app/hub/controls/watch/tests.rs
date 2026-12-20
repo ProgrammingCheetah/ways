@@ -50,10 +50,18 @@ impl Watcher for Fake {
     }
 }
 
+/// A manifest that loads, as reading a project's releases needs.
+const MANIFEST: &str =
+    "[project]\nname = \"demo\"\n\n[board]\nkind = \"github-issues\"\nrepo = \"example/b\"\n";
+
 fn home_with_project() -> (tempfile::TempDir, tempfile::TempDir, String) {
     let home = tempfile::tempdir().expect("home");
     let project = tempfile::tempdir().expect("project");
-    std::fs::write(project.path().join(".zaf.toml"), "").expect("manifest");
+    std::fs::write(project.path().join(".zaf.toml"), MANIFEST).expect("manifest");
+    for version in ["0.3.0", "0.4.0"] {
+        std::fs::create_dir_all(project.path().join(".teams/releases").join(version))
+            .expect("release");
+    }
     Projects::add(home.path(), project.path()).expect("listed");
     let root = std::fs::canonicalize(project.path())
         .expect("root")

@@ -15,7 +15,7 @@ fn every_action_of_the_chair_is_listed_once() {
         "Dependency graph of the epic",
         "Why is the ticket waiting",
         "Follow the ticket live",
-        "Select current version",
+        "Releases: pick the current one",
         "Start the due phase",
         "Leave the phase pane",
         "Start the build",
@@ -65,7 +65,7 @@ fn an_epic_opens_in_its_pane_and_the_phase_pane_is_left_by_a_window_key() {
 #[test]
 fn every_entry_fits_the_palette_box() {
     for entry in entries() {
-        assert!(width(entry.name) <= 28, "{} is too long", entry.name);
-        assert!(width(entry.key) <= 7, "{} is too long", entry.key);
+        assert!(width(entry.name) <= 30, "{} is too long", entry.name);
+        assert!(width(entry.key) <= 5, "{} is too long", entry.key);
     }
 }

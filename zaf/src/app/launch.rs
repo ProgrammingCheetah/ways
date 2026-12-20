@@ -57,6 +57,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::adapters::runner::{ERRORS_FILE, REPORT_FILE, single_quote};
+use crate::app::actions::{RunVars, run_vars};
 use crate::app::ask::KEEPER_ROLE;
 use crate::app::broker::{BrokerError, LaunchKey, LaunchRecord, end_launch, socket_in};
 use crate::app::chair::ReleaseVersion;
@@ -64,6 +65,8 @@ use crate::app::container::container_spec;
 use crate::app::environment::{Consumer, Env, environment_for};
 use crate::app::login::token_for_launch;
 use crate::app::release::ReleaseFolder;
+use crate::app::releases::{Releases, ResolveError};
+use crate::app::schedule::gather::integration_branch_of;
 use crate::app::schedule::record::{
     InsideGroup, TASK_FILE, inside_groups, record_group, record_inside_group, record_led_group,
 };
@@ -71,8 +74,8 @@ use crate::app::spawn::stop::mark::stopped;
 use crate::app::spawn::{launch_size, slug};
 use crate::composition::{Composition, CompositionError};
 use crate::domain::{
-    ContainerId, DocumentSignature, Instance, Pid, ProcessGroup, Profile, RepoPath, RoleName,
-    SignatureState, StopSignal, TicketId,
+    ContainerId, DocumentSignature, Instance, Pid, ProcessGroup, Profile, Release, ReleaseNumber,
+    RepoPath, RoleName, SignatureState, StopSignal, TicketId, VersionState,
 };
 use crate::manifest::{RoleSection, ToolName};
 use crate::ports::{
@@ -564,11 +567,16 @@ fn build_container(
 
 /// The release the build builds toward, as `inherited` names it; none when it names none.
 fn build_version(inherited: &Env) -> Option<&str> {
+    inherited_var(inherited, VERSION_VAR)
+}
+
+/// The variable `name` of `inherited`; none when it is unset or empty.
+fn inherited_var<'a>(inherited: &'a Env, name: &str) -> Option<&'a str> {
     inherited
         .vars()
-        .get(VERSION_VAR)
+        .get(name)
         .map(String::as_str)
-        .filter(|version| !version.is_empty())
+        .filter(|value| !value.is_empty())
 }
 
 /// What refuses a launch of `role` before anything is made or started: the build's stop mark
@@ -640,19 +648,18 @@ fn instance_env(
         .filter(|(name, _)| !name.starts_with(ZAF_PREFIX))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    let project = composition
-        .project_env(version)
-        .map_err(CompositionError::from)?;
-    base.extend(project);
+    // The release the launcher was told, by its number or its key, resolved once: `[env]` is
+    // filled for it (D31a) and the instance is told its names as the release reads now (D26).
+    let release = inherited_var(inherited, crate::app::actions::RELEASE_VAR);
     let manifest = composition.manifest();
+    let RunVars { env, names } = run_vars(composition.root(), manifest, version, release);
+    base.extend(env);
     let mut vars = environment_for(manifest, Consumer::Instances, &Env::from(base)).into_vars();
     let mut own = BTreeMap::from([
         (INSTANCE_VAR.to_owned(), request.instance.to_string()),
         (RUN_VAR.to_owned(), run.display().to_string()),
     ]);
-    if let Some(version) = version {
-        own.insert(VERSION_VAR.to_owned(), version.to_owned());
-    }
+    own.extend(names);
     if let Some(size) = launch_size(&request.role) {
         own.insert(SIZE_VAR.to_owned(), size.name().to_owned());
     }
@@ -929,13 +936,49 @@ pub struct Paper {
     pub signed: bool,
 }
 
-/// Stages the version's papers, as the integration branch's head holds them, into `run_dir`'s
-/// `papers/`, and returns every one of them. Only a paper whose signature verifies is copied; one
-/// the head does not hold, or that cannot be read, is unsigned. `papers/` is written afresh, so no
-/// copy of an earlier staging outlives it.
+/// The release whose papers are staged for `name`, a `ZAF_VERSION` or a `ZAF_RELEASE`
+/// ([`Releases::resolve`], 0.6.6 D8). A name no release has here is one from before labels, whose
+/// key it is (D1): its folder may be on the integration branch alone. It has a number only when
+/// the name is one.
+///
+/// # Errors
+///
+/// [`PortError::Backend`] when the release cannot be read.
+pub fn papers_release(composition: &Composition, name: &str) -> Result<Release, PortError> {
+    // Neither git's tags nor the forge is asked: they say whether a release is out, which its
+    // papers do not turn on, and a forge that cannot say would leave the run without them.
+    let releases = Releases::read(
+        composition.root(),
+        composition.manifest(),
+        &composition.state_dir(),
+        None,
+        None,
+    );
+    match releases.resolve(name) {
+        Ok(release) => Ok(release.clone()),
+        Err(ResolveError::Unreadable(why)) => Err(PortError::Backend(format!(
+            "cannot read the release {name}: {why}"
+        ))),
+        Err(ResolveError::NoSuchRelease(_)) => Ok(Release {
+            key: ReleaseVersion::from(name),
+            id: None,
+            label: None,
+            number: ReleaseNumber::parse(name),
+            made: None,
+            released_at: None,
+            state: VersionState::Active,
+        }),
+    }
+}
+
+/// Stages the release's papers, from its key's folder as the head of the integration branch of its
+/// number holds it (0.6.6 D25), into
+/// `run_dir`'s `papers/`, and returns every one of them. Only a paper whose signature verifies is
+/// copied; one the head does not hold, or that cannot be read, is unsigned. `papers/` is written
+/// afresh, so no copy of an earlier staging outlives it.
 ///
 /// Interface `papers.stage`: `pub struct Paper { pub name: RepoPath, pub signed: bool } pub fn
-/// stage_papers(composition: &Composition, version: &ReleaseVersion, run_dir: &Path) ->
+/// stage_papers(composition: &Composition, release: &Release, run_dir: &Path) ->
 /// Result<Vec<Paper>, PortError>`.
 ///
 /// # Errors
@@ -943,14 +986,15 @@ pub struct Paper {
 /// [`PortError::Backend`] when `papers/` cannot be cleared or a signed paper cannot be copied.
 pub fn stage_papers(
     composition: &Composition,
-    version: &ReleaseVersion,
+    release: &Release,
     run_dir: &Path,
 ) -> Result<Vec<Paper>, PortError> {
     let manifest = composition.manifest();
-    let folder = ReleaseFolder::of(Path::new(""), manifest, version.as_ref());
-    let pattern: &str = manifest.branches.integration.as_ref();
-    let branch = (!pattern.contains("{task}") && !pattern.contains("{epic}"))
-        .then(|| pattern.replace("{version}", version.as_ref()));
+    let folder = ReleaseFolder::of(Path::new(""), manifest, release.key.as_str());
+    let branch = release
+        .number
+        .as_ref()
+        .and_then(|number| integration_branch_of(&manifest.branches, number));
     let staged = run_dir.join(PAPERS_DIR);
     let unstaged = |error: io::Error| {
         PortError::Backend(format!("cannot stage {}: {error}", staged.display()))
@@ -964,8 +1008,8 @@ pub fn stage_papers(
         .map(|file| {
             let relative = folder.path().join(file);
             let verified = branch
-                .as_deref()
-                .and_then(|branch| paper_at_head(composition.root(), branch, &relative))
+                .as_ref()
+                .and_then(|branch| paper_at_head(composition.root(), branch.as_str(), &relative))
                 .filter(|text| {
                     matches!(DocumentSignature::read(text), SignatureState::Signed { .. })
                 });

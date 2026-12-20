@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::{WindowEnd, WindowRecord, WindowState, records, remove};
-use crate::app::begin::{CompleteError, Completion, complete_phase_checked, is_ready};
+use crate::app::begin::{CompleteError, Completion, EndSteps, complete_phase_checked, is_ready};
 use crate::app::release::ReleaseFolder;
 use crate::ports::{Board, Holder};
 
@@ -38,7 +38,8 @@ pub struct Resumed {
 }
 
 /// Asks about the document of each ended record that said it was ready of `version` under `state_dir`, in the order of
-/// the records' paths, through `ask` (the prompt in, the line answered out). A record is removed
+/// the records' paths, through `ask` (the prompt in, the line answered out), with the end's
+/// `steps` (`complete_phase_checked`). A record is removed
 /// once its question is answered, signed or not, or when its document was signed already; one
 /// whose output is missing, or whose document changed during the prompt, stays for the next run.
 /// Records not ended are left alone.
@@ -48,7 +49,7 @@ pub fn resume_ended(
     state_dir: &Path,
     version: &str,
     at: SystemTime,
-    refusal: &dyn Fn() -> Option<String>,
+    steps: &EndSteps<'_>,
     ask: &dyn Fn(&str) -> io::Result<String>,
 ) -> Vec<Resumed> {
     records(state_dir, version)
@@ -56,10 +57,10 @@ pub fn resume_ended(
         .filter(|(_, record)| said_ready(record))
         .map(|(path, record)| {
             let completion =
-                complete_phase_checked(board, folder, version, record.phase, at, refusal, ask);
+                complete_phase_checked(board, folder, version, record.phase, at, steps, ask);
             let answered = matches!(
                 completion,
-                Ok(Completion::Signed(_) | Completion::NotSigned(_))
+                Ok(Completion::Signed(..) | Completion::NotSigned(_))
             );
             let removed = answered && remove(&path).is_ok();
             Resumed {

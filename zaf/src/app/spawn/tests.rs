@@ -1010,7 +1010,7 @@ fn spawn_launches_with_env() {
     let runner = FakeRunner::default();
     let prepared = prepare(&board, &state_dir, &manifest, &|_| true, &tick()).expect("prepares");
     let context = LaunchContext {
-        env: manifest_env(&manifest, root, "0-3").expect("resolves"),
+        env: manifest_env(&manifest, root, "0-3", None),
         ..context(&state_dir)
     };
     launch(&board, &runner, &context, &prepared.plan.launches[0]).expect("records the run");
@@ -1039,9 +1039,9 @@ fn a_table_that_needs_a_version_resolves_with_the_one_given() {
     let manifest: Manifest = format!("{MANIFEST}\n[env]\nBASE = \"release-{{version}}\"\n")
         .parse()
         .expect("manifest parses");
-    let env = manifest_env(&manifest, Path::new("/p"), "0.2.0").expect("resolves");
+    let env = manifest_env(&manifest, Path::new("/p"), "0.2.0", None);
     assert_eq!(env["BASE"], "release-0.2.0");
-    assert!(manifest_env(&self::manifest(), Path::new("/p"), "0.2.0").is_ok_and(|e| e.is_empty()));
+    assert!(manifest_env(&self::manifest(), Path::new("/p"), "0.2.0", None).is_empty());
 }
 
 /// The process that supervises the launches a tick started: alive for as long as the test says.

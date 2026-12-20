@@ -94,6 +94,9 @@ pub struct Snapshot {
     /// each with why (0.6.5 design D5); their planning waits. Read by
     /// [`crate::app::spawn::papers::planning_waits`].
     pub papers_waiting: BTreeMap<ReleaseVersion, String>,
+    /// The releases the start check refuses for having no number, each with its sentence (0.6.6
+    /// design D22); nothing of them launches.
+    pub unnumbered: BTreeMap<ReleaseVersion, String>,
 }
 
 /// A launch as its run folder records it: the instance and when the tick reserved it.
@@ -170,6 +173,8 @@ pub enum EpicSkip {
     /// The signed papers of its release are missing from or differ on the integration branch
     /// (0.6.5 design D5): planning waits until the branch holds them.
     PapersNotPlaced,
+    /// Its release has no number yet, so nothing of it builds (0.6.6 design D22).
+    NoNumber,
     /// A planning instance ran on it since it was signed, exited 0 and filed no task, and no
     /// ruling since its end lets it plan again.
     PlannedNothing,
@@ -656,6 +661,14 @@ fn next_launch(
     running: &[Instance],
 ) -> Result<NextLaunch, EpicSkip> {
     let next = staged_launch(epic, snapshot, running)?;
+    // Every role: the challenger is build work as planning is (D22).
+    if epic.release().is_some_and(|release| {
+        snapshot
+            .unnumbered
+            .contains_key(&ReleaseVersion::from(release))
+    }) {
+        return Err(EpicSkip::NoNumber);
+    }
     if next.role != PLANNING_ROLE {
         return Ok(next);
     }

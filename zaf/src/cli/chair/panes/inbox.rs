@@ -1,7 +1,8 @@
 //! The Inbox (D5): everything that waits on the Engineer, most blocking first, as the hub's Next
-//! for you list has it, and, with no release due, the offer to begin the next version (F16). Enter
-//! answers a question, signs an epic (after its undo), runs a release phase due in the phase pane,
+//! for you list has it, and New Release at its end (0.6.6 D33). Enter answers a question, signs
+//! an epic (after its undo), runs a release phase due in the phase pane, makes a New Release,
 //! takes a broken project to Problems, and leaves ready work no scheduler ticks to the chair's `b`.
+//! `R` on a release's phase, Ready to Sign or number line asks its new label (0.6.6 D35).
 
 use ratatui::text::Line;
 
@@ -27,14 +28,8 @@ pub fn open(item: &InboxItem) -> Effect {
             .filter(|_| item.answerable())
             .map_or(Effect::Done, Effect::Answer),
         NextKind::Sign => item.number.map_or(Effect::Done, Effect::Sign),
-        // The offer to begin the next version runs nothing yet: the phase pane (F8) runs it.
-        NextKind::Phase if item.begins.is_some() => Effect::Note(
-            Tone::Plain,
-            format!(
-                "the phase pane runs {} once it comes (F8); nothing ran",
-                item.command.as_deref().unwrap_or("zaf begin")
-            ),
-        ),
+        NextKind::Number => item.release.clone().map_or(Effect::Done, Effect::AskNumber),
+        NextKind::NewRelease => Effect::NewRelease,
         // A flagged Deliverable reopens Understanding on it, not the phase due (D20).
         NextKind::Phase if flagged(item).is_some() => {
             match (super::phase::version_of(item), flagged(item)) {
@@ -99,6 +94,8 @@ fn row(view: &View<'_>, item: &InboxItem, selected: bool, width_left: usize) -> 
         ),
         NextKind::Phase | NextKind::Unticked => (view.paint(Meaning::Verb, "▶"), String::new()),
         NextKind::Broken => (view.paint(Meaning::Failed, "✗"), String::new()),
+        NextKind::Number => (view.paint(Meaning::Verb, "#"), String::new()),
+        NextKind::NewRelease => (view.paint(Meaning::Verb, "+"), String::new()),
         NextKind::Held => (
             view.paint(Meaning::Waiting, "⏸"),
             item.number
@@ -264,6 +261,9 @@ impl Pane for Inbox {
             Key::Char('s') => selected(state, cursor)
                 .and_then(signs)
                 .map_or(Effect::Ignored, Effect::Sign),
+            Key::Char('R') => selected(state, cursor)
+                .and_then(|item| item.release.clone())
+                .map_or(Effect::Ignored, Effect::Rename),
             _ => Effect::Ignored,
         }
     }

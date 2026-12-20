@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::{
-    Answered, Ask, Control, Controls, answer, asked, carry_out, log_name, start, stop, stop_target,
-    stop_task, tick, versions, watch_args,
+    Answered, Ask, Control, Controls, answer, asked, carry_out, log_name, question, start, stop,
+    stop_target, stop_task, tick, versions, watch_args,
 };
 use crate::app::chair::{ChairState, ReleaseVersion, WatchView};
 use crate::app::hub::controls::Failure;
@@ -66,6 +66,7 @@ fn b_asks_to_start_the_one_version_and_enter_says_yes() {
     let control = Control::StartBuild {
         root: root(),
         version: version("0.5.2"),
+        name: "0.5.2".to_owned(),
     };
     assert_eq!(
         ask,
@@ -96,6 +97,7 @@ fn b_asks_which_version_when_several_are_signed() {
         Ask::Version {
             root: root(),
             versions: vec![version("0.5.2"), version("0.5.3")],
+            names: vec!["0.5.2".to_owned(), "0.5.3".to_owned()],
         }
     );
     assert_eq!(
@@ -111,6 +113,7 @@ fn b_asks_which_version_when_several_are_signed() {
         Control::StartBuild {
             root: root(),
             version: version("0.5.3"),
+            name: "0.5.3".to_owned(),
         }
     );
     assert_eq!(
@@ -242,7 +245,7 @@ impl Recorder {
 }
 
 impl Controls for Recorder {
-    fn start(&self, root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+    fn start(&self, root: &Path, version: &ReleaseVersion, _name: &str) -> Result<String, Failure> {
         self.note(format!("start {} {version}", root.display()));
         Ok("started".to_owned())
     }
@@ -262,13 +265,9 @@ impl Controls for Recorder {
         Ok("asked".to_owned())
     }
 
-    fn keep(&self, _root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+    fn keep(&self, _root: &Path, version: &ReleaseVersion, name: &str) -> Result<String, Failure> {
         self.note(format!("keep {version}"));
-        Ok(format!("{version} is the current version"))
-    }
-
-    fn select(&self, _root: &Path, version: &str) -> Result<String, Failure> {
-        Ok(format!("{version} is the current version"))
+        Ok(format!("{name} is the current release"))
     }
 
     fn switch_bookkeeper(&self, _root: &Path, on: bool) -> Result<String, Failure> {
@@ -286,7 +285,12 @@ impl Controls for Recorder {
         Ok("resumed".to_owned())
     }
 
-    fn archive(&self, _root: &Path, version: &ReleaseVersion) -> Result<String, Failure> {
+    fn archive(
+        &self,
+        _root: &Path,
+        version: &ReleaseVersion,
+        _name: &str,
+    ) -> Result<String, Failure> {
         self.note(format!("archive {version}"));
         Ok("archived".to_owned())
     }
@@ -350,6 +354,7 @@ fn a_control_runs_through_the_port_and_says_why_it_did_not() {
         &Control::StartBuild {
             root: root.clone(),
             version: version("0.5.2"),
+            name: "0.5.2".to_owned(),
         },
     );
     assert_eq!(started, Ok("started".to_owned()));
@@ -398,48 +403,6 @@ fn the_scheduler_runs_as_the_verb_and_logs_under_a_stamped_name() {
     );
 }
 
-#[test]
-fn v_takes_the_version_typed_and_selects_it_on_enter() {
-    let state = idle();
-    let mut ask = asked('V', &state, None)
-        .expect("V is a control key")
-        .expect("something to ask");
-    assert_eq!(answer(&ask, Key::Enter), Answered::Waiting, "nothing typed");
-
-    for key in [
-        Key::Char('0'),
-        Key::Char('.'),
-        Key::Char('n'),
-        Key::Backspace,
-        Key::Char('7'),
-        Key::Char('.'),
-        Key::Char('0'),
-    ] {
-        let Answered::Ask(next) = answer(&ask, key) else {
-            panic!("{key:?} is typed, never an answer");
-        };
-        ask = next;
-    }
-    assert_eq!(
-        answer(&ask, Key::Enter),
-        Answered::Run(Control::SelectVersion {
-            root: root(),
-            version: "0.7.0".to_owned(),
-        })
-    );
-    assert_eq!(
-        answer(&ask, Key::Esc),
-        Answered::Cancelled("no version was selected".to_owned())
-    );
-    assert_eq!(
-        answer(&ask, Key::CtrlU),
-        Answered::Ask(Ask::Select {
-            root: root(),
-            typed: String::new(),
-        })
-    );
-}
-
 fn active(name: &str, current: bool) -> crate::app::chair::VersionView {
     crate::app::chair::VersionView {
         version: version(name),
@@ -448,39 +411,6 @@ fn active(name: &str, current: bool) -> crate::app::chair::VersionView {
         current,
         unsigned: Vec::new(),
     }
-}
-
-#[test]
-fn select_lists_the_active_versions() {
-    let mut state = idle();
-    state.versions = vec![active("0.5.10", false), active("0.5.9", true)];
-    let ask = asked('V', &state, None)
-        .expect("V is a control key")
-        .expect("something to ask");
-    assert_eq!(
-        ask,
-        Ask::Pick {
-            root: root(),
-            versions: vec![version("0.5.9"), version("0.5.10")],
-        },
-        "lowest first, by number"
-    );
-    assert_eq!(
-        answer(&ask, Key::Char('2')),
-        Answered::Run(Control::KeepVersion {
-            root: root(),
-            version: version("0.5.10"),
-        })
-    );
-    assert_eq!(answer(&ask, Key::Char('3')), Answered::Waiting);
-    assert_eq!(
-        answer(&ask, Key::Char('+')),
-        Answered::Ask(Ask::Select {
-            root: root(),
-            typed: String::new(),
-        }),
-        "a new number is still typed"
-    );
 }
 
 #[test]
@@ -524,6 +454,7 @@ fn b_and_o_offer_the_current_version_first() {
         .expect("a phase item")
         .clone();
     due.title = "Release 0.5.2: its design is due".to_owned();
+    due.release = Some(version("0.5.2"));
     state.inbox.insert(0, due);
     assert_eq!(
         crate::cli::chair::panes::phase::first_due(&state),
@@ -533,5 +464,39 @@ fn b_and_o_offer_the_current_version_first() {
     assert_eq!(
         crate::cli::chair::panes::phase::first_due(&state),
         Some(version("0.5.2"))
+    );
+}
+
+#[test]
+fn keeping_a_release_says_it_is_made_current() {
+    let control = Control::KeepVersion {
+        root: root(),
+        version: ReleaseVersion::from("0.6.6"),
+        name: "0.6.6 Labels before numbers".to_owned(),
+    };
+    assert_eq!(
+        control.doing_words(),
+        "making 0.6.6 Labels before numbers current…"
+    );
+    let asked = question(&Ask::Confirm {
+        words: "Make 0.6.6 Labels before numbers current?".to_owned(),
+        control,
+        yes: true,
+    })
+    .expect("a box");
+    assert_eq!(asked.title, "Make the release current");
+    let text: Vec<String> = asked
+        .lines
+        .iter()
+        .map(|line| line.iter().map(|(_, text)| text.to_string()).collect())
+        .collect();
+    assert_eq!(
+        text[1],
+        "Makes 0.6.6 Labels before numbers the current release."
+    );
+    assert!(
+        text.iter()
+            .all(|line| !line.to_lowercase().contains("select")),
+        "{text:?}"
     );
 }

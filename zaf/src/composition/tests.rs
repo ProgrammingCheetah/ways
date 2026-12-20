@@ -462,7 +462,7 @@ fn gate_env_holds_no_token() {
     ] {
         write_manifest(&root, &gate_manifest(extra));
         let composition = Composition::load_with_home(&root, None).expect("loads");
-        let env = composition.project_env(None).expect("[env] resolves");
+        let env = composition.project_env(None);
         let (gate, tests) = gate_and_tests_see(&composition, &root, &own_with_tokens(), &env);
         for seen in [&gate, &tests] {
             assert!(
@@ -481,7 +481,7 @@ fn environment_gate_clean_takes_effect() {
          [environment.gate]\nclean = true\nkeep = [\"PATH\", \"KEPT\"]\nset = { SET = \"s\" }\n";
     write_manifest(&root, &gate_manifest(table));
     let composition = Composition::load_with_home(&root, None).expect("loads");
-    let env = composition.project_env(None).expect("[env] resolves");
+    let env = composition.project_env(None);
     let (gate, tests) = gate_and_tests_see(&composition, &root, &own_with_tokens(), &env);
     let clean = "board=none forge=none kept=k other=none set=s table=t\n";
     assert_eq!(gate, clean, "the gate");

@@ -117,6 +117,7 @@ fn my_turn() -> MutexGuard<'static, ()> {
 /// its profiles are current, as a tick needs.
 fn project() -> Project {
     let mut project = Project::new(MANIFEST);
+    project.release("0.3.0");
     let ticket = serde_json::json!({
         "number": 4,
         "title": "A task",

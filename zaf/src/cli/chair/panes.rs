@@ -338,6 +338,12 @@ pub enum Effect {
     /// Reopen Understanding of that version on one flagged Deliverable, as `zaf begin
     /// --deliverable` does (D20).
     Reopen(ReleaseVersion, crate::domain::DeliverableId),
+    /// Open the number box of that release.
+    AskNumber(ReleaseVersion),
+    /// Make a New Release (0.6.6 D33).
+    NewRelease,
+    /// Ask the new label of the release of this key (0.6.6 D35).
+    Rename(ReleaseVersion),
 }
 
 /// What a key or a click is told besides the cursor.

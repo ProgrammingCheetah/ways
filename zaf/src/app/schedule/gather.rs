@@ -31,7 +31,7 @@
 //! [`gather`] also counts the slots the live model runs hold, from the phase run folders
 //! themselves ([`model_runs`]), so a live run holds its slot even when the rest of its ticket
 //! cannot be read. Once per gather it reads the integration branch's checks
-//! ([`Forge::branch_checks`], for the branch [`integration_branch`] names) and hands them to every
+//! ([`Forge::branch_checks`], for the branch [`integration_branch_of`] names) and hands them to every
 //! ticket, then lets the core order the merges of the tickets that share that branch
 //! ([`order_merges`]): what a ticket at its merge
 //! waits on beyond itself (R29, R30). A branch read that fails fails nothing: the base is unknown,
@@ -66,8 +66,8 @@ use crate::domain::schedule::{
 };
 use crate::domain::{
     ChangedFiles, CommitId, DEFAULT_TASK_TYPE, Epic, EpicTask, EpicTasks, OpenTicket,
-    ReleaseVersion, Standing, StandingAt, TaskBody, Ticket, TicketId, WorkflowFilter,
-    checks_expected, done_epics,
+    ReleaseNumber, ReleaseVersion, Standing, StandingAt, TaskBody, Ticket, TicketId,
+    WorkflowFilter, checks_expected, done_epics,
 };
 use crate::manifest::{BranchesSection, ForgeSection};
 use crate::ports::{
@@ -132,6 +132,9 @@ pub struct Gathered {
     /// (0.6.3 D59). [`gather`] leaves it false: the caller sets it from
     /// [`super::tick::login_hold`].
     pub login_held: bool,
+    /// The tickets of a release with no number: the tick starts no phase of them (0.6.6 design
+    /// D22). Set by the tick, as `login_held` is.
+    pub unnumbered: BTreeSet<TicketId>,
 }
 
 /// The integration branch of a gather, and what the forge says of it.
@@ -161,6 +164,7 @@ impl Default for Gathered {
             base: None,
             phase_totals: BTreeMap::new(),
             login_held: false,
+            unnumbered: BTreeSet::new(),
         }
     }
 }
@@ -378,28 +382,30 @@ fn phase_totals(ports: &Ports<'_>, tasks: &[EpicTask]) -> BTreeMap<String, u32> 
         .collect()
 }
 
-/// The integration branch every ticket of `version` merges into: `[branches] integration` with
-/// `{version}` filled. None when the pattern needs a version and there is none, when it names the
+/// The integration branch every ticket of the release numbered `number` merges into (0.6.6
+/// design, D28): `[branches] integration` with `{version}` filled with the number. It takes the
+/// number, never the key, so a release with none has no branch. None when the pattern names the
 /// task or the epic (then there is no one branch), or when the name cannot be handed to a forge.
-pub fn integration_branch(branches: &BranchesSection, version: Option<&str>) -> Option<BranchName> {
-    let pattern = branches.integration.as_ref();
-    let name = if pattern.contains(VERSION_PLACEHOLDER) {
-        pattern.replace(
-            VERSION_PLACEHOLDER,
-            version.filter(|version| !version.is_empty())?,
-        )
-    } else {
-        pattern.to_owned()
-    };
-    let branch = BranchName::from(name);
+pub fn integration_branch_of(
+    branches: &BranchesSection,
+    number: &ReleaseNumber,
+) -> Option<BranchName> {
+    let pattern: &str = branches.integration.as_ref();
+    let branch = BranchName::from(pattern.replace(VERSION_PLACEHOLDER, number.as_str()));
     (!branch.as_str().contains('{') && branch.is_usable()).then_some(branch)
+}
+
+/// The integration branch of the build `ports` is for, made from its number; none without one.
+pub(crate) fn build_branch(ports: &Ports<'_>) -> Option<BranchName> {
+    let number = ReleaseNumber::parse(ports.version?)?;
+    integration_branch_of(&ports.manifest.branches, &number)
 }
 
 /// Fills what the merge of each of `tickets` reads beyond the ticket itself
 /// ([`MergeFacts`]): the integration branch's checks, read once ([`Forge::branch_checks`]) and
 /// handed to every ticket, and the order of the merges among the tickets of one integration
 /// branch ([`order_by_branch`]). Gives the branch as read; none with no ticket, or no branch to
-/// name ([`integration_branch`]). Each ticket the branch would hold also learns whether the
+/// name ([`build_branch`]). Each ticket the branch would hold also learns whether the
 /// Engineer ruled it through at that head ([`ruled_through`]). A branch read that fails leaves
 /// every base unknown, and a ticket whose ruled questions cannot be read stays held; each is a
 /// warning, in words, beside what was read. The merges are ordered either way.
@@ -421,7 +427,7 @@ fn merging(
     if tickets.is_empty() {
         return (None, Vec::new());
     }
-    let Some(branch) = integration_branch(&ports.manifest.branches, ports.version) else {
+    let Some(branch) = build_branch(ports) else {
         return (None, Vec::new());
     };
     let facts = match read_base(ports.forge, &branch) {
@@ -845,7 +851,7 @@ fn look_up(ports: &Ports<'_>, shared: &Shared, changed: &ChangedFiles, ticket: &
     let Some(filter) = ports.ci_filter else {
         return Lookup::Expected;
     };
-    let Some(base) = integration_branch(&ports.manifest.branches, ports.version) else {
+    let Some(base) = build_branch(ports) else {
         return Lookup::Expected;
     };
     let mut read = shared.workflows.borrow_mut();

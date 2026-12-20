@@ -2,7 +2,8 @@
 //!
 //! The body is `{"project": "<root>", "version": "<v>"}`, `project` the root as `GET /api/state`
 //! names it and `version` only the first time. The project must be on the zaf home's list; no
-//! other folder is ever ticked. The version is remembered on the project's entry
+//! other folder is ever ticked. The version is a release's number, and a name of no numbered
+//! release is refused (0.6.6 design, D31). It is remembered on the project's entry
 //! ([`Projects::remember_version`]) and asked for again only when none is remembered; one given
 //! replaces the remembered one. The tick runs through the [`Ticker`] the hub was given, from the
 //! project's root, and what it did is the answer in plain words.
@@ -120,7 +121,7 @@ fn handle(home: Option<&Path>, ticker: &dyn Ticker, body: &[u8]) -> Reply {
         );
     }
     let version = match project::version_for(home, &entry, asked.version) {
-        Ok(version) => version,
+        Ok(release) => release.number,
         Err(refusal) => return refused(refusal),
     };
     match ticker.tick(&entry.folder, &version) {

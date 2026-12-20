@@ -34,9 +34,8 @@ fn handed(state: &Path, root: &Path) -> (PathBuf, PathBuf) {
         version: VERSION.to_owned(),
         phase: Phase::Objectives,
         env: PhaseEnv {
-            version: VERSION.to_owned(),
+            release: crate::app::actions::RunRelease::bare(VERSION, release),
             phase: "objectives".to_owned(),
-            release_dir: release,
             input: Some(root.join("release/understanding.md")),
             ready: Some(ready.clone()),
             deliverable: Some(DeliverableId::from("DL2")),
@@ -174,10 +173,10 @@ fn begin_window_runs_the_phase_action_with_its_environment() {
     );
     let (name, env) = seen.lock().unwrap().take().expect("the action ran");
     assert_eq!(name, "objectives");
-    assert_eq!(env.version, VERSION);
+    assert_eq!(env.release.key(), VERSION);
     assert_eq!(env.ready, Some(ready));
     assert_eq!(env.deliverable, Some(DeliverableId::from("DL2")));
-    assert_eq!(env.release_dir, dir.path().join("release"));
+    assert_eq!(env.release.dir(), dir.path().join("release"));
     let WindowOutcome::Ended { end, outcome, .. } = done else {
         panic!("the window ended: {done:?}");
     };

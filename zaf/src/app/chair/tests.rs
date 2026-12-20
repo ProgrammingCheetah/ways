@@ -149,6 +149,7 @@ fn ways() -> ProjectState {
         }],
         releases_due: vec![ReleaseDueState {
             version: "0.5.3".to_owned(),
+            shown: "0.5.3".to_owned(),
             phase: "design".to_owned(),
             command: "zaf begin --version 0.5.3".to_owned(),
             unclear: Vec::new(),
@@ -228,7 +229,7 @@ fn the_inbox_is_the_next_for_you_list_most_blocking_first() {
         .collect();
     // The stale profiles hold every open task; #285 holds the two tickets that wait on it; #278
     // names no waiting ticket, so it holds the one it was raised on; the 0.5.3 design has no
-    // epic yet.
+    // epic yet; New Release ends it.
     assert_eq!(
         inbox,
         [
@@ -236,6 +237,7 @@ fn the_inbox_is_the_next_for_you_list_most_blocking_first() {
             (NextKind::Question, Some(285), 2),
             (NextKind::Question, Some(278), 1),
             (NextKind::Phase, None, 0),
+            (NextKind::NewRelease, None, 0),
         ]
     );
     assert_eq!(state.questions(), 2);
@@ -548,7 +550,7 @@ fn commit_rules_through_the_actions_and_says_how_it_went() {
     assert!(outcome.written());
     assert_eq!(outcome.line(), "#285 ruled; #273 ready");
     assert_eq!(action.question(), Some(TicketId::from(285)));
-    assert_eq!(action.done_words(), "#285 ruled");
+    assert_eq!(action.done_words(None), "#285 ruled");
 
     let refused = Recorder {
         asked: Mutex::new(Vec::new()),
@@ -580,7 +582,10 @@ fn a_fix_runs_the_verb_the_hub_named_never_its_text() {
         "cd /etc && zaf do ship",
     );
     assert_eq!(fix.args(), ["profile", "init"], "the words are zaf's own");
-    assert_eq!(ChairAction::Fix(fix).done_words(), "zaf profile init runs");
+    assert_eq!(
+        ChairAction::Fix(fix).done_words(None),
+        "zaf profile init runs"
+    );
     assert_eq!(FixVerb::Doctor.args(), ["doctor"]);
 }
 
@@ -607,6 +612,7 @@ fn chair_inbox_says_understanding_is_due() {
     let mut project = ways();
     project.releases_due = vec![ReleaseDueState {
         version: "0.6.4".to_owned(),
+        shown: "0.6.4".to_owned(),
         phase: "understanding".to_owned(),
         command: "zaf begin --version 0.6.4".to_owned(),
         unclear: Vec::new(),
@@ -622,30 +628,90 @@ fn chair_inbox_says_understanding_is_due() {
     );
 }
 
+/// 0.6.6 D9, D35: the phase line of a labelled release names it as shown, and carries its key
+/// in a field of its own, which Now's due line names too.
 #[test]
-fn with_no_release_due_the_inbox_offers_to_begin_the_next_version() {
+fn chair_inbox_names_a_labelled_release_and_keeps_its_key() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let mut project = ways();
+    project.releases_due = vec![ReleaseDueState {
+        version: ID.to_owned(),
+        shown: "Steadier build".to_owned(),
+        phase: "understanding".to_owned(),
+        command: format!("zaf begin --version {ID}"),
+        unclear: Vec::new(),
+    }];
+    let state = build(&project, &next_for_project(&project));
+    let line = state
+        .inbox
+        .iter()
+        .find(|item| item.kind == NextKind::Phase)
+        .expect("its phase line");
+    assert_eq!(
+        line.title,
+        "Release Steadier build: its Understanding is due"
+    );
+    assert_eq!(line.release, Some(ReleaseVersion::from(ID)));
+    assert_eq!(state.now.due[0].version, ReleaseVersion::from(ID));
+    assert_eq!(state.now.due[0].shown, "Steadier build");
+    // Every other line carries no release.
+    assert!(
+        state
+            .inbox
+            .iter()
+            .filter(|item| item.kind != NextKind::Phase)
+            .all(|item| item.release.is_none())
+    );
+}
+
+#[test]
+fn waiting_on_you_ends_with_new_release() {
     let mut project = ways();
     project.releases_due.clear();
     project.status.next_version = Some("0.5.3".to_owned());
-
-    let state = build(&project, &next_for_project(&project));
-
-    let offer = state.inbox.last().expect("the offer");
-    assert_eq!(offer.kind, NextKind::Phase);
-    assert_eq!(offer.begins, Some(ReleaseVersion::from("0.5.3")));
-    assert_eq!(offer.command.as_deref(), Some("zaf begin --version 0.5.3"));
-    assert_eq!(offer.title, "Begin 0.5.3: its objectives come first");
-    assert_eq!(
-        state.waiting(),
-        state.inbox.len() - 1,
-        "an offer waits on no one"
-    );
-
+    let idle = build(&project, &next_for_project(&project));
     let due = chair();
     assert!(
-        due.inbox.iter().all(|item| item.begins.is_none()),
-        "a release due is the next step, so nothing is offered"
+        !due.inbox.is_empty() && due.inbox.len() > 1,
+        "a due release has its line"
     );
+
+    for state in [&idle, &due] {
+        let last = state.inbox.last().expect("New Release");
+        assert_eq!(last, &InboxItem::new_release());
+        assert_eq!(last.kind, NextKind::NewRelease);
+        assert_eq!(last.title, "New Release");
+        assert_eq!(last.command.as_deref(), Some("zaf release new"));
+        let titles: Vec<&str> = state.inbox.iter().map(|item| item.title.as_str()).collect();
+        assert!(
+            titles.iter().all(|title| !title.starts_with("Begin ")),
+            "the Begin offer goes: {titles:?}"
+        );
+        assert_eq!(
+            state
+                .inbox
+                .iter()
+                .filter(|item| item.kind == NextKind::NewRelease)
+                .count(),
+            1
+        );
+        assert_eq!(
+            state.waiting(),
+            state.inbox.len() - 1,
+            "New Release waits on no one"
+        );
+    }
+
+    // A number line stands before it.
+    let unnumbered = [(ReleaseVersion::from("0.5.2"), "Steadier build".to_owned())];
+    let mut signed = due.clone();
+    for epic in &mut signed.epics {
+        epic.stage = EpicStage::Planned;
+    }
+    let numbered = signed.with_number_lines(&unnumbered);
+    let kinds: Vec<NextKind> = numbered.inbox.iter().map(|item| item.kind).collect();
+    assert_eq!(kinds.last(), Some(&NextKind::NewRelease), "{kinds:?}");
+    assert_eq!(kinds[kinds.len() - 2], NextKind::Number, "{kinds:?}");
 }
 
 #[test]

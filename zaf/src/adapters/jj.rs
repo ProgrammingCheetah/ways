@@ -12,6 +12,7 @@
 mod command;
 
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use command::{JjCommand, bookmark, commit_id_revset, is_commit_id, quoted};
 
@@ -206,6 +207,31 @@ impl Vcs for JjVcs {
         names.sort();
         names.dedup();
         Ok(names)
+    }
+
+    fn tag_time(&self, root: &Path, tag: &str) -> Result<Option<SystemTime>, PortError> {
+        let revset = format!("tags(exact:{})", quoted(tag));
+        let listed = self.root_command(root)?.run(&[
+            "log",
+            "--no-graph",
+            "-r",
+            &revset,
+            "-T",
+            r#"committer.timestamp().format("%s") ++ "\n""#,
+        ])?;
+        // No line is no such tag; a conflicted tag names more than one commit.
+        match listed.lines().collect::<Vec<_>>().as_slice() {
+            [] => Ok(None),
+            [line] => {
+                let seconds = line.parse().map_err(|_| {
+                    PortError::Backend(format!("jj: no committer time for the tag {tag}"))
+                })?;
+                Ok(Some(UNIX_EPOCH + Duration::from_secs(seconds)))
+            }
+            _ => Err(PortError::Backend(format!(
+                "jj: the tag {tag} is conflicted"
+            ))),
+        }
     }
 
     fn path_at(&self, root: &Path, revision: &str, path: &str) -> Result<bool, PortError> {

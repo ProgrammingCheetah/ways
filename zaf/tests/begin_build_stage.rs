@@ -77,6 +77,11 @@ fn project() -> (Project, PathBuf) {
 /// `zaf begin --version 0.3.0` on a pty under `NO_COLOR`: `input` typed, the exit code and
 /// everything it printed.
 fn begin_on_pty(project: &Project, input: &str) -> (i32, String) {
+    begin_name_on_pty(project, "0.3.0", input)
+}
+
+/// [`begin_on_pty`] for the release `name` names.
+fn begin_name_on_pty(project: &Project, name: &str, input: &str) -> (i32, String) {
     let stubs = project.temp.path().join("stubs");
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -86,7 +91,7 @@ fn begin_on_pty(project: &Project, input: &str) -> (i32, String) {
             .chain(std::env::split_paths(&inherited)),
     )
     .expect("search path");
-    let mut command: Command = project.command_in(&project.root, &["begin", "--version", "0.3.0"]);
+    let mut command: Command = project.command_in(&project.root, &["begin", "--version", name]);
     command.env("PATH", search).env("NO_COLOR", "1");
 
     let (mut master, mut slave) = (-1, -1);
@@ -175,4 +180,54 @@ fn begin_build_stage_yes_execs_spawn_watch() {
     assert!(shown.contains(QUESTION), "{shown}");
     assert!(shown.contains("refused: "), "{shown}");
     assert!(!spawned.exists(), "the stub on PATH ran: {shown}");
+}
+
+#[test]
+fn begin_with_a_name_no_release_has_names_new_release() {
+    let (project, spawned) = project();
+
+    let (code, shown) = begin_name_on_pty(&project, "0.4.0", "y\n");
+
+    assert_eq!(code, 1, "{shown}");
+    assert!(
+        shown.contains(
+            "no release is called 0.4.0: make one with New Release (`N` in the chair, \
+             or `zaf release new`)"
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("[Y/n]"), "nothing is asked: {shown}");
+    assert!(!spawned.exists(), "nothing is started");
+    assert!(
+        !project.root.join(".teams/releases/0.4.0").exists(),
+        "no release is made"
+    );
+}
+
+#[test]
+fn begin_on_an_existing_release_is_unchanged() {
+    let (project, _) = project();
+    let folder = project.root.join(".teams/releases/0.3.0");
+    fs::write(folder.join("release.toml"), "label = \"Steadier\"\n").expect("release.toml");
+
+    // By its key and by its label, the same release at the same stage, named by its number and
+    // its file's label (0.6.6 D9); the command to copy names the key.
+    for name in ["0.3.0", "steadier"] {
+        let (code, shown) = begin_name_on_pty(&project, name, "n\n");
+
+        assert_eq!(code, 0, "{shown}");
+        assert!(shown.contains("▸ 5. Build"), "{shown}");
+        assert!(
+            shown.contains("Release 0.3.0 Steadier goes through 5 stages."),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Every epic of 0.3.0 Steadier is signed. Start the build now?"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("zaf spawn --watch --version 0.3.0 "),
+            "{shown}"
+        );
+    }
 }

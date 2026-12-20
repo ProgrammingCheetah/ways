@@ -12,13 +12,14 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use super::release::{self, DueRelease};
+use super::releases::Releases;
 use super::spawn::SpawnError;
 use super::spawn::runs::{self, Run};
 use crate::domain::screen::{Line, Meaning, clean};
 use crate::domain::{
-    BodyHash, Epic, EpicStage, EpicTask, GroupName, NewEpic, ReplaceRefusal, Signature, Standing,
-    TicketBody, TicketId, TicketState, TicketTitle, TicketType, all_signed, of_version,
-    replace_rule, with_release,
+    BodyHash, Epic, EpicStage, EpicTask, GroupName, NewEpic, ReleaseVersion, ReplaceRefusal,
+    Signature, Standing, TicketBody, TicketId, TicketState, TicketTitle, TicketType, all_signed,
+    of_version, replace_rule, with_release,
 };
 use crate::ports::{Board, Holder, PortError};
 
@@ -284,14 +285,15 @@ pub struct EpicList {
 }
 
 impl EpicList {
-    /// The lines printed: each epic's line, then each due release's `release <v>: <phase> due`
-    /// and the way on. With no release due, the epic lines alone.
+    /// The lines printed: each epic's line, then each due release's `release <shown>: <phase>
+    /// due`, the release as the Engineer reads it (0.6.6 D9), and the way on. With no release due,
+    /// the epic lines alone.
     pub fn lines(&self) -> Vec<Line> {
         let epics = self.epics.iter().map(EpicLine::line);
         let due = self
             .due
             .iter()
-            .flat_map(|due| release::due_lines(&due.version, due.phase.name()));
+            .flat_map(|due| release::due_lines(&due.shown, due.phase.name()));
         epics.chain(due).collect()
     }
 }
@@ -498,6 +500,14 @@ pub fn build_ready(
         return Ok(None);
     };
     Ok(all_signed(&epics, &version).then_some(version))
+}
+
+/// The key of the release `version` names, when it has no number yet: once every epic of it is
+/// signed ([`build_ready`]) its number is what comes next (D21). `None` for a release with a
+/// number, and for a name no readable release has.
+pub fn awaiting_number(releases: &Releases, version: &str) -> Option<ReleaseVersion> {
+    let release = releases.resolve(version).ok()?;
+    release.number.is_none().then(|| release.key.clone())
 }
 
 pub mod check;

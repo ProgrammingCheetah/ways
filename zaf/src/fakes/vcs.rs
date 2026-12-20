@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use crate::ports::{BaseName, CommitId, DiffStat, FileStat, PortError, SliceName, TreeId, Vcs};
 
@@ -40,7 +41,8 @@ struct State {
     commits: BTreeMap<CommitId, Node>,
     next_commit: u64,
     next_tree: u64,
-    tags: BTreeSet<String>,
+    /// Each tag and the committer time of the commit it points at.
+    tags: BTreeMap<String, SystemTime>,
     remote: bool,
     /// The paths in the tree at a revision, as [`FakeVcs::set_paths`] recorded them.
     tree_paths: BTreeMap<String, BTreeSet<String>>,
@@ -179,9 +181,14 @@ impl FakeVcs {
         Ok(state.add_commit(node.parent, node.tree))
     }
 
-    /// Records a tag of the repository.
+    /// Records a tag of the repository, on a commit made at the Unix epoch.
     pub fn tag(&self, tag: &str) {
-        self.state().tags.insert(tag.to_owned());
+        self.tag_at(tag, SystemTime::UNIX_EPOCH);
+    }
+
+    /// Records a tag of the repository, on a commit with the committer time `time`.
+    pub fn tag_at(&self, tag: &str, time: SystemTime) {
+        self.state().tags.insert(tag.to_owned(), time);
     }
 
     /// Records that the repository has a remote.
@@ -345,7 +352,7 @@ impl Vcs for FakeVcs {
     fn has_tag(&self, root: &Path, tag: &str) -> Result<bool, PortError> {
         let state = self.state();
         state.at_root(root)?;
-        Ok(state.tags.contains(tag))
+        Ok(state.tags.contains_key(tag))
     }
 
     fn has_remote(&self, root: &Path) -> Result<bool, PortError> {
@@ -357,7 +364,13 @@ impl Vcs for FakeVcs {
     fn tags(&self, root: &Path) -> Result<Vec<String>, PortError> {
         let state = self.state();
         state.at_root(root)?;
-        Ok(state.tags.iter().cloned().collect())
+        Ok(state.tags.keys().cloned().collect())
+    }
+
+    fn tag_time(&self, root: &Path, tag: &str) -> Result<Option<SystemTime>, PortError> {
+        let state = self.state();
+        state.at_root(root)?;
+        Ok(state.tags.get(tag).copied())
     }
 
     fn file_at(

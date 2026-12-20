@@ -145,6 +145,50 @@ fn isolated_project_plans_without_papers_on_the_branch() {
 }
 
 #[test]
+fn papers_are_placed_only_for_a_numbered_release() {
+    const KEY: &str = "019b2f3e-7c1a-7d4e-9a2b-3c4d5e6f7a8b";
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folder = temp.path().join(".teams/releases").join(KEY);
+    std::fs::create_dir_all(&folder).expect("folder");
+    let release_toml = |text: &str| {
+        std::fs::write(folder.join("release.toml"), text).expect("release.toml");
+    };
+    let design = signed("# Design\n");
+    std::fs::write(folder.join("design.md"), &design).expect("design");
+    let toml = format!("{HEAD}\n[release]\nfolder = \".teams/releases/{{version}}\"\n");
+    std::fs::write(temp.path().join(".zaf.toml"), toml).expect("manifest");
+    let composition = Composition::load_with_home(temp.path(), Some(&temp.path().join("home")))
+        .expect("composition");
+    let manifest = manifest("");
+    let vcs = FakeVcs::default();
+    let keys = [ReleaseVersion::from(KEY)];
+    let why = || planning_waits(temp.path(), &manifest, &vcs, &keys).remove(&keys[0]);
+
+    release_toml("");
+    assert_eq!(why(), None);
+    assert_eq!(place_missing(&composition, &keys), Vec::<String>::new());
+
+    release_toml("number = \"0.6.7\"\n");
+    let path = format!(".teams/releases/{KEY}/design.md");
+    let waits = why().expect("waits");
+    assert!(
+        waits.contains("feature/0.6.7 ") && waits.contains(&path),
+        "{waits}"
+    );
+    let failed = place_missing(&composition, &keys);
+    assert!(
+        matches!(failed.as_slice(), [line] if line.contains("feature/0.6.7:")),
+        "{failed:?}"
+    );
+    vcs.set_file("feature/0.6.7", &path, design.as_bytes());
+    assert_eq!(why(), None);
+
+    release_toml("number = \"soon\"\n");
+    let waits = why().expect("waits");
+    assert!(waits.contains("release.toml"), "{waits}");
+}
+
+#[test]
 fn project_with_the_old_isolation_section_still_waits_for_its_papers() {
     let (temp, _, _) = project();
     let old = manifest("[isolation]\nkind = \"process\"\n");

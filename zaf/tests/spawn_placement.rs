@@ -39,6 +39,7 @@ fn task_body(blocked_by: &str) -> String {
 /// is claimed, task 8 is blocked by it. Every other `gh` call answers an empty list.
 fn project() -> Project {
     let mut project = Project::new(MANIFEST);
+    project.release("0.1");
     let config = project.temp.path().join("claude-config");
     fs::create_dir_all(&config).expect("config");
     project.env("CLAUDE_CONFIG_DIR", config.to_str().expect("utf-8"));

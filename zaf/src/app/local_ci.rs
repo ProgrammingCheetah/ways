@@ -32,8 +32,9 @@ use self::checkout::{take_free, tree_in_store};
 use crate::adapters::local_forge::check_record::{CheckRecord, Timestamp, read_check, write_check};
 use crate::app::actions::VERSION_VAR;
 use crate::app::schedule::binary;
-use crate::app::schedule::gather::integration_branch;
+use crate::app::schedule::gather::integration_branch_of;
 use crate::composition::Composition;
+use crate::domain::ReleaseNumber;
 use crate::manifest::ForgeKind;
 use crate::ports::{CheckState, CommitId, Forge, PortError, PrNumber};
 
@@ -214,7 +215,8 @@ fn heads(
     }
     let mut heads = Vec::new();
     if any_merged
-        && let Some(branch) = integration_branch(&composition.manifest().branches, Some(version))
+        && let Some(branch) = ReleaseNumber::parse(version)
+            .and_then(|number| integration_branch_of(&composition.manifest().branches, &number))
         && let Some(head) = forge.branch_checks(&branch)?.head
     {
         heads.push(head);

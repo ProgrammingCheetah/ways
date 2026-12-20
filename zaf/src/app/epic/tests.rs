@@ -185,6 +185,25 @@ fn epic_list_shows_due_release_way_on() {
     assert!(!text.contains("zaf begin"), "{text}");
 }
 
+/// 0.6.6 D9: `zaf epic list` names a labelled due release as shown, never its key.
+#[test]
+fn epic_list_names_a_labelled_due_release() {
+    const ID: &str = "01a3185c-5000-7bab-abab-abababababab";
+    let due = release::DueRelease {
+        version: ID.to_owned(),
+        shown: "Steadier build".to_owned(),
+        phase: release::Phase::Design,
+        unclear: Vec::new(),
+    };
+    let list = list_with_due(&board(), |_| vec![due]).expect("lists");
+    let text = crate::domain::screen::plain(&list.lines());
+    assert!(
+        text.contains("release Steadier build: design due"),
+        "{text}"
+    );
+    assert!(!text.contains(ID), "{text}");
+}
+
 #[test]
 fn epic_list_without_due_release_unchanged() {
     let (dir, manifest) = release_root(true, true);

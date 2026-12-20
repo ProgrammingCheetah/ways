@@ -11,9 +11,11 @@ fn handed(state: &Path, token: &str) -> WindowRecord {
         version: VERSION.to_owned(),
         phase: Phase::Objectives,
         env: PhaseEnv {
-            version: VERSION.to_owned(),
+            release: crate::app::actions::RunRelease::bare(
+                VERSION,
+                "/work/bookshelf/.teams/releases/0.6.4",
+            ),
             phase: "objectives".to_owned(),
-            release_dir: PathBuf::from("/work/bookshelf/.teams/releases/0.6.4"),
             input: Some(PathBuf::from(
                 "/work/bookshelf/.teams/releases/0.6.4/understanding.md",
             )),

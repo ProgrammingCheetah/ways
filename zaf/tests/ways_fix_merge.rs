@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use common::{Project, REPO, jj, outcome, run, write};
 
-const BASE: &str = "feature/v1";
-const SLICE: &str = "feature/v1-1-2";
+const BASE: &str = "feature/1.0.0";
+const SLICE: &str = "feature/1.0.0-1-2";
 
 const MANIFEST: &str = r#"[project]
 name = "example"
@@ -123,6 +123,7 @@ impl Scene {
     /// passed once [`Scene::green`] marked that head.
     fn new() -> Self {
         let mut project = Project::new(MANIFEST);
+        project.release("1.0.0");
         let temp = project.temp.path().to_owned();
         let root = project.root.clone();
         run(&temp, "git", &["init", "-q", "--bare", "remote.git"]);
@@ -181,7 +182,7 @@ impl Scene {
             .on("issue close *", "")
             .on("issue comment *", "")
             .on("*", "[]")
-            .env("ZAF_VERSION", "v1");
+            .env("ZAF_VERSION", "1.0.0");
 
         // The `gh` in front: the head and the checks are the remote's, the rest the fake's. Once a
         // merge is asked for, the state `zaf clean` reads says merged.
@@ -386,7 +387,7 @@ impl Scene {
     /// One tick, `zaf spawn --once`, then waits until what it launched has ended.
     fn tick(&self) -> String {
         let (code, stdout, stderr) =
-            outcome(&self.project.zaf(&["spawn", "--once", "--version", "v1"]));
+            outcome(&self.project.zaf(&["spawn", "--once", "--version", "1.0.0"]));
         assert_eq!(code, 0, "{stdout}{stderr}");
         self.await_quiet();
         stdout
@@ -445,7 +446,7 @@ impl Scene {
             "--once",
             "--dry-run",
             "--version",
-            "v1",
+            "1.0.0",
         ]));
         assert_eq!(code, 0, "{stdout}{stderr}");
         let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");

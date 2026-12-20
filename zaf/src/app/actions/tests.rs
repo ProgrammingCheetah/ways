@@ -1355,9 +1355,8 @@ fn phase_env_reaches_the_action() {
     let seen = phase_env_seen(
         &place,
         Some(PhaseEnv {
-            version: "0.5.0".to_owned(),
+            release: crate::app::actions::RunRelease::bare("0.5.0", ".teams/releases/0.5.0"),
             phase: "design".to_owned(),
-            release_dir: PathBuf::from(".teams/releases/0.5.0"),
             input: Some(PathBuf::from("/in/brief.md")),
             ready: None,
             deliverable: None,
@@ -1378,9 +1377,8 @@ fn objectives_phase_has_no_input() {
     let seen = phase_env_seen(
         &place,
         Some(PhaseEnv {
-            version: "0.5.0".to_owned(),
+            release: crate::app::actions::RunRelease::bare("0.5.0", place.root.join("release")),
             phase: "objectives".to_owned(),
-            release_dir: place.root.join("release"),
             input: None,
             ready: None,
             deliverable: None,
@@ -1401,9 +1399,8 @@ fn the_ready_file_reaches_the_action_when_someone_watches() {
         &place,
         Some(
             PhaseEnv {
-                version: "0.5.0".to_owned(),
+                release: crate::app::actions::RunRelease::bare("0.5.0", place.root.join("release")),
                 phase: "objectives".to_owned(),
-                release_dir: place.root.join("release"),
                 input: None,
                 ready: None,
                 deliverable: None,
@@ -1437,9 +1434,8 @@ fn plain_run_has_no_phase_env() {
 fn phase_env_carries_the_deliverable() {
     let place = Tiers::new();
     let phase = PhaseEnv {
-        version: "0.6.4".to_owned(),
+        release: crate::app::actions::RunRelease::bare("0.6.4", place.root.join("release")),
         phase: "understanding".to_owned(),
-        release_dir: place.root.join("release"),
         input: None,
         ready: None,
         deliverable: None,
@@ -1491,9 +1487,8 @@ fn projects_own_phase_action_runs_in_the_box() {
     );
     let lock = std::sync::Arc::new(MarkLock(std::sync::Mutex::new(Vec::new())));
     let phase = PhaseEnv {
-        version: "0.6.5".to_owned(),
+        release: crate::app::actions::RunRelease::bare("0.6.5", place.root.join("release")),
         phase: "design".to_owned(),
-        release_dir: place.root.join("release"),
         input: None,
         ready: None,
         deliverable: None,
@@ -1533,8 +1528,7 @@ fn actions_env_seen(table: &str) -> Vec<String> {
     let mut request = request(&place, "probe", Terminal::Absent, MINUTE);
     request.env = manifest
         .env
-        .resolve(&place.root, None)
-        .expect("[env] resolves");
+        .resolve(&place.root, crate::manifest::EnvRelease::default());
     request.manifest = Some(&manifest);
     let outcome = run_action(&request);
     assert_eq!(outcome.result, RunResult::Ok, "{outcome:?}");
@@ -1653,9 +1647,8 @@ fn boxed_run(
         &format!("echo ran > {}", place.root.join("ran").display()),
     );
     let phase = PhaseEnv {
-        version: "0.6.5".to_owned(),
+        release: crate::app::actions::RunRelease::bare("0.6.5", place.root.join("release")),
         phase: "design".to_owned(),
-        release_dir: place.root.join("release"),
         input: None,
         ready: None,
         deliverable: None,

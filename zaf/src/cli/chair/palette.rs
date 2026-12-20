@@ -83,7 +83,9 @@ pub const SECTIONS: [Section; 6] = [
     Section {
         feature: "F8 phases",
         entries: &[
-            entry("Select current version", "V", key('V')),
+            entry("Releases: pick the current one", "V", key('V')),
+            entry("New Release", "N", key('N')),
+            entry("Rename the cursor's release", "R", key('R')),
             entry("Start the due phase", "o", key('o')),
             entry("Reopen Understanding on a DL", "pick", Run::Reopen),
             entry("Leave the phase pane", "^w c", Run::Window(Key::Char('c'))),
